@@ -9,6 +9,7 @@ import (
 	"log"
 	"log/slog"
 	"net"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -326,6 +327,90 @@ func New(cfg Config) *Client {
 // LogStore returns the client's structured observability log store.
 func (c *Client) LogStore() *obs.LogStore {
 	return c.logStore
+}
+
+// DialContext opens a multiplexed tunnel stream to address (host:port) over the
+// active TCP session, connecting on demand if needed. It implements the
+// net/http.Transport DialContext contract so in-process diagnostics and speed
+// tests can traverse the tunnel directly without going through the SOCKS5 listener.
+func (c *Client) DialContext(ctx context.Context, network, address string) (net.Conn, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if !strings.HasPrefix(network, "tcp") {
+		return nil, fmt.Errorf("unsupported tunnel network %q", network)
+	}
+	rawAddr, err := proto.EncodeSOCKS5Addr(address)
+	if err != nil {
+		return nil, err
+	}
+
+	type sessionResult struct {
+		sess *transport.ClientSession
+		err  error
+	}
+	ch := make(chan sessionResult, 1)
+	go func() {
+		s, serr := c.tunnel.ensureSession()
+		ch <- sessionResult{sess: s, err: serr}
+	}()
+
+	var sess *transport.ClientSession
+	select {
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case res := <-ch:
+		if res.err != nil {
+			return nil, res.err
+		}
+		sess = res.sess
+	}
+
+	stream, err := sess.OpenProxyStream(rawAddr)
+	if err != nil {
+		return nil, err
+	}
+	st := c.trackStream(address)
+	return &countingConn{Conn: stream, client: c, stream: st}, nil
+}
+
+type countingConn struct {
+	net.Conn
+	client    *Client
+	stream    *activeStream
+	closeOnce sync.Once
+}
+
+func (cc *countingConn) Read(p []byte) (int, error) {
+	n, err := cc.Conn.Read(p)
+	if n > 0 {
+		u := uint64(n)
+		cc.stream.bytesRX.Add(u)
+		cc.client.bytesRX.Add(u)
+	}
+	return n, err
+}
+
+func (cc *countingConn) Write(p []byte) (int, error) {
+	n, err := cc.Conn.Write(p)
+	if n > 0 {
+		u := uint64(n)
+		cc.stream.bytesTX.Add(u)
+		cc.client.bytesTX.Add(u)
+	}
+	return n, err
+}
+
+func (cc *countingConn) Close() error {
+	var err error
+	cc.closeOnce.Do(func() {
+		err = cc.Conn.Close()
+		cc.client.finishStream(cc.stream.id, "closed", "")
+	})
+	return err
 }
 
 func (c *Client) Start() error {

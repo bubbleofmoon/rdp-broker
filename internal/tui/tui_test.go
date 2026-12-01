@@ -23,6 +23,7 @@ type fakeClient struct {
 	reconnectCalls   int
 	setLogLevelCalls []string
 	preflightCalls   int
+	speedTestCalls   int
 	exportCalls      []client.DiagnosticBundleOptions
 
 	reconnectErr    error
@@ -30,6 +31,8 @@ type fakeClient struct {
 	exportErr       error
 	exportPath      string
 	preflightReport client.PreflightReport
+	speedTestReport client.SpeedTestReport
+	speedTestBlock  chan struct{}
 }
 
 func newFakeClient(snap client.ClientStatusSnapshot) *fakeClient {
@@ -81,6 +84,26 @@ func (f *fakeClient) RunPreflight(_ context.Context, _ client.PreflightOptions) 
 	defer f.mu.Unlock()
 	f.preflightCalls++
 	return f.preflightReport
+}
+
+func (f *fakeClient) RunSpeedTest(ctx context.Context, _ client.SpeedTestOptions, onProgress func(client.SpeedTestProgress)) client.SpeedTestReport {
+	f.mu.Lock()
+	f.speedTestCalls++
+	block := f.speedTestBlock
+	rep := f.speedTestReport
+	f.mu.Unlock()
+
+	if onProgress != nil {
+		onProgress(client.SpeedTestProgress{Phase: 1, Total: 4, Message: "Latency probe..."})
+	}
+	if block != nil {
+		select {
+		case <-ctx.Done():
+			return client.SpeedTestReport{ServerAddr: rep.ServerAddr, Cancelled: true}
+		case <-block:
+		}
+	}
+	return rep
 }
 
 func (f *fakeClient) ExportDiagnosticBundle(path string, opts client.DiagnosticBundleOptions) (string, error) {
@@ -353,6 +376,96 @@ func TestTUIModelPreflightExportAndPrivacy(t *testing.T) {
 	m = applyKey(t, m, tea.KeyMsg{Type: tea.KeyEsc})
 	if strings.Contains(m.View(), "Preflight Check Drawer") {
 		t.Fatalf("expected Esc to close preflight drawer:\n%s", m.View())
+	}
+}
+
+func TestTUIModelSpeedTestOverlayProgressResultAndCancel(t *testing.T) {
+	t.Parallel()
+
+	fc := newFakeClient(client.ClientStatusSnapshot{
+		State:      client.StateConnected,
+		ServerAddr: "203.0.113.55:3389",
+		SOCKSAddr:  "127.0.0.1:1080",
+	})
+	fc.speedTestReport = client.SpeedTestReport{
+		ServerAddr:    "203.0.113.55:3389",
+		TotalDuration: 1500 * time.Millisecond,
+		MultiStreams:  4,
+		Latency: client.LatencyResult{
+			ColdTTFB:   180 * time.Millisecond,
+			WarmMin:    60 * time.Millisecond,
+			WarmMedian: 70 * time.Millisecond,
+			WarmMax:    80 * time.Millisecond,
+			Samples:    []time.Duration{60 * time.Millisecond, 70 * time.Millisecond, 80 * time.Millisecond},
+		},
+		SingleDownload: client.ThroughputResult{Bytes: 10_000_000, Duration: 2 * time.Second, MBps: 5.0, Mbps: 40.0},
+		MultiDownload:  client.ThroughputResult{Bytes: 20_000_000, Duration: 2 * time.Second, MBps: 10.0, Mbps: 80.0},
+		SingleUpload:   client.ThroughputResult{Bytes: 5_000_000, Duration: time.Second, MBps: 5.0, Mbps: 40.0},
+	}
+
+	m := NewModel(fc, Options{})
+	next, _ := m.Update(tea.WindowSizeMsg{Width: 120, Height: 42})
+	m = next.(Model)
+
+	// 's' opens speed test drawer immediately, pumps progress then final result.
+	next, cmd := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'s'}})
+	m = next.(Model)
+	if !strings.Contains(m.View(), "Speed & Latency Test") {
+		t.Fatalf("expected Speed & Latency Test drawer:\n%s", m.View())
+	}
+	for cmd != nil {
+		msg := cmd()
+		if msg == nil {
+			break
+		}
+		next, cmd = m.Update(msg)
+		m = next.(Model)
+	}
+	if fc.speedTestCalls != 1 {
+		t.Fatalf("RunSpeedTest calls = %d, want 1", fc.speedTestCalls)
+	}
+	view := m.View()
+	for _, want := range []string{"1. Latency", "5.00 MB/s (40.00 Mbps)", "10.00 MB/s (80.00 Mbps)"} {
+		if !strings.Contains(view, want) {
+			t.Fatalf("speedtest drawer missing %q:\n%s", want, view)
+		}
+	}
+
+	// Privacy mode hides server IP in speedtest drawer too.
+	m = applyKey(t, m, tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'x'}})
+	if strings.Contains(m.View(), "203.0.113.55") {
+		t.Fatalf("privacy view leaked server IP in speedtest drawer:\n%s", m.View())
+	}
+
+	// Esc closes idle drawer.
+	m = applyKey(t, m, tea.KeyMsg{Type: tea.KeyEsc})
+	if strings.Contains(m.View(), "Speed & Latency Test") {
+		t.Fatalf("expected Esc to close speedtest drawer:\n%s", m.View())
+	}
+
+	// Esc while running cancels in-flight speed test.
+	fc.speedTestBlock = make(chan struct{})
+	next, cmd = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'s'}})
+	m = next.(Model)
+	msg := cmd() // progress msg
+	next, cmd = m.Update(msg)
+	m = next.(Model)
+	next, cancelCmd := m.Update(tea.KeyMsg{Type: tea.KeyEsc})
+	m = next.(Model)
+	if cancelCmd != nil {
+		next, _ = m.Update(cancelCmd())
+		m = next.(Model)
+	}
+	for cmd != nil {
+		m2 := cmd()
+		if m2 == nil {
+			break
+		}
+		next, cmd = m.Update(m2)
+		m = next.(Model)
+	}
+	if !strings.Contains(m.View(), "Cancelled before completion") {
+		t.Fatalf("expected cancelled state after Esc during running test:\n%s", m.View())
 	}
 }
 

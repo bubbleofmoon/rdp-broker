@@ -21,6 +21,11 @@ func (p CertPin) String() string {
 	return "sha256:" + hex.EncodeToString(p[:])
 }
 
+// Hex returns the lowercase 64-character hexadecimal SHA-256 leaf cert pin.
+func (p CertPin) Hex() string {
+	return hex.EncodeToString(p[:])
+}
+
 // ParseCertPin parses a single SHA-256 certificate pin string with an optional
 // case-insensitive "sha256:" prefix and 64 hexadecimal characters.
 func ParseCertPin(s string) (CertPin, error) {

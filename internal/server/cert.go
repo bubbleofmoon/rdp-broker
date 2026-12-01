@@ -18,6 +18,20 @@ import (
 	"github.com/bubbleofmoon/rdp-broker/internal/proto"
 )
 
+// ResolveCertPin validates cfg's certificate configuration, loads or
+// auto-persists the server TLS certificate without starting listeners, and
+// returns its leaf certificate SHA-256 pin.
+func ResolveCertPin(cfg Config) (proto.CertPin, error) {
+	if err := cfg.Validate(); err != nil {
+		return proto.CertPin{}, err
+	}
+	_, pin, err := resolveServerCert(cfg)
+	if err != nil {
+		return proto.CertPin{}, err
+	}
+	return pin, nil
+}
+
 func resolveServerCert(cfg Config) (tls.Certificate, proto.CertPin, error) {
 	var cert tls.Certificate
 	var pin proto.CertPin

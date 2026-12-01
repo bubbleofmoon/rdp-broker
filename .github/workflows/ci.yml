@@ -42,12 +42,18 @@ jobs:
       - name: Go test
         run: go test -count=1 ./...
       - name: Cross-compile release binaries
-        shell: pwsh
         run: |
-          New-Item -ItemType Directory -Force -Path bin | Out-Null
-          $env:GOOS = "windows"; $env:GOARCH = "amd64"
-          go build -trimpath -o bin/rdp-broker-client.exe ./cmd/client
-          go build -trimpath -o bin/rdp-broker-server.exe ./cmd/server
-          $env:GOOS = "linux"; $env:GOARCH = "amd64"
-          go build -trimpath -o bin/rdp-broker-client-linux-amd64 ./cmd/client
-          go build -trimpath -o bin/rdp-broker-server-linux-amd64 ./cmd/server
+          mkdir -p bin
+          for os_arch in "windows/amd64" "darwin/arm64" "darwin/amd64" "linux/amd64" "linux/arm64"; do
+            goos="${os_arch%/*}"
+            goarch="${os_arch#*/}"
+            ext=""
+            if [ "$goos" = "windows" ]; then
+              ext=".exe"
+            fi
+            CGO_ENABLED=0 GOOS="$goos" GOARCH="$goarch" go build -trimpath \
+              -o "bin/rdp-broker-client-${goos}-${goarch}${ext}" ./cmd/client
+            CGO_ENABLED=0 GOOS="$goos" GOARCH="$goarch" go build -trimpath \
+              -o "bin/rdp-broker-server-${goos}-${goarch}${ext}" ./cmd/server
+          done
+        shell: bash

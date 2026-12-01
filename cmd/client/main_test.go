@@ -325,3 +325,120 @@ func TestClientCLINonTTYAutoFallbackAndOnDispatch(t *testing.T) {
 		}
 	})
 }
+
+func TestClientCLILinkPrecedenceConflictAndRedaction(t *testing.T) {
+	const hexPin = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+	envLink := "rdpbroker://env-secret-key@198.51.100.10:3389?pin=" + hexPin + "&sni=env.example.com"
+	flagLink := "rdpbroker://flag-secret-key@203.0.113.20:4443?pin=" + hexPin + "#flagnode"
+	fileLink := "rdpbroker://file-secret-key@192.0.2.30:5555?pin=" + hexPin
+
+	t.Run("env_flag_file_precedence", func(t *testing.T) {
+		t.Setenv("RDP_BROKER_LINK", envLink)
+		cfg, err := parseClientArgs(nil, io.Discard)
+		if err != nil {
+			t.Fatalf("parseClientArgs(env link): %v", err)
+		}
+		if cfg.ServerAddr != "198.51.100.10:3389" || string(cfg.PSK) != "env-secret-key" || cfg.SNI != "env.example.com" || len(cfg.CertPins) != 1 || cfg.CertPins[0].Hex() != hexPin {
+			t.Fatalf("unexpected env link cfg: %+v", cfg)
+		}
+
+		opts, err := parseClientCLI([]string{"-link", flagLink}, io.Discard)
+		if err != nil {
+			t.Fatalf("parseClientCLI(-link): %v", err)
+		}
+		if !opts.LinkFromCLIFlag || opts.Config.ServerAddr != "203.0.113.20:4443" || string(opts.Config.PSK) != "flag-secret-key" {
+			t.Fatalf("unexpected -link opts: %+v", opts)
+		}
+
+		linkPath := filepath.Join(t.TempDir(), "broker.link")
+		if err := os.WriteFile(linkPath, []byte(fileLink+"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		opts, err = parseClientCLI([]string{"-link", flagLink, "-link-file", linkPath}, io.Discard)
+		if err != nil {
+			t.Fatalf("parseClientCLI(-link-file): %v", err)
+		}
+		if opts.LinkFromCLIFlag || opts.Config.ServerAddr != "192.0.2.30:5555" || string(opts.Config.PSK) != "file-secret-key" {
+			t.Fatalf("unexpected -link-file opts: %+v", opts)
+		}
+	})
+
+	t.Run("fails_closed_on_conflicting_flags", func(t *testing.T) {
+		t.Setenv("RDP_BROKER_LINK", "")
+		for _, conflict := range [][]string{
+			{"-link", flagLink, "-server", "127.0.0.1:3389"},
+			{"-link", flagLink, "-pin", "sha256:" + hexPin},
+			{"-link", flagLink, "-sni", "other.example.com"},
+			{"-link", flagLink, "-psk", "other"},
+			{"-link", flagLink, "-psk-file", "some.psk"},
+			{"-link", flagLink, "-insecure"},
+		} {
+			if _, err := parseClientCLI(conflict, io.Discard); err == nil {
+				t.Fatalf("expected conflict error for %v", conflict)
+			}
+		}
+	})
+
+	t.Run("flag_link_warns_and_redacts_in_diag", func(t *testing.T) {
+		t.Setenv("RDP_BROKER_LINK", "")
+		diagPath := filepath.Join(t.TempDir(), "link-diag.json")
+		localLink := "rdpbroker://flag-link-secret@127.0.0.1:1?pin=" + hexPin
+		sigCh := make(chan os.Signal, 1)
+		go func() {
+			time.Sleep(100 * time.Millisecond)
+			sigCh <- os.Interrupt
+		}()
+
+		var stdout, stderr bytes.Buffer
+		code := runClient([]string{
+			"-link", localLink,
+			"-socks", "127.0.0.1:0",
+			"-diag-out", diagPath,
+		}, &stdout, &stderr, sigCh)
+		if code != 0 {
+			t.Fatalf("runClient(-link) exit = %d, stderr=%s", code, stderr.String())
+		}
+		if !strings.Contains(stderr.String(), "prefer -link-file or RDP_BROKER_LINK") {
+			t.Fatalf("expected -link process-list warning in stderr, got:\n%s", stderr.String())
+		}
+		if strings.Contains(stderr.String(), "flag-link-secret") {
+			t.Fatalf("stderr leaked link secret:\n%s", stderr.String())
+		}
+		raw, err := os.ReadFile(diagPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if strings.Contains(string(raw), "flag-link-secret") {
+			t.Fatalf("diagnostic bundle leaked link secret:\n%s", string(raw))
+		}
+	})
+}
+
+func TestClientCLISpeedTestFlagValidation(t *testing.T) {
+	t.Parallel()
+
+	for _, args := range [][]string{
+		{"-insecure", "-doctor", "-speedtest"},
+		{"-insecure", "-speedtest-no-upload"},
+		{"-insecure", "-speedtest-bytes", "1000"},
+		{"-insecure", "-speedtest", "-speedtest-bytes", "0"},
+		{"-insecure", "-speedtest", "-speedtest-bytes", "-5"},
+	} {
+		if _, err := parseClientCLI(args, io.Discard); err == nil {
+			t.Fatalf("parseClientCLI(%v) succeeded, want error", args)
+		}
+	}
+
+	opts, err := parseClientCLI([]string{
+		"-insecure",
+		"-speedtest",
+		"-speedtest-bytes", "2048",
+		"-speedtest-no-upload",
+	}, io.Discard)
+	if err != nil {
+		t.Fatalf("valid -speedtest flags failed: %v", err)
+	}
+	if !opts.SpeedTest || opts.SpeedTestOpts.DownloadBytes != 2048 || !opts.SpeedTestOpts.SkipUpload {
+		t.Fatalf("unexpected speedtest opts: %+v", opts.SpeedTestOpts)
+	}
+}

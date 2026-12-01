@@ -1,0 +1,121 @@
+package e2e
+
+import (
+	"context"
+	"crypto/rand"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strconv"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/bubbleofmoon/rdp-broker/internal/client"
+	"github.com/bubbleofmoon/rdp-broker/internal/proto"
+)
+
+func TestBuiltInSpeedTestAndConnectionLinkE2E(t *testing.T) {
+	decoyAddr, _ := startDecoy(t)
+	sLog, _ := newLogger(t)
+	srv := startServer(t, sLog, decoyAddr)
+
+	// Spin up an HTTP test origin replicating /generate_204, /__down?bytes=..., and /__up.
+	payload := make([]byte, 256*1024)
+	if _, err := rand.Read(payload); err != nil {
+		t.Fatal(err)
+	}
+	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/generate_204":
+			w.WriteHeader(http.StatusNoContent)
+		case "/__down":
+			n, _ := strconv.ParseInt(r.URL.Query().Get("bytes"), 10, 64)
+			if n <= 0 {
+				n = 65536
+			}
+			w.Header().Set("Content-Type", "application/octet-stream")
+			w.Header().Set("Content-Length", strconv.FormatInt(n, 10))
+			for n > 0 {
+				chunk := int64(len(payload))
+				if n < chunk {
+					chunk = n
+				}
+				_, _ = w.Write(payload[:chunk])
+				n -= chunk
+			}
+		case "/__up":
+			_, _ = io.Copy(io.Discard, r.Body)
+			w.WriteHeader(http.StatusOK)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer origin.Close()
+
+	pin, err := proto.ParseCertPin(srv.CertPin())
+	if err != nil {
+		t.Fatal(err)
+	}
+	uri, err := proto.FormatConnectionLink(proto.ConnectionLink{
+		ServerAddr: srv.Addr().String(),
+		PSK:        testPSK,
+		CertPins:   []proto.CertPin{pin},
+		Label:      "e2e",
+	})
+	if err != nil {
+		t.Fatalf("FormatConnectionLink: %v", err)
+	}
+	parsed, err := proto.ParseConnectionLink(uri)
+	if err != nil {
+		t.Fatalf("ParseConnectionLink: %v", err)
+	}
+
+	cLog, _ := newLogger(t)
+	cfg := client.Config{
+		ServerAddr: parsed.ServerAddr,
+		SOCKSAddr:  "127.0.0.1:0",
+		PSK:        parsed.PSK,
+		CertPins:   parsed.CertPins,
+		Logger:     cLog,
+	}
+
+	var phases []int
+	rep := client.RunSpeedTest(context.Background(), cfg, client.SpeedTestOptions{
+		LatencyURL:       origin.URL + "/generate_204",
+		DownloadURL:      origin.URL + "/__down?bytes={bytes}",
+		UploadURL:        origin.URL + "/__up",
+		DownloadBytes:    256 * 1024,
+		MultiStreams:     4,
+		MultiStreamBytes: 128 * 1024,
+		UploadBytes:      192 * 1024,
+		LatencyProbes:    3,
+		Timeout:          15 * time.Second,
+	}, func(p client.SpeedTestProgress) {
+		phases = append(phases, p.Phase)
+	})
+	if !rep.Passed() {
+		t.Fatalf("expected E2E speedtest to pass:\n%s", rep.Format())
+	}
+	if len(phases) != 4 || rep.SingleDownload.Bytes != 256*1024 || rep.MultiDownload.Bytes != 4*128*1024 || rep.SingleUpload.Bytes != 192*1024 {
+		t.Fatalf("unexpected speedtest totals/phases: phases=%v report=%+v", phases, rep)
+	}
+	if len(rep.Latency.Samples) != 3 {
+		t.Fatalf("latency samples = %d, want 3", len(rep.Latency.Samples))
+	}
+
+	// Verify SkipUpload skips phase 4 and passes cleanly.
+	skipRep := client.RunSpeedTest(context.Background(), cfg, client.SpeedTestOptions{
+		LatencyURL:       origin.URL + "/generate_204",
+		DownloadURL:      origin.URL + "/__down?bytes={bytes}",
+		DownloadBytes:    65536,
+		MultiStreams:     2,
+		MultiStreamBytes: 32768,
+		LatencyProbes:    2,
+		SkipUpload:       true,
+		Timeout:          15 * time.Second,
+	}, nil)
+	if !skipRep.Passed() || !skipRep.SingleUpload.Skipped || !strings.Contains(skipRep.Format(), "[SKIP]") {
+		t.Fatalf("expected SkipUpload E2E pass:\n%s", skipRep.Format())
+	}
+}

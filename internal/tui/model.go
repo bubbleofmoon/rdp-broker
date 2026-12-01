@@ -22,6 +22,7 @@ type Client interface {
 	Reconnect() error
 	SetLogLevel(level string) error
 	RunPreflight(ctx context.Context, opts client.PreflightOptions) client.PreflightReport
+	RunSpeedTest(ctx context.Context, opts client.SpeedTestOptions, onProgress func(client.SpeedTestProgress)) client.SpeedTestReport
 	ExportDiagnosticBundle(path string, opts client.DiagnosticBundleOptions) (string, error)
 }
 
@@ -46,6 +47,16 @@ type actionResultMsg struct {
 
 type preflightResultMsg struct {
 	report client.PreflightReport
+}
+
+type speedTestProgressMsg struct {
+	runID    uint64
+	progress client.SpeedTestProgress
+}
+
+type speedTestResultMsg struct {
+	runID  uint64
+	report client.SpeedTestReport
 }
 
 // Model is the Bubble Tea state machine for the rdp-broker-client dashboard.
@@ -74,9 +85,17 @@ type Model struct {
 	privacy       bool
 	showHelp      bool
 	showPreflight bool
+	showSpeedTest bool
 
 	preflightRunning bool
 	preflightReport  *client.PreflightReport
+
+	speedRunning  bool
+	speedRunID    uint64
+	speedCancel   context.CancelFunc
+	speedEventCh  chan tea.Msg
+	speedProgress client.SpeedTestProgress
+	speedReport   *client.SpeedTestReport
 
 	toast      string
 	toastIsErr bool
@@ -264,14 +283,60 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		return m, nil
 
+	case speedTestProgressMsg:
+		if msg.runID == m.speedRunID && m.speedRunning {
+			m.speedProgress = msg.progress
+			m.toast = fmt.Sprintf("Speed test [%d/%d]: %s", msg.progress.Phase, msg.progress.Total, msg.progress.Message)
+			m.toastIsErr = false
+			if m.speedEventCh != nil {
+				return m, waitSpeedEventCmd(m.speedEventCh)
+			}
+		}
+		return m, nil
+
+	case speedTestResultMsg:
+		if msg.runID == m.speedRunID {
+			m.speedRunning = false
+			m.speedCancel = nil
+			m.speedEventCh = nil
+			rep := msg.report
+			m.speedReport = &rep
+			switch {
+			case rep.Cancelled:
+				m.toast = "Speed test cancelled"
+				m.toastIsErr = false
+			case rep.Passed():
+				m.toast = fmt.Sprintf("Speed test PASS: DL %.2f MB/s (4x %.2f MB/s), UL %.2f MB/s",
+					rep.SingleDownload.MBps, rep.MultiDownload.MBps, rep.SingleUpload.MBps)
+				m.toastIsErr = false
+			default:
+				m.toast = "Speed test detected failure"
+				m.toastIsErr = true
+			}
+		}
+		return m, nil
+
 	case tea.KeyMsg:
 		return m.handleKey(msg)
 	}
 	return m, nil
 }
 
+func waitSpeedEventCmd(ch <-chan tea.Msg) tea.Cmd {
+	return func() tea.Msg {
+		msg, ok := <-ch
+		if !ok {
+			return nil
+		}
+		return msg
+	}
+}
+
 func (m Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	if msg.Type == tea.KeyCtrlC {
+		if m.speedCancel != nil {
+			m.speedCancel()
+		}
 		m.quitting = true
 		return m, tea.Quit
 	}
@@ -320,6 +385,16 @@ func (m Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			m.showHelp = false
 			return m, nil
 		}
+		if m.showSpeedTest {
+			if m.speedRunning && m.speedCancel != nil {
+				m.speedCancel()
+				m.toast = "Cancelling speed test..."
+				m.toastIsErr = false
+				return m, nil
+			}
+			m.showSpeedTest = false
+			return m, nil
+		}
 		if m.showPreflight {
 			m.showPreflight = false
 			return m, nil
@@ -355,6 +430,9 @@ func (m Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 
 	switch msg.String() {
 	case "q":
+		if m.speedCancel != nil {
+			m.speedCancel()
+		}
 		m.quitting = true
 		return m, tea.Quit
 
@@ -421,6 +499,7 @@ func (m Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 
 	case "d":
 		m.showPreflight = true
+		m.showSpeedTest = false
 		m.showHelp = false
 		if m.preflightRunning {
 			return m, nil
@@ -437,6 +516,40 @@ func (m Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			rep := c.RunPreflight(ctx, client.PreflightOptions{})
 			return preflightResultMsg{report: rep}
 		}
+
+	case "s":
+		m.showSpeedTest = true
+		m.showPreflight = false
+		m.showHelp = false
+		if m.speedRunning {
+			return m, nil
+		}
+		baseCtx := m.ctx
+		if baseCtx == nil {
+			baseCtx = context.Background()
+		}
+		runCtx, cancel := context.WithCancel(baseCtx)
+		eventCh := make(chan tea.Msg, 32)
+		m.speedRunID++
+		runID := m.speedRunID
+		m.speedRunning = true
+		m.speedCancel = cancel
+		m.speedEventCh = eventCh
+		m.speedProgress = client.SpeedTestProgress{Phase: 0, Total: 4, Message: "Starting tunnel speed test..."}
+		m.toast = "Running built-in speed & latency test..."
+		m.toastIsErr = false
+		c := m.client
+		go func() {
+			defer close(eventCh)
+			rep := c.RunSpeedTest(runCtx, client.SpeedTestOptions{}, func(p client.SpeedTestProgress) {
+				select {
+				case eventCh <- speedTestProgressMsg{runID: runID, progress: p}:
+				default:
+				}
+			})
+			eventCh <- speedTestResultMsg{runID: runID, report: rep}
+		}()
+		return m, waitSpeedEventCmd(eventCh)
 
 	case "e":
 		c := m.client

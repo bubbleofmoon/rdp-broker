@@ -1,0 +1,45 @@
+name: rdp-broker-release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache-dependency-path: go.sum
+      - name: Run full test suite
+        run: go test -count=1 ./...
+      - name: Build multi-platform binaries
+        run: |
+          mkdir -p dist
+          for os_arch in "windows/amd64" "darwin/arm64" "darwin/amd64" "linux/amd64" "linux/arm64"; do
+            goos="${os_arch%/*}"
+            goarch="${os_arch#*/}"
+            ext=""
+            if [ "$goos" = "windows" ]; then
+              ext=".exe"
+            fi
+            CGO_ENABLED=0 GOOS="$goos" GOARCH="$goarch" go build -trimpath -ldflags="-s -w" \
+              -o "dist/rdp-broker-client-${goos}-${goarch}${ext}" ./cmd/client
+            CGO_ENABLED=0 GOOS="$goos" GOARCH="$goarch" go build -trimpath -ldflags="-s -w" \
+              -o "dist/rdp-broker-server-${goos}-${goarch}${ext}" ./cmd/server
+          done
+          (cd dist && sha256sum rdp-broker-* > SHA256SUMS.txt)
+          ls -la dist
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist/rdp-broker-*
+            dist/SHA256SUMS.txt
+          generate_release_notes: true

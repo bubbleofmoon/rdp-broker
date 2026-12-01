@@ -10,6 +10,8 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+
+	"github.com/bubbleofmoon/rdp-broker/internal/proto"
 )
 
 func TestServerCLIAutoCertPersistenceAndRestartReuse(t *testing.T) {
@@ -370,4 +372,73 @@ func TestServerCLIAdminAndPprofFlags(t *testing.T) {
 			t.Fatalf("GET /debug/pprof/ = %d, want 200", respPprof.StatusCode)
 		}
 	})
+}
+
+func TestServerCLIPrintLink(t *testing.T) {
+	dir := t.TempDir()
+	t.Chdir(dir)
+
+	pskPath := filepath.Join(dir, "psk")
+	if err := os.WriteFile(pskPath, []byte("print-link-secret\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	var stdout, stderr bytes.Buffer
+	code := runServer([]string{
+		"-listen", ":4443",
+		"-psk-file", pskPath,
+		"-print-link", "64.90.7.239",
+	}, &stdout, &stderr, nil)
+	if code != 0 {
+		t.Fatalf("runServer(-print-link bare host) = %d, stderr=%s", code, stderr.String())
+	}
+	if stderr.Len() != 0 {
+		t.Fatalf("expected clean stderr, got %q", stderr.String())
+	}
+	uri := strings.TrimSpace(stdout.String())
+	parsed, err := proto.ParseConnectionLink(uri)
+	if err != nil {
+		t.Fatalf("ParseConnectionLink(%q): %v", uri, err)
+	}
+	if parsed.ServerAddr != "64.90.7.239:4443" || string(parsed.PSK) != "print-link-secret" || len(parsed.CertPins) != 1 {
+		t.Fatalf("unexpected parsed link: %+v", parsed)
+	}
+
+	// Explicit port and IPv6 bare host work cleanly without opening replay log.
+	if _, err := os.Stat(filepath.Join(dir, "rdp-broker-replay.log")); !os.IsNotExist(err) {
+		t.Fatalf("-print-link unexpectedly created replay log")
+	}
+	stdout.Reset()
+	code = runServer([]string{
+		"-listen", ":3389",
+		"-psk-file", pskPath,
+		"-print-link", "2001:db8::1",
+	}, &stdout, &stderr, nil)
+	if code != 0 {
+		t.Fatalf("runServer(-print-link ipv6) = %d, stderr=%s", code, stderr.String())
+	}
+	parsed6, err := proto.ParseConnectionLink(stdout.String())
+	if err != nil {
+		t.Fatalf("ParseConnectionLink ipv6: %v", err)
+	}
+	if parsed6.ServerAddr != "[2001:db8::1]:3389" {
+		t.Fatalf("ipv6 ServerAddr = %q, want [2001:db8::1]:3389", parsed6.ServerAddr)
+	}
+
+	stdout.Reset()
+	code = runServer([]string{
+		"-listen", ":3389",
+		"-psk-file", pskPath,
+		"-print-link", "vpn.example.com:8443",
+	}, &stdout, &stderr, nil)
+	if code != 0 {
+		t.Fatalf("runServer(-print-link explicit port) = %d, stderr=%s", code, stderr.String())
+	}
+	parsedPort, err := proto.ParseConnectionLink(stdout.String())
+	if err != nil {
+		t.Fatalf("ParseConnectionLink explicit port: %v", err)
+	}
+	if parsedPort.ServerAddr != "vpn.example.com:8443" {
+		t.Fatalf("explicit ServerAddr = %q, want vpn.example.com:8443", parsedPort.ServerAddr)
+	}
 }

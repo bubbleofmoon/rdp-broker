@@ -61,6 +61,9 @@ func (m Model) View() string {
 	if m.showPreflight {
 		sections = append(sections, m.renderPreflightDrawer(redactor, innerW))
 	}
+	if m.showSpeedTest {
+		sections = append(sections, m.renderSpeedTestDrawer(redactor, innerW))
+	}
 	if m.showHelp {
 		sections = append(sections, m.renderHelpOverlay(innerW))
 	}
@@ -309,12 +312,96 @@ func redactPreflightReport(rep client.PreflightReport, r *obs.Redactor, privacy 
 	return out
 }
 
+func (m Model) renderSpeedTestDrawer(redactor *obs.Redactor, innerW int) string {
+	var lines []string
+	hint := "[Esc close | s re-run]"
+	if m.speedRunning {
+		hint = "[Esc cancel]"
+	}
+	lines = append(lines, titleStyle.Render("Speed & Latency Test")+"  "+mutedStyle.Render(hint))
+	if m.speedRunning {
+		msg := m.speedProgress.Message
+		if msg == "" {
+			msg = "Running built-in speed & latency test..."
+		}
+		lines = append(lines, lipgloss.NewStyle().Foreground(colorCyan).Render(
+			fmt.Sprintf("Phase %d/%d: %s", m.speedProgress.Phase, max(1, m.speedProgress.Total), truncateRunes(msg, max(20, innerW-14))),
+		))
+		return boxStyle.BorderForeground(colorCyan).Width(innerW + 2).Render(strings.Join(lines, "\n"))
+	}
+	if m.speedReport == nil {
+		lines = append(lines, mutedStyle.Render("No speed test results yet."))
+		return boxStyle.Width(innerW + 2).Render(strings.Join(lines, "\n"))
+	}
+
+	rep := redactSpeedTestReport(*m.speedReport, redactor, m.privacy)
+	summary := fmt.Sprintf("server=%s  total=%s", rep.ServerAddr, rep.TotalDuration.Round(time.Millisecond))
+	lines = append(lines, truncateRunes(summary, innerW))
+
+	if rep.Latency.Error != "" {
+		lines = append(lines, lipgloss.NewStyle().Foreground(colorRed).Render("  1. Latency     : [FAIL] "+truncateRunes(rep.Latency.Error, max(20, innerW-24))))
+	} else {
+		lines = append(lines, truncateRunes(fmt.Sprintf(
+			"  1. Latency     : cold=%s  warm min=%s  med=%s  max=%s (n=%d)",
+			formatRTT(rep.Latency.ColdTTFB), formatRTT(rep.Latency.WarmMin),
+			formatRTT(rep.Latency.WarmMedian), formatRTT(rep.Latency.WarmMax), len(rep.Latency.Samples),
+		), innerW))
+	}
+	lines = append(lines, formatThroughputDrawerLine("2. Single DL", rep.SingleDownload, innerW))
+	lines = append(lines, formatThroughputDrawerLine(fmt.Sprintf("3. %d-Stream DL", max(1, rep.MultiStreams)), rep.MultiDownload, innerW))
+	lines = append(lines, formatThroughputDrawerLine("4. Single UL", rep.SingleUpload, innerW))
+
+	accent := colorGreen
+	if rep.Cancelled {
+		accent = colorYellow
+		lines = append(lines, lipgloss.NewStyle().Foreground(colorYellow).Render("  Cancelled before completion."))
+	} else if !rep.Passed() {
+		accent = colorRed
+	}
+	return boxStyle.BorderForeground(accent).Width(innerW + 2).Render(strings.Join(lines, "\n"))
+}
+
+func formatThroughputDrawerLine(label string, res client.ThroughputResult, innerW int) string {
+	switch {
+	case res.Skipped:
+		return fmt.Sprintf("  %-13s: [SKIP]", label)
+	case res.Error != "":
+		return lipgloss.NewStyle().Foreground(colorRed).Render(
+			fmt.Sprintf("  %-13s: [FAIL] %s", label, truncateRunes(res.Error, max(20, innerW-24))),
+		)
+	default:
+		return truncateRunes(fmt.Sprintf("  %-13s: %.2f MB/s (%.2f Mbps) in %s",
+			label, res.MBps, res.Mbps, res.Duration.Round(time.Millisecond)), innerW)
+	}
+}
+
+func redactSpeedTestReport(rep client.SpeedTestReport, r *obs.Redactor, privacy bool) client.SpeedTestReport {
+	out := rep
+	if r == nil {
+		r = &obs.Redactor{}
+	}
+	out.Latency.Error = r.StripSecrets(out.Latency.Error)
+	out.SingleDownload.Error = r.StripSecrets(out.SingleDownload.Error)
+	out.MultiDownload.Error = r.StripSecrets(out.MultiDownload.Error)
+	out.SingleUpload.Error = r.StripSecrets(out.SingleUpload.Error)
+	if !privacy {
+		return out
+	}
+	out.ServerAddr = r.MaskHost(out.ServerAddr)
+	out.Latency.Error = r.PrivacyText(out.Latency.Error)
+	out.SingleDownload.Error = r.PrivacyText(out.SingleDownload.Error)
+	out.MultiDownload.Error = r.PrivacyText(out.MultiDownload.Error)
+	out.SingleUpload.Error = r.PrivacyText(out.SingleUpload.Error)
+	return out
+}
+
 func (m Model) renderHelpOverlay(innerW int) string {
 	lines := []string{
 		titleStyle.Render("Keybindings") + "  " + mutedStyle.Render("[? or Esc to close]"),
 		"  r       Force clean tunnel reconnect",
 		"  l       Toggle log level (info <-> debug)",
 		"  d       Run isolated 5-stage preflight check & open drawer",
+		"  s       Run built-in latency & download/upload speed test",
 		"  e       Export redacted diagnostic bundle JSON (0600)",
 		"  /       Filter live logs (Enter apply, Esc clear)",
 		"  p       Pause / resume log scroll (Up/Down/PgUp/PgDn while paused)",
@@ -408,7 +495,7 @@ func formatLogLine(e obs.LogEntry, innerW int) string {
 }
 
 func (m Model) renderFooter(innerW int) string {
-	keys := "[r] reconn [l] log [d] preflight [e] export [/] filter [p] pause [x] privacy [?] help [q] quit"
+	keys := "[r] reconn [l] log [d] preflight [s] speed [e] export [/] filter [p] pause [x] privacy [?] help [q] quit"
 	footer := mutedStyle.Render(truncateRunes(keys, innerW+2))
 	if m.toast == "" {
 		return footer

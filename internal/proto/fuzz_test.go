@@ -225,3 +225,26 @@ func FuzzReadStreamHeader(f *testing.F) {
 		_ = ReadProxyDialStatus(bytes.NewReader(data))
 	})
 }
+
+func FuzzParseConnectionLink(f *testing.F) {
+	p, _ := ParseCertPin("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+	valid, _ := FormatConnectionLink(ConnectionLink{
+		ServerAddr: "127.0.0.1:3389",
+		PSK:        []byte("fuzz-psk"),
+		CertPins:   []CertPin{p},
+		SNI:        "rdp.example.com",
+		Label:      "lab",
+	})
+	f.Add(valid)
+	f.Add("rdpbroker://")
+	f.Add("")
+
+	f.Fuzz(func(t *testing.T, raw string) {
+		parsed, err := ParseConnectionLink(raw)
+		if err == nil {
+			if _, ferr := FormatConnectionLink(parsed); ferr != nil {
+				t.Fatalf("ParseConnectionLink accepted unformattable link %q: %v", raw, ferr)
+			}
+		}
+	})
+}

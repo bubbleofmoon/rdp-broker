@@ -27,6 +27,8 @@ func TestUnconditionalSecretRedaction(t *testing.T) {
 	store.Redactor().RegisterSecret(psk)
 	store.Redactor().RegisterSecret(udpKey)
 	store.Redactor().RegisterSecret(nonce)
+	const rawLink = "rdpbroker://link-only-secret@203.0.113.10:3389?pin=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+	store.Redactor().RegisterSecretString(rawLink)
 
 	subCh, cancel := store.Subscribe(16)
 	defer cancel()
@@ -39,7 +41,8 @@ func TestUnconditionalSecretRedaction(t *testing.T) {
 		"knock_nonce", hex.EncodeToString(nonce),
 		"nonce", "deadbeef",
 		"admin_token", "tok-123",
-		"detail", "leaked "+string(psk)+" and "+hex.EncodeToString(udpKey)+" and "+base64.StdEncoding.EncodeToString(nonce),
+		"link", "rdpbroker://attr-link@1.2.3.4:3389?pin=abcd",
+		"detail", "leaked "+string(psk)+" and "+hex.EncodeToString(udpKey)+" and "+base64.StdEncoding.EncodeToString(nonce)+" "+rawLink,
 		"safe", "cert_pin=sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
 	)
 	l.Debug("inline secret " + string(psk) + " hex=" + hex.EncodeToString(nonce))
@@ -59,6 +62,8 @@ func TestUnconditionalSecretRedaction(t *testing.T) {
 		base64.StdEncoding.EncodeToString(nonce),
 		"deadbeef",
 		"tok-123",
+		"attr-link",
+		rawLink,
 	}
 
 	checkClean := func(where, s string) {
