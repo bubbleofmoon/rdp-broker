@@ -161,10 +161,10 @@ func FuzzReadTLSClientHelloAndVerifyKnock(f *testing.F) {
 		_, body, err := ReadTLSClientHello(bytes.NewReader(data))
 		if err == nil {
 			_, _ = ClientHelloDigest(body)
-			_, _ = VerifyKnock(fuzzPSK, body, now)
+			_, _ = verifyKnock(fuzzPSK, body, now)
 		}
 		_, _ = ClientHelloDigest(data)
-		_, _ = VerifyKnock(fuzzPSK, data, now)
+		_, _ = verifyKnock(fuzzPSK, data, now)
 	})
 }
 

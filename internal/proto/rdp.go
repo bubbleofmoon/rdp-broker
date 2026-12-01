@@ -251,10 +251,10 @@ func (r KnockVerifyResult) String() string {
 	}
 }
 
-// VerifyKnock verifies that helloHandshake carries an authentic, fresh knock in
+// verifyKnock verifies that helloHandshake carries an authentic, fresh knock in
 // ClientHello.Random ([6:38]) bound to the full ClientHello at time now, and
 // returns its 12-byte nonce for replay tracking.
-func VerifyKnock(psk, helloHandshake []byte, now time.Time) ([12]byte, bool) {
+func verifyKnock(psk, helloHandshake []byte, now time.Time) ([12]byte, bool) {
 	key, res := VerifyKnockDetailed(psk, helloHandshake, now)
 	return key, res == KnockOK
 }

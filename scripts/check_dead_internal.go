@@ -9,6 +9,7 @@ import (
 	"go/token"
 	"io/fs"
 	"os"
+	"path"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -37,7 +38,7 @@ func main() {
 	samePkgRefs := make(map[string]map[string]int) // pkgDir -> name -> count
 	crossPkgRefs := make(map[string]int)           // name -> count
 
-	err = filepath.WalkDir(absRoot, func(path string, d fs.DirEntry, walkErr error) error {
+	err = filepath.WalkDir(absRoot, func(filePath string, d fs.DirEntry, walkErr error) error {
 		if walkErr != nil {
 			return walkErr
 		}
@@ -48,18 +49,18 @@ func main() {
 			}
 			return nil
 		}
-		if !strings.HasSuffix(path, ".go") || strings.HasSuffix(path, "_test.go") {
+		if !strings.HasSuffix(filePath, ".go") || strings.HasSuffix(filePath, "_test.go") {
 			return nil
 		}
 
-		file, parseErr := parser.ParseFile(fset, path, nil, 0)
+		parsedFile, parseErr := parser.ParseFile(fset, filePath, nil, 0)
 		if parseErr != nil {
 			return parseErr
 		}
 
-		rel, _ := filepath.Rel(absRoot, path)
+		rel, _ := filepath.Rel(absRoot, filePath)
 		relSlash := filepath.ToSlash(rel)
-		pkgDir := filepath.Dir(relSlash)
+		pkgDir := path.Dir(relSlash)
 		isCheckedInternal := strings.HasPrefix(pkgDir, "internal/") &&
 			pkgDir != "internal/e2e" &&
 			!strings.HasPrefix(pkgDir, "internal/e2e/")
@@ -67,7 +68,7 @@ func main() {
 		declIdents := make(map[*ast.Ident]bool)
 		selIdents := make(map[*ast.Ident]bool)
 
-		for _, decl := range file.Decls {
+		for _, decl := range parsedFile.Decls {
 			fn, ok := decl.(*ast.FuncDecl)
 			if !ok || fn.Recv != nil || !ast.IsExported(fn.Name.Name) {
 				continue
@@ -83,7 +84,7 @@ func main() {
 			}
 		}
 
-		ast.Inspect(file, func(n ast.Node) bool {
+		ast.Inspect(parsedFile, func(n ast.Node) bool {
 			if sel, ok := n.(*ast.SelectorExpr); ok {
 				selIdents[sel.Sel] = true
 				if ast.IsExported(sel.Sel.Name) {
@@ -96,7 +97,7 @@ func main() {
 		if samePkgRefs[pkgDir] == nil {
 			samePkgRefs[pkgDir] = make(map[string]int)
 		}
-		ast.Inspect(file, func(n ast.Node) bool {
+		ast.Inspect(parsedFile, func(n ast.Node) bool {
 			id, ok := n.(*ast.Ident)
 			if !ok || declIdents[id] || selIdents[id] || !ast.IsExported(id.Name) {
 				return true

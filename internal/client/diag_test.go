@@ -257,7 +257,7 @@ func startInProcessEchoTunnelServer(t *testing.T, psk []byte) (addr string, pin 
 				if err != nil {
 					return
 				}
-				if _, ok := proto.VerifyKnock(psk, helloBody, time.Now()); !ok {
+				if _, res := proto.VerifyKnockDetailed(psk, helloBody, time.Now()); res != proto.KnockOK {
 					return
 				}
 				tc := tls.Server(proto.NewPrefixConn(c, helloRaw), &tls.Config{

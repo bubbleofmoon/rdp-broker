@@ -82,7 +82,7 @@ func TestClientControlHandshakeSuccessAndSelectedProtocols(t *testing.T) {
 				srvErr <- err
 				return
 			}
-			if _, ok := VerifyKnock(psk, body, time.Now()); !ok {
+			if _, ok := verifyKnock(psk, body, time.Now()); !ok {
 				srvErr <- context.DeadlineExceeded
 				return
 			}
@@ -265,7 +265,7 @@ func TestExchangeX224AndHandshakeControlTLS(t *testing.T) {
 			if err != nil {
 				return
 			}
-			if _, ok := VerifyKnock(psk, body, time.Now()); !ok {
+			if _, ok := verifyKnock(psk, body, time.Now()); !ok {
 				return
 			}
 			tc := tls.Server(NewPrefixConn(sSide, rawHello), &tls.Config{

@@ -60,7 +60,7 @@ func TestKnockRoundTrip(t *testing.T) {
 	}
 	copy(hello[6:38], token)
 
-	nonce, ok := VerifyKnock(psk, hello, time.Now())
+	nonce, ok := verifyKnock(psk, hello, time.Now())
 	if !ok {
 		t.Fatal("fresh bound knock rejected")
 	}
@@ -77,7 +77,7 @@ func TestKnockWrongPSK(t *testing.T) {
 	}
 	copy(hello[6:38], token)
 
-	if _, ok := VerifyKnock([]byte("server-psk"), hello, time.Now()); ok {
+	if _, ok := verifyKnock([]byte("server-psk"), hello, time.Now()); ok {
 		t.Fatal("knock with wrong PSK accepted")
 	}
 }
@@ -100,8 +100,8 @@ func TestKnockSkewBounds(t *testing.T) {
 			hello := testClientHelloHandshake(t, "")
 			token := makeBoundKnockAt(t, psk, hello, baseNow.Add(tc.offset))
 			copy(hello[6:38], token)
-			if _, got := VerifyKnock(psk, hello, baseNow); got != tc.want {
-				t.Fatalf("VerifyKnock(offset=%v) = %v, want %v", tc.offset, got, tc.want)
+			if _, got := verifyKnock(psk, hello, baseNow); got != tc.want {
+				t.Fatalf("verifyKnock(offset=%v) = %v, want %v", tc.offset, got, tc.want)
 			}
 		})
 	}
@@ -121,7 +121,7 @@ func TestKnockTamperedClientHelloRejected(t *testing.T) {
 	for _, offset := range []int{0, 2, 4, 6, 25, 38, 45, 80, len(baseHello) - 1} {
 		tampered := append([]byte(nil), baseHello...)
 		tampered[offset] ^= 0x01
-		if _, ok := VerifyKnock(psk, tampered, time.Now()); ok {
+		if _, ok := verifyKnock(psk, tampered, time.Now()); ok {
 			t.Fatalf("tampered ClientHello at offset %d was accepted", offset)
 		}
 	}
@@ -129,12 +129,12 @@ func TestKnockTamperedClientHelloRejected(t *testing.T) {
 	// Re-wrapping the valid knock into a different ClientHello must fail.
 	otherHello := testClientHelloHandshake(t, "other.example.test")
 	copy(otherHello[6:38], token)
-	if _, ok := VerifyKnock(psk, otherHello, time.Now()); ok {
+	if _, ok := verifyKnock(psk, otherHello, time.Now()); ok {
 		t.Fatal("re-wrapped knock in different ClientHello was accepted")
 	}
 
 	// Original untouched ClientHello still verifies cleanly.
-	if _, ok := VerifyKnock(psk, baseHello, time.Now()); !ok {
+	if _, ok := verifyKnock(psk, baseHello, time.Now()); !ok {
 		t.Fatal("unmodified bound ClientHello rejected after failed tamper checks")
 	}
 }
@@ -215,7 +215,7 @@ func TestApplyUTLSKnockPreservesKeySharesSessionIDAndProfile(t *testing.T) {
 		t.Fatalf("JA4 = %s, want %s", ja4, wantWin11JA4)
 	}
 
-	if _, ok := VerifyKnock(psk, helloBody, time.Now()); !ok {
+	if _, ok := verifyKnock(psk, helloBody, time.Now()); !ok {
 		t.Fatal("wire ClientHello from ApplyUTLSKnock + Handshake rejected by VerifyKnock")
 	}
 }
