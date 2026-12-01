@@ -1,4 +1,4 @@
-name: rdp-broker-ci
+﻿name: rdp-broker-ci
 
 on:
   push:
@@ -25,7 +25,9 @@ jobs:
       - name: Go vet
         run: go vet ./...
       - name: Dead exported internal funcs
-        run: go run ./scripts/check_dead_internal.go .
+        run: |
+          go run ./scripts/check_dead_internal.go -self-test
+          go run ./scripts/check_dead_internal.go .
       - name: Test with race detector
         run: go test -race -count=1 ./...
 

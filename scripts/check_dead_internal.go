@@ -3,6 +3,7 @@
 package main
 
 import (
+	"flag"
 	"fmt"
 	"go/ast"
 	"go/parser"
@@ -22,15 +23,10 @@ type exportedFunc struct {
 	ident  *ast.Ident
 }
 
-func main() {
-	modRoot := "."
-	if len(os.Args) > 1 {
-		modRoot = os.Args[1]
-	}
+func findDeadInternalFuncs(modRoot string) ([]string, error) {
 	absRoot, err := filepath.Abs(modRoot)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "check_dead_internal: %v\n", err)
-		os.Exit(2)
+		return nil, err
 	}
 
 	fset := token.NewFileSet()
@@ -108,8 +104,7 @@ func main() {
 		return nil
 	})
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "check_dead_internal: %v\n", err)
-		os.Exit(2)
+		return nil, err
 	}
 
 	sort.Slice(funcs, func(i, j int) bool {
@@ -119,17 +114,75 @@ func main() {
 		return funcs[i].pos.Line < funcs[j].pos.Line
 	})
 
-	dead := 0
+	var findings []string
 	for _, fn := range funcs {
 		if crossPkgRefs[fn.name] > 0 || samePkgRefs[fn.pkgDir][fn.name] > 0 {
 			continue
 		}
 		rel, _ := filepath.Rel(absRoot, fn.pos.Filename)
-		fmt.Fprintf(os.Stderr, "%s:%d: exported internal func %s has no non-test callers\n",
-			filepath.ToSlash(rel), fn.pos.Line, fn.name)
-		dead++
+		findings = append(findings, fmt.Sprintf("%s:%d: exported internal func %s has no non-test callers",
+			filepath.ToSlash(rel), fn.pos.Line, fn.name))
 	}
-	if dead > 0 {
+	return findings, nil
+}
+
+func runSelfTest() error {
+	tmpDir, err := os.MkdirTemp("", "dead-internal-selftest-*")
+	if err != nil {
+		return err
+	}
+	defer os.RemoveAll(tmpDir)
+
+	if err := os.MkdirAll(filepath.Join(tmpDir, "internal", "probe"), 0o755); err != nil {
+		return err
+	}
+	if err := os.MkdirAll(filepath.Join(tmpDir, "cmd", "app"), 0o755); err != nil {
+		return err
+	}
+	probeSrc := "package probe\n\nfunc LiveFunc() {}\nfunc DeadFunc() {}\n"
+	if err := os.WriteFile(filepath.Join(tmpDir, "internal", "probe", "probe.go"), []byte(probeSrc), 0o644); err != nil {
+		return err
+	}
+	appSrc := "package main\n\nimport \"example.com/internal/probe\"\n\nfunc main() { probe.LiveFunc() }\n"
+	if err := os.WriteFile(filepath.Join(tmpDir, "cmd", "app", "main.go"), []byte(appSrc), 0o644); err != nil {
+		return err
+	}
+
+	findings, err := findDeadInternalFuncs(tmpDir)
+	if err != nil {
+		return err
+	}
+	if len(findings) != 1 || !strings.Contains(findings[0], "DeadFunc") || strings.Contains(findings[0], "LiveFunc") {
+		return fmt.Errorf("unexpected self-test findings: %v (want exactly DeadFunc)", findings)
+	}
+	return nil
+}
+
+func main() {
+	selfTest := flag.Bool("self-test", false, "Verify check_dead_internal flags synthetic dead exports cleanly")
+	flag.Parse()
+
+	if *selfTest {
+		if err := runSelfTest(); err != nil {
+			fmt.Fprintf(os.Stderr, "check_dead_internal -self-test: %v\n", err)
+			os.Exit(1)
+		}
+		return
+	}
+
+	modRoot := "."
+	if flag.NArg() > 0 {
+		modRoot = flag.Arg(0)
+	}
+	findings, err := findDeadInternalFuncs(modRoot)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "check_dead_internal: %v\n", err)
+		os.Exit(2)
+	}
+	for _, f := range findings {
+		fmt.Fprintln(os.Stderr, f)
+	}
+	if len(findings) > 0 {
 		os.Exit(1)
 	}
 }

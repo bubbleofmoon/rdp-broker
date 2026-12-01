@@ -87,6 +87,7 @@ $tmp = Join-Path $env:TEMP ("rdp-broker-smoke-" + [guid]::NewGuid().ToString("N"
 New-Item -ItemType Directory -Path $tmp | Out-Null
 $procs = @()
 $savedEnvPSK = $env:RDP_BROKER_PSK
+$savedEnvLink = $env:RDP_BROKER_LINK
 
 try {
     $helperSrc = @'
@@ -110,6 +111,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -192,6 +194,30 @@ func runGenCert(certPath, keyPath string) {
 
 func runOrigin(addr string) {
 	var hits atomic.Int64
+	payload := bytes.Repeat([]byte("R"), 65536)
+	http.HandleFunc("/generate_204", func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
+	})
+	http.HandleFunc("/__down", func(w http.ResponseWriter, r *http.Request) {
+		n, _ := strconv.ParseInt(r.URL.Query().Get("bytes"), 10, 64)
+		if n <= 0 {
+			n = 65536
+		}
+		w.Header().Set("Content-Type", "application/octet-stream")
+		w.Header().Set("Content-Length", strconv.FormatInt(n, 10))
+		for n > 0 {
+			chunk := int64(len(payload))
+			if n < chunk {
+				chunk = n
+			}
+			_, _ = w.Write(payload[:chunk])
+			n -= chunk
+		}
+	})
+	http.HandleFunc("/__up", func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		w.WriteHeader(http.StatusOK)
+	})
 	http.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/_hits" {
 			fmt.Fprintf(w, "%d", hits.Load())
@@ -591,7 +617,46 @@ func runReplayProbe(addr, helloPath string) {
         throw "Auto-persisted cert pin changed across restart: $($m3[1]) != $autoPin"
     }
 
+    $srv3Exe = Join-Path $binDir "rdp-broker-server.exe"
     $clientExe = Join-Path $binDir "rdp-broker-client.exe"
+
+    # Verify -print-link -> RDP_BROKER_LINK -> -doctor and -speedtest end-to-end.
+    Push-Location $tmp
+    try {
+        $printedLink = (& $srv3Exe -print-link "127.0.0.1:$srv3Port" -psk "smoke-v3-acl-psk" | Out-String).Trim()
+        if ($LASTEXITCODE -ne 0) {
+            throw "rdp-broker-server -print-link failed (exit=$LASTEXITCODE):`n$printedLink"
+        }
+    }
+    finally {
+        Pop-Location
+    }
+    $expectedLinkRegex = "^rdpbroker://smoke-v3-acl-psk@127\.0\.0\.1:$srv3Port\?pin=[0-9a-f]{64}$"
+    if ($printedLink -notmatch $expectedLinkRegex) {
+        throw "Unexpected -print-link output: $printedLink"
+    }
+
+    $env:RDP_BROKER_LINK = $printedLink
+    Remove-Item Env:RDP_BROKER_PSK -ErrorAction SilentlyContinue
+    try {
+        $linkDoctorOut = (& $clientExe -doctor | Out-String)
+        if ($LASTEXITCODE -ne 0 -or $linkDoctorOut -notmatch 'result: PASS') {
+            throw "rdp-broker-client -doctor via RDP_BROKER_LINK failed (exit=$LASTEXITCODE):`n$linkDoctorOut"
+        }
+
+        $speedOut = (& $clientExe -speedtest -speedtest-bytes 65536 -speedtest-latency-url "http://127.0.0.1:$targetPort/generate_204" -speedtest-dl-url "http://127.0.0.1:$targetPort/__down?bytes={bytes}" -speedtest-ul-url "http://127.0.0.1:$targetPort/__up" | Out-String)
+        if ($LASTEXITCODE -ne 0) {
+            throw "rdp-broker-client -speedtest failed (exit=$LASTEXITCODE):`n$speedOut"
+        }
+        foreach ($want in @('1\. Latency', 'MB/s', 'Mbps', 'result: PASS')) {
+            if ($speedOut -notmatch $want) {
+                throw "rdp-broker-client -speedtest output missing '$want':`n$speedOut"
+            }
+        }
+    }
+    finally {
+        Remove-Item Env:RDP_BROKER_LINK -ErrorAction SilentlyContinue
+    }
 
     # Verify rdp-broker-client -doctor passes on healthy server and fails non-zero on bad cert pin.
     $doctorPassOut = (& $clientExe -doctor -server "127.0.0.1:$srv3Port" -psk "smoke-v3-acl-psk" -pin $autoPin | Out-String)
@@ -666,13 +731,18 @@ func runReplayProbe(addr, helloPath string) {
     if ($badExit -eq 0) { throw "Mismatched pin unexpectedly succeeded: $badBody" }
     Wait-LogMatch -Path $badErr -Pattern 'pin mismatch' -Attempts 20 -DelayMs 50 | Out-Null
 
-    Write-Host "[smoke] PASS shared_pin=$sharedPin auto_pin=$autoPin tcp_get=$rSingle replay=SPLICED_TO_DECOY acl_deny_exit=$denyExit doctor_fail_exit=$doctorFailExit admin_pprof=$pprofStatus allow_get=$rAllow bad_pin_exit=$badExit"
+    Write-Host "[smoke] PASS shared_pin=$sharedPin auto_pin=$autoPin tcp_get=$rSingle replay=SPLICED_TO_DECOY acl_deny_exit=$denyExit doctor_fail_exit=$doctorFailExit link_speedtest=PASS admin_pprof=$pprofStatus allow_get=$rAllow bad_pin_exit=$badExit"
 }
 finally {
     if ($null -eq $savedEnvPSK) {
         Remove-Item Env:RDP_BROKER_PSK -ErrorAction SilentlyContinue
     } else {
         $env:RDP_BROKER_PSK = $savedEnvPSK
+    }
+    if ($null -eq $savedEnvLink) {
+        Remove-Item Env:RDP_BROKER_LINK -ErrorAction SilentlyContinue
+    } else {
+        $env:RDP_BROKER_LINK = $savedEnvLink
     }
     foreach ($p in $procs) {
         Stop-TrackedProcess $p

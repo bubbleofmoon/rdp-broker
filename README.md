@@ -1,14 +1,13 @@
-# rdp-broker
+﻿# rdp-broker
 
 An RDP-shaped (`mstsc` / port `3389/tcp`) **emulated endpoint** tunnel over TCP/TLS with a local SOCKS5 front end, single-line `rdpbroker://` share links (`-print-link`, `-link`), fail-closed TLS **cert pinning**, Windows 11 25H2 SChannel `ClientHello` shaping, full-`ClientHello`-bound **knocks** with persistent replay protection, **decoy**-proxied `X.224` with shared-cert **decoy parity**, `smux` stream multiplexing with padded SOCKS5 headers, default-deny server egress ACL, structured `log/slog` observability, a pure-Go Bubble Tea client CLI TUI (`-tui`), a built-in latency/bandwidth speed test (`-speedtest`, TUI `s`), a 5-stage **preflight check** (`-doctor`), redacted **diagnostic bundle** export (`-diag-out`), and opt-in loopback server admin/pprof endpoints (`-admin`, `-pprof`).
 
 > **Wire format (v4 TCP-only):** `rdp-broker` runs exclusively over TCP (`3389/tcp` default), carrying an 8-byte `GrantVersion = 4` **session grant** inside the authenticated TLS **control channel** followed by `smux` v2 multiplexed SOCKS5 streams. Emitting zero UDP datagrams matches stock Linux `xrdp` behavior (`3389/tcp` only) and eliminates carrier-throttled UDP paths.
 
 ```
- SOCKS5 client ──► rdp-broker-client ──► Control channel (TCP): X.224 CR/CC + uTLS (Win11 25H2 + bound Random knock) + smux
-                                                                  │
-                                                           rdp-broker-server ──┬── valid knock: shared-cert TLS (no NewSessionTicket) + 8B v4 grant + smux
-                                                                               └── probe/replay: pre-dialed decoy X.224 + immediate splice (xrdp)
+ SOCKS5 client 鈹€鈹€鈻?rdp-broker-client 鈹€鈹€鈻?Control channel (TCP): X.224 CR/CC + uTLS (Win11 25H2 + bound Random knock) + smux
+                                                                  鈹?                                                           rdp-broker-server 鈹€鈹€鈹攢鈹€ valid knock: shared-cert TLS (no NewSessionTicket) + 8B v4 grant + smux
+                                                                               鈹斺攢鈹€ probe/replay: pre-dialed decoy X.224 + immediate splice (xrdp)
 ```
 
 ## Layout
@@ -70,7 +69,7 @@ Both CLIs resolve the PSK in strict precedence order:
 | Flag | Default | Description |
 |---|---|---|
 | `-listen` | `:3389` | TCP **control channel** listen address |
-| `-fallback` | `127.0.0.1:33890` | Real `xrdp`/RDP **decoy** endpoint. Pre-dialed per connection to proxy `X.224 CR → CC` verbatim and splice **probes**; fails closed if unreachable. Empty `""` synthesizes local `X.224 CC` (`flags=0x01`) and drops probes. |
+| `-fallback` | `127.0.0.1:33890` | Real `xrdp`/RDP **decoy** endpoint. Pre-dialed per connection to proxy `X.224 CR 鈫?CC` verbatim and splice **probes**; fails closed if unreachable. Empty `""` synthesizes local `X.224 CC` (`flags=0x01`) and drops probes. |
 | `-psk` | `change-this-super-secret-key` | Pre-shared key (prefer `-psk-file` or `RDP_BROKER_PSK`) |
 | `-psk-file` | `""` | Path to file containing pre-shared key (overrides `-psk` and `RDP_BROKER_PSK`) |
 | `-cert`, `-key` | `""`, `""` | Optional TLS PEM paths. Point to `xrdp`'s cert/key PEM pair for shared-cert **decoy parity**. If both are omitted, auto-generates and persists `./rdp-broker-cert.pem` (`0644`) and `./rdp-broker-key.pem` (`0600`) across restarts. |
@@ -99,7 +98,7 @@ On startup, `rdp-broker-server` logs its leaf **cert pin** as `cert_pin=sha256:<
 | `-insecure` | `false` | Bypass TLS **cert pin** verification (dev/test only) |
 | `-tui` | `auto` | Interactive Bubble Tea CLI TUI mode: `auto` (enables the full-screen dashboard when both stdout and stderr are interactive TTYs, falling back automatically to plain structured logs when piped, redirected, or scripted), `on`, or `off` |
 | `-log-level` | `info` | Structured `log/slog` verbosity (`info` or `debug`) mirrored into the 1,000-entry in-memory log ring buffer |
-| `-doctor` | `false` | Run an isolated, strictly user-triggered 5-stage **preflight check** (`TCP Dial → X.224 CR/CC → uTLS + Cert Pin → Knock + Session Grant`, plus opt-in Stage 5) and exit (`0` on pass, `1` on any stage failure) |
+| `-doctor` | `false` | Run an isolated, strictly user-triggered 5-stage **preflight check** (`TCP Dial 鈫?X.224 CR/CC 鈫?uTLS + Cert Pin 鈫?Knock + Session Grant`, plus opt-in Stage 5) and exit (`0` on pass, `1` on any stage failure) |
 | `-doctor-target` | `""` | Optional `host:port` target for Stage 5 (`SOCKS5 Target Dial`) during `-doctor` (requires `-doctor`; omitted by default so no third-party traffic or egress ACL hits occur) |
 | `-speedtest` | `false` | Run the built-in 4-phase HTTP/2 latency and download/upload throughput test over the tunnel and exit (`0` on pass, `1` on failure) |
 | `-speedtest-bytes` | `10000000` | Single-stream download byte count for `-speedtest` (requires `-speedtest`) |
@@ -118,7 +117,7 @@ When attached to an interactive terminal (or forced with `-tui=on`), `rdp-broker
 | Key | Action |
 |---|---|
 | `r` | Force a clean tunnel reconnect |
-| `l` | Toggle log level (`info` ↔ `debug`) |
+| `l` | Toggle log level (`info` 鈫?`debug`) |
 | `d` | Run the isolated 5-stage **preflight check** and open the results drawer (`Esc` closes drawer) |
 | `s` | Run the built-in 4-phase **latency & speed test** overlay (`Esc` cancels while running, or closes when finished) |
 | `e` | Export a redacted **diagnostic bundle** JSON to `./rdp-broker-diag-<UTC>.json` (`0600`, respecting privacy mode) |
@@ -303,7 +302,7 @@ go test -race -count=1 ./...  # race detector (requires CGO / gcc)
 - **`internal/cli`, `internal/obs`, `internal/proto` & `cmd/{server,client}`:** Win11 25H2 `ClientHello` fixture diff (`JA3`/`JA4`), structural `X.224 CR`/`CC` parsing, full-`ClientHello`-bound **knock**, **cert pin** matching, single-line `rdpbroker://` URI parsing (`-print-link`, `-link`, `-link-file`, `RDP_BROKER_LINK`), 8-byte v4 **session grant**, `ResolvePSK`, log redaction, `-tui`/`-doctor`/`-speedtest`/`-diag-out`/`-log-level`/`-admin`/`-admin-token`/`-pprof` CLI validation, and wire `Fuzz*` targets.
 - **`internal/tui`:** deterministic Bubble Tea `Update`/`View` state-machine coverage for the 4-state banner, every hotkey (`r`, `l`, `d`, `s`, `e`, `/`, `p`, `x`, `?`, `q`), privacy redaction, and terminal resize.
 - **`internal/transport`:** `smux` v2 sessions (`ServerSession` / `ClientSession`), `ErrTargetUnreachable` preservation, half-close propagation, and pooled bidirectional relay.
-- **`internal/server` & `internal/e2e`:** drives real `server.Server` ↔ `client.Client` pairs over loopback TCP via SOCKS5 against an in-process HTTP origin and a strict `xrdp`-like **decoy**, plus lifecycle goroutine-leak checks, `replayGuard` failure-reason attribution, `-admin`/`-pprof` HTTP enforcement, `RunPreflight`, redacted **diagnostic bundle** export, and replay `Fuzz*` targets.
+- **`internal/server` & `internal/e2e`:** drives real `server.Server` 鈫?`client.Client` pairs over loopback TCP via SOCKS5 against an in-process HTTP origin and a strict `xrdp`-like **decoy**, plus lifecycle goroutine-leak checks, `replayGuard` failure-reason attribution, `-admin`/`-pprof` HTTP enforcement, `RunPreflight`, redacted **diagnostic bundle** export, and replay `Fuzz*` targets.
 
 ## Wire Contracts (v4 TCP-Only)
 
@@ -312,10 +311,10 @@ go test -race -count=1 ./...  # race detector (requires CGO / gcc)
    - **Decoy-proxied `X.224`:** when `-fallback` is configured, `controlGate` pre-dials the **decoy** on every incoming TCP connection, structurally validates any compliant `X.224 CR` (supporting `Cookie: mstshash=...` / `msts=...`, `RDP_NEG_REQ`, and optional 36-byte `RDP_CORRELATION_INFO`), proxies `X.224 CR` to the **decoy**, and forwards the **decoy**'s `X.224 CC` verbatim (logging a clear warning if the **decoy** replies with non-TLS `selectedProtocol=0x0`). If dialing or exchanging `X.224` with `-fallback` fails, the server logs the error and closes the connection immediately (fail-closed). When `-fallback ""`, the server synthesizes local `X.224 CC` (`flags=0x01`, `selectedProtocol=0x01`). Clients accept any TLS-carrying `selectedProtocol` (`0x01`, `0x02`, or `0x08`).
    - **Win11 25H2 SChannel `ClientHello` (`Win11SChannelSpec`):** TLS record version `0x0301`, handshake version `0x0303`, 32-byte CSPRNG `legacy_session_id`, compression `[0x00]`, zero GREASE, zero ALPN, SNI (`0`) prepended only when `-sni` is non-empty, exact 20 cipher suites (excluding `TLS_CHACHA20_POLY1305_SHA256` `0x1303`: `0x1302, 0x1301, 0xc02c, 0xc02b, 0xc030, 0xc02f, 0xc024, 0xc023, 0xc028, 0xc027, 0xc00a, 0xc009, 0xc014, 0xc013, 0x009d, 0x009c, 0x003d, 0x003c, 0x0035, 0x002f`), and exact 10 extensions in wire order `[43, 13, 35, 10, 11, 51, 49, 23, 65281, 45]` (`supported_versions` `[0x0304, 0x0303, 0x0302, 0x0301]`, 12 RSA-PSS-first `signature_algorithms` `[0x0804, 0x0805, 0x0806, 0x0401, 0x0501, 0x0201, 0x0403, 0x0503, 0x0203, 0x0202, 0x0601, 0x0603]`, `session_ticket`, `supported_groups` `[X25519, CurveP256, CurveP384]`, `ec_point_formats` `[0x00]`, 3-group `key_share`, `post_handshake_auth` `49`, `extended_master_secret`, `renegotiation_info`, `psk_key_exchange_modes` `[0x01]`). Direct-IP **fidelity baseline**: `JA3 = 97fdf2ec3a65cf52e01241699b677063`, `JA4 = t13i201000_2b729b4bf6f3_36bf25f296df`.
    - **Full-`ClientHello`-bound `ClientHello.Random` Knock:** client runs `BuildHandshakeState`, computes `helloDigest = SHA256(ClientHelloHandshake)` with `Random` (`[6:38]`) zeroed, injects the 32-byte **knock** `[12B nonce] || [8B big-endian UTC unix timestamp XOR HMAC-SHA256(PSK, "mask", nonce)[:8]] || [12B HMAC-SHA256(PSK, "auth", nonce, rawTS, helloDigest)[:12]]`, and re-marshals `ClientHello` preserving `SessionId` and `KeyShare`s.
-   - **Verification, TLS parity & splice:** `replayGuard` enforces `±30s` clock skew (`KnockSkew`, `60s` expiry cutoff) and persists nonces to `-replay-file` with durable sync before accepting. On a valid **knock**, the server closes its idle pre-dialed **decoy** socket and completes `tls.Server` (`SessionTicketsDisabled: true`, sharing `xrdp`'s cert/key PEM and matching `0x1301` `JA4S = t130200_1301_a56c5b993250` when `xrdp` uses `Ciphersuites = TLS_AES_128_GCM_SHA256`). On a missing, tampered, stale, or replayed **knock**, `controlGate` forwards the buffered `ClientHello` to the already-past-`X.224` **decoy** socket with zero extra dial or `X.224` RTT, bounded by `MaxPendingConns = 64` (`8s` pre-auth deadline), `MaxFallbackConns = 128`, and `FallbackIdleTimeout = 5m`.
+   - **Verification, TLS parity & splice:** `replayGuard` enforces `卤30s` clock skew (`KnockSkew`, `60s` expiry cutoff) and persists nonces to `-replay-file` with durable sync before accepting. On a valid **knock**, the server closes its idle pre-dialed **decoy** socket and completes `tls.Server` (`SessionTicketsDisabled: true`, sharing `xrdp`'s cert/key PEM and matching `0x1301` `JA4S = t130200_1301_a56c5b993250` when `xrdp` uses `Ciphersuites = TLS_AES_128_GCM_SHA256`). On a missing, tampered, stale, or replayed **knock**, `controlGate` forwards the buffered `ClientHello` to the already-past-`X.224` **decoy** socket with zero extra dial or `X.224` RTT, bounded by `MaxPendingConns = 64` (`8s` pre-auth deadline), `MaxFallbackConns = 128`, and `FallbackIdleTimeout = 5m`.
    - Client verifies `sha256(rawCerts[0])` against `-pin` before reading the **session grant**.
 
-2. **8-byte v4 Session Grant (server → client inside TLS, big-endian):**
+2. **8-byte v4 Session Grant (server 鈫?client inside TLS, big-endian):**
 
    | Offset | Size | Field | Notes |
    |---|---|---|---|
@@ -329,4 +328,4 @@ go test -race -count=1 ./...  # race detector (requires CGO / gcc)
 
 ## License
 
-MIT — see [LICENSE](LICENSE).
+MIT 鈥?see [LICENSE](LICENSE).

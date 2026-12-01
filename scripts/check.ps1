@@ -74,13 +74,14 @@ function Fail-MissingRaceToolchain {
     if ([string]::IsNullOrWhiteSpace($cc)) {
         $cc = "gcc"
     }
+    $wslCmd = if ($modDir -eq $repoRoot) { "go test -race -count=1 ./..." } else { "cd rdp-broker && go test -race -count=1 ./..." }
     [Console]::Error.WriteLine(@"
 [check] -Race requires CGO and a C compiler ('$cc' was not found on PATH, and WSL does not have both go and gcc installed).
 To run the Go race detector on Windows, either:
   1) Install MinGW-w64 / MSYS2 gcc (e.g. 'winget install BrechtSanders.WinLibs.POSIX.UCRT') and ensure gcc.exe is on PATH, then re-run:
      powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/check.ps1 -Race
   2) Or install Go + gcc inside WSL Ubuntu and re-run -Race (it will auto-dispatch to WSL):
-     wsl bash -lc "go test -race -count=1 ./..."
+     wsl bash -lc "$wslCmd"
 "@)
     exit 1
 }
@@ -152,7 +153,10 @@ try {
     if ($LASTEXITCODE -ne 0) { throw "go vet failed with exit $LASTEXITCODE" }
 
     Write-Host "[check] dead exported internal/ funcs"
-    & go run (Join-Path $PSScriptRoot "check_dead_internal.go") .
+    $deadCheckScript = Join-Path $PSScriptRoot "check_dead_internal.go"
+    & go run $deadCheckScript -self-test
+    if ($LASTEXITCODE -ne 0) { throw "check_dead_internal -self-test failed" }
+    & go run $deadCheckScript .
     if ($LASTEXITCODE -ne 0) { throw "dead exported internal/ func(s) detected" }
 
     Write-Host "[check] test wildcard-bind check"
