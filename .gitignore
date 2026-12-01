@@ -1,0 +1,8 @@
+bin/
+*.exe
+*.test
+*.out
+rdp-broker-cert.pem
+rdp-broker-key.pem
+rdp-broker-replay.log
+rdp-broker-diag-*.json

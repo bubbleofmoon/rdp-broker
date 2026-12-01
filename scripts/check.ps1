@@ -1,0 +1,247 @@
+param(
+    [switch]$Fast,
+    [switch]$Smoke,
+    [switch]$Fuzz,
+    [switch]$Race,
+    [switch]$LintOnly,
+    [string]$E2E = "",
+    [string]$FuzzTime = "3s"
+)
+
+$ErrorActionPreference = "Stop"
+
+function Resolve-GoBin {
+    $cmd = Get-Command go -ErrorAction SilentlyContinue
+    if ($cmd) { return }
+    if ($env:LOCALAPPDATA) {
+        $fallback = Join-Path $env:LOCALAPPDATA "go-sdk\go\bin"
+        if (Test-Path (Join-Path $fallback "go.exe")) {
+            $env:PATH = "$fallback;$env:PATH"
+            return
+        }
+    }
+    throw "go not found on PATH or under `$env:LOCALAPPDATA\go-sdk\go\bin"
+}
+
+function Test-NativeRaceToolchain {
+    $cc = $env:CC
+    if ([string]::IsNullOrWhiteSpace($cc)) {
+        $cc = (& go env CC).Trim()
+    }
+    if ([string]::IsNullOrWhiteSpace($cc)) {
+        $cc = "gcc"
+    }
+    $ccCmd = Get-Command $cc -ErrorAction SilentlyContinue
+    return [bool]($ccCmd -or (Test-Path $cc))
+}
+
+function Test-WSLRaceToolchain {
+    $wsl = Get-Command wsl -ErrorAction SilentlyContinue
+    if (-not $wsl) { return $false }
+    $prev = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    try {
+        & wsl -e bash -lc "command -v go >/dev/null 2>&1 && command -v gcc >/dev/null 2>&1" *> $null
+        return ($LASTEXITCODE -eq 0)
+    }
+    finally {
+        $global:LASTEXITCODE = 0
+        $ErrorActionPreference = $prev
+    }
+}
+
+function Invoke-WSLRaceTests {
+    param(
+        [string]$ModuleDir,
+        [string[]]$Targets
+    )
+    $winPath = ($ModuleDir -replace '\\', '/')
+    $wslPath = (& wsl -e wslpath -a $winPath).Trim()
+    if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($wslPath)) {
+        throw "failed to translate '$ModuleDir' via wslpath"
+    }
+    $targetArgs = ($Targets -join " ")
+    Write-Host "[check] go test -race -count=1 (via WSL: $targetArgs)"
+    & wsl -e bash -lc "cd '$wslPath' && go test -race -count=1 $targetArgs"
+    if ($LASTEXITCODE -ne 0) { throw "WSL go test -race failed with exit $LASTEXITCODE" }
+}
+
+function Fail-MissingRaceToolchain {
+    $cc = $env:CC
+    if ([string]::IsNullOrWhiteSpace($cc)) {
+        $cc = (& go env CC).Trim()
+    }
+    if ([string]::IsNullOrWhiteSpace($cc)) {
+        $cc = "gcc"
+    }
+    [Console]::Error.WriteLine(@"
+[check] -Race requires CGO and a C compiler ('$cc' was not found on PATH, and WSL does not have both go and gcc installed).
+To run the Go race detector on Windows, either:
+  1) Install MinGW-w64 / MSYS2 gcc (e.g. 'winget install BrechtSanders.WinLibs.POSIX.UCRT') and ensure gcc.exe is on PATH, then re-run:
+     powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/check.ps1 -Race
+  2) Or install Go + gcc inside WSL Ubuntu and re-run -Race (it will auto-dispatch to WSL):
+     wsl bash -lc "go test -race -count=1 ./..."
+"@)
+    exit 1
+}
+
+Resolve-GoBin
+
+$useNativeRace = $false
+$useWSLRace = $false
+if ($Race) {
+    if (Test-NativeRaceToolchain) {
+        $useNativeRace = $true
+    } elseif (Test-WSLRaceToolchain) {
+        $useWSLRace = $true
+    } else {
+        Fail-MissingRaceToolchain
+    }
+}
+
+$repoRoot = Split-Path -Parent $PSScriptRoot
+$modDir = if (Test-Path (Join-Path $repoRoot "go.mod")) { $repoRoot } else { Join-Path $repoRoot "rdp-broker" }
+
+Write-Host "[check] PowerShell script syntax"
+foreach ($psFile in Get-ChildItem -Path $PSScriptRoot -Filter "*.ps1") {
+    $parseErrors = $null
+    [void][System.Management.Automation.Language.Parser]::ParseFile($psFile.FullName, [ref]$null, [ref]$parseErrors)
+    if ($parseErrors -and $parseErrors.Count -gt 0) {
+        $parseErrors | ForEach-Object { Write-Host "$($psFile.Name):$($_.Extent.StartLineNumber): $($_.Message)" }
+        throw "PowerShell syntax error(s) in $($psFile.Name)"
+    }
+}
+
+Push-Location $modDir
+try {
+    Write-Host "[check] gofmt -l ."
+    $unformatted = & gofmt -l .
+    if ($LASTEXITCODE -ne 0) { throw "gofmt failed with exit $LASTEXITCODE" }
+    if ($unformatted) {
+        Write-Host ($unformatted -join "`n")
+        throw "gofmt found unformatted Go files"
+    }
+
+    $glossaryPath = Join-Path $repoRoot "GLOSSARY.md"
+    if (Test-Path $glossaryPath) {
+        Write-Host "[check] glossary avoided-terms check"
+        $skipGeneric = @("ticket", "epoch")
+        $banned = @()
+        foreach ($line in Get-Content $glossaryPath) {
+            if ($line -match '_Avoid_:\s*(.+)$') {
+                $raw = $Matches[1] -replace '\([^)]*\)', '' -replace '\.\s*$', ''
+                foreach ($part in ($raw -split ',')) {
+                    $term = $part.Trim()
+                    if ($term -and ($skipGeneric -notcontains $term)) {
+                        $banned += [regex]::Escape($term)
+                    }
+                }
+            }
+        }
+        if ($banned.Count -eq 0) { throw "no avoided terms parsed from GLOSSARY.md" }
+        $pattern = "\b(" + ($banned -join "|") + ")\b"
+        $hits = Get-ChildItem -Path $modDir -Include "*.go","*.md" -Recurse | Select-String -Pattern $pattern
+        if ($hits) {
+            $hits | ForEach-Object { Write-Host "$($_.Path):$($_.LineNumber): $($_.Line.Trim())" }
+            throw "glossary avoided term(s) found in rdp-broker/"
+        }
+    }
+
+    Write-Host "[check] go vet ./..."
+    & go vet ./...
+    if ($LASTEXITCODE -ne 0) { throw "go vet failed with exit $LASTEXITCODE" }
+
+    Write-Host "[check] dead exported internal/ funcs"
+    & go run (Join-Path $PSScriptRoot "check_dead_internal.go") .
+    if ($LASTEXITCODE -ne 0) { throw "dead exported internal/ func(s) detected" }
+
+    Write-Host "[check] test wildcard-bind check"
+    $wildcardRegex = '(?:\bnet\.Listen(?:Packet|TCP|UDP)?|\bListenPacket)\s*\([^,]+,\s*"(?::|0\.0\.0\.0:|\[::\]:)'
+    $wildcardHits = Get-ChildItem -Path $modDir -Include "*_test.go" -Recurse | Select-String -Pattern $wildcardRegex
+    if ($wildcardHits) {
+        $wildcardHits | ForEach-Object { Write-Host "$($_.Path):$($_.LineNumber): $($_.Line.Trim())" }
+        throw "wildcard socket bind(s) found in *_test.go (use 127.0.0.1:0, [::1]:0, or httptest to avoid Windows Firewall prompts)"
+    }
+
+    $unitPkgs = @(& go list ./... | Where-Object { $_ -notmatch '/internal/e2e($|/)' })
+    if ($LASTEXITCODE -ne 0 -or $unitPkgs.Count -eq 0) {
+        throw "go list ./... failed to resolve unit packages"
+    }
+
+    if ($Race) {
+        $raceTargets = if ($Fast) { $unitPkgs } else { @("./...") }
+        if ($useWSLRace) {
+            Invoke-WSLRaceTests -ModuleDir $modDir -Targets $raceTargets
+        } else {
+            $savedCgo = $env:CGO_ENABLED
+            $env:CGO_ENABLED = "1"
+            try {
+                Write-Host "[check] go test -race -count=1 ($($raceTargets -join ' '))"
+                & go test -race -count=1 @raceTargets
+                if ($LASTEXITCODE -ne 0) { throw "go test -race failed with exit $LASTEXITCODE" }
+            }
+            finally {
+                if ($null -eq $savedCgo) {
+                    Remove-Item Env:CGO_ENABLED -ErrorAction SilentlyContinue
+                } else {
+                    $env:CGO_ENABLED = $savedCgo
+                }
+            }
+        }
+    } elseif (-not [string]::IsNullOrWhiteSpace($E2E)) {
+        if ($Fast) {
+            Write-Host "[check] go test -count=1 (unit packages)"
+            & go test -count=1 @unitPkgs
+            if ($LASTEXITCODE -ne 0) { throw "go test failed with exit $LASTEXITCODE" }
+        }
+        Write-Host "[check] go test -count=1 ./internal/e2e -run $E2E"
+        & go test -count=1 ./internal/e2e -run $E2E
+        if ($LASTEXITCODE -ne 0) { throw "e2e test run '$E2E' failed with exit $LASTEXITCODE" }
+    } elseif ($Fast) {
+        Write-Host "[check] go test -count=1 (unit packages)"
+        & go test -count=1 @unitPkgs
+        if ($LASTEXITCODE -ne 0) { throw "go test failed with exit $LASTEXITCODE" }
+    } elseif ($LintOnly -and -not $Fuzz -and -not $Smoke) {
+        Write-Host "[check] lint-only mode: static checks passed"
+    } elseif (-not $Fuzz -or $Smoke) {
+        Write-Host "[check] go test -count=1 ./..."
+        & go test -count=1 ./...
+        if ($LASTEXITCODE -ne 0) { throw "go test failed with exit $LASTEXITCODE" }
+    }
+
+    if ($Fuzz) {
+        $fuzzFiles = Get-ChildItem -Path $modDir -Include "*_test.go" -Recurse |
+            Select-String -Pattern '^\s*func\s+Fuzz\w+\s*\(' |
+            Select-Object -ExpandProperty Path -Unique
+        $fuzzPackages = $fuzzFiles | ForEach-Object {
+            $dir = Split-Path -Parent $_
+            $rel = $dir.Substring($modDir.Length).TrimStart('\', '/') -replace '\\', '/'
+            "./" + $rel
+        } | Sort-Object -Unique
+        if (-not $fuzzPackages -or $fuzzPackages.Count -eq 0) {
+            throw "no packages containing Fuzz* targets found under $modDir"
+        }
+        foreach ($pkg in $fuzzPackages) {
+            $listed = & go test -list '^Fuzz' $pkg
+            if ($LASTEXITCODE -ne 0) { throw "go test -list '^Fuzz' $pkg failed with exit $LASTEXITCODE" }
+            $targets = $listed | Where-Object { $_ -match '^Fuzz\w+$' } | ForEach-Object { $_.Trim() }
+            if (-not $targets) {
+                throw "no Fuzz* targets found in $pkg"
+            }
+            foreach ($target in $targets) {
+                Write-Host "[check] fuzz $pkg :: $target (-fuzztime=$FuzzTime)"
+                $fuzzRegex = '^' + $target + '$'
+                & go test -run '^$' "-fuzz=$fuzzRegex" "-fuzztime=$FuzzTime" $pkg
+                if ($LASTEXITCODE -ne 0) { throw "fuzz target $target in $pkg failed with exit $LASTEXITCODE" }
+            }
+        }
+    }
+}
+finally {
+    Pop-Location
+}
+
+if ($Smoke) {
+    & (Join-Path $PSScriptRoot "smoke.ps1")
+    if ($LASTEXITCODE -ne 0) { throw "smoke.ps1 failed with exit $LASTEXITCODE" }
+}

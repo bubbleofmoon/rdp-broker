@@ -1,0 +1,337 @@
+package proto
+
+import (
+	"bytes"
+	"crypto/rand"
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"io"
+	"math/big"
+	"net"
+	"strconv"
+	"time"
+)
+
+const (
+	StreamTypeProxy byte = 0x01
+	StreamTypePing  byte = 0x02
+
+	// StreamDialOK and StreamDialErr are the 1-byte server replies to a
+	// StreamTypeProxy header indicating whether the target dial succeeded.
+	StreamDialOK  byte = 0x00
+	StreamDialErr byte = 0x01
+
+	// PingHeaderLen is the fixed header length of a variable-length StreamTypePing
+	// frame: 8B big-endian timestamp || 4B big-endian advisedRateBps || 1B padLen.
+	PingHeaderLen = 13
+	// PingMaxPad is the maximum random padding trailer length on a ping frame.
+	PingMaxPad = 96
+)
+
+// ErrTargetUnreachable indicates the server answered the stream header cleanly
+// but could not connect to the requested destination.
+var ErrTargetUnreachable = errors.New("server could not reach target")
+
+func encodePingFrame(timestamp uint64, advisedRateBps uint32) ([]byte, error) {
+	n, err := rand.Int(rand.Reader, big.NewInt(PingMaxPad+1))
+	if err != nil {
+		return nil, err
+	}
+	padLen := int(n.Int64())
+	buf := make([]byte, PingHeaderLen+padLen)
+	binary.BigEndian.PutUint64(buf[0:8], timestamp)
+	binary.BigEndian.PutUint32(buf[8:12], advisedRateBps)
+	buf[12] = byte(padLen)
+	if padLen > 0 {
+		if _, err := rand.Read(buf[PingHeaderLen:]); err != nil {
+			return nil, err
+		}
+	}
+	return buf, nil
+}
+
+// WritePingFrame encodes and writes a single variable-length ping frame.
+func WritePingFrame(w io.Writer, timestamp uint64, advisedRateBps uint32) error {
+	pkt, err := encodePingFrame(timestamp, advisedRateBps)
+	if err != nil {
+		return err
+	}
+	_, err = w.Write(pkt)
+	return err
+}
+
+// ReadPingFrame reads one variable-length ping frame from r and discards its
+// random padding trailer.
+func ReadPingFrame(r io.Reader) (timestamp uint64, advisedRateBps uint32, err error) {
+	var hdr [PingHeaderLen]byte
+	if _, err := io.ReadFull(r, hdr[:]); err != nil {
+		return 0, 0, err
+	}
+	padLen := int(hdr[12])
+	if padLen > PingMaxPad {
+		return 0, 0, fmt.Errorf("invalid ping pad length %d, max %d", padLen, PingMaxPad)
+	}
+	if padLen > 0 {
+		var discard [PingMaxPad]byte
+		if _, err := io.ReadFull(r, discard[:padLen]); err != nil {
+			return 0, 0, err
+		}
+	}
+	return binary.BigEndian.Uint64(hdr[0:8]), binary.BigEndian.Uint32(hdr[8:12]), nil
+}
+
+// WriteProxyDialStatus sends the 1-byte target dial status back to the client.
+func WriteProxyDialStatus(w io.Writer, ok bool) error {
+	b := StreamDialErr
+	if ok {
+		b = StreamDialOK
+	}
+	_, err := w.Write([]byte{b})
+	return err
+}
+
+// ReadProxyDialStatus reads the 1-byte target dial status from the server.
+// Transport read errors are returned directly so callers can distinguish
+// a dead transport from ErrTargetUnreachable.
+func ReadProxyDialStatus(r io.Reader) error {
+	var status [1]byte
+	if _, err := io.ReadFull(r, status[:]); err != nil {
+		return err
+	}
+	if status[0] != StreamDialOK {
+		return ErrTargetUnreachable
+	}
+	return nil
+}
+
+const defaultSOCKS5HandshakeTimeout = 10 * time.Second
+
+// AcceptSOCKS5 handles the local SOCKS5 handshake (CONNECT only) with a bounded
+// read deadline and clears the read deadline before returning for stream relay.
+// It returns the raw SOCKS target address bytes (ATYP || ADDR || PORT).
+func AcceptSOCKS5(conn net.Conn) (rawAddr []byte, err error) {
+	return acceptSOCKS5(conn, defaultSOCKS5HandshakeTimeout)
+}
+
+func acceptSOCKS5(conn net.Conn, timeout time.Duration) (rawAddr []byte, err error) {
+	if timeout > 0 {
+		_ = conn.SetReadDeadline(time.Now().Add(timeout))
+		defer func() {
+			_ = conn.SetReadDeadline(time.Time{})
+		}()
+	}
+	var hdr [2]byte
+	if _, err := io.ReadFull(conn, hdr[:]); err != nil {
+		return nil, err
+	}
+	if hdr[0] != 0x05 {
+		return nil, errors.New("unsupported SOCKS version")
+	}
+	methods := make([]byte, hdr[1])
+	if _, err := io.ReadFull(conn, methods); err != nil {
+		return nil, err
+	}
+	// No authentication required.
+	if _, err := conn.Write([]byte{0x05, 0x00}); err != nil {
+		return nil, err
+	}
+
+	var req [4]byte
+	if _, err := io.ReadFull(conn, req[:]); err != nil {
+		return nil, err
+	}
+	if req[0] != 0x05 || req[1] != 0x01 {
+		_ = SendSOCKS5Reply(conn, 0x07)
+		return nil, errors.New("only CONNECT is supported")
+	}
+
+	switch req[3] {
+	case 0x01: // IPv4
+		rawAddr = make([]byte, 1+4+2)
+		rawAddr[0] = req[3]
+		if _, err := io.ReadFull(conn, rawAddr[1:]); err != nil {
+			return nil, err
+		}
+	case 0x03: // Domain
+		var dlen [1]byte
+		if _, err := io.ReadFull(conn, dlen[:]); err != nil {
+			return nil, err
+		}
+		if dlen[0] == 0 {
+			_ = SendSOCKS5Reply(conn, 0x01)
+			return nil, errors.New("empty domain name")
+		}
+		rawAddr = make([]byte, 1+1+int(dlen[0])+2)
+		rawAddr[0] = req[3]
+		rawAddr[1] = dlen[0]
+		if _, err := io.ReadFull(conn, rawAddr[2:]); err != nil {
+			return nil, err
+		}
+	case 0x04: // IPv6
+		rawAddr = make([]byte, 1+16+2)
+		rawAddr[0] = req[3]
+		if _, err := io.ReadFull(conn, rawAddr[1:]); err != nil {
+			return nil, err
+		}
+	default:
+		_ = SendSOCKS5Reply(conn, 0x08)
+		return nil, fmt.Errorf("unsupported atyp: %d", req[3])
+	}
+	return rawAddr, nil
+}
+
+func SendSOCKS5Reply(conn net.Conn, rep byte) error {
+	_, err := conn.Write([]byte{0x05, rep, 0x00, 0x01, 0, 0, 0, 0, 0, 0})
+	return err
+}
+
+// EncodeSOCKS5Addr encodes a "host:port" destination into the raw SOCKS5 address
+// wire format (ATYP || ADDR || PORT) used by WriteProxyHeader.
+func EncodeSOCKS5Addr(target string) ([]byte, error) {
+	host, portStr, err := net.SplitHostPort(target)
+	if err != nil {
+		return nil, fmt.Errorf("invalid target %q: %w", target, err)
+	}
+	if host == "" {
+		return nil, fmt.Errorf("invalid target %q: empty host", target)
+	}
+	port, err := strconv.Atoi(portStr)
+	if err != nil || port < 1 || port > 65535 {
+		return nil, fmt.Errorf("invalid target port %q", portStr)
+	}
+
+	var raw []byte
+	if ip := net.ParseIP(host); ip != nil {
+		if ip4 := ip.To4(); ip4 != nil {
+			raw = make([]byte, 1+4+2)
+			raw[0] = 0x01
+			copy(raw[1:5], ip4)
+		} else {
+			ip16 := ip.To16()
+			raw = make([]byte, 1+16+2)
+			raw[0] = 0x04
+			copy(raw[1:17], ip16)
+		}
+	} else {
+		if len(host) > 255 {
+			return nil, fmt.Errorf("invalid target host %q: domain exceeds 255 bytes", host)
+		}
+		raw = make([]byte, 1+1+len(host)+2)
+		raw[0] = 0x03
+		raw[1] = byte(len(host))
+		copy(raw[2:], host)
+	}
+	binary.BigEndian.PutUint16(raw[len(raw)-2:], uint16(port))
+	return raw, nil
+}
+
+// WriteProxyHeader writes [StreamTypeProxy][rawAddr][1B padLen][random padding].
+// Random padding smears nested TLS ClientHello sizes to defeat TLS-in-TLS
+// fingerprinting.
+func WriteProxyHeader(w io.Writer, rawAddr []byte) error {
+	var pLenByte [1]byte
+	_, _ = rand.Read(pLenByte[:])
+	padLen := 32 + int(pLenByte[0]%192) // 32..223 random padding bytes
+
+	buf := make([]byte, 1+len(rawAddr)+1+padLen)
+	buf[0] = StreamTypeProxy
+	copy(buf[1:], rawAddr)
+	buf[1+len(rawAddr)] = byte(padLen)
+	_, _ = rand.Read(buf[2+len(rawAddr):])
+
+	_, err := w.Write(buf)
+	return err
+}
+
+// FormatSOCKS5Addr decodes a raw SOCKS5 address (ATYP || ADDR || PORT) into a
+// human-readable "host:port" string.
+func FormatSOCKS5Addr(rawAddr []byte) (string, error) {
+	r := bytes.NewReader(rawAddr)
+	target, err := readSOCKS5Addr(r)
+	if err != nil {
+		return "", err
+	}
+	if r.Len() != 0 {
+		return "", fmt.Errorf("trailing %d bytes in raw SOCKS5 address", r.Len())
+	}
+	return target, nil
+}
+
+// ReadStreamHeader reads the stream type and, for proxy streams, returns the
+// parsed host:port target.
+func ReadStreamHeader(r io.Reader) (streamType byte, target string, err error) {
+	var t [1]byte
+	if _, err := io.ReadFull(r, t[:]); err != nil {
+		return 0, "", err
+	}
+	streamType = t[0]
+	if streamType == StreamTypePing {
+		return StreamTypePing, "", nil
+	}
+	if streamType != StreamTypeProxy {
+		return 0, "", fmt.Errorf("unknown stream type: %d", streamType)
+	}
+
+	target, err = readSOCKS5Addr(r)
+	if err != nil {
+		return 0, "", err
+	}
+
+	var padLen [1]byte
+	if _, err := io.ReadFull(r, padLen[:]); err != nil {
+		return 0, "", err
+	}
+	if padLen[0] > 0 {
+		if _, err := io.CopyN(io.Discard, r, int64(padLen[0])); err != nil {
+			return 0, "", err
+		}
+	}
+
+	return StreamTypeProxy, target, nil
+}
+
+func readSOCKS5Addr(r io.Reader) (string, error) {
+	var atyp [1]byte
+	if _, err := io.ReadFull(r, atyp[:]); err != nil {
+		return "", err
+	}
+
+	var host string
+	switch atyp[0] {
+	case 0x01:
+		var ip [4]byte
+		if _, err := io.ReadFull(r, ip[:]); err != nil {
+			return "", err
+		}
+		host = net.IP(ip[:]).String()
+	case 0x03:
+		var dlen [1]byte
+		if _, err := io.ReadFull(r, dlen[:]); err != nil {
+			return "", err
+		}
+		if dlen[0] == 0 {
+			return "", errors.New("empty domain name")
+		}
+		dom := make([]byte, dlen[0])
+		if _, err := io.ReadFull(r, dom); err != nil {
+			return "", err
+		}
+		host = string(dom)
+	case 0x04:
+		var ip [16]byte
+		if _, err := io.ReadFull(r, ip[:]); err != nil {
+			return "", err
+		}
+		host = net.IP(ip[:]).String()
+	default:
+		return "", errors.New("invalid atyp")
+	}
+
+	var portBuf [2]byte
+	if _, err := io.ReadFull(r, portBuf[:]); err != nil {
+		return "", err
+	}
+	port := binary.BigEndian.Uint16(portBuf[:])
+	return net.JoinHostPort(host, strconv.Itoa(int(port))), nil
+}

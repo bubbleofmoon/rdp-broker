@@ -1,0 +1,323 @@
+package obs
+
+import (
+	"bytes"
+	"context"
+	"log"
+	"log/slog"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+)
+
+func TestParseLogLevel(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		raw     string
+		want    slog.Level
+		wantErr bool
+	}{
+		{raw: "info", want: slog.LevelInfo},
+		{raw: "INFO", want: slog.LevelInfo},
+		{raw: " debug ", want: slog.LevelDebug},
+		{raw: "DEBUG", want: slog.LevelDebug},
+		{raw: "", wantErr: true},
+		{raw: "warn", wantErr: true},
+		{raw: "error", wantErr: true},
+		{raw: "trace", wantErr: true},
+	}
+	for _, tc := range cases {
+		got, err := ParseLogLevel(tc.raw)
+		if tc.wantErr {
+			if err == nil {
+				t.Fatalf("ParseLogLevel(%q) succeeded (%v), want error", tc.raw, got)
+			}
+			continue
+		}
+		if err != nil {
+			t.Fatalf("ParseLogLevel(%q) unexpected error: %v", tc.raw, err)
+		}
+		if got != tc.want {
+			t.Fatalf("ParseLogLevel(%q) = %v, want %v", tc.raw, got, tc.want)
+		}
+	}
+}
+
+func TestLogStoreRingBufferWraparoundAndQuery(t *testing.T) {
+	t.Parallel()
+
+	store := NewLogStore(LogStoreOptions{
+		Capacity: 5,
+		Level:    slog.LevelDebug,
+	})
+	if store.Cap() != 5 {
+		t.Fatalf("Cap() = %d, want 5", store.Cap())
+	}
+
+	logger := store.Logger("server")
+	for i := 1; i <= 12; i++ {
+		if i%3 == 0 {
+			logger.Debug("msg", "idx", i)
+		} else {
+			logger.Info("msg", "idx", i)
+		}
+	}
+
+	if store.Len() != 5 {
+		t.Fatalf("Len() = %d, want 5", store.Len())
+	}
+	entries := store.Entries()
+	if len(entries) != 5 {
+		t.Fatalf("len(Entries()) = %d, want 5", len(entries))
+	}
+	for i, e := range entries {
+		wantSeq := uint64(8 + i)
+		if e.Seq != wantSeq {
+			t.Fatalf("entries[%d].Seq = %d, want %d", i, e.Seq, wantSeq)
+		}
+		if e.Component != "server" {
+			t.Fatalf("entries[%d].Component = %q, want server", i, e.Component)
+		}
+		if e.Message != "msg" {
+			t.Fatalf("entries[%d].Message = %q, want msg", i, e.Message)
+		}
+		if e.Time.IsZero() {
+			t.Fatalf("entries[%d].Time is zero", i)
+		}
+	}
+
+	// Query filtered by info level and limited to 2 most recent.
+	infoOnly := store.Query("info", 2)
+	if len(infoOnly) != 2 {
+		t.Fatalf("len(Query(info, 2)) = %d, want 2", len(infoOnly))
+	}
+	if infoOnly[0].Seq != 10 || infoOnly[1].Seq != 11 {
+		t.Fatalf("Query(info, 2) seqs = [%d, %d], want [10, 11]", infoOnly[0].Seq, infoOnly[1].Seq)
+	}
+}
+
+func TestLogStoreDynamicLevelSwitching(t *testing.T) {
+	t.Parallel()
+
+	store := NewLogStore(LogStoreOptions{
+		Capacity: 32,
+		Level:    slog.LevelInfo,
+	})
+	logger := store.Logger("client")
+
+	logger.Debug("hidden-1")
+	logger.Info("visible-1")
+
+	if store.Level() != slog.LevelInfo {
+		t.Fatalf("Level() = %v, want INFO", store.Level())
+	}
+	if got := len(store.Entries()); got != 1 || store.Entries()[0].Message != "visible-1" {
+		t.Fatalf("initial entries = %+v, want [visible-1]", store.Entries())
+	}
+
+	if err := store.SetLevelString("debug"); err != nil {
+		t.Fatalf("SetLevelString(debug): %v", err)
+	}
+	if store.Level() != slog.LevelDebug {
+		t.Fatalf("Level() after switch = %v, want DEBUG", store.Level())
+	}
+	logger.Debug("visible-2")
+
+	if err := store.SetLevelString("info"); err != nil {
+		t.Fatalf("SetLevelString(info): %v", err)
+	}
+	logger.Debug("hidden-2")
+	logger.Info("visible-3")
+
+	entries := store.Entries()
+	if len(entries) != 3 {
+		t.Fatalf("len(Entries()) = %d, want 3: %+v", len(entries), entries)
+	}
+	wantMsgs := []string{"visible-1", "visible-2", "visible-3"}
+	for i, want := range wantMsgs {
+		if entries[i].Message != want {
+			t.Fatalf("entries[%d].Message = %q, want %q", i, entries[i].Message, want)
+		}
+	}
+	if err := store.SetLevelString("trace"); err == nil {
+		t.Fatal("SetLevelString(trace) succeeded, want error")
+	}
+}
+
+func TestLogStoreNonBlockingSubscribersUnderSlowReader(t *testing.T) {
+	t.Parallel()
+
+	store := NewLogStore(LogStoreOptions{
+		Capacity: 64,
+		Level:    slog.LevelInfo,
+	})
+
+	slowCh, cancelSlow := store.Subscribe(1)
+	defer cancelSlow()
+	fastCh, cancelFast := store.Subscribe(64)
+	defer cancelFast()
+
+	logger := store.Logger("transport")
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for i := 0; i < 40; i++ {
+			logger.Info("burst", "i", i)
+		}
+	}()
+
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("logging blocked on slow subscriber")
+	}
+
+	if store.Dropped() == 0 {
+		t.Fatal("expected Dropped() > 0 for undrained slow subscriber")
+	}
+
+	var fastCount int
+	for len(fastCh) > 0 {
+		<-fastCh
+		fastCount++
+	}
+	if fastCount != 40 {
+		t.Fatalf("fast subscriber received %d entries, want 40", fastCount)
+	}
+
+	if len(slowCh) != 1 {
+		t.Fatalf("slow subscriber buffered %d entries, want 1", len(slowCh))
+	}
+
+	// Unsubscribe is idempotent and closes channel cleanly.
+	cancelSlow()
+	cancelSlow()
+	<-slowCh
+	if _, ok := <-slowCh; ok {
+		t.Fatal("expected slowCh to be closed after unsubscribe")
+	}
+
+	// Logging after unsubscribe must not panic.
+	logger.Info("after-unsub")
+	select {
+	case e := <-fastCh:
+		if e.Message != "after-unsub" {
+			t.Fatalf("fastCh got %q, want after-unsub", e.Message)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("fastCh did not receive after-unsub")
+	}
+}
+
+func TestLogStorePlainWriterAndLegacyLoggerBridge(t *testing.T) {
+	t.Parallel()
+
+	t.Run("plain_writer_preserves_smoke_tokens_and_can_mute", func(t *testing.T) {
+		var buf bytes.Buffer
+		store := NewLogStore(LogStoreOptions{
+			Level:       slog.LevelInfo,
+			PlainWriter: &buf,
+		})
+
+		std := store.StdLogger("server")
+		std.Printf("[server] listening on TCP+UDP 127.0.0.1:3389 (cert_pin=sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef)")
+		store.Logger("client").Info("session ready", "primary", "UDP")
+
+		out := buf.String()
+		for _, tok := range []string{
+			"cert_pin=sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+			"primary=UDP",
+		} {
+			if !strings.Contains(out, tok) {
+				t.Fatalf("plain output missing %q:\n%s", tok, out)
+			}
+		}
+
+		store.SetPlainWriter(nil)
+		before := buf.Len()
+		store.Logger("client").Info("muted-on-tty")
+		if buf.Len() != before {
+			t.Fatalf("PlainWriter still wrote after SetPlainWriter(nil): %q", buf.String()[before:])
+		}
+		if entries := store.Entries(); entries[len(entries)-1].Message != "muted-on-tty" {
+			t.Fatalf("ring buffer did not retain muted message: %+v", entries)
+		}
+	})
+
+	t.Run("plain_logger_bridge_preserves_legacy_test_buffers", func(t *testing.T) {
+		var mu sync.Mutex
+		var buf bytes.Buffer
+		legacy := log.New(syncBufWriter{mu: &mu, buf: &buf}, "", 0)
+
+		store := NewLogStore(LogStoreOptions{
+			Level:       slog.LevelInfo,
+			PlainLogger: legacy,
+		})
+		std := store.StdLogger("probe")
+		std.Printf("[probe] unauthenticated/replayed connection from 127.0.0.1:1234 (bad) -> fallback")
+		store.Logger("server").Warn("egress blocked for non-public IP 127.0.0.1")
+
+		mu.Lock()
+		out := buf.String()
+		mu.Unlock()
+		if !strings.Contains(out, "unauthenticated/replayed connection") {
+			t.Fatalf("legacy logger missing token:\n%s", out)
+		}
+		if !strings.Contains(out, "egress blocked for non-public IP") {
+			t.Fatalf("legacy logger missing egress token:\n%s", out)
+		}
+		if got := len(store.Entries()); got != 2 {
+			t.Fatalf("len(Entries()) = %d, want 2", got)
+		}
+	})
+
+	t.Run("with_group_and_with_attrs", func(t *testing.T) {
+		store := NewLogStore(LogStoreOptions{Level: slog.LevelInfo})
+		l := store.Logger("control").WithGroup("tls").With("alpn", "none")
+		l.LogAttrs(context.Background(), slog.LevelInfo, "handshake", slog.Int("port", 3389))
+
+		entries := store.Entries()
+		if len(entries) != 1 {
+			t.Fatalf("len(Entries()) = %d, want 1", len(entries))
+		}
+		if entries[0].Component != "control" {
+			t.Fatalf("Component = %q, want control", entries[0].Component)
+		}
+		if len(entries[0].Attrs) != 2 || entries[0].Attrs[0].Key != "tls.alpn" || entries[0].Attrs[1].Key != "tls.port" {
+			t.Fatalf("Attrs = %+v", entries[0].Attrs)
+		}
+	})
+	t.Run("resolve_log_store_and_query_warn_level", func(t *testing.T) {
+		var buf bytes.Buffer
+		created := ResolveLogStore(nil, "debug", log.New(&buf, "", 0))
+		if created.Level() != slog.LevelDebug {
+			t.Fatalf("ResolveLogStore created level = %v, want DEBUG", created.Level())
+		}
+		created.Logger("obs").Warn("warn-msg")
+		created.Logger("obs").Info("info-msg")
+		if got := len(created.Query("warn", 0)); got != 1 {
+			t.Fatalf("Query(warn) = %d, want 1", got)
+		}
+
+		reused := ResolveLogStore(created, "info", nil)
+		if reused != created {
+			t.Fatal("ResolveLogStore did not return existing store")
+		}
+		if reused.Level() != slog.LevelInfo {
+			t.Fatalf("ResolveLogStore updated level = %v, want INFO", reused.Level())
+		}
+	})
+}
+
+type syncBufWriter struct {
+	mu  *sync.Mutex
+	buf *bytes.Buffer
+}
+
+func (w syncBufWriter) Write(p []byte) (int, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.buf.Write(p)
+}
