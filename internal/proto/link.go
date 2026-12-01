@@ -115,6 +115,14 @@ func ParseConnectionLink(raw string) (ConnectionLink, error) {
 	}, nil
 }
 
+func validatePort(portStr string) error {
+	port, err := strconv.Atoi(portStr)
+	if err != nil || port < 1 || port > 65535 {
+		return fmt.Errorf("invalid port %q", portStr)
+	}
+	return nil
+}
+
 func validateHostPort(addr string) error {
 	host, portStr, err := net.SplitHostPort(strings.TrimSpace(addr))
 	if err != nil {
@@ -123,9 +131,33 @@ func validateHostPort(addr string) error {
 	if strings.TrimSpace(host) == "" {
 		return errors.New("empty host")
 	}
-	port, err := strconv.Atoi(portStr)
-	if err != nil || port < 1 || port > 65535 {
-		return fmt.Errorf("invalid port %q", portStr)
+	return validatePort(portStr)
+}
+
+// ResolvePublicServerAddr normalizes a user-supplied host or host:port for
+// share-link generation, inheriting the port from listenAddr (default 3389)
+// when publicHostPort omits one.
+func ResolvePublicServerAddr(publicHostPort, listenAddr string) (string, error) {
+	raw := strings.TrimSpace(publicHostPort)
+	if raw == "" {
+		return "", errors.New("empty public server host")
 	}
-	return nil
+	if validateHostPort(raw) == nil {
+		host, port, _ := net.SplitHostPort(raw)
+		return net.JoinHostPort(strings.TrimSpace(host), port), nil
+	}
+	if _, _, err := net.SplitHostPort(raw); err == nil {
+		return "", fmt.Errorf("invalid public server address %q", publicHostPort)
+	}
+
+	port := "3389"
+	if _, listenPort, err := net.SplitHostPort(strings.TrimSpace(listenAddr)); err == nil && validatePort(listenPort) == nil {
+		port = listenPort
+	}
+	host := strings.Trim(raw, "[]")
+	candidate := net.JoinHostPort(host, port)
+	if err := validateHostPort(candidate); err != nil {
+		return "", fmt.Errorf("invalid public server address %q: %w", publicHostPort, err)
+	}
+	return candidate, nil
 }

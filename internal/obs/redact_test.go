@@ -178,3 +178,34 @@ func TestPrivacyRedactionPass(t *testing.T) {
 		t.Fatalf("unexpected privacy attr masking: %+v", priv.Attrs)
 	}
 }
+
+func TestConnectionLinkAndRawPinRedaction(t *testing.T) {
+	t.Parallel()
+
+	const rawPin = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+	const psk = "shared-embedded-secret"
+	samePSKLink := "rdpbroker://" + psk + "@198.51.100.77:3389?pin=" + rawPin + "&sni=vpn.test#node"
+
+	r := &Redactor{}
+	// Register PSK before full link (longest-first must strip whole URI instead of breaking pattern).
+	r.RegisterLink(samePSKLink, []byte(psk))
+
+	stripped := r.StripSecrets("connecting via " + samePSKLink + " with fallback=" + psk)
+	for _, leak := range []string{samePSKLink, psk, "198.51.100.77", rawPin, "vpn.test"} {
+		if strings.Contains(stripped, leak) {
+			t.Fatalf("StripSecrets leaked %q in %q", leak, stripped)
+		}
+	}
+
+	// Unregistered rdpbroker:// URIs are stripped unconditionally.
+	unregistered := "rdpbroker://othersecret@203.0.113.1:443?pin=" + rawPin
+	if got := r.StripSecrets("using " + unregistered); strings.Contains(got, "othersecret") || strings.Contains(got, "203.0.113.1") || strings.Contains(got, rawPin) {
+		t.Fatalf("unregistered connection link leaked in %q", got)
+	}
+
+	// PrivacyText masks raw pin=<64-hex> even without sha256: prefix.
+	priv := r.PrivacyText("dial pin=" + rawPin + " done")
+	if strings.Contains(priv, rawPin) || !strings.Contains(priv, "pin=<redacted>") {
+		t.Fatalf("PrivacyText failed to mask raw hex pin: %q", priv)
+	}
+}

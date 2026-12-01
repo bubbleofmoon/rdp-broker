@@ -6,7 +6,6 @@ import (
 	"flag"
 	"fmt"
 	"io"
-	"net/url"
 	"os"
 	"os/signal"
 	"strings"
@@ -152,18 +151,22 @@ func parseClientCLI(args []string, errOut io.Writer) (clientCLIOptions, error) {
 	if err := cfg.Validate(); err != nil {
 		return clientCLIOptions{}, err
 	}
+	speedOpts := client.SpeedTestOptions{
+		LatencyURL:    *speedLatencyURL,
+		DownloadURL:   *speedDLURL,
+		UploadURL:     *speedULURL,
+		DownloadBytes: *speedBytes,
+		SkipUpload:    *speedNoUpload,
+	}
+	if err := speedOpts.Validate(); err != nil {
+		return clientCLIOptions{}, err
+	}
 	return clientCLIOptions{
-		Config:       cfg,
-		Doctor:       *doctor,
-		DoctorTarget: *doctorTarget,
-		SpeedTest:    *speedTest,
-		SpeedTestOpts: client.SpeedTestOptions{
-			LatencyURL:    *speedLatencyURL,
-			DownloadURL:   *speedDLURL,
-			UploadURL:     *speedULURL,
-			DownloadBytes: *speedBytes,
-			SkipUpload:    *speedNoUpload,
-		},
+		Config:          cfg,
+		Doctor:          *doctor,
+		DoctorTarget:    *doctorTarget,
+		SpeedTest:       *speedTest,
+		SpeedTestOpts:   speedOpts,
 		DiagOut:         strings.TrimSpace(*diagOut),
 		TUIMode:         tuiMode,
 		RawLink:         rawLink,
@@ -193,18 +196,7 @@ func runSpeedTest(ctx context.Context, opts clientCLIOptions, out io.Writer) int
 	return 0
 }
 
-func registerLinkSecrets(r *obs.Redactor, opts clientCLIOptions) {
-	if r == nil {
-		return
-	}
-	r.RegisterSecret(opts.Config.PSK)
-	if opts.RawLink != "" {
-		r.RegisterSecretString(opts.RawLink)
-		// Also register the percent-encoded userinfo form if special chars are present.
-		encodedUser := strings.TrimSuffix(strings.TrimPrefix((&url.URL{User: url.User(string(opts.Config.PSK))}).String(), "//"), "@")
-		r.RegisterSecretString(encodedUser)
-	}
-}
+const linkCLIWarning = "passing -link on the command line exposes secrets in process listings; prefer -link-file or RDP_BROKER_LINK"
 
 func runClient(args []string, stdout, stderr io.Writer, sigCh <-chan os.Signal) int {
 	opts, err := parseClientCLI(args, stderr)
@@ -217,6 +209,9 @@ func runClient(args []string, stdout, stderr io.Writer, sigCh <-chan os.Signal) 
 	}
 
 	if opts.Doctor || opts.SpeedTest {
+		if opts.LinkFromCLIFlag {
+			fmt.Fprintf(stderr, "warning: %s\n", linkCLIWarning)
+		}
 		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
 		if sigCh != nil {
@@ -243,11 +238,11 @@ func runClient(args []string, stdout, stderr io.Writer, sigCh <-chan os.Signal) 
 		LevelString: opts.Config.LogLevel,
 		PlainWriter: plainOut,
 	})
-	registerLinkSecrets(store.Redactor(), opts)
+	store.Redactor().RegisterLink(opts.RawLink, opts.Config.PSK)
 	opts.Config.LogStore = store
 
 	if opts.LinkFromCLIFlag {
-		store.Logger("client").Warn("passing -link on the command line exposes secrets in process listings; prefer -link-file or RDP_BROKER_LINK")
+		store.Logger("client").Warn(linkCLIWarning)
 	}
 
 	c := client.New(opts.Config)

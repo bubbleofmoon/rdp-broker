@@ -251,14 +251,6 @@ func (r KnockVerifyResult) String() string {
 	}
 }
 
-// verifyKnock verifies that helloHandshake carries an authentic, fresh knock in
-// ClientHello.Random ([6:38]) bound to the full ClientHello at time now, and
-// returns its 12-byte nonce for replay tracking.
-func verifyKnock(psk, helloHandshake []byte, now time.Time) ([12]byte, bool) {
-	key, res := VerifyKnockDetailed(psk, helloHandshake, now)
-	return key, res == KnockOK
-}
-
 // VerifyKnockDetailed verifies helloHandshake and distinguishes valid knocks,
 // invalid HMAC/malformed hellos, and clock skew past +-KnockSkew.
 func VerifyKnockDetailed(psk, helloHandshake []byte, now time.Time) ([12]byte, KnockVerifyResult) {

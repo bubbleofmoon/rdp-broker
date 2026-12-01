@@ -306,8 +306,12 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				m.toast = "Speed test cancelled"
 				m.toastIsErr = false
 			case rep.Passed():
-				m.toast = fmt.Sprintf("Speed test PASS: DL %.2f MB/s (4x %.2f MB/s), UL %.2f MB/s",
-					rep.SingleDownload.MBps, rep.MultiDownload.MBps, rep.SingleUpload.MBps)
+				ulText := fmt.Sprintf("UL %.2f MB/s", rep.SingleUpload.MBps)
+				if rep.SingleUpload.Skipped {
+					ulText = "UL skipped"
+				}
+				m.toast = fmt.Sprintf("Speed test PASS: DL %.2f MB/s (%dx %.2f MB/s), %s",
+					rep.SingleDownload.MBps, max(1, rep.MultiStreams), rep.MultiDownload.MBps, ulText)
 				m.toastIsErr = false
 			default:
 				m.toast = "Speed test detected failure"

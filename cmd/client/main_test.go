@@ -408,8 +408,24 @@ func TestClientCLILinkPrecedenceConflictAndRedaction(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if strings.Contains(string(raw), "flag-link-secret") {
+		if !strings.Contains(string(raw), "\"server_addr\"") || strings.Contains(string(raw), "flag-link-secret") {
 			t.Fatalf("diagnostic bundle leaked link secret:\n%s", string(raw))
+		}
+	})
+
+	t.Run("flag_link_warns_on_doctor_and_redacts_bundle", func(t *testing.T) {
+		t.Setenv("RDP_BROKER_LINK", "")
+		localLink := "rdpbroker://doctor-link-secret@127.0.0.1:1?pin=" + hexPin
+		var stdout, stderr bytes.Buffer
+		_ = runClient([]string{
+			"-link", localLink,
+			"-doctor",
+		}, &stdout, &stderr, nil)
+		if !strings.Contains(stderr.String(), "prefer -link-file or RDP_BROKER_LINK") {
+			t.Fatalf("expected -link warning during -doctor, got:\n%s", stderr.String())
+		}
+		if strings.Contains(stderr.String(), "doctor-link-secret") || strings.Contains(stdout.String(), "doctor-link-secret") {
+			t.Fatalf("doctor output leaked link secret")
 		}
 	})
 }

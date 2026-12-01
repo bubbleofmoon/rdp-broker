@@ -6,10 +6,8 @@ import (
 	"fmt"
 	"io"
 	"log"
-	"net"
 	"os"
 	"os/signal"
-	"strconv"
 	"strings"
 	"syscall"
 
@@ -92,35 +90,6 @@ func parseServerCLI(args []string, errOut io.Writer) (serverCLIOptions, error) {
 	}, nil
 }
 
-func resolvePublicServerAddr(publicHostPort, listenAddr string) (string, error) {
-	raw := strings.TrimSpace(publicHostPort)
-	if raw == "" {
-		return "", errors.New("empty -print-link host")
-	}
-	if host, port, err := net.SplitHostPort(raw); err == nil {
-		if strings.TrimSpace(host) == "" {
-			return "", fmt.Errorf("invalid -print-link %q: empty host", publicHostPort)
-		}
-		p, perr := strconv.Atoi(port)
-		if perr != nil || p < 1 || p > 65535 {
-			return "", fmt.Errorf("invalid -print-link port %q", port)
-		}
-		return net.JoinHostPort(host, port), nil
-	}
-
-	port := "3389"
-	if _, listenPort, err := net.SplitHostPort(strings.TrimSpace(listenAddr)); err == nil {
-		if p, perr := strconv.Atoi(listenPort); perr == nil && p >= 1 && p <= 65535 {
-			port = listenPort
-		}
-	}
-	host := strings.Trim(raw, "[]")
-	if host == "" {
-		return "", fmt.Errorf("invalid -print-link %q: empty host", publicHostPort)
-	}
-	return net.JoinHostPort(host, port), nil
-}
-
 func initServer(args []string, errOut io.Writer, logger *log.Logger) (*server.Server, error) {
 	cfg, err := parseServerArgs(args, errOut)
 	if err != nil {
@@ -160,7 +129,7 @@ func runServer(args []string, stdout, stderr io.Writer, sigCh <-chan os.Signal) 
 			fmt.Fprintf(stderr, "print-link: %v\n", err)
 			return 1
 		}
-		serverAddr, err := resolvePublicServerAddr(opts.PrintLink, opts.Config.ListenAddr)
+		serverAddr, err := proto.ResolvePublicServerAddr(opts.PrintLink, opts.Config.ListenAddr)
 		if err != nil {
 			fmt.Fprintf(stderr, "print-link: %v\n", err)
 			return 1

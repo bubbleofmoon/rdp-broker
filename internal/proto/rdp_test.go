@@ -643,3 +643,8 @@ func TestVerifyKnockDetailedReasons(t *testing.T) {
 		}
 	}
 }
+
+func verifyKnock(psk, helloHandshake []byte, now time.Time) ([12]byte, bool) {
+	key, res := VerifyKnockDetailed(psk, helloHandshake, now)
+	return key, res == KnockOK
+}

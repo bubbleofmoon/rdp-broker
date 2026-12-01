@@ -5,7 +5,9 @@ import (
 	"encoding/hex"
 	"net"
 	"net/netip"
+	"net/url"
 	"regexp"
+	"sort"
 	"strings"
 	"sync"
 )
@@ -14,12 +16,14 @@ import (
 const RedactedPlaceholder = "[REDACTED]"
 
 var (
-	certPinPattern     = regexp.MustCompile(`sha256:[0-9a-fA-F]{64}`)
-	ipv4PortPattern    = regexp.MustCompile(`\b(?:\d{1,3}\.){3}\d{1,3}(?::\d{1,5})?\b`)
-	bracketIPv6Pattern = regexp.MustCompile(`\[[0-9a-fA-F:%a-zA-Z0-9._-]+\](?::\d{1,5})?`)
-	bareIPv6Pattern    = regexp.MustCompile(`[0-9a-fA-F:]*:[0-9a-fA-F:]*:[0-9a-fA-F:%a-zA-Z0-9._-]*`)
-	domainPortPattern  = regexp.MustCompile(`\b(?:localhost|(?:[a-zA-Z0-9-]+\.)+[a-zA-Z]{2,})(?::\d{1,5})?\b`)
-	ignoredFileExts    = map[string]struct{}{
+	certPinPattern        = regexp.MustCompile(`sha256:[0-9a-fA-F]{64}`)
+	rawHexPinPattern      = regexp.MustCompile(`(?i)(\bpin=)(?:sha256:)?[0-9a-f]{64}`)
+	connectionLinkPattern = regexp.MustCompile("(?i)rdpbroker://[^\\s\"'<>`]+")
+	ipv4PortPattern       = regexp.MustCompile(`\b(?:\d{1,3}\.){3}\d{1,3}(?::\d{1,5})?\b`)
+	bracketIPv6Pattern    = regexp.MustCompile(`\[[0-9a-fA-F:%a-zA-Z0-9._-]+\](?::\d{1,5})?`)
+	bareIPv6Pattern       = regexp.MustCompile(`[0-9a-fA-F:]*:[0-9a-fA-F:]*:[0-9a-fA-F:%a-zA-Z0-9._-]*`)
+	domainPortPattern     = regexp.MustCompile(`\b(?:localhost|(?:[a-zA-Z0-9-]+\.)+[a-zA-Z]{2,})(?::\d{1,5})?\b`)
+	ignoredFileExts       = map[string]struct{}{
 		".pem":  {},
 		".key":  {},
 		".log":  {},
@@ -104,6 +108,9 @@ func (r *Redactor) RegisterSecret(secret []byte) {
 	if r.subSeen == nil {
 		r.subSeen = make(map[string]struct{})
 	}
+	changed := false
+	next := make([]string, len(r.subSecrets), len(r.subSecrets)+len(candidates))
+	copy(next, r.subSecrets)
 	for _, s := range candidates {
 		if s == "" {
 			continue
@@ -114,9 +121,19 @@ func (r *Redactor) RegisterSecret(secret []byte) {
 		if len(s) >= 6 {
 			if _, ok := r.subSeen[s]; !ok {
 				r.subSeen[s] = struct{}{}
-				r.subSecrets = append(r.subSecrets, s)
+				next = append(next, s)
+				changed = true
 			}
 		}
+	}
+	if changed {
+		sort.Slice(next, func(i, j int) bool {
+			if len(next[i]) != len(next[j]) {
+				return len(next[i]) > len(next[j])
+			}
+			return next[i] < next[j]
+		})
+		r.subSecrets = next
 	}
 }
 
@@ -129,15 +146,33 @@ func (r *Redactor) RegisterSecretString(secret string) {
 	r.RegisterSecret([]byte(secret))
 }
 
-// StripSecrets replaces any registered secret substrings in s with [REDACTED].
+// RegisterLink registers a raw connection link, its underlying PSK, and the
+// URL-encoded userinfo form for unconditional redaction.
+func (r *Redactor) RegisterLink(rawLink string, psk []byte) {
+	if r == nil {
+		return
+	}
+	r.RegisterSecret(psk)
+	if len(psk) > 0 {
+		encodedUser := strings.TrimSuffix(strings.TrimPrefix((&url.URL{User: url.User(string(psk))}).String(), "//"), "@")
+		r.RegisterSecretString(encodedUser)
+	}
+	r.RegisterSecretString(rawLink)
+}
+
+// StripSecrets replaces any connection-link URIs and registered secret
+// substrings in s with [REDACTED].
 func (r *Redactor) StripSecrets(s string) string {
-	if r == nil || s == "" {
+	if s == "" {
 		return s
+	}
+	out := connectionLinkPattern.ReplaceAllString(s, RedactedPlaceholder)
+	if r == nil {
+		return out
 	}
 	r.mu.RLock()
 	subs := r.subSecrets
 	r.mu.RUnlock()
-	out := s
 	for _, sec := range subs {
 		if strings.Contains(out, sec) {
 			out = strings.ReplaceAll(out, sec, RedactedPlaceholder)
@@ -213,6 +248,7 @@ func (r *Redactor) PrivacyText(s string) string {
 		return s
 	}
 	out := certPinPattern.ReplaceAllString(s, "sha256:<redacted>")
+	out = rawHexPinPattern.ReplaceAllString(out, "${1}<redacted>")
 	out = bracketIPv6Pattern.ReplaceAllStringFunc(out, func(m string) string {
 		return r.MaskHost(m)
 	})

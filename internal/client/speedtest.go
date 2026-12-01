@@ -73,8 +73,8 @@ type LatencyResult struct {
 type ThroughputResult struct {
 	Bytes    int64         `json:"bytes"`
 	Duration time.Duration `json:"duration"`
-	MBps     float64       `json:"mbps_bytes"`
-	Mbps     float64       `json:"mbps_bits"`
+	MBps     float64       `json:"mbytes_per_sec"`
+	Mbps     float64       `json:"mbits_per_sec"`
 	Skipped  bool          `json:"skipped,omitempty"`
 	Error    string        `json:"error,omitempty"`
 }
@@ -163,6 +163,30 @@ func (r SpeedTestReport) WriteReport(w io.Writer) error {
 	return err
 }
 
+// Validate checks that any explicitly provided SpeedTestOptions values are valid.
+// Zero values mean "use default" and are populated by normalizeSpeedTestOptions.
+func (o SpeedTestOptions) Validate() error {
+	if o.DownloadBytes < 0 {
+		return errors.New("speedtest DownloadBytes must not be negative")
+	}
+	if o.MultiStreams < 0 {
+		return errors.New("speedtest MultiStreams must not be negative")
+	}
+	if o.MultiStreamBytes < 0 {
+		return errors.New("speedtest MultiStreamBytes must not be negative")
+	}
+	if o.UploadBytes < 0 {
+		return errors.New("speedtest UploadBytes must not be negative")
+	}
+	if o.LatencyProbes < 0 {
+		return errors.New("speedtest LatencyProbes must not be negative")
+	}
+	if o.Timeout < 0 {
+		return errors.New("speedtest Timeout must not be negative")
+	}
+	return nil
+}
+
 func normalizeSpeedTestOptions(opts SpeedTestOptions) SpeedTestOptions {
 	if strings.TrimSpace(opts.LatencyURL) == "" {
 		opts.LatencyURL = DefaultSpeedTestLatencyURL
@@ -214,6 +238,9 @@ func (c *Client) RunSpeedTest(ctx context.Context, opts SpeedTestOptions, onProg
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	if err := opts.Validate(); err != nil {
+		return failedConfigSpeedTestReport(c.cfg.ServerAddr, opts, err)
+	}
 	opts = normalizeSpeedTestOptions(opts)
 	totalPhases := 4
 	if opts.SkipUpload {
@@ -224,15 +251,7 @@ func (c *Client) RunSpeedTest(ctx context.Context, opts SpeedTestOptions, onProg
 		MultiStreams: opts.MultiStreams,
 	}
 	if err := c.cfg.Validate(); err != nil {
-		report.Latency.Error = err.Error()
-		report.SingleDownload.Error = "skipped due to config error"
-		report.MultiDownload.Error = "skipped due to config error"
-		if opts.SkipUpload {
-			report.SingleUpload.Skipped = true
-		} else {
-			report.SingleUpload.Error = "skipped due to config error"
-		}
-		return report
+		return failedConfigSpeedTestReport(c.cfg.ServerAddr, opts, err)
 	}
 
 	runCtx, cancel := context.WithTimeout(ctx, opts.Timeout)
@@ -290,6 +309,23 @@ func (c *Client) RunSpeedTest(ctx context.Context, opts SpeedTestOptions, onProg
 	}
 	report.TotalDuration = time.Since(start)
 	return report
+}
+
+func failedConfigSpeedTestReport(serverAddr string, opts SpeedTestOptions, err error) SpeedTestReport {
+	norm := normalizeSpeedTestOptions(opts)
+	rep := SpeedTestReport{
+		ServerAddr:     serverAddr,
+		MultiStreams:   norm.MultiStreams,
+		Latency:        LatencyResult{Error: err.Error()},
+		SingleDownload: ThroughputResult{Error: "skipped due to config error"},
+		MultiDownload:  ThroughputResult{Error: "skipped due to config error"},
+	}
+	if norm.SkipUpload {
+		rep.SingleUpload.Skipped = true
+	} else {
+		rep.SingleUpload.Error = "skipped due to config error"
+	}
+	return rep
 }
 
 func formatBytesURL(tmpl string, size int64) string {
