@@ -13,7 +13,6 @@ import (
 
 	"github.com/bubbleofmoon/rdp-broker/internal/obs"
 	"github.com/bubbleofmoon/rdp-broker/internal/proto"
-	"github.com/bubbleofmoon/rdp-broker/internal/transport"
 )
 
 func TestClientSnapshotLifecycleAndErrorCounters(t *testing.T) {
@@ -31,17 +30,12 @@ func TestClientSnapshotLifecycleAndErrorCounters(t *testing.T) {
 		SOCKSAddr:  "127.0.0.1:0",
 		PSK:        []byte("snapshot-secret-psk"),
 		Insecure:   true,
-		MaxMbps:    25,
-		Transport:  transport.TransportAuto,
 		Logger:     log.New(io.Discard, "", 0),
 	})
 
 	snap := cl.Snapshot()
 	if snap.State != StateDisconnected {
 		t.Fatalf("unstarted State = %q, want %q", snap.State, StateDisconnected)
-	}
-	if snap.ConfiguredTransport != transport.TransportAuto || snap.MaxMbps != 25 || snap.RateCeilingBps != 25*125_000 {
-		t.Fatalf("unexpected initial config telemetry: %+v", snap)
 	}
 
 	if err := cl.Start(); err != nil {
@@ -136,37 +130,8 @@ func TestClientLiveControlsValidation(t *testing.T) {
 		SOCKSAddr:  "127.0.0.1:0",
 		PSK:        []byte("ctrl-psk"),
 		Insecure:   true,
-		MaxMbps:    50,
-		Transport:  transport.TransportAuto,
 		Logger:     log.New(io.Discard, "", 0),
 	})
-
-	if err := cl.SetMaxMbps(-1); err == nil {
-		t.Fatal("SetMaxMbps(-1) succeeded, want error")
-	}
-	if err := cl.SetMaxMbps(15); err != nil {
-		t.Fatalf("SetMaxMbps(15): %v", err)
-	}
-	snap := cl.Snapshot()
-	if snap.MaxMbps != 15 || snap.RateCeilingBps != 15*125_000 {
-		t.Fatalf("post SetMaxMbps(15) snapshot = %+v", snap)
-	}
-	if err := cl.SetMaxMbps(0); err != nil {
-		t.Fatalf("SetMaxMbps(0): %v", err)
-	}
-	if snap = cl.Snapshot(); snap.MaxMbps != 0 || snap.RateCeilingBps != 0 {
-		t.Fatalf("post SetMaxMbps(0) snapshot = %+v", snap)
-	}
-
-	if err := cl.SetTransportMode("quic"); err == nil {
-		t.Fatal("SetTransportMode(\"quic\") succeeded, want error")
-	}
-	if err := cl.SetTransportMode(transport.TransportTCP); err != nil {
-		t.Fatalf("SetTransportMode(tcp): %v", err)
-	}
-	if got := cl.Snapshot().ConfiguredTransport; got != transport.TransportTCP {
-		t.Fatalf("ConfiguredTransport = %q, want tcp", got)
-	}
 
 	if err := cl.SetLogLevel("trace"); err == nil {
 		t.Fatal("SetLogLevel(\"trace\") succeeded, want error")
@@ -180,12 +145,6 @@ func TestClientLiveControlsValidation(t *testing.T) {
 
 	if err := cl.Close(); err != nil {
 		t.Fatalf("Close: %v", err)
-	}
-	if err := cl.SetMaxMbps(10); err != net.ErrClosed {
-		t.Fatalf("post-Close SetMaxMbps = %v, want net.ErrClosed", err)
-	}
-	if err := cl.SetTransportMode(transport.TransportUDP); err != net.ErrClosed {
-		t.Fatalf("post-Close SetTransportMode = %v, want net.ErrClosed", err)
 	}
 	if err := cl.Reconnect(); err != net.ErrClosed {
 		t.Fatalf("post-Close Reconnect = %v, want net.ErrClosed", err)
@@ -213,7 +172,6 @@ func TestClientSnapshotCertPinsAndRunPreflight(t *testing.T) {
 		SOCKSAddr:  "127.0.0.1:0",
 		PSK:        []byte("preflight-method-psk"),
 		CertPins:   pins,
-		Transport:  transport.TransportAuto,
 		Logger:     log.New(io.Discard, "", 0),
 	})
 	defer cl.Close()
@@ -231,11 +189,8 @@ func TestClientSnapshotCertPinsAndRunPreflight(t *testing.T) {
 		t.Fatalf("Redacted().CertPins = %v, want [sha256:<redacted>]", redacted.CertPins)
 	}
 
-	if err := cl.SetTransportMode(transport.TransportTCP); err != nil {
-		t.Fatalf("SetTransportMode: %v", err)
-	}
 	report := cl.RunPreflight(context.Background(), PreflightOptions{Timeout: 500 * time.Millisecond})
-	if report.Transport != "tcp" || report.ServerAddr != deadAddr {
+	if report.ServerAddr != deadAddr {
 		t.Fatalf("unexpected RunPreflight report header: %+v", report)
 	}
 	if report.Passed() || report.Stages[0].Status != PreflightFail {

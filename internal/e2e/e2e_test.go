@@ -13,7 +13,6 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"testing"
 	"time"
 
@@ -95,21 +94,15 @@ func startServer(t *testing.T, logger *log.Logger, fallback string) *server.Serv
 	return srv
 }
 
-func fastTestProbeJitter(_, _ time.Duration) time.Duration {
-	return 300 * time.Millisecond
-}
-
-func startClientWithProbeJitter(t *testing.T, logger *log.Logger, serverAddr, udpAddr string, jitter func(min, max time.Duration) time.Duration) *client.Client {
+func startClient(t *testing.T, logger *log.Logger, serverAddr string) *client.Client {
 	t.Helper()
 	cl := client.New(client.Config{
-		ServerAddr:  serverAddr,
-		UDPAddr:     udpAddr,
-		SOCKSAddr:   "127.0.0.1:0",
-		PSK:         testPSK,
-		SNI:         "",
-		Insecure:    true,
-		ProbeJitter: jitter,
-		Logger:      logger,
+		ServerAddr: serverAddr,
+		SOCKSAddr:  "127.0.0.1:0",
+		PSK:        testPSK,
+		SNI:        "",
+		Insecure:   true,
+		Logger:     logger,
 	})
 	if err := cl.Start(); err != nil {
 		t.Fatalf("client.Start: %v", err)
@@ -118,73 +111,17 @@ func startClientWithProbeJitter(t *testing.T, logger *log.Logger, serverAddr, ud
 	return cl
 }
 
-func startClient(t *testing.T, logger *log.Logger, serverAddr, udpAddr string) *client.Client {
-	return startClientWithProbeJitter(t, logger, serverAddr, udpAddr, nil)
-}
-
-// TestTunnelOverUDPAndTCP exercises the full stack: SOCKS5 -> smux -> KCP+FEC
-// over the authenticated UDP plane, automatic failover when UDP is blocked,
-// and automatic recovery once UDP returns.
-func TestTunnelOverUDPAndTCP(t *testing.T) {
+// TestTunnelOverTCP exercises the full stack: SOCKS5 -> smux -> TLS control
+// channel with RDP X.224 + ClientHello knock authentication.
+func TestTunnelOverTCP(t *testing.T) {
 	t.Parallel()
-	logger, logBuf := newLogger(t)
+	logger, _ := newLogger(t)
 	target := startTarget(t)
 	srv := startServer(t, logger, "")
-	proxy := startUDPObserverProxy(t, srv.Addr().String())
-	cl := startClientWithProbeJitter(t, logger, srv.Addr().String(), proxy.Addr(), fastTestProbeJitter)
+	cl := startClient(t, logger, srv.Addr().String())
 
-	if got := socksHTTPGet(t, cl.Addr().String(), target.Listener.Addr().String(), "/udp"); got != "hello /udp" {
-		t.Fatalf("UDP request body = %q", got)
-	}
-	c2s1, s2c1 := proxy.DataStats()
-	if len(c2s1) == 0 || len(s2c1) == 0 {
-		t.Fatalf("expected UDP DATA packets for /udp, got c2s=%d s2c=%d", len(c2s1), len(s2c1))
-	}
-
-	// Block UDP at the observer proxy and wait for automatic failover to TCP.
-	proxy.SetBlocked(true)
-	waitLogContains(t, logBuf, "TCP fallback", 15*time.Second)
-
-	_, s2cBeforeTCP := proxy.DataStats()
 	if got := socksHTTPGet(t, cl.Addr().String(), target.Listener.Addr().String(), "/tcp"); got != "hello /tcp" {
 		t.Fatalf("TCP request body = %q", got)
-	}
-	_, s2cAfterTCP := proxy.DataStats()
-	if len(s2cAfterTCP) != len(s2cBeforeTCP) {
-		t.Fatalf("unexpected UDP traffic during TCP fallback: %d -> %d", len(s2cBeforeTCP), len(s2cAfterTCP))
-	}
-
-	// Unblock UDP: monitor must recover back onto the UDP data plane on its own.
-	proxy.SetBlocked(false)
-	waitLogContains(t, logBuf, "back to UDP", 25*time.Second)
-
-	c2sBeforeRec, s2cBeforeRec := proxy.DataStats()
-	if got := socksHTTPGet(t, cl.Addr().String(), target.Listener.Addr().String(), "/recovered"); got != "hello /recovered" {
-		t.Fatalf("post-recovery request body = %q", got)
-	}
-	c2sAfterRec, s2cAfterRec := proxy.DataStats()
-	if len(c2sAfterRec) <= len(c2sBeforeRec) || len(s2cAfterRec) <= len(s2cBeforeRec) {
-		t.Fatalf("post-recovery stream did not use UDP: c2s %d->%d s2c %d->%d",
-			len(c2sBeforeRec), len(c2sAfterRec), len(s2cBeforeRec), len(s2cAfterRec))
-	}
-}
-
-// TestAutomaticFailoverToTCP points the UDP plane at a dead port and waits for
-// the client to carry traffic over the TCP fallback without operator help.
-func TestAutomaticFailoverToTCP(t *testing.T) {
-	t.Parallel()
-	logger, logBuf := newLogger(t)
-	target := startTarget(t)
-	srv := startServer(t, logger, "")
-
-	// Port 1 on loopback: nothing listens, so every datagram is black-holed.
-	deadUDP := net.JoinHostPort("127.0.0.1", "1")
-	cl := startClientWithProbeJitter(t, logger, srv.Addr().String(), deadUDP, fastTestProbeJitter)
-
-	waitLogContains(t, logBuf, "TCP only", 15*time.Second)
-
-	if got := socksHTTPGet(t, cl.Addr().String(), target.Listener.Addr().String(), "/failover"); got != "hello /failover" {
-		t.Fatalf("request after failover = %q", got)
 	}
 }
 
@@ -390,7 +327,7 @@ func TestHalfCloseWithoutContentLength(t *testing.T) {
 	t.Parallel()
 	logger, _ := newLogger(t)
 	srv := startServer(t, logger, "")
-	cl := startClient(t, logger, srv.Addr().String(), "")
+	cl := startClient(t, logger, srv.Addr().String())
 
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -444,7 +381,7 @@ func TestServerCloseWithActiveClient(t *testing.T) {
 	logger, _ := newLogger(t)
 	target := startTarget(t)
 	srv := startServer(t, logger, "")
-	cl := startClient(t, logger, srv.Addr().String(), "")
+	cl := startClient(t, logger, srv.Addr().String())
 
 	if got := socksHTTPGet(t, cl.Addr().String(), target.Listener.Addr().String(), "/active"); got != "hello /active" {
 		t.Fatalf("got %q", got)
@@ -689,137 +626,6 @@ func socksHTTPGet(t *testing.T, socksAddr, target, path string) string {
 		t.Fatalf("status = %d body=%q", resp.StatusCode, body)
 	}
 	return strings.TrimSpace(string(body))
-}
-
-type capturedUDPPkt struct {
-	dir    string
-	uFlags uint16
-	raw    []byte
-	at     time.Time
-}
-
-type udpPacketSample struct {
-	at  time.Time
-	len int
-}
-
-type udpObserverProxy struct {
-	pc      net.PacketConn
-	dst     *net.UDPAddr
-	blocked atomic.Bool
-	mu      sync.Mutex
-	client  net.Addr
-	packets []capturedUDPPkt
-}
-
-func (p *udpObserverProxy) SetBlocked(v bool) {
-	p.blocked.Store(v)
-}
-
-func startUDPObserverProxy(t *testing.T, targetAddr string) *udpObserverProxy {
-	t.Helper()
-	dst, err := net.ResolveUDPAddr("udp", targetAddr)
-	if err != nil {
-		t.Fatalf("resolve target UDP addr: %v", err)
-	}
-	pc, err := net.ListenPacket("udp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("listen UDP proxy: %v", err)
-	}
-	p := &udpObserverProxy{
-		pc:  pc,
-		dst: dst,
-	}
-	t.Cleanup(func() { _ = pc.Close() })
-	go p.loop()
-	return p
-}
-
-func (p *udpObserverProxy) Addr() string {
-	return p.pc.LocalAddr().String()
-}
-
-func (p *udpObserverProxy) loop() {
-	buf := make([]byte, 4096)
-	for {
-		n, addr, err := p.pc.ReadFrom(buf)
-		if err != nil {
-			return
-		}
-		if p.blocked.Load() {
-			continue
-		}
-		pkt := append([]byte(nil), buf[:n]...)
-		var flags uint16
-		if len(pkt) >= 8 {
-			flags = binary.BigEndian.Uint16(pkt[6:8])
-		}
-		now := time.Now()
-		if uaddr, ok := addr.(*net.UDPAddr); ok && uaddr.Port == p.dst.Port && uaddr.IP.Equal(p.dst.IP) {
-			p.mu.Lock()
-			cli := p.client
-			p.packets = append(p.packets, capturedUDPPkt{dir: "s2c", uFlags: flags, raw: pkt, at: now})
-			p.mu.Unlock()
-			if cli != nil {
-				_, _ = p.pc.WriteTo(pkt, cli)
-			}
-			continue
-		}
-		p.mu.Lock()
-		p.client = addr
-		p.packets = append(p.packets, capturedUDPPkt{dir: "c2s", uFlags: flags, raw: pkt, at: now})
-		p.mu.Unlock()
-		_, _ = p.pc.WriteTo(pkt, p.dst)
-	}
-}
-
-func (p *udpObserverProxy) Packets() []capturedUDPPkt {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	return append([]capturedUDPPkt(nil), p.packets...)
-}
-
-func (p *udpObserverProxy) Stats() (c2s, s2c []int) {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	for _, pkt := range p.packets {
-		if pkt.dir == "s2c" {
-			s2c = append(s2c, len(pkt.raw))
-		} else {
-			c2s = append(c2s, len(pkt.raw))
-		}
-	}
-	return c2s, s2c
-}
-
-func (p *udpObserverProxy) DataStats() (c2s, s2c []int) {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	for _, pkt := range p.packets {
-		if len(pkt.raw) < 8 || pkt.uFlags != 0x0008 {
-			continue
-		}
-		if pkt.dir == "s2c" {
-			s2c = append(s2c, len(pkt.raw))
-		} else {
-			c2s = append(c2s, len(pkt.raw))
-		}
-	}
-	return c2s, s2c
-}
-
-func (p *udpObserverProxy) Samples() (c2s, s2c []udpPacketSample) {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	for _, pkt := range p.packets {
-		s := udpPacketSample{at: pkt.at, len: len(pkt.raw)}
-		if pkt.dir == "s2c" {
-			s2c = append(s2c, s)
-		} else {
-			c2s = append(c2s, s)
-		}
-	}
-	return c2s, s2c
 }
 
 // buildX224CR builds an MS-RDPBCGR X.224 Connection Request PDU with an

@@ -11,7 +11,6 @@ import (
 
 	"github.com/bubbleofmoon/rdp-broker/internal/client"
 	"github.com/bubbleofmoon/rdp-broker/internal/obs"
-	"github.com/bubbleofmoon/rdp-broker/internal/transport"
 )
 
 const defaultTickInterval = 500 * time.Millisecond
@@ -20,8 +19,6 @@ const defaultTickInterval = 500 * time.Millisecond
 type Client interface {
 	Snapshot() client.ClientStatusSnapshot
 	LogStore() *obs.LogStore
-	SetTransportMode(mode transport.TransportMode) error
-	SetMaxMbps(mbps int) error
 	Reconnect() error
 	SetLogLevel(level string) error
 	RunPreflight(ctx context.Context, opts client.PreflightOptions) client.PreflightReport
@@ -60,9 +57,7 @@ type Model struct {
 	width  int
 	height int
 
-	snap             client.ClientStatusSnapshot
-	desiredTransport transport.TransportMode
-	desiredMbps      int
+	snap client.ClientStatusSnapshot
 
 	prevSampleAt   time.Time
 	prevTotalBytes uint64
@@ -94,26 +89,20 @@ func NewModel(c Client, opts Options) Model {
 		opts.TickInterval = defaultTickInterval
 	}
 	snap := c.Snapshot()
-	tMode := snap.ConfiguredTransport
-	if tMode == "" {
-		tMode = transport.TransportAuto
-	}
 	var entries []obs.LogEntry
 	if store := c.LogStore(); store != nil {
 		entries = store.Entries()
 	}
 	m := Model{
-		client:           c,
-		opts:             opts,
-		ctx:              context.Background(),
-		width:            100,
-		height:           32,
-		snap:             snap,
-		desiredTransport: tMode,
-		desiredMbps:      snap.MaxMbps,
-		tputHist:         newSparkHistory(32),
-		rttHist:          newSparkHistory(32),
-		logs:             entries,
+		client:   c,
+		opts:     opts,
+		ctx:      context.Background(),
+		width:    100,
+		height:   32,
+		snap:     snap,
+		tputHist: newSparkHistory(32),
+		rttHist:  newSparkHistory(32),
+		logs:     entries,
 	}
 	m.recordSample(snap)
 	return m
@@ -203,10 +192,6 @@ func (m *Model) redactor() *obs.Redactor {
 func (m *Model) refreshAll() {
 	snap := m.client.Snapshot()
 	m.snap = snap
-	if snap.ConfiguredTransport != "" {
-		m.desiredTransport = snap.ConfiguredTransport
-	}
-	m.desiredMbps = snap.MaxMbps
 	m.recordSample(snap)
 	m.refreshLogs()
 }
@@ -224,7 +209,7 @@ func (m *Model) recordSample(snap client.ClientStatusSnapshot) {
 	if now.IsZero() {
 		now = time.Now()
 	}
-	totalBytes := snap.UDPBytesTX + snap.UDPBytesRX + snap.TCPBytesTX + snap.TCPBytesRX
+	totalBytes := snap.BytesTX + snap.BytesRX
 	if !m.prevSampleAt.IsZero() && now.After(m.prevSampleAt) && totalBytes >= m.prevTotalBytes {
 		dt := now.Sub(m.prevSampleAt).Seconds()
 		if dt > 0 {
@@ -235,26 +220,8 @@ func (m *Model) recordSample(snap client.ClientStatusSnapshot) {
 	m.prevSampleAt = now
 	m.prevTotalBytes = totalBytes
 
-	rtt := snap.LatestUDPRTT
-	if rtt <= 0 {
-		rtt = snap.UDPCoverRTT
-	}
-	if rtt <= 0 {
-		rtt = snap.TCPRTT
-	}
-	if rtt > 0 {
-		m.rttHist.push(float64(rtt) / float64(time.Millisecond))
-	}
-}
-
-func nextTransportMode(cur transport.TransportMode) transport.TransportMode {
-	switch cur {
-	case transport.TransportAuto:
-		return transport.TransportUDP
-	case transport.TransportUDP:
-		return transport.TransportTCP
-	default:
-		return transport.TransportAuto
+	if snap.TCPRTT > 0 {
+		m.rttHist.push(float64(snap.TCPRTT) / float64(time.Millisecond))
 	}
 }
 
@@ -424,52 +391,6 @@ func (m Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		m.toastIsErr = false
 		return m, nil
 
-	case "m":
-		nextMode := nextTransportMode(m.desiredTransport)
-		m.desiredTransport = nextMode
-		c := m.client
-		return m, func() tea.Msg {
-			if err := c.SetTransportMode(nextMode); err != nil {
-				return actionResultMsg{toast: fmt.Sprintf("Transport switch failed: %v", err), isErr: true}
-			}
-			return actionResultMsg{
-				toast:   fmt.Sprintf("Transport mode -> %s (reconnecting)", nextMode),
-				refresh: true,
-			}
-		}
-
-	case "+", "=":
-		nextMbps := m.desiredMbps + 5
-		m.desiredMbps = nextMbps
-		c := m.client
-		return m, func() tea.Msg {
-			if err := c.SetMaxMbps(nextMbps); err != nil {
-				return actionResultMsg{toast: fmt.Sprintf("SetMaxMbps failed: %v", err), isErr: true}
-			}
-			return actionResultMsg{
-				toast:   fmt.Sprintf("Rate ceiling -> %d Mbps", nextMbps),
-				refresh: true,
-			}
-		}
-
-	case "-", "_":
-		nextMbps := max(0, m.desiredMbps-5)
-		m.desiredMbps = nextMbps
-		c := m.client
-		return m, func() tea.Msg {
-			if err := c.SetMaxMbps(nextMbps); err != nil {
-				return actionResultMsg{toast: fmt.Sprintf("SetMaxMbps failed: %v", err), isErr: true}
-			}
-			label := fmt.Sprintf("%d Mbps", nextMbps)
-			if nextMbps == 0 {
-				label = "unlimited (0)"
-			}
-			return actionResultMsg{
-				toast:   fmt.Sprintf("Rate ceiling -> %s", label),
-				refresh: true,
-			}
-		}
-
 	case "r":
 		c := m.client
 		return m, func() tea.Msg {
@@ -505,7 +426,7 @@ func (m Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 		m.preflightRunning = true
-		m.toast = "Running 6-stage preflight check..."
+		m.toast = "Running 5-stage preflight check..."
 		m.toastIsErr = false
 		c := m.client
 		ctx := m.ctx

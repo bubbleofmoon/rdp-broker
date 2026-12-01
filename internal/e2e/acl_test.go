@@ -57,7 +57,7 @@ func TestE2EServerEgressACLDefaultDenyAndAllowPrivateOptIn(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = denySrv.Close() })
 
-	cl := startClient(t, logger, denySrv.Addr().String(), "")
+	cl := startClient(t, logger, denySrv.Addr().String())
 
 	blockedCases := []struct {
 		name string
@@ -129,7 +129,7 @@ func TestE2EServerEgressACLDefaultDenyAndAllowPrivateOptIn(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = allowSrv.Close() })
 
-	allowClient := startClient(t, logger, allowSrv.Addr().String(), "")
+	allowClient := startClient(t, logger, allowSrv.Addr().String())
 	if body := socksHTTPGet(t, allowClient.Addr().String(), origin.Listener.Addr().String(), "/ok"); body != "origin-ok" {
 		t.Fatalf("HTTP GET via AllowPrivate=true = %q, want %q", body, "origin-ok")
 	}

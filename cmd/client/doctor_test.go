@@ -98,8 +98,7 @@ func TestRunClientDoctorExitCodesAndOutput(t *testing.T) {
 			"[PASS] 2. X.224 CR/CC",
 			"[PASS] 3. uTLS + Cert Pin",
 			"[PASS] 4. Knock + Session Grant",
-			"[PASS] 5. UDP Cover Handshake",
-			"[SKIP] 6. SOCKS5 Target Dial",
+			"[SKIP] 5. SOCKS5 Target Dial",
 			"result: PASS",
 		} {
 			if !strings.Contains(out, want) {

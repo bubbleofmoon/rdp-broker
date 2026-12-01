@@ -110,10 +110,7 @@ func TestControlGateAuthenticatesValidKnockAndClosesDecoy(t *testing.T) {
 		if ok {
 			_ = proto.WriteSessionGrant(tc, proto.SessionGrant{
 				Version:   proto.GrantVersion,
-				Flags:     proto.GrantFlagUDP,
 				SessionID: 0x01020304,
-				FECData:   10,
-				FECParity: 3,
 			})
 			_ = tc.Close()
 		}

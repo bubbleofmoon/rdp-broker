@@ -98,8 +98,6 @@ func TestTeardownNoGoroutineLeak(t *testing.T) {
 			ListenAddr:   "127.0.0.1:0",
 			FallbackAddr: decoyLn.Addr().String(),
 			PSK:          testPSK,
-			UDPPorts:     "42200-42219",
-			HopInterval:  5 * time.Second,
 			AllowPrivate: true,
 			Logger:       logger,
 		})
@@ -111,19 +109,18 @@ func TestTeardownNoGoroutineLeak(t *testing.T) {
 		}
 
 		cl := client.New(client.Config{
-			ServerAddr:  srv.Addr().String(),
-			SOCKSAddr:   "127.0.0.1:0",
-			PSK:         testPSK,
-			Insecure:    true,
-			ProbeJitter: fastTestProbeJitter,
-			Logger:      logger,
+			ServerAddr: srv.Addr().String(),
+			SOCKSAddr:  "127.0.0.1:0",
+			PSK:        testPSK,
+			Insecure:   true,
+			Logger:     logger,
 		})
 		if err := cl.Start(); err != nil {
 			_ = srv.Close()
 			t.Fatal(err)
 		}
 
-		// 1. Active SOCKS5 -> HTTP GET over UDP data plane.
+		// 1. Active SOCKS5 -> HTTP GET over TCP control channel.
 		if got := socksHTTPGet(t, cl.Addr().String(), ts.Listener.Addr().String(), "/leak-check"); got != "ok" {
 			t.Fatalf("socksHTTPGet = %q, want ok", got)
 		}

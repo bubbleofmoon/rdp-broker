@@ -90,31 +90,25 @@ func TestClientDiagnosticBundleSchemaAndRedaction(t *testing.T) {
 	}
 
 	psk := []byte("top-secret-client-psk-1234")
-	udpKey := []byte("0123456789abcdef0123456789abcdef")
 
 	cl := New(Config{
 		ServerAddr: "198.51.100.42:3389",
-		UDPAddr:    "198.51.100.43:4433",
 		SOCKSAddr:  "127.0.0.1:1080",
 		PSK:        psk,
 		SNI:        "gateway.corp.example",
 		CertPins:   pins,
-		MaxMbps:    35,
-		Transport:  transport.TransportAuto,
 		LogLevel:   "debug",
 		Logger:     log.New(io.Discard, "", 0),
 	})
 	defer cl.Close()
 
-	cl.LogStore().Redactor().RegisterSecret(udpKey)
 	cl.LogStore().Logger("client").Info("probe event",
 		"server", "198.51.100.42:3389",
 		"cert_pin", "sha256:"+pinHex,
 		"target", "secret-dest.example.org:8443",
 		"psk", string(psk),
-		"udp_key", hex.EncodeToString(udpKey),
 	)
-	cl.LogStore().Logger("client").Info("raw secret token " + string(psk) + " " + base64.StdEncoding.EncodeToString(udpKey))
+	cl.LogStore().Logger("client").Info("raw secret token " + string(psk))
 
 	dir := t.TempDir()
 	stdPath := filepath.Join(dir, "std.json")
@@ -127,14 +121,11 @@ func TestClientDiagnosticBundleSchemaAndRedaction(t *testing.T) {
 	}
 	stdStr := string(stdRaw)
 
-	// PSK and UDPKey must NEVER appear in any encoding.
+	// PSK must NEVER appear in any encoding.
 	for _, secret := range []string{
 		string(psk),
 		hex.EncodeToString(psk),
 		base64.StdEncoding.EncodeToString(psk),
-		string(udpKey),
-		hex.EncodeToString(udpKey),
-		base64.StdEncoding.EncodeToString(udpKey),
 	} {
 		if strings.Contains(stdStr, secret) {
 			t.Fatalf("non-privacy bundle leaked secret %q", secret)
@@ -155,10 +146,7 @@ func TestClientDiagnosticBundleSchemaAndRedaction(t *testing.T) {
 	privStr := string(privRaw)
 	for _, sensitive := range []string{
 		string(psk),
-		string(udpKey),
-		hex.EncodeToString(udpKey),
 		"198.51.100.42",
-		"198.51.100.43",
 		"gateway.corp.example",
 		pinHex,
 		"secret-dest.example.org",
@@ -283,10 +271,8 @@ func startInProcessEchoTunnelServer(t *testing.T, psk []byte) (addr string, pin 
 				grant := proto.SessionGrant{
 					Version:   proto.GrantVersion,
 					SessionID: 0x10203040,
-					FECData:   10,
-					FECParity: 3,
 				}
-				sess, err := transport.OpenServerSession(tc, nil, grant, 0, log.New(io.Discard, "", 0))
+				sess, err := transport.OpenServerSession(tc, grant, log.New(io.Discard, "", 0))
 				if err != nil {
 					return
 				}
@@ -358,7 +344,6 @@ func TestClientDiagnosticBundleRealSOCKS5StreamAndRecentStreams(t *testing.T) {
 		SOCKSAddr:  "127.0.0.1:0",
 		PSK:        psk,
 		CertPins:   []proto.CertPin{pin},
-		Transport:  transport.TransportTCP,
 		Logger:     log.New(io.Discard, "", 0),
 	})
 	if err := cl.Start(); err != nil {
@@ -419,7 +404,7 @@ func TestClientDiagnosticBundleRealSOCKS5StreamAndRecentStreams(t *testing.T) {
 
 	closedStd := cl.BuildDiagnosticBundle(DiagnosticBundleOptions{Privacy: false})
 	rs := closedStd.Snapshot.RecentStreams[0]
-	if rs.Target != "internal.corp.example:443" || rs.Plane != "TCP" || rs.Outcome != "closed" ||
+	if rs.Target != "internal.corp.example:443" || rs.Outcome != "closed" ||
 		rs.BytesTX < uint64(len(payload)) || rs.BytesRX < uint64(len(payload)) || rs.ClosedAt.IsZero() {
 		t.Fatalf("unexpected RecentStreams[0]: %+v", rs)
 	}

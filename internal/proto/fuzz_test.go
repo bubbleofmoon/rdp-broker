@@ -175,34 +175,13 @@ func FuzzReadSessionGrant(f *testing.F) {
 	var buf bytes.Buffer
 	_ = WriteSessionGrant(&buf, SessionGrant{
 		Version:   GrantVersion,
-		Flags:     GrantFlagUDP,
 		SessionID: 0x11223344,
-		FECData:   DefaultFECData,
-		FECParity: DefaultFECParity,
-	})
-	f.Add(buf.Bytes())
-
-	buf.Reset()
-	_ = WriteSessionGrant(&buf, SessionGrant{
-		Version:    GrantVersion,
-		Flags:      GrantFlagUDP | GrantFlagHop,
-		SessionID:  0x55667788,
-		FECData:    0,
-		FECParity:  0,
-		PortMin:    42000,
-		PortMax:    42100,
-		HopSeconds: DefaultHopSeconds,
 	})
 	f.Add(buf.Bytes())
 
 	badVer := append([]byte(nil), buf.Bytes()...)
 	badVer[0] = 99
 	f.Add(badVer)
-
-	badHop := append([]byte(nil), buf.Bytes()...)
-	binary.BigEndian.PutUint16(badHop[42:44], 42100)
-	binary.BigEndian.PutUint16(badHop[44:46], 42000)
-	f.Add(badHop)
 
 	f.Fuzz(func(t *testing.T, data []byte) {
 		g, err := ReadSessionGrant(bytes.NewReader(data))
@@ -229,10 +208,9 @@ func FuzzAcceptSOCKS5(f *testing.F) {
 	})
 }
 
-func FuzzReadStreamAndPingHeader(f *testing.F) {
+func FuzzReadStreamHeader(f *testing.F) {
 	f.Add([]byte(nil))
 	f.Add([]byte{0x7f})
-	f.Add([]byte{StreamTypePing})
 
 	var proxyIPv4 bytes.Buffer
 	_ = WriteProxyHeader(&proxyIPv4, []byte{0x01, 10, 1, 2, 3, 0x1f, 0x90})
@@ -242,22 +220,8 @@ func FuzzReadStreamAndPingHeader(f *testing.F) {
 	_ = WriteProxyHeader(&proxyDomain, append([]byte{0x03, 11}, []byte("example.com\x01\xbb")...))
 	f.Add(proxyDomain.Bytes())
 
-	var pingBuf bytes.Buffer
-	_, _ = pingBuf.Write([]byte{StreamTypePing})
-	_ = WritePingFrame(&pingBuf, 0x0102030405060708, 0x11223344)
-	f.Add(pingBuf.Bytes())
-
-	oversizedPing := make([]byte, PingHeaderLen+PingMaxPad+1)
-	oversizedPing[12] = PingMaxPad + 1
-	f.Add(oversizedPing)
-
 	f.Fuzz(func(t *testing.T, data []byte) {
-		r := bytes.NewReader(data)
-		st, _, err := ReadStreamHeader(r)
-		if err == nil && st == StreamTypePing {
-			_, _, _ = ReadPingFrame(r)
-		}
-		_, _, _ = ReadPingFrame(bytes.NewReader(data))
+		_, _, _ = ReadStreamHeader(bytes.NewReader(data))
 		_ = ReadProxyDialStatus(bytes.NewReader(data))
 	})
 }

@@ -455,7 +455,7 @@ func runReplayProbe(addr, helloPath string) {
     $pOrigin = Start-Process -FilePath $helperExe -ArgumentList @("origin", "127.0.0.1:$targetPort") -WorkingDirectory $tmp -NoNewWindow -PassThru
     $procs += $pOrigin
 
-    # 1. Shared-cert decoy parity + -psk-file / RDP_BROKER_PSK + single-port UDP cover handshake + -replay-file across restart
+    # 1. Shared-cert decoy parity + -psk-file / RDP_BROKER_PSK + TCP SOCKS5 proxy + -replay-file across restart
     $sharedCert = Join-Path $tmp "shared-cert.pem"
     $sharedKey = Join-Path $tmp "shared-key.pem"
     $sharedPin = (& $helperExe gen-cert $sharedCert $sharedKey).Trim()
@@ -475,8 +475,7 @@ func runReplayProbe(addr, helloPath string) {
 
     $srv1Out = Join-Path $tmp "srv1.out"
     $srv1Err = Join-Path $tmp "srv1.err"
-    # Single-port UDP DPI-stealth default (no -udp-ports)
-    $srv1Args = @("-listen", "127.0.0.1:$srv1Port", "-fallback", "127.0.0.1:$decoyPort", "-cert", $sharedCert, "-key", $sharedKey, "-psk-file", $pskFile, "-replay-file", $replayFile, "-fec", "4:1", "-mbps", "20", "-allow-private")
+    $srv1Args = @("-listen", "127.0.0.1:$srv1Port", "-fallback", "127.0.0.1:$decoyPort", "-cert", $sharedCert, "-key", $sharedKey, "-psk-file", $pskFile, "-replay-file", $replayFile, "-allow-private")
     $pSrv1 = Start-Process -FilePath (Join-Path $binDir "rdp-broker-server.exe") -ArgumentList $srv1Args -WorkingDirectory $tmp -NoNewWindow -PassThru -RedirectStandardOutput $srv1Out -RedirectStandardError $srv1Err
     $procs += $pSrv1
     $m = Wait-LogMatch -Path $srv1Err -Pattern 'cert_pin=(sha256:[0-9a-f]{64})'
@@ -500,14 +499,14 @@ func runReplayProbe(addr, helloPath string) {
     $env:RDP_BROKER_PSK = "smoke-v3-secret-psk"
     $cli1Out = Join-Path $tmp "cli1.out"
     $cli1Err = Join-Path $tmp "cli1.err"
-    $cli1Args = @("-server", "127.0.0.1:$tapPort", "-udp", "127.0.0.1:$srv1Port", "-socks", "127.0.0.1:$socks1Port", "-pin", $sharedPin, "-mbps", "20")
+    $cli1Args = @("-server", "127.0.0.1:$tapPort", "-socks", "127.0.0.1:$socks1Port", "-pin", $sharedPin)
     $pCli1 = Start-Process -FilePath (Join-Path $binDir "rdp-broker-client.exe") -ArgumentList $cli1Args -WorkingDirectory $tmp -NoNewWindow -PassThru -RedirectStandardOutput $cli1Out -RedirectStandardError $cli1Err
     $procs += $pCli1
-    Wait-LogMatch -Path $cli1Err -Pattern 'primary=UDP' | Out-Null
+    Wait-LogMatch -Path $cli1Err -Pattern 'transport=TCP' | Out-Null
 
-    $rSingle = & curl.exe -sS --max-time 8 --socks5-hostname "127.0.0.1:$socks1Port" "http://127.0.0.1:$targetPort/single-port-udp"
-    if ($LASTEXITCODE -ne 0 -or $rSingle -ne "smoke-ok:/single-port-udp") {
-        throw "Single-port UDP SOCKS5 GET failed: exit=$LASTEXITCODE body=$rSingle"
+    $rSingle = & curl.exe -sS --max-time 8 --socks5-hostname "127.0.0.1:$socks1Port" "http://127.0.0.1:$targetPort/tcp-smoke"
+    if ($LASTEXITCODE -ne 0 -or $rSingle -ne "smoke-ok:/tcp-smoke") {
+        throw "TCP SOCKS5 GET failed: exit=$LASTEXITCODE body=$rSingle"
     }
     if (-not (Test-Path $capturedHello)) {
         throw "Tap did not capture ClientHello bytes"
@@ -543,7 +542,7 @@ func runReplayProbe(addr, helloPath string) {
     $socksDenyPort = Get-FreeTCPPort
     $srv2Out = Join-Path $tmp "srv2.out"
     $srv2Err = Join-Path $tmp "srv2.err"
-    $srv2Args = @("-listen", "127.0.0.1:$srv2Port", "-fallback=", "-replay-file=", "-psk", "smoke-v3-acl-psk", "-fec", "4:1", "-mbps", "20")
+    $srv2Args = @("-listen", "127.0.0.1:$srv2Port", "-fallback=", "-replay-file=", "-psk", "smoke-v3-acl-psk")
     $pSrv2 = Start-Process -FilePath (Join-Path $binDir "rdp-broker-server.exe") -ArgumentList $srv2Args -WorkingDirectory $tmp -NoNewWindow -PassThru -RedirectStandardOutput $srv2Out -RedirectStandardError $srv2Err
     $procs += $pSrv2
     $m2 = Wait-LogMatch -Path $srv2Err -Pattern 'cert_pin=(sha256:[0-9a-f]{64})'
@@ -553,10 +552,10 @@ func runReplayProbe(addr, helloPath string) {
 
     $cliDenyOut = Join-Path $tmp "cli-deny.out"
     $cliDenyErr = Join-Path $tmp "cli-deny.err"
-    $cliDenyArgs = @("-server", "127.0.0.1:$srv2Port", "-socks", "127.0.0.1:$socksDenyPort", "-psk", "smoke-v3-acl-psk", "-pin", $autoPin, "-mbps", "20")
+    $cliDenyArgs = @("-server", "127.0.0.1:$srv2Port", "-socks", "127.0.0.1:$socksDenyPort", "-psk", "smoke-v3-acl-psk", "-pin", $autoPin)
     $pCliDeny = Start-Process -FilePath (Join-Path $binDir "rdp-broker-client.exe") -ArgumentList $cliDenyArgs -WorkingDirectory $tmp -NoNewWindow -PassThru -RedirectStandardOutput $cliDenyOut -RedirectStandardError $cliDenyErr
     $procs += $pCliDeny
-    Wait-LogMatch -Path $cliDenyErr -Pattern 'primary=UDP' | Out-Null
+    Wait-LogMatch -Path $cliDenyErr -Pattern 'transport=TCP' | Out-Null
 
     $hitsBefore = [int](& curl.exe -sS --max-time 5 "http://127.0.0.1:$targetPort/_hits")
     $ErrorActionPreference = "Continue"
@@ -576,15 +575,15 @@ func runReplayProbe(addr, helloPath string) {
     Stop-TrackedProcess $pCliDeny
     Stop-TrackedProcess $pSrv2
 
-    # 3. Opt-in -allow-private + opt-in -udp-ports hop buckets + server -admin + client -doctor + mismatched -pin rejection
+    # 3. Opt-in -allow-private + server -admin + client -doctor + mismatched -pin rejection
     $srv3Port = Get-FreeTCPPort
     $admin3Port = Get-FreeTCPPort
-    $socksHopPort = Get-FreeTCPPort
+    $socks3Port = Get-FreeTCPPort
     $socksBadPort = Get-FreeTCPPort
 
     $srv3Out = Join-Path $tmp "srv3.out"
     $srv3Err = Join-Path $tmp "srv3.err"
-    $srv3Args = @("-listen", "127.0.0.1:$srv3Port", "-fallback=", "-replay-file=", "-psk", "smoke-v3-acl-psk", "-fec", "4:1", "-mbps", "20", "-udp-ports", "42300-42399", "-hop-interval", "2s", "-allow-private", "-admin", "127.0.0.1:$admin3Port")
+    $srv3Args = @("-listen", "127.0.0.1:$srv3Port", "-fallback=", "-replay-file=", "-psk", "smoke-v3-acl-psk", "-allow-private", "-admin", "127.0.0.1:$admin3Port")
     $pSrv3 = Start-Process -FilePath (Join-Path $binDir "rdp-broker-server.exe") -ArgumentList $srv3Args -WorkingDirectory $tmp -NoNewWindow -PassThru -RedirectStandardOutput $srv3Out -RedirectStandardError $srv3Err
     $procs += $pSrv3
     $m3 = Wait-LogMatch -Path $srv3Err -Pattern 'cert_pin=(sha256:[0-9a-f]{64})'
@@ -599,7 +598,7 @@ func runReplayProbe(addr, helloPath string) {
     if ($LASTEXITCODE -ne 0) {
         throw "rdp-broker-client -doctor on healthy server failed (exit=$LASTEXITCODE):`n$doctorPassOut"
     }
-    foreach ($want in @('\[PASS\] 1\. TCP Dial', '\[PASS\] 5\. UDP Cover Handshake', '\[SKIP\] 6\. SOCKS5 Target Dial', 'result: PASS')) {
+    foreach ($want in @('\[PASS\] 1\. TCP Dial', '\[PASS\] 4\. Knock \+ Session Grant', '\[SKIP\] 5\. SOCKS5 Target Dial', 'result: PASS')) {
         if ($doctorPassOut -notmatch $want) {
             throw "rdp-broker-client -doctor output missing '$want':`n$doctorPassOut"
         }
@@ -620,12 +619,12 @@ func runReplayProbe(addr, helloPath string) {
         }
     }
 
-    $cliHopOut = Join-Path $tmp "cli-hop.out"
-    $cliHopErr = Join-Path $tmp "cli-hop.err"
-    $cliHopArgs = @("-server", "127.0.0.1:$srv3Port", "-socks", "127.0.0.1:$socksHopPort", "-psk", "smoke-v3-acl-psk", "-pin", $autoPin, "-mbps", "20")
-    $pCliHop = Start-Process -FilePath $clientExe -ArgumentList $cliHopArgs -WorkingDirectory $tmp -NoNewWindow -PassThru -RedirectStandardOutput $cliHopOut -RedirectStandardError $cliHopErr
-    $procs += $pCliHop
-    Wait-LogMatch -Path $cliHopErr -Pattern 'primary=UDP' | Out-Null
+    $cli3Out = Join-Path $tmp "cli3.out"
+    $cli3Err = Join-Path $tmp "cli3.err"
+    $cli3Args = @("-server", "127.0.0.1:$srv3Port", "-socks", "127.0.0.1:$socks3Port", "-psk", "smoke-v3-acl-psk", "-pin", $autoPin)
+    $pCli3 = Start-Process -FilePath $clientExe -ArgumentList $cli3Args -WorkingDirectory $tmp -NoNewWindow -PassThru -RedirectStandardOutput $cli3Out -RedirectStandardError $cli3Err
+    $procs += $pCli3
+    Wait-LogMatch -Path $cli3Err -Pattern 'transport=TCP' | Out-Null
 
     # Verify rdp-broker-server -admin status/logs and /debug/pprof/ 404 gating without -pprof.
     $adminStatusRaw = (& curl.exe -sS --max-time 5 "http://127.0.0.1:$admin3Port/api/v1/status" | Out-String)
@@ -649,16 +648,12 @@ func runReplayProbe(addr, helloPath string) {
         throw "Expected HTTP 404 for /debug/pprof/ without -pprof, got status=$pprofStatus (exit=$LASTEXITCODE)"
     }
 
-    $r1 = & curl.exe -sS --max-time 8 --socks5-hostname "127.0.0.1:$socksHopPort" "http://127.0.0.1:$targetPort/before-hop"
-    if ($LASTEXITCODE -ne 0 -or $r1 -ne "smoke-ok:/before-hop") { throw "Pre-hop SOCKS5 GET failed: exit=$LASTEXITCODE body=$r1" }
-
-    Start-Sleep -Milliseconds 2600
-    $r2 = & curl.exe -sS --max-time 8 --socks5-hostname "127.0.0.1:$socksHopPort" "http://127.0.0.1:$targetPort/after-hop"
-    if ($LASTEXITCODE -ne 0 -or $r2 -ne "smoke-ok:/after-hop") { throw "Post-hop SOCKS5 GET failed: exit=$LASTEXITCODE body=$r2" }
+    $rAllow = & curl.exe -sS --max-time 8 --socks5-hostname "127.0.0.1:$socks3Port" "http://127.0.0.1:$targetPort/allow-private"
+    if ($LASTEXITCODE -ne 0 -or $rAllow -ne "smoke-ok:/allow-private") { throw "Allow-private SOCKS5 GET failed: exit=$LASTEXITCODE body=$rAllow" }
 
     $badOut = Join-Path $tmp "bad.out"
     $badErr = Join-Path $tmp "bad.err"
-    $badArgs = @("-server", "127.0.0.1:$srv3Port", "-socks", "127.0.0.1:$socksBadPort", "-psk", "smoke-v3-acl-psk", "-pin", $badPin, "-mbps", "20")
+    $badArgs = @("-server", "127.0.0.1:$srv3Port", "-socks", "127.0.0.1:$socksBadPort", "-psk", "smoke-v3-acl-psk", "-pin", $badPin)
     $pBad = Start-Process -FilePath $clientExe -ArgumentList $badArgs -WorkingDirectory $tmp -NoNewWindow -PassThru -RedirectStandardOutput $badOut -RedirectStandardError $badErr
     $procs += $pBad
 
@@ -671,7 +666,7 @@ func runReplayProbe(addr, helloPath string) {
     if ($badExit -eq 0) { throw "Mismatched pin unexpectedly succeeded: $badBody" }
     Wait-LogMatch -Path $badErr -Pattern 'pin mismatch' -Attempts 20 -DelayMs 50 | Out-Null
 
-    Write-Host "[smoke] PASS shared_pin=$sharedPin auto_pin=$autoPin single_udp=$rSingle replay=SPLICED_TO_DECOY acl_deny_exit=$denyExit doctor_fail_exit=$doctorFailExit admin_pprof=$pprofStatus pre_hop=$r1 post_hop=$r2 bad_pin_exit=$badExit"
+    Write-Host "[smoke] PASS shared_pin=$sharedPin auto_pin=$autoPin tcp_get=$rSingle replay=SPLICED_TO_DECOY acl_deny_exit=$denyExit doctor_fail_exit=$doctorFailExit admin_pprof=$pprofStatus allow_get=$rAllow bad_pin_exit=$badExit"
 }
 finally {
     if ($null -eq $savedEnvPSK) {

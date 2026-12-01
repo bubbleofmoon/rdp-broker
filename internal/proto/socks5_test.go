@@ -52,20 +52,6 @@ func TestProxyHeaderRoundTripDomain(t *testing.T) {
 	}
 }
 
-func TestPingHeader(t *testing.T) {
-	var buf bytes.Buffer
-	if _, err := buf.Write([]byte{StreamTypePing}); err != nil {
-		t.Fatal(err)
-	}
-	st, target, err := ReadStreamHeader(&buf)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if st != StreamTypePing || target != "" {
-		t.Fatalf("got %d %q", st, target)
-	}
-}
-
 func TestProxyDialStatusRoundTrip(t *testing.T) {
 	var okBuf bytes.Buffer
 	if err := WriteProxyDialStatus(&okBuf, true); err != nil {
@@ -91,86 +77,6 @@ func TestProxyDialStatusRoundTrip(t *testing.T) {
 func TestUnknownStreamType(t *testing.T) {
 	if _, _, err := ReadStreamHeader(bytes.NewReader([]byte{0x7f})); err == nil {
 		t.Fatal("accepted unknown stream type")
-	}
-}
-
-func TestPingFrameRoundTrip(t *testing.T) {
-	if PingHeaderLen != 13 {
-		t.Fatalf("PingHeaderLen = %d, want 13", PingHeaderLen)
-	}
-	if PingMaxPad != 96 {
-		t.Fatalf("PingMaxPad = %d, want 96", PingMaxPad)
-	}
-
-	const wantTS = uint64(0x0102030405060708)
-	const wantRate = uint32(0x11223344)
-
-	seenLens := make(map[int]bool)
-	for i := 0; i < 64; i++ {
-		pkt, err := encodePingFrame(wantTS, wantRate)
-		if err != nil {
-			t.Fatalf("encodePingFrame: %v", err)
-		}
-		if len(pkt) < 13 || len(pkt) > 109 {
-			t.Fatalf("encoded len = %d, want in [13, 109]", len(pkt))
-		}
-		padLen := int(pkt[12])
-		if padLen > 96 || len(pkt) != 13+padLen {
-			t.Fatalf("padLen = %d, total len = %d", padLen, len(pkt))
-		}
-		wantHdr := []byte{
-			0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08,
-			0x11, 0x22, 0x33, 0x44, byte(padLen),
-		}
-		if !bytes.Equal(pkt[:13], wantHdr) {
-			t.Fatalf("header = %x, want %x", pkt[:13], wantHdr)
-		}
-		seenLens[len(pkt)] = true
-
-		gotTS, gotRate, err := ReadPingFrame(bytes.NewReader(pkt))
-		if err != nil {
-			t.Fatalf("ReadPingFrame: %v", err)
-		}
-		if gotTS != wantTS || gotRate != wantRate {
-			t.Fatalf("decoded = (%#x, %#x), want (%#x, %#x)", gotTS, gotRate, wantTS, wantRate)
-		}
-	}
-	if len(seenLens) < 2 {
-		t.Fatalf("encodePingFrame produced only %d distinct lengths across 64 samples", len(seenLens))
-	}
-
-	// WritePingFrame + ReadPingFrame over a concatenated stream must consume exact frame boundaries.
-	var stream bytes.Buffer
-	if err := WritePingFrame(&stream, wantTS, wantRate); err != nil {
-		t.Fatalf("WritePingFrame #1: %v", err)
-	}
-	if err := WritePingFrame(&stream, wantTS+1, wantRate+2); err != nil {
-		t.Fatalf("WritePingFrame #2: %v", err)
-	}
-	ts1, r1, err := ReadPingFrame(&stream)
-	if err != nil || ts1 != wantTS || r1 != wantRate {
-		t.Fatalf("ReadPingFrame #1 = (%#x, %#x, %v)", ts1, r1, err)
-	}
-	ts2, r2, err := ReadPingFrame(&stream)
-	if err != nil || ts2 != wantTS+1 || r2 != wantRate+2 {
-		t.Fatalf("ReadPingFrame #2 = (%#x, %#x, %v)", ts2, r2, err)
-	}
-	if stream.Len() != 0 {
-		t.Fatalf("unread bytes left in stream: %d", stream.Len())
-	}
-
-	// Reject malformed lengths and oversized padLen (> 96).
-	oversized := make([]byte, 13+97)
-	oversized[12] = 97
-	for _, bad := range [][]byte{
-		nil,
-		make([]byte, 12),
-		{0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 2, 5, 0xaa, 0xbb}, // truncated pad
-		oversized,
-	} {
-		if _, _, err := ReadPingFrame(bytes.NewReader(bad)); err == nil {
-			t.Fatalf("ReadPingFrame accepted invalid frame len=%d", len(bad))
-		}
 	}
 }
 

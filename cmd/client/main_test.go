@@ -12,7 +12,6 @@ import (
 	"time"
 
 	"github.com/bubbleofmoon/rdp-broker/internal/client"
-	"github.com/bubbleofmoon/rdp-broker/internal/transport"
 	"github.com/bubbleofmoon/rdp-broker/internal/tui"
 )
 
@@ -130,31 +129,6 @@ func TestClientCLIPSKPrecedenceAndErrors(t *testing.T) {
 			t.Fatal("expected error for empty -psk-file")
 		}
 	})
-}
-
-func TestClientCLITransportMode(t *testing.T) {
-	cfg, err := parseClientArgs([]string{"-insecure"}, io.Discard)
-	if err != nil {
-		t.Fatalf("default -transport failed: %v", err)
-	}
-	if cfg.Transport != transport.TransportAuto {
-		t.Fatalf("default Transport = %q, want %q", cfg.Transport, transport.TransportAuto)
-	}
-
-	valid := []string{"", "auto", "AUTO", "udp", "UDP", "tcp", " Tcp "}
-	for _, raw := range valid {
-		cfg, err := parseClientArgs([]string{"-insecure", "-transport", raw}, io.Discard)
-		if err != nil {
-			t.Fatalf("parseClientArgs(-transport %q) unexpected error: %v", raw, err)
-		}
-		if cfg.Transport != transport.TransportMode(raw) {
-			t.Fatalf("-transport %q -> %q, want %q", raw, cfg.Transport, raw)
-		}
-	}
-
-	if _, err := parseClientArgs([]string{"-insecure", "-transport", "quic"}, io.Discard); err == nil {
-		t.Fatal("expected error for invalid -transport quic")
-	}
 }
 
 func TestClientCLILogLevelFlag(t *testing.T) {

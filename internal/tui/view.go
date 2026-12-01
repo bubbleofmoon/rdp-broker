@@ -10,7 +10,6 @@ import (
 	"github.com/bubbleofmoon/rdp-broker/internal/client"
 	"github.com/bubbleofmoon/rdp-broker/internal/obs"
 	"github.com/bubbleofmoon/rdp-broker/internal/proto"
-	"github.com/bubbleofmoon/rdp-broker/internal/transport"
 )
 
 var (
@@ -114,21 +113,11 @@ func (m Model) renderBanner(snap client.ClientStatusSnapshot, innerW int) string
 	var accent lipgloss.Color
 
 	switch snap.State {
-	case client.StateConnectedUDP:
+	case client.StateConnected:
 		icon = "●"
-		label = "CONNECTED (UDP)"
+		label = "CONNECTED (TCP)"
 		reason = snap.StateReason
 		accent = colorGreen
-	case client.StateConnectedTCPAuto:
-		icon = "▲"
-		label = "ACTIVE ON TCP (AUTO)"
-		reason = snap.StateReason
-		accent = colorYellow
-	case client.StateConnectedTCPFailover:
-		icon = "▲"
-		label = fmt.Sprintf("TCP FAILOVER (count=%d)", snap.FailoverCount)
-		reason = snap.StateReason
-		accent = colorYellow
 	case client.StateConnecting:
 		icon = "◐"
 		label = "CONNECTING"
@@ -151,11 +140,11 @@ func (m Model) renderBanner(snap client.ClientStatusSnapshot, innerW int) string
 	}
 
 	badge := lipgloss.NewStyle().Bold(true).Foreground(accent).Render(icon + " " + label)
-	modeSummary := fmt.Sprintf("mode=%s  active=%s", snap.ConfiguredTransport, emptyDash(snap.ActiveTransport))
-	if !snap.ConnectedAt.IsZero() && (snap.State == client.StateConnectedUDP || snap.State == client.StateConnectedTCPAuto || snap.State == client.StateConnectedTCPFailover) {
-		modeSummary += fmt.Sprintf("  uptime=%s", formatAge(time.Since(snap.ConnectedAt)))
+	meta := "transport=TCP"
+	if !snap.ConnectedAt.IsZero() && snap.State == client.StateConnected {
+		meta += fmt.Sprintf("  uptime=%s", formatAge(time.Since(snap.ConnectedAt)))
 	}
-	line1 := fmt.Sprintf("%s   %s", badge, mutedStyle.Render(modeSummary))
+	line1 := fmt.Sprintf("%s   %s", badge, mutedStyle.Render(meta))
 	var lines []string
 	lines = append(lines, line1)
 	if reason != "" {
@@ -184,58 +173,28 @@ func remediationForCategory(cat proto.ErrorCategory) string {
 	case proto.ErrCatSOCKS5Handshake:
 		return "Local SOCKS5 client handshake failed."
 	default:
-		return "Press d for 6-stage preflight check or l for debug logs."
+		return "Press d for 5-stage preflight check or l for debug logs."
 	}
 }
 
 func (m Model) renderTelemetry(snap client.ClientStatusSnapshot, innerW int) string {
-	ceiling := "unlimited"
-	if snap.MaxMbps > 0 {
-		ceiling = fmt.Sprintf("%d Mbps", snap.MaxMbps)
-	}
-	pacerStr := fmt.Sprintf("%.1f / %s", snap.ActiveRateMbps, ceiling)
-
-	fecStr := emptyDash(snap.FEC)
-	hopStr := snap.Hop.Status
-	if hopStr == "" {
-		hopStr = "off"
-	}
-	if snap.Hop.Enabled {
-		hopStr = fmt.Sprintf("%d-%d/%ds (bucket=%d port=%d)",
-			snap.Hop.PortMin, snap.Hop.PortMax, snap.Hop.HopSeconds, snap.Hop.Bucket, snap.Hop.CurrentPort)
-	}
-
 	sparkW := min(24, max(8, innerW/4))
 	tputSpark := m.tputHist.render(sparkW)
 	rttSpark := m.rttHist.render(sparkW)
 
-	line1 := fmt.Sprintf("RTT  tcp=%s  cover=%s  udp=%s  min=%s  failover=%s  auto_slow=%s",
-		formatRTT(snap.TCPRTT),
-		formatRTT(snap.UDPCoverRTT),
-		formatRTT(snap.LatestUDPRTT),
-		formatRTT(snap.MinRTT),
-		formatRTT(snap.FailoverThreshold),
-		formatRTT(snap.AutoSlowThreshold),
+	line1 := fmt.Sprintf("TCP RTT %s   |   Tput %.2f Mbps %s   |   RTT %.1f ms %s",
+		formatRTT(snap.TCPRTT), m.tputHist.latest(), tputSpark, m.rttHist.latest(), rttSpark,
 	)
-	line2 := fmt.Sprintf("Pace %s  |  FEC %s  |  Hop %s  |  Streaks fail=%d rec=%d",
-		pacerStr, fecStr, hopStr, snap.ProbeFailStreak, snap.ProbeRecoverStreak,
-	)
-	line3 := fmt.Sprintf("Tput %.2f Mbps %s   |   RTT %.1f ms %s",
-		m.tputHist.latest(), tputSpark, m.rttHist.latest(), rttSpark,
-	)
-	line4 := fmt.Sprintf("Streams active=%d total=%d  |  UDP tx=%s rx=%s  TCP tx=%s rx=%s  |  Drops udp=%d socks=%d/%d/%d",
+	line2 := fmt.Sprintf("Streams active=%d total=%d  |  TX=%s RX=%s  |  Reconnects=%d  |  SOCKS5 errs=%d/%d/%d",
 		snap.ActiveStreams, snap.TotalStreams,
-		formatBytes(snap.UDPBytesTX), formatBytes(snap.UDPBytesRX),
-		formatBytes(snap.TCPBytesTX), formatBytes(snap.TCPBytesRX),
-		totalUDPDrops(snap.UDPDrops),
+		formatBytes(snap.BytesTX), formatBytes(snap.BytesRX),
+		snap.ReconnectCount,
 		snap.SOCKS5Errors.Handshake, snap.SOCKS5Errors.TargetUnreachable, snap.SOCKS5Errors.Transport,
 	)
 
 	content := strings.Join([]string{
 		truncateRunes(line1, innerW),
 		truncateRunes(line2, innerW),
-		truncateRunes(line3, innerW),
-		truncateRunes(line4, innerW),
 	}, "\n")
 	return boxStyle.Width(innerW + 2).Render(content)
 }
@@ -250,8 +209,8 @@ func (m Model) renderStreams(snap client.ClientStatusSnapshot, innerW int) strin
 				lines = append(lines, mutedStyle.Render(fmt.Sprintf("  ... +%d more active stream(s)", len(snap.Streams)-maxRows)))
 				break
 			}
-			row := fmt.Sprintf("  #%d  %-30s  plane=%-3s  age=%-6s  tx=%-9s  rx=%s",
-				st.ID, truncateRunes(st.Target, 30), st.Plane, formatAge(st.Duration),
+			row := fmt.Sprintf("  #%d  %-30s  age=%-6s  tx=%-9s  rx=%s",
+				st.ID, truncateRunes(st.Target, 30), formatAge(st.Duration),
 				formatBytes(st.BytesTX), formatBytes(st.BytesRX))
 			lines = append(lines, truncateRunes(row, innerW))
 		}
@@ -267,8 +226,8 @@ func (m Model) renderStreams(snap client.ClientStatusSnapshot, innerW int) strin
 			if st.Error != "" {
 				outcome = fmt.Sprintf("%s (%s)", outcome, st.Error)
 			}
-			row := fmt.Sprintf("  #%d  %-28s  plane=%-3s  dur=%-6s  tx=%-8s  rx=%-8s  %s",
-				st.ID, truncateRunes(st.Target, 28), emptyDash(st.Plane), formatRTT(st.Duration),
+			row := fmt.Sprintf("  #%d  %-28s  dur=%-6s  tx=%-8s  rx=%-8s  %s",
+				st.ID, truncateRunes(st.Target, 28), formatRTT(st.Duration),
 				formatBytes(st.BytesTX), formatBytes(st.BytesRX), outcome)
 			lines = append(lines, truncateRunes(row, innerW))
 		}
@@ -280,7 +239,7 @@ func (m Model) renderPreflightDrawer(redactor *obs.Redactor, innerW int) string 
 	var lines []string
 	lines = append(lines, titleStyle.Render("Preflight Check Drawer")+"  "+mutedStyle.Render("[Esc close | d re-run]"))
 	if m.preflightRunning {
-		lines = append(lines, lipgloss.NewStyle().Foreground(colorCyan).Render("Running 6-stage preflight check..."))
+		lines = append(lines, lipgloss.NewStyle().Foreground(colorCyan).Render("Running 5-stage preflight check..."))
 		return boxStyle.BorderForeground(colorCyan).Width(innerW + 2).Render(strings.Join(lines, "\n"))
 	}
 	if m.preflightReport == nil {
@@ -289,8 +248,8 @@ func (m Model) renderPreflightDrawer(redactor *obs.Redactor, innerW int) string 
 	}
 
 	rep := redactPreflightReport(*m.preflightReport, redactor, m.privacy)
-	summary := fmt.Sprintf("server=%s  transport=%s  total=%s",
-		rep.ServerAddr, rep.Transport, rep.TotalDuration.Round(time.Microsecond))
+	summary := fmt.Sprintf("server=%s  total=%s",
+		rep.ServerAddr, rep.TotalDuration.Round(time.Microsecond))
 	if rep.PresentedPin != "" {
 		summary += "  pin=" + rep.PresentedPin
 	}
@@ -302,8 +261,6 @@ func (m Model) renderPreflightDrawer(redactor *obs.Redactor, innerW int) string 
 		switch st.Status {
 		case client.PreflightPass:
 			stColor = colorGreen
-		case client.PreflightWarn:
-			stColor = colorYellow
 		case client.PreflightFail:
 			stColor = colorRed
 		default:
@@ -339,9 +296,6 @@ func redactPreflightReport(rep client.PreflightReport, r *obs.Redactor, privacy 
 		return out
 	}
 	out.ServerAddr = r.MaskHost(out.ServerAddr)
-	if out.UDPAddr != "" {
-		out.UDPAddr = r.MaskHost(out.UDPAddr)
-	}
 	if out.PresentedPin != "" {
 		out.PresentedPin = r.MaskCertPin(out.PresentedPin)
 	}
@@ -358,11 +312,9 @@ func redactPreflightReport(rep client.PreflightReport, r *obs.Redactor, privacy 
 func (m Model) renderHelpOverlay(innerW int) string {
 	lines := []string{
 		titleStyle.Render("Keybindings") + "  " + mutedStyle.Render("[? or Esc to close]"),
-		"  m       Cycle transport mode (auto -> udp -> tcp) via clean reconnect",
-		"  + / -   Step MaxMbps ceiling in ±5 Mbps increments (0 = unlimited)",
 		"  r       Force clean tunnel reconnect",
 		"  l       Toggle log level (info <-> debug)",
-		"  d       Run isolated 6-stage preflight check & open drawer",
+		"  d       Run isolated 5-stage preflight check & open drawer",
 		"  e       Export redacted diagnostic bundle JSON (0600)",
 		"  /       Filter live logs (Enter apply, Esc clear)",
 		"  p       Pause / resume log scroll (Up/Down/PgUp/PgDn while paused)",
@@ -456,7 +408,7 @@ func formatLogLine(e obs.LogEntry, innerW int) string {
 }
 
 func (m Model) renderFooter(innerW int) string {
-	keys := "[m] mode [+/-] mbps [r] reconn [l] log [d] preflight [e] export [/] filter [p] pause [x] privacy [?] help [q] quit"
+	keys := "[r] reconn [l] log [d] preflight [e] export [/] filter [p] pause [x] privacy [?] help [q] quit"
 	footer := mutedStyle.Render(truncateRunes(keys, innerW+2))
 	if m.toast == "" {
 		return footer
@@ -470,10 +422,6 @@ func (m Model) renderFooter(innerW int) string {
 		style = toastErrStyle
 	}
 	return footer + "\n" + style.Render(truncateRunes(toast, innerW+2))
-}
-
-func totalUDPDrops(d transport.ClientUDPDropCounters) uint64 {
-	return d.BadHeader + d.UnknownSID + d.BadAEAD + d.BadFlags + d.BadInner + d.ProbeQueueDrop + d.WriteError
 }
 
 func emptyDash(s string) string {

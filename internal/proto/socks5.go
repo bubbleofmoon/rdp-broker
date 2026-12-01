@@ -7,7 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"math/big"
 	"net"
 	"strconv"
 	"time"
@@ -15,71 +14,16 @@ import (
 
 const (
 	StreamTypeProxy byte = 0x01
-	StreamTypePing  byte = 0x02
 
 	// StreamDialOK and StreamDialErr are the 1-byte server replies to a
 	// StreamTypeProxy header indicating whether the target dial succeeded.
 	StreamDialOK  byte = 0x00
 	StreamDialErr byte = 0x01
-
-	// PingHeaderLen is the fixed header length of a variable-length StreamTypePing
-	// frame: 8B big-endian timestamp || 4B big-endian advisedRateBps || 1B padLen.
-	PingHeaderLen = 13
-	// PingMaxPad is the maximum random padding trailer length on a ping frame.
-	PingMaxPad = 96
 )
 
 // ErrTargetUnreachable indicates the server answered the stream header cleanly
 // but could not connect to the requested destination.
 var ErrTargetUnreachable = errors.New("server could not reach target")
-
-func encodePingFrame(timestamp uint64, advisedRateBps uint32) ([]byte, error) {
-	n, err := rand.Int(rand.Reader, big.NewInt(PingMaxPad+1))
-	if err != nil {
-		return nil, err
-	}
-	padLen := int(n.Int64())
-	buf := make([]byte, PingHeaderLen+padLen)
-	binary.BigEndian.PutUint64(buf[0:8], timestamp)
-	binary.BigEndian.PutUint32(buf[8:12], advisedRateBps)
-	buf[12] = byte(padLen)
-	if padLen > 0 {
-		if _, err := rand.Read(buf[PingHeaderLen:]); err != nil {
-			return nil, err
-		}
-	}
-	return buf, nil
-}
-
-// WritePingFrame encodes and writes a single variable-length ping frame.
-func WritePingFrame(w io.Writer, timestamp uint64, advisedRateBps uint32) error {
-	pkt, err := encodePingFrame(timestamp, advisedRateBps)
-	if err != nil {
-		return err
-	}
-	_, err = w.Write(pkt)
-	return err
-}
-
-// ReadPingFrame reads one variable-length ping frame from r and discards its
-// random padding trailer.
-func ReadPingFrame(r io.Reader) (timestamp uint64, advisedRateBps uint32, err error) {
-	var hdr [PingHeaderLen]byte
-	if _, err := io.ReadFull(r, hdr[:]); err != nil {
-		return 0, 0, err
-	}
-	padLen := int(hdr[12])
-	if padLen > PingMaxPad {
-		return 0, 0, fmt.Errorf("invalid ping pad length %d, max %d", padLen, PingMaxPad)
-	}
-	if padLen > 0 {
-		var discard [PingMaxPad]byte
-		if _, err := io.ReadFull(r, discard[:padLen]); err != nil {
-			return 0, 0, err
-		}
-	}
-	return binary.BigEndian.Uint64(hdr[0:8]), binary.BigEndian.Uint32(hdr[8:12]), nil
-}
 
 // WriteProxyDialStatus sends the 1-byte target dial status back to the client.
 func WriteProxyDialStatus(w io.Writer, ok bool) error {
@@ -258,17 +202,13 @@ func FormatSOCKS5Addr(rawAddr []byte) (string, error) {
 	return target, nil
 }
 
-// ReadStreamHeader reads the stream type and, for proxy streams, returns the
-// parsed host:port target.
+// ReadStreamHeader reads the stream type and returns the parsed host:port target.
 func ReadStreamHeader(r io.Reader) (streamType byte, target string, err error) {
 	var t [1]byte
 	if _, err := io.ReadFull(r, t[:]); err != nil {
 		return 0, "", err
 	}
 	streamType = t[0]
-	if streamType == StreamTypePing {
-		return StreamTypePing, "", nil
-	}
 	if streamType != StreamTypeProxy {
 		return 0, "", fmt.Errorf("unknown stream type: %d", streamType)
 	}

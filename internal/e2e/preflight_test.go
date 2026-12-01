@@ -14,42 +14,27 @@ import (
 	"github.com/bubbleofmoon/rdp-broker/internal/client"
 	"github.com/bubbleofmoon/rdp-broker/internal/proto"
 	"github.com/bubbleofmoon/rdp-broker/internal/server"
-	"github.com/bubbleofmoon/rdp-broker/internal/transport"
 )
 
 func startServerWithConfig(t *testing.T, cfg server.Config) *server.Server {
 	t.Helper()
-	var lastErr error
-	for attempt := 0; attempt < 8; attempt++ {
-		addr := "127.0.0.1:0"
-		if attempt > 0 {
-			pc, err := net.ListenPacket("udp", "127.0.0.1:0")
-			if err == nil {
-				addr = pc.LocalAddr().String()
-				_ = pc.Close()
-			}
-		}
-		cfg.ListenAddr = addr
-		srv, err := server.New(cfg)
-		if err != nil {
-			t.Fatalf("server.New: %v", err)
-		}
-		if err := srv.Start(); err != nil {
-			_ = srv.Close()
-			lastErr = err
-			continue
-		}
-		t.Cleanup(func() { _ = srv.Close() })
-		return srv
+	cfg.ListenAddr = "127.0.0.1:0"
+	srv, err := server.New(cfg)
+	if err != nil {
+		t.Fatalf("server.New: %v", err)
 	}
-	t.Fatalf("server.Start failed after retries: %v", lastErr)
-	return nil
+	if err := srv.Start(); err != nil {
+		_ = srv.Close()
+		t.Fatalf("server.Start: %v", err)
+	}
+	t.Cleanup(func() { _ = srv.Close() })
+	return srv
 }
 
 func TestE2EPreflightDoctor(t *testing.T) {
 	t.Parallel()
 
-	t.Run("healthy_udp", func(t *testing.T) {
+	t.Run("healthy_tcp", func(t *testing.T) {
 		t.Parallel()
 		logger, _ := newLogger(t)
 		srv := startTestServer(t, logger, "")
@@ -62,89 +47,18 @@ func TestE2EPreflightDoctor(t *testing.T) {
 			ServerAddr: srv.Addr().String(),
 			PSK:        testPSK,
 			CertPins:   []proto.CertPin{pin},
-			Transport:  transport.TransportAuto,
 		}, client.PreflightOptions{})
 
 		if !report.Passed() {
-			t.Fatalf("expected healthy UDP preflight to pass:\n%s", report.Format())
+			t.Fatalf("expected healthy preflight to pass:\n%s", report.Format())
 		}
-		for i := 0; i < 5; i++ {
+		for i := 0; i < 4; i++ {
 			if report.Stages[i].Status != client.PreflightPass {
 				t.Fatalf("stage %d = %q, want pass\n%s", i+1, report.Stages[i].Status, report.Format())
 			}
 		}
-		if report.Stages[5].Status != client.PreflightSkip {
-			t.Fatalf("stage 6 = %q, want skip", report.Stages[5].Status)
-		}
-		if !strings.Contains(report.Stages[4].Detail, "-transport auto selects UDP") {
-			t.Fatalf("stage 5 detail = %q, want auto selects UDP note", report.Stages[4].Detail)
-		}
-	})
-
-	t.Run("transport_tcp_skips_udp", func(t *testing.T) {
-		t.Parallel()
-		logger, _ := newLogger(t)
-		srv := startTestServer(t, logger, "")
-		proxy := startUDPObserverProxy(t, srv.Addr().String())
-		pin, err := proto.ParseCertPin(srv.CertPin())
-		if err != nil {
-			t.Fatal(err)
-		}
-
-		report := client.RunPreflight(context.Background(), client.Config{
-			ServerAddr: srv.Addr().String(),
-			UDPAddr:    proxy.Addr(),
-			PSK:        testPSK,
-			CertPins:   []proto.CertPin{pin},
-			Transport:  transport.TransportTCP,
-		}, client.PreflightOptions{})
-
-		if !report.Passed() {
-			t.Fatalf("expected -transport tcp preflight to pass:\n%s", report.Format())
-		}
-		for i := 0; i < 4; i++ {
-			if report.Stages[i].Status != client.PreflightPass {
-				t.Fatalf("stage %d = %q, want pass", i+1, report.Stages[i].Status)
-			}
-		}
 		if report.Stages[4].Status != client.PreflightSkip {
 			t.Fatalf("stage 5 = %q, want skip", report.Stages[4].Status)
-		}
-		if report.Stages[5].Status != client.PreflightSkip {
-			t.Fatalf("stage 6 = %q, want skip", report.Stages[5].Status)
-		}
-		if pkts := proxy.Packets(); len(pkts) != 0 {
-			t.Fatalf("TransportTCP preflight emitted %d UDP packet(s), want 0", len(pkts))
-		}
-	})
-
-	t.Run("slow_udp_auto_warns_and_explains_tcp_selection", func(t *testing.T) {
-		t.Parallel()
-		logger, _ := newLogger(t)
-		srv := startTestServer(t, logger, "")
-		proxy := startUDPDelayProxy(t, srv.Addr().String())
-		proxy.SetOneWayDelay(100 * time.Millisecond) // ~200ms RTT > 150ms auto threshold
-		pin, err := proto.ParseCertPin(srv.CertPin())
-		if err != nil {
-			t.Fatal(err)
-		}
-
-		report := client.RunPreflight(context.Background(), client.Config{
-			ServerAddr: srv.Addr().String(),
-			UDPAddr:    proxy.Addr(),
-			PSK:        testPSK,
-			CertPins:   []proto.CertPin{pin},
-			Transport:  transport.TransportAuto,
-		}, client.PreflightOptions{})
-
-		if !report.Passed() {
-			t.Fatalf("expected slow UDP auto preflight to pass with warning:\n%s", report.Format())
-		}
-		if report.Stages[4].Status != client.PreflightWarn {
-			t.Fatalf("stage 5 = %q, want warn\n%s", report.Stages[4].Status, report.Format())
-		}
-		if !strings.Contains(report.Stages[4].Detail, "-transport auto selects TCP") {
-			t.Fatalf("stage 5 detail = %q, want auto selects TCP explanation", report.Stages[4].Detail)
 		}
 	})
 
@@ -178,7 +92,7 @@ func TestE2EPreflightDoctor(t *testing.T) {
 				t.Fatalf("stage 3 detail %q missing %q", s3.Detail, want)
 			}
 		}
-		for i := 3; i < 6; i++ {
+		for i := 3; i < 5; i++ {
 			if report.Stages[i].Status != client.PreflightSkip {
 				t.Fatalf("stage %d = %q, want skip", i+1, report.Stages[i].Status)
 			}
@@ -294,66 +208,6 @@ func TestE2EPreflightDoctor(t *testing.T) {
 		}
 	})
 
-	t.Run("blocked_udp", func(t *testing.T) {
-		t.Parallel()
-		logger, _ := newLogger(t)
-		target := startTarget(t)
-		srv := startTestServer(t, logger, "")
-		proxy := startUDPObserverProxy(t, srv.Addr().String())
-		proxy.SetBlocked(true)
-		pin, err := proto.ParseCertPin(srv.CertPin())
-		if err != nil {
-			t.Fatal(err)
-		}
-
-		// Without target: stages 1-4 pass, stage 5 fails, stage 6 skipped.
-		report := client.RunPreflight(context.Background(), client.Config{
-			ServerAddr: srv.Addr().String(),
-			UDPAddr:    proxy.Addr(),
-			PSK:        testPSK,
-			CertPins:   []proto.CertPin{pin},
-			Transport:  transport.TransportAuto,
-		}, client.PreflightOptions{
-			UDPHandshakeTimeout: 120 * time.Millisecond,
-		})
-
-		if report.Passed() {
-			t.Fatal("expected blocked UDP preflight to fail")
-		}
-		for i := 0; i < 4; i++ {
-			if report.Stages[i].Status != client.PreflightPass {
-				t.Fatalf("stage %d = %q, want pass", i+1, report.Stages[i].Status)
-			}
-		}
-		if report.Stages[4].Status != client.PreflightFail {
-			t.Fatalf("stage 5 = %q, want fail", report.Stages[4].Status)
-		}
-		if report.Stages[5].Status != client.PreflightSkip {
-			t.Fatalf("stage 6 = %q, want skip", report.Stages[5].Status)
-		}
-
-		// With -doctor-target under auto: Stage 5 fails, Stage 6 falls back to TCP and succeeds.
-		withTarget := client.RunPreflight(context.Background(), client.Config{
-			ServerAddr: srv.Addr().String(),
-			UDPAddr:    proxy.Addr(),
-			PSK:        testPSK,
-			CertPins:   []proto.CertPin{pin},
-			Transport:  transport.TransportAuto,
-		}, client.PreflightOptions{
-			Target:              target.Listener.Addr().String(),
-			UDPHandshakeTimeout: 120 * time.Millisecond,
-		})
-		if withTarget.Stages[4].Status != client.PreflightFail {
-			t.Fatalf("withTarget stage 5 = %q, want fail", withTarget.Stages[4].Status)
-		}
-		if withTarget.Stages[5].Status != client.PreflightPass {
-			t.Fatalf("withTarget stage 6 = %q, want pass via TCP fallback\n%s", withTarget.Stages[5].Status, withTarget.Format())
-		}
-		if !strings.Contains(withTarget.Stages[5].Detail, "plane=TCP") {
-			t.Fatalf("withTarget stage 6 detail = %q, want plane=TCP", withTarget.Stages[5].Detail)
-		}
-	})
-
 	t.Run("opt_in_target_reachable_and_egress_acl_blocked", func(t *testing.T) {
 		t.Parallel()
 		logger, _ := newLogger(t)
@@ -366,7 +220,7 @@ func TestE2EPreflightDoctor(t *testing.T) {
 		defer origin.Close()
 		targetAddr := origin.Listener.Addr().String()
 
-		// 1. AllowPrivate=true: Stage 6 succeeds over UDP.
+		// 1. AllowPrivate=true: Stage 5 succeeds over TCP.
 		allowSrv := startServerWithConfig(t, server.Config{
 			PSK:          testPSK,
 			AllowPrivate: true,
@@ -380,16 +234,15 @@ func TestE2EPreflightDoctor(t *testing.T) {
 			ServerAddr: allowSrv.Addr().String(),
 			PSK:        testPSK,
 			CertPins:   []proto.CertPin{allowPin},
-			Transport:  transport.TransportAuto,
 		}, client.PreflightOptions{Target: targetAddr})
 		if !okReport.Passed() {
 			t.Fatalf("expected reachable target preflight to pass:\n%s", okReport.Format())
 		}
-		if okReport.Stages[5].Status != client.PreflightPass {
-			t.Fatalf("stage 6 = %q, want pass", okReport.Stages[5].Status)
+		if okReport.Stages[4].Status != client.PreflightPass {
+			t.Fatalf("stage 5 = %q, want pass", okReport.Stages[4].Status)
 		}
-		if !strings.Contains(okReport.Stages[5].Detail, "plane=UDP") {
-			t.Fatalf("stage 6 detail = %q, want plane=UDP", okReport.Stages[5].Detail)
+		if !strings.Contains(okReport.Stages[4].Detail, "transport=TCP") {
+			t.Fatalf("stage 5 detail = %q, want transport=TCP", okReport.Stages[4].Detail)
 		}
 
 		// 2. AllowPrivate=false: loopback target blocked by default-deny egress ACL.
@@ -406,22 +259,21 @@ func TestE2EPreflightDoctor(t *testing.T) {
 			ServerAddr: denySrv.Addr().String(),
 			PSK:        testPSK,
 			CertPins:   []proto.CertPin{denyPin},
-			Transport:  transport.TransportAuto,
 		}, client.PreflightOptions{Target: targetAddr})
 		if aclReport.Passed() {
 			t.Fatal("expected egress-ACL-blocked target preflight to fail")
 		}
-		for i := 0; i < 5; i++ {
+		for i := 0; i < 4; i++ {
 			if aclReport.Stages[i].Status != client.PreflightPass {
 				t.Fatalf("stage %d = %q, want pass", i+1, aclReport.Stages[i].Status)
 			}
 		}
-		s6 := aclReport.Stages[5]
-		if s6.Status != client.PreflightFail {
-			t.Fatalf("stage 6 = %q, want fail", s6.Status)
+		s5 := aclReport.Stages[4]
+		if s5.Status != client.PreflightFail {
+			t.Fatalf("stage 5 = %q, want fail", s5.Status)
 		}
-		if !strings.Contains(s6.Detail, "egress ACL") || !strings.Contains(s6.Remediation, "-allow-private") {
-			t.Fatalf("unexpected stage 6 ACL diagnostics: detail=%q remediation=%q", s6.Detail, s6.Remediation)
+		if !strings.Contains(s5.Detail, "egress ACL") || !strings.Contains(s5.Remediation, "-allow-private") {
+			t.Fatalf("unexpected stage 5 ACL diagnostics: detail=%q remediation=%q", s5.Detail, s5.Remediation)
 		}
 		if hits := originHits.Load(); hits != 0 {
 			t.Fatalf("origin received %d HTTP hits during preflight TCP dial test, want 0", hits)
@@ -433,7 +285,7 @@ func TestE2EPreflightDoctor(t *testing.T) {
 		logger, _ := newLogger(t)
 		target := startTarget(t)
 		srv := startTestServer(t, logger, "")
-		cl := startClient(t, logger, srv.Addr().String(), "")
+		cl := startClient(t, logger, srv.Addr().String())
 
 		if got := socksHTTPGet(t, cl.Addr().String(), target.Listener.Addr().String(), "/before-doctor"); got != "hello /before-doctor" {
 			t.Fatalf("before-doctor GET = %q", got)

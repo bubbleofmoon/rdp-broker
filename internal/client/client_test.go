@@ -9,42 +9,28 @@ import (
 	"sync"
 	"testing"
 	"time"
-
-	"github.com/bubbleofmoon/rdp-broker/internal/transport"
 )
 
-func TestClientConfigValidateTransportMode(t *testing.T) {
+func TestClientConfigValidate(t *testing.T) {
 	t.Parallel()
-
-	valid := []transport.TransportMode{"", "auto", "AUTO", " udp ", "tcp", transport.TransportAuto, transport.TransportUDP, transport.TransportTCP}
-	for _, mode := range valid {
-		cfg := Config{
-			ServerAddr: "127.0.0.1:1",
-			SOCKSAddr:  "127.0.0.1:0",
-			PSK:        []byte("psk"),
-			Insecure:   true,
-			Transport:  mode,
-		}
-		if err := cfg.Validate(); err != nil {
-			t.Fatalf("Config{Transport: %q}.Validate() unexpected error: %v", mode, err)
-		}
-	}
 
 	cfg := Config{
 		ServerAddr: "127.0.0.1:1",
 		SOCKSAddr:  "127.0.0.1:0",
 		PSK:        []byte("psk"),
 		Insecure:   true,
-		Transport:  "quic",
 	}
-	if err := cfg.Validate(); err == nil {
-		t.Fatal("Config{Transport: \"quic\"}.Validate() succeeded, want error")
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("Config.Validate() unexpected error: %v", err)
 	}
 
-	cl := New(cfg)
-	defer cl.Close()
-	if err := cl.Start(); err == nil {
-		t.Fatal("Start succeeded with invalid Transport \"quic\"")
+	bad := Config{
+		ServerAddr: "127.0.0.1:1",
+		SOCKSAddr:  "127.0.0.1:0",
+		Insecure:   true,
+	}
+	if err := bad.Validate(); err == nil {
+		t.Fatal("Config{PSK: nil}.Validate() succeeded, want error")
 	}
 }
 

@@ -12,7 +12,6 @@ import (
 
 	"github.com/bubbleofmoon/rdp-broker/internal/obs"
 	"github.com/bubbleofmoon/rdp-broker/internal/proto"
-	"github.com/bubbleofmoon/rdp-broker/internal/transport"
 )
 
 // DefaultClientVersion is reported in diagnostic bundles when no explicit
@@ -29,19 +28,16 @@ type DiagnosticBuildInfo struct {
 }
 
 // RedactedClientConfig holds non-secret client configuration fields for bug reports.
-// Secret fields (PSK and per-session UDPKey) are unconditionally omitted.
+// Secret fields (PSK) are unconditionally omitted.
 type RedactedClientConfig struct {
-	ServerAddr      string                  `json:"server_addr"`
-	UDPAddr         string                  `json:"udp_addr,omitempty"`
-	SOCKSAddr       string                  `json:"socks_addr,omitempty"`
-	PSKConfigured   bool                    `json:"psk_configured"`
-	SNI             string                  `json:"sni,omitempty"`
-	CertPins        []string                `json:"cert_pins,omitempty"`
-	Insecure        bool                    `json:"insecure"`
-	MaxMbps         int                     `json:"max_mbps"`
-	Transport       transport.TransportMode `json:"transport"`
-	LogLevel        string                  `json:"log_level"`
-	PrivacyRedacted bool                    `json:"privacy_redacted"`
+	ServerAddr      string   `json:"server_addr"`
+	SOCKSAddr       string   `json:"socks_addr,omitempty"`
+	PSKConfigured   bool     `json:"psk_configured"`
+	SNI             string   `json:"sni,omitempty"`
+	CertPins        []string `json:"cert_pins,omitempty"`
+	Insecure        bool     `json:"insecure"`
+	LogLevel        string   `json:"log_level"`
+	PrivacyRedacted bool     `json:"privacy_redacted"`
 }
 
 // DiagnosticRuntimeStats records Go runtime memory and goroutine statistics.
@@ -139,7 +135,6 @@ func (c *Client) BuildDiagnosticBundle(opts DiagnosticBundleOptions) DiagnosticB
 		pins = []string{}
 	}
 	serverAddr := redactHostIf(redactor, cfg.ServerAddr, opts.Privacy)
-	udpAddr := redactHostIf(redactor, cfg.UDPAddr, opts.Privacy)
 	sni := redactHostIf(redactor, cfg.SNI, opts.Privacy)
 
 	logLevel := cfg.LogLevel
@@ -166,14 +161,11 @@ func (c *Client) BuildDiagnosticBundle(opts DiagnosticBundleOptions) DiagnosticB
 		},
 		Config: RedactedClientConfig{
 			ServerAddr:      serverAddr,
-			UDPAddr:         udpAddr,
 			SOCKSAddr:       snap.SOCKSAddr,
 			PSKConfigured:   len(cfg.PSK) > 0,
 			SNI:             sni,
 			CertPins:        pins,
 			Insecure:        cfg.Insecure,
-			MaxMbps:         cfg.MaxMbps,
-			Transport:       cfg.Transport,
 			LogLevel:        logLevel,
 			PrivacyRedacted: opts.Privacy,
 		},

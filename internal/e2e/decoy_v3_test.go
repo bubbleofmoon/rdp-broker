@@ -253,7 +253,7 @@ func TestDecoyProxiedX224SharedCertAndFailClosed(t *testing.T) {
 			t.Fatalf("expected probe to close with FallbackAddr==\"\", got n=%d err=%v", n, rerr)
 		}
 
-		cl := startClient(t, logger, srv.Addr().String(), "")
+		cl := startClient(t, logger, srv.Addr().String())
 		if got := socksHTTPGet(t, cl.Addr().String(), target.Listener.Addr().String(), "/local-cc"); got != "hello /local-cc" {
 			t.Fatalf("authenticated GET with FallbackAddr==\"\" = %q", got)
 		}
@@ -516,7 +516,7 @@ func TestServerMaxFallbackConnsCap(t *testing.T) {
 	}
 
 	// Authenticated clients do not use fallback slots and must still succeed.
-	cl := startClient(t, logger, srv.Addr().String(), "")
+	cl := startClient(t, logger, srv.Addr().String())
 	if got := socksHTTPGet(t, cl.Addr().String(), target.Listener.Addr().String(), "/under-cap"); got != "hello /under-cap" {
 		t.Fatalf("authenticated GET while fallback full = %q", got)
 	}
@@ -826,8 +826,8 @@ func TestServerTLS13NoNewSessionTicket(t *testing.T) {
 
 	// TLS 1.3 handshake flight emits 4 0x17 records (EncryptedExtensions,
 	// Certificate, CertificateVerify, Finished [53B for SHA-256 or 69B for
-	// SHA-384]) followed directly by the 48-byte SessionGrant (48 + 1 inner
-	// content type + 16 AEAD tag = 65 bytes), with zero NewSessionTicket
+	// SHA-384]) followed directly by the 8-byte SessionGrant (8 + 1 inner
+	// content type + 16 AEAD tag = 25 bytes), with zero NewSessionTicket
 	// records in between.
 	const wantGrantRecordLen = proto.GrantLen + 1 + 16
 	if len(appDataLens) != 5 ||

@@ -15,7 +15,6 @@ import (
 	"github.com/bubbleofmoon/rdp-broker/internal/client"
 	"github.com/bubbleofmoon/rdp-broker/internal/obs"
 	"github.com/bubbleofmoon/rdp-broker/internal/proto"
-	"github.com/bubbleofmoon/rdp-broker/internal/transport"
 	"github.com/bubbleofmoon/rdp-broker/internal/tui"
 )
 
@@ -44,18 +43,15 @@ func parseClientCLI(args []string, errOut io.Writer) (clientCLIOptions, error) {
 	if errOut != nil {
 		fs.SetOutput(errOut)
 	}
-	serverAddr := fs.String("server", "127.0.0.1:3389", "Server TCP+UDP address")
-	udpAddr := fs.String("udp", "", "Optional UDP data-plane address (defaults to -server)")
+	serverAddr := fs.String("server", "127.0.0.1:3389", "Server TCP address")
 	socksAddr := fs.String("socks", "127.0.0.1:1080", "Local SOCKS5 listen address")
 	pskStr := fs.String("psk", cli.DefaultDevPSK, "Pre-shared key (prefer -psk-file or RDP_BROKER_PSK)")
 	pskFile := fs.String("psk-file", "", "Path to file containing pre-shared key (overrides -psk and RDP_BROKER_PSK)")
 	sni := fs.String("sni", "", "Optional TLS SNI hostname (omitted by default)")
 	pinCSV := fs.String("pin", "", "Comma-separated server leaf cert SHA-256 pin(s) (sha256:<hex>)")
 	insecure := fs.Bool("insecure", false, "Bypass TLS certificate pin verification (dev/test only)")
-	mbps := fs.Int("mbps", 50, "Max UDP KCP rate ceiling in Mbps (0 = unlimited)")
-	transportFlag := fs.String("transport", string(transport.TransportAuto), "Transport mode: auto, udp, or tcp")
-	doctor := fs.Bool("doctor", false, "Run isolated 6-stage preflight check and exit")
-	doctorTarget := fs.String("doctor-target", "", "Optional host:port target for Stage 6 proxy stream dial during -doctor")
+	doctor := fs.Bool("doctor", false, "Run isolated 5-stage preflight check and exit")
+	doctorTarget := fs.String("doctor-target", "", "Optional host:port target for Stage 5 proxy stream dial during -doctor")
 	diagOut := fs.String("diag-out", "", "Optional file path for redacted diagnostic bundle JSON export")
 	logLevel := fs.String("log-level", "info", "Log verbosity: info or debug")
 	tuiFlag := fs.String("tui", string(tui.ModeAuto), "Interactive CLI TUI mode: auto, on, or off")
@@ -87,14 +83,11 @@ func parseClientCLI(args []string, errOut io.Writer) (clientCLIOptions, error) {
 	}
 	cfg := client.Config{
 		ServerAddr: *serverAddr,
-		UDPAddr:    *udpAddr,
 		SOCKSAddr:  *socksAddr,
 		PSK:        psk,
 		SNI:        *sni,
 		CertPins:   pins,
 		Insecure:   *insecure,
-		MaxMbps:    *mbps,
-		Transport:  transport.TransportMode(*transportFlag),
 		LogLevel:   strings.ToLower(strings.TrimSpace(*logLevel)),
 	}
 	if err := cfg.Validate(); err != nil {

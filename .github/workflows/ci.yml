@@ -2,46 +2,52 @@ name: rdp-broker-ci
 
 on:
   push:
-    branches:
-      - main
+    branches: [main]
   pull_request:
 
 jobs:
-  test-race-fuzz:
+  test-linux:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
           cache-dependency-path: go.sum
-
-      - name: Formatting & static checks
+      - name: Check formatting
         run: |
           unformatted=$(gofmt -l .)
           if [ -n "$unformatted" ]; then
+            echo "Unformatted files:"
             echo "$unformatted"
             exit 1
           fi
-          go vet ./...
-          go run ./scripts/check_dead_internal.go .
-
-      - name: Race detector test suite
+      - name: Go vet
+        run: go vet ./...
+      - name: Dead exported internal funcs
+        run: go run ./scripts/check_dead_internal.go .
+      - name: Test with race detector
         run: go test -race -count=1 ./...
 
-      - name: Short wire-parser fuzz bursts
+  test-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache-dependency-path: go.sum
+      - name: Go vet
+        run: go vet ./...
+      - name: Go test
+        run: go test -count=1 ./...
+      - name: Cross-compile release binaries
+        shell: pwsh
         run: |
-          for pkg in $(grep -rl '^func Fuzz' internal/ | xargs -r -n1 dirname | sort -u); do
-            for fn in $(go test -list '^Fuzz' "./$pkg" | grep -E '^Fuzz'); do
-              echo "Fuzzing ./$pkg :: $fn"
-              go test -run '^$' "-fuzz=^${fn}$" -fuzztime=3s "./$pkg"
-            done
-          done
-
-      - name: Cross-compile Windows & Linux amd64 binaries
-        run: |
-          CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -o /tmp/rdp-broker-client.exe ./cmd/client
-          CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -o /tmp/rdp-broker-server.exe ./cmd/server
-          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -o /tmp/rdp-broker-client-linux-amd64 ./cmd/client
-          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -o /tmp/rdp-broker-server-linux-amd64 ./cmd/server
+          New-Item -ItemType Directory -Force -Path bin | Out-Null
+          $env:GOOS = "windows"; $env:GOARCH = "amd64"
+          go build -trimpath -o bin/rdp-broker-client.exe ./cmd/client
+          go build -trimpath -o bin/rdp-broker-server.exe ./cmd/server
+          $env:GOOS = "linux"; $env:GOARCH = "amd64"
+          go build -trimpath -o bin/rdp-broker-client-linux-amd64 ./cmd/client
+          go build -trimpath -o bin/rdp-broker-server-linux-amd64 ./cmd/server

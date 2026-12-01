@@ -13,7 +13,6 @@ import (
 
 	"github.com/bubbleofmoon/rdp-broker/internal/client"
 	"github.com/bubbleofmoon/rdp-broker/internal/obs"
-	"github.com/bubbleofmoon/rdp-broker/internal/transport"
 )
 
 type fakeClient struct {
@@ -21,15 +20,11 @@ type fakeClient struct {
 	snap     client.ClientStatusSnapshot
 	logStore *obs.LogStore
 
-	setTransportCalls []transport.TransportMode
-	setMaxMbpsCalls   []int
-	reconnectCalls    int
-	setLogLevelCalls  []string
-	preflightCalls    int
-	exportCalls       []client.DiagnosticBundleOptions
+	reconnectCalls   int
+	setLogLevelCalls []string
+	preflightCalls   int
+	exportCalls      []client.DiagnosticBundleOptions
 
-	setTransportErr error
-	setMaxMbpsErr   error
 	reconnectErr    error
 	setLogLevelErr  error
 	exportErr       error
@@ -62,33 +57,6 @@ func (f *fakeClient) setSnapshot(snap client.ClientStatusSnapshot) {
 
 func (f *fakeClient) LogStore() *obs.LogStore {
 	return f.logStore
-}
-
-func (f *fakeClient) SetTransportMode(mode transport.TransportMode) error {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	f.setTransportCalls = append(f.setTransportCalls, mode)
-	if f.setTransportErr != nil {
-		return f.setTransportErr
-	}
-	f.snap.ConfiguredTransport = mode
-	return nil
-}
-
-func (f *fakeClient) SetMaxMbps(mbps int) error {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	f.setMaxMbpsCalls = append(f.setMaxMbpsCalls, mbps)
-	if f.setMaxMbpsErr != nil {
-		return f.setMaxMbpsErr
-	}
-	f.snap.MaxMbps = mbps
-	if mbps == 0 {
-		f.snap.RateCeilingBps = 0
-	} else {
-		f.snap.RateCeilingBps = uint32(mbps * 125_000)
-	}
-	return nil
 }
 
 func (f *fakeClient) Reconnect() error {
@@ -187,52 +155,28 @@ func TestTUIModelFourStateBannerAndMetrics(t *testing.T) {
 	t.Parallel()
 
 	baseSnap := client.ClientStatusSnapshot{
-		Timestamp:           time.Now(),
-		State:               client.StateConnectedUDP,
-		StateReason:         "UDP data plane healthy",
-		ServerAddr:          "203.0.113.10:3389",
-		SOCKSAddr:           "127.0.0.1:1080",
-		CertPins:            []string{"sha256:ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"},
-		ConfiguredTransport: transport.TransportAuto,
-		ActiveTransport:     "UDP",
-		SessionIDHex:        "deadbeef",
-		ConnectedAt:         time.Now().Add(-30 * time.Second),
-		TCPRTT:              22 * time.Millisecond,
-		UDPCoverRTT:         18 * time.Millisecond,
-		LatestUDPRTT:        20 * time.Millisecond,
-		MinRTT:              16 * time.Millisecond,
-		FailoverThreshold:   180 * time.Millisecond,
-		AutoSlowThreshold:   150 * time.Millisecond,
-		MaxMbps:             50,
-		RateCeilingBps:      50 * 125_000,
-		ActiveRateBps:       38 * 125_000,
-		ActiveRateMbps:      38.0,
-		FECData:             10,
-		FECParity:           3,
-		FEC:                 "10:3",
-		Hop: client.HopStatusSnapshot{
-			Status:      "active",
-			Enabled:     true,
-			PortMin:     42000,
-			PortMax:     42099,
-			HopSeconds:  10,
-			Bucket:      42,
-			CurrentPort: 42017,
-		},
+		Timestamp:     time.Now(),
+		State:         client.StateConnected,
+		StateReason:   "TCP control channel active",
+		ServerAddr:    "203.0.113.10:3389",
+		SOCKSAddr:     "127.0.0.1:1080",
+		CertPins:      []string{"sha256:ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"},
+		SessionIDHex:  "deadbeef",
+		ConnectedAt:   time.Now().Add(-30 * time.Second),
+		TCPRTT:        22 * time.Millisecond,
 		ActiveStreams: 1,
 		TotalStreams:  5,
 		Streams: []client.StreamSnapshot{
 			{
 				ID:       1,
 				Target:   "example.org:443",
-				Plane:    "UDP",
 				Duration: 4 * time.Second,
 				BytesTX:  2048,
 				BytesRX:  8192,
 			},
 		},
-		UDPBytesTX: 2048,
-		UDPBytesRX: 8192,
+		BytesTX: 2048,
+		BytesRX: 8192,
 	}
 
 	fc := newFakeClient(baseSnap)
@@ -243,80 +187,41 @@ func TestTUIModelFourStateBannerAndMetrics(t *testing.T) {
 	// Feed a second tick with increased bytes so sparklines record samples.
 	snap2 := baseSnap
 	snap2.Timestamp = baseSnap.Timestamp.Add(500 * time.Millisecond)
-	snap2.UDPBytesTX = 102048
-	snap2.UDPBytesRX = 208192
-	snap2.LatestUDPRTT = 24 * time.Millisecond
+	snap2.BytesTX = 102048
+	snap2.BytesRX = 208192
+	snap2.TCPRTT = 24 * time.Millisecond
 	fc.setSnapshot(snap2)
 	next, _ = m.Update(tickMsg(snap2.Timestamp))
 	m = next.(Model)
 
-	viewUDP := m.View()
+	viewTCP := m.View()
 	for _, want := range []string{
-		"CONNECTED",
-		"UDP",
-		"UDP data plane healthy",
+		"CONNECTED (TCP)",
+		"TCP control channel active",
 		"203.0.113.10:3389",
 		"deadbeef",
-		"22ms",
 		"24ms",
-		"16ms",
-		"180ms",
-		"38.0",
-		"50 Mbps",
-		"10:3",
-		"42000-42099",
-		"42017",
 		"example.org:443",
 	} {
-		if !strings.Contains(viewUDP, want) {
-			t.Fatalf("UDP view missing %q:\n%s", want, viewUDP)
+		if !strings.Contains(viewTCP, want) {
+			t.Fatalf("TCP view missing %q:\n%s", want, viewTCP)
 		}
 	}
 
-	// State 2a: Auto slow-UDP -> TCP.
-	snapAutoTCP := baseSnap
-	snapAutoTCP.State = client.StateConnectedTCPAuto
-	snapAutoTCP.ActiveTransport = "TCP"
-	snapAutoTCP.StateReason = "UDP cover RTT 210ms > auto threshold 150ms"
-	fc.setSnapshot(snapAutoTCP)
-	next, _ = m.Update(tickMsg(time.Now()))
-	m = next.(Model)
-	viewAutoTCP := m.View()
-	if !strings.Contains(viewAutoTCP, "TCP") || !strings.Contains(viewAutoTCP, "210ms > auto threshold 150ms") {
-		t.Fatalf("Auto TCP view missing expected status/reason:\n%s", viewAutoTCP)
-	}
-
-	// State 2b: TCP failover.
-	snapFailover := baseSnap
-	snapFailover.State = client.StateConnectedTCPFailover
-	snapFailover.ActiveTransport = "TCP"
-	snapFailover.FailoverCount = 2
-	snapFailover.StateReason = "3 consecutive probe timeouts"
-	fc.setSnapshot(snapFailover)
-	next, _ = m.Update(tickMsg(time.Now()))
-	m = next.(Model)
-	viewFailover := m.View()
-	if !strings.Contains(viewFailover, "FAILOVER") || !strings.Contains(viewFailover, "3 consecutive probe timeouts") {
-		t.Fatalf("Failover view missing expected status/reason:\n%s", viewFailover)
-	}
-
-	// State 3: Connecting.
+	// State 2: Connecting.
 	snapConn := baseSnap
 	snapConn.State = client.StateConnecting
-	snapConn.ActiveTransport = ""
 	snapConn.StateReason = "connecting to 203.0.113.10:3389"
 	fc.setSnapshot(snapConn)
 	next, _ = m.Update(tickMsg(time.Now()))
 	m = next.(Model)
-	viewConn := m.View()
-	if !strings.Contains(viewConn, "CONNECTING") {
-		t.Fatalf("Connecting view missing CONNECTING:\n%s", viewConn)
+	if !strings.Contains(m.View(), "CONNECTING") {
+		t.Fatalf("Connecting view missing CONNECTING:\n%s", m.View())
 	}
 
-	// State 4: Error / blocked with remediation guidance.
+	// State 3: Error / blocked with remediation guidance.
 	snapErr := baseSnap
 	snapErr.State = client.StateError
-	snapErr.ActiveTransport = ""
 	snapErr.LastErrorCategory = "cert_pin"
 	snapErr.LastError = "pin mismatch: got sha256:aaaa"
 	snapErr.StateReason = "pin mismatch: got sha256:aaaa"
@@ -327,46 +232,26 @@ func TestTUIModelFourStateBannerAndMetrics(t *testing.T) {
 	if !strings.Contains(viewErr, "ERROR") || !strings.Contains(viewErr, "pin mismatch") || !strings.Contains(viewErr, "preflight") {
 		t.Fatalf("Error view missing status/error/remediation:\n%s", viewErr)
 	}
+
+	// State 4: Disconnected.
+	snapDisc := baseSnap
+	snapDisc.State = client.StateDisconnected
+	snapDisc.StateReason = "disconnected"
+	fc.setSnapshot(snapDisc)
+	next, _ = m.Update(tickMsg(time.Now()))
+	m = next.(Model)
+	if !strings.Contains(m.View(), "DISCONNECTED") {
+		t.Fatalf("Disconnected view missing DISCONNECTED:\n%s", m.View())
+	}
 }
 
 func TestTUIModelHotkeysControls(t *testing.T) {
 	t.Parallel()
 
 	fc := newFakeClient(client.ClientStatusSnapshot{
-		State:               client.StateConnectedUDP,
-		ConfiguredTransport: transport.TransportAuto,
-		MaxMbps:             10,
+		State: client.StateConnected,
 	})
 	m := NewModel(fc, Options{})
-
-	// 'm' cycles auto -> udp -> tcp -> auto.
-	m = applyKey(t, m, tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'m'}})
-	m = applyKey(t, m, tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'m'}})
-	m = applyKey(t, m, tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'m'}})
-	if len(fc.setTransportCalls) != 3 ||
-		fc.setTransportCalls[0] != transport.TransportUDP ||
-		fc.setTransportCalls[1] != transport.TransportTCP ||
-		fc.setTransportCalls[2] != transport.TransportAuto {
-		t.Fatalf("SetTransportMode calls = %v, want [udp tcp auto]", fc.setTransportCalls)
-	}
-
-	// '+' / '-' adjust MaxMbps in ±5 steps and clamp at 0.
-	m = applyKey(t, m, tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'+'}})
-	m = applyKey(t, m, tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'-'}})
-	m = applyKey(t, m, tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'-'}})
-	m = applyKey(t, m, tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'-'}})
-	m = applyKey(t, m, tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'-'}})
-	if len(fc.setMaxMbpsCalls) != 5 ||
-		fc.setMaxMbpsCalls[0] != 15 ||
-		fc.setMaxMbpsCalls[1] != 10 ||
-		fc.setMaxMbpsCalls[2] != 5 ||
-		fc.setMaxMbpsCalls[3] != 0 ||
-		fc.setMaxMbpsCalls[4] != 0 {
-		t.Fatalf("SetMaxMbps calls = %v, want [15 10 5 0 0]", fc.setMaxMbpsCalls)
-	}
-	if !strings.Contains(m.View(), "unlimited") {
-		t.Fatalf("expected unlimited ceiling in view after clamping to 0:\n%s", m.View())
-	}
 
 	// 'r' triggers Reconnect.
 	m = applyKey(t, m, tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'r'}})
@@ -387,16 +272,15 @@ func TestTUIModelPreflightExportAndPrivacy(t *testing.T) {
 
 	const pinHex = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
 	fc := newFakeClient(client.ClientStatusSnapshot{
-		State:      client.StateConnectedUDP,
+		State:      client.StateConnected,
 		ServerAddr: "203.0.113.55:3389",
-		UDPAddr:    "203.0.113.56:4433",
 		SOCKSAddr:  "127.0.0.1:1080",
 		CertPins:   []string{"sha256:" + pinHex},
 		Streams: []client.StreamSnapshot{
-			{ID: 1, Target: "secret-target.corp:443", Plane: "UDP"},
+			{ID: 1, Target: "secret-target.corp:443"},
 		},
 		RecentStreams: []client.RecentStreamSnapshot{
-			{ID: 9, Target: "recent-secret.corp:8443", Plane: "TCP", Duration: 120 * time.Millisecond, BytesTX: 512, BytesRX: 1024, Outcome: "closed", ClosedAt: time.Now()},
+			{ID: 9, Target: "recent-secret.corp:8443", Duration: 120 * time.Millisecond, BytesTX: 512, BytesRX: 1024, Outcome: "closed", ClosedAt: time.Now()},
 		},
 	})
 	fc.LogStore().Logger("client").Info("connected to peer",
@@ -406,7 +290,6 @@ func TestTUIModelPreflightExportAndPrivacy(t *testing.T) {
 	)
 	fc.preflightReport = client.PreflightReport{
 		ServerAddr:    "203.0.113.55:3389",
-		Transport:     "auto",
 		PresentedPin:  "sha256:" + pinHex,
 		TotalDuration: 15 * time.Millisecond,
 		Stages: []client.PreflightStage{
@@ -414,8 +297,7 @@ func TestTUIModelPreflightExportAndPrivacy(t *testing.T) {
 			{Number: 2, Name: "X.224 CR/CC", Status: client.PreflightPass, Duration: 4 * time.Millisecond, Detail: "selectedProtocol=0x2"},
 			{Number: 3, Name: "uTLS + Cert Pin", Status: client.PreflightFail, Duration: 5 * time.Millisecond, Detail: "pin mismatch presented=sha256:" + pinHex, Remediation: "update -pin"},
 			{Number: 4, Name: "Knock + Session Grant", Status: client.PreflightSkip, Detail: "skipped"},
-			{Number: 5, Name: "UDP Cover Handshake", Status: client.PreflightSkip, Detail: "skipped"},
-			{Number: 6, Name: "SOCKS5 Target Dial", Status: client.PreflightSkip, Detail: "skipped"},
+			{Number: 5, Name: "SOCKS5 Target Dial", Status: client.PreflightSkip, Detail: "skipped"},
 		},
 	}
 
@@ -426,7 +308,7 @@ func TestTUIModelPreflightExportAndPrivacy(t *testing.T) {
 	// 'd' opens drawer immediately in running state, then shows stages when cmd completes.
 	next, dCmd := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'d'}})
 	m = next.(Model)
-	if !strings.Contains(m.View(), "Running 6-stage preflight check") {
+	if !strings.Contains(m.View(), "Running 5-stage preflight check") {
 		t.Fatalf("expected running preflight indicator:\n%s", m.View())
 	}
 	next, _ = m.Update(dCmd())
@@ -477,9 +359,9 @@ func TestTUIModelPreflightExportAndPrivacy(t *testing.T) {
 func TestTUIModelLogsFilterPauseHelpResizeAndQuit(t *testing.T) {
 	t.Parallel()
 
-	fc := newFakeClient(client.ClientStatusSnapshot{State: client.StateConnectedUDP})
+	fc := newFakeClient(client.ClientStatusSnapshot{State: client.StateConnected})
 	fc.LogStore().Logger("client").Info("alpha tcp event")
-	fc.LogStore().Logger("client").Info("beta udp event")
+	fc.LogStore().Logger("client").Info("beta event")
 
 	m := NewModel(fc, Options{})
 	next, _ := m.Update(tea.WindowSizeMsg{Width: 110, Height: 34})
@@ -492,12 +374,13 @@ func TestTUIModelLogsFilterPauseHelpResizeAndQuit(t *testing.T) {
 		t.Fatalf("typing 'q' during filter mode returned non-nil cmd")
 	}
 	m = applyKey(t, m, tea.KeyMsg{Type: tea.KeyBackspace})
-	m = applyKey(t, m, tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'u'}})
-	m = applyKey(t, m, tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'d'}})
-	m = applyKey(t, m, tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'p'}})
+	m = applyKey(t, m, tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'b'}})
+	m = applyKey(t, m, tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'e'}})
+	m = applyKey(t, m, tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'t'}})
+	m = applyKey(t, m, tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'a'}})
 	m = applyKey(t, m, tea.KeyMsg{Type: tea.KeyEnter})
 	filteredView := m.View()
-	if !strings.Contains(filteredView, "beta udp event") || strings.Contains(filteredView, "alpha tcp event") {
+	if !strings.Contains(filteredView, "beta event") || strings.Contains(filteredView, "alpha tcp event") {
 		t.Fatalf("log filter failed:\n%s", filteredView)
 	}
 
@@ -567,7 +450,7 @@ func TestTUIRunProgramHeadlessLoop(t *testing.T) {
 		PlainWriter: &plain,
 	})
 	fc := &fakeClient{
-		snap:     client.ClientStatusSnapshot{State: client.StateConnectedUDP},
+		snap:     client.ClientStatusSnapshot{State: client.StateConnected},
 		logStore: store,
 	}
 
@@ -598,12 +481,11 @@ func TestTUIViewRendersRecentStreamsWithoutActiveStreams(t *testing.T) {
 	t.Parallel()
 
 	fc := newFakeClient(client.ClientStatusSnapshot{
-		State: client.StateConnectedUDP,
+		State: client.StateConnected,
 		RecentStreams: []client.RecentStreamSnapshot{
 			{
 				ID:       4,
 				Target:   "completed.example.org:443",
-				Plane:    "UDP",
 				Duration: 250 * time.Millisecond,
 				BytesTX:  2048,
 				BytesRX:  4096,
@@ -617,7 +499,7 @@ func TestTUIViewRendersRecentStreamsWithoutActiveStreams(t *testing.T) {
 	m = next.(Model)
 
 	view := m.View()
-	for _, want := range []string{"Recent Streams (1)", "completed.example.org:443", "UDP", "closed"} {
+	for _, want := range []string{"Recent Streams (1)", "completed.example.org:443", "closed"} {
 		if !strings.Contains(view, want) {
 			t.Fatalf("TUI view missing recent stream info %q:\n%s", want, view)
 		}

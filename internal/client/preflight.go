@@ -21,7 +21,6 @@ type PreflightStatus string
 
 const (
 	PreflightPass PreflightStatus = "pass"
-	PreflightWarn PreflightStatus = "warn"
 	PreflightFail PreflightStatus = "fail"
 	PreflightSkip PreflightStatus = "skip"
 )
@@ -38,26 +37,19 @@ type PreflightStage struct {
 
 // PreflightOptions configures optional behavior for RunPreflight.
 type PreflightOptions struct {
-	// Target is an optional host:port destination for opt-in Stage 6 proxy
-	// stream dialing. Empty skips Stage 6 so no third-party traffic is emitted.
+	// Target is an optional host:port destination for opt-in Stage 5 proxy
+	// stream dialing. Empty skips Stage 5 so no third-party traffic is emitted.
 	Target string
 	// Timeout bounds individual preflight network stages (0 defaults to 5s).
 	Timeout time.Duration
-	// UDPHandshakeTimeout optionally overrides Stage 5's UDP cover handshake
-	// timeout (0 uses the transport default).
-	UDPHandshakeTimeout time.Duration
 }
 
-// PreflightReport summarizes all 6 stages of an isolated client preflight check.
+// PreflightReport summarizes all 5 stages of an isolated client preflight check.
 type PreflightReport struct {
 	ServerAddr    string           `json:"server_addr"`
-	UDPAddr       string           `json:"udp_addr,omitempty"`
-	Transport     string           `json:"transport"`
 	Target        string           `json:"target,omitempty"`
 	PresentedPin  string           `json:"presented_pin,omitempty"`
 	TCPRTT        time.Duration    `json:"tcp_rtt,omitempty"`
-	UDPRTT        time.Duration    `json:"udp_rtt,omitempty"`
-	AutoThreshold time.Duration    `json:"auto_threshold,omitempty"`
 	Stages        []PreflightStage `json:"stages"`
 	TotalDuration time.Duration    `json:"total_duration"`
 }
@@ -81,10 +73,6 @@ func (r PreflightReport) HasFailures() bool {
 func (r PreflightReport) Format() string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "rdp-broker preflight check: server=%s", r.ServerAddr)
-	if r.UDPAddr != "" && r.UDPAddr != r.ServerAddr {
-		fmt.Fprintf(&b, " udp=%s", r.UDPAddr)
-	}
-	fmt.Fprintf(&b, " transport=%s", r.Transport)
 	if r.Target != "" {
 		fmt.Fprintf(&b, " target=%s", r.Target)
 	}
@@ -116,7 +104,7 @@ func (r PreflightReport) WriteReport(w io.Writer) error {
 	return err
 }
 
-// RunPreflight executes an isolated, user-triggered 6-stage preflight check
+// RunPreflight executes an isolated, user-triggered 5-stage preflight check
 // against the configured server without touching any active client session or
 // local SOCKS5 listener.
 func RunPreflight(ctx context.Context, cfg Config, opts PreflightOptions) PreflightReport {
@@ -129,30 +117,15 @@ func RunPreflight(ctx context.Context, cfg Config, opts PreflightOptions) Prefli
 		stageTimeout = defaultPreflightStageTimeout
 	}
 
-	mode, modeErr := transport.ParseTransportMode(string(cfg.Transport))
-	transportLabel := string(mode)
-	if modeErr != nil {
-		transportLabel = string(cfg.Transport)
-	}
-
-	udpAddr := cfg.UDPAddr
-	udpPinned := udpAddr != ""
-	if udpAddr == "" {
-		udpAddr = cfg.ServerAddr
-	}
-
 	report := PreflightReport{
 		ServerAddr: cfg.ServerAddr,
-		UDPAddr:    udpAddr,
-		Transport:  transportLabel,
 		Target:     opts.Target,
 		Stages: []PreflightStage{
 			{Number: 1, Name: "TCP Dial", Status: PreflightSkip},
 			{Number: 2, Name: "X.224 CR/CC", Status: PreflightSkip},
 			{Number: 3, Name: "uTLS + Cert Pin", Status: PreflightSkip},
 			{Number: 4, Name: "Knock + Session Grant", Status: PreflightSkip},
-			{Number: 5, Name: "UDP Cover Handshake", Status: PreflightSkip},
-			{Number: 6, Name: "SOCKS5 Target Dial", Status: PreflightSkip},
+			{Number: 5, Name: "SOCKS5 Target Dial", Status: PreflightSkip},
 		},
 	}
 	skipRemaining := func(fromIdx int, reason string) {
@@ -166,7 +139,7 @@ func RunPreflight(ctx context.Context, cfg Config, opts PreflightOptions) Prefli
 	if err := cfg.Validate(); err != nil {
 		report.Stages[0].Status = PreflightFail
 		report.Stages[0].Detail = fmt.Sprintf("invalid client configuration: %v", err)
-		report.Stages[0].Remediation = "Fix the invalid client configuration flags (e.g. provide -pin or -insecure, non-empty PSK, and valid -transport)."
+		report.Stages[0].Remediation = "Fix the invalid client configuration flags (e.g. provide -pin or -insecure and non-empty PSK)."
 		skipRemaining(1, "skipped because configuration validation failed")
 		return report
 	}
@@ -277,123 +250,67 @@ func RunPreflight(ctx context.Context, cfg Config, opts PreflightOptions) Prefli
 	_ = tlsConn.SetDeadline(time.Time{})
 	if err != nil {
 		report.Stages[3].Status = PreflightFail
-		report.Stages[3].Detail = fmt.Sprintf("failed to read 48-byte v3 session grant (%v); server likely rejected knock and spliced connection to decoy", err)
+		report.Stages[3].Detail = fmt.Sprintf("failed to read 8-byte v4 session grant (%v); server likely rejected knock and spliced connection to decoy", err)
 		report.Stages[3].Remediation = "Verify client and server PSKs match (-psk / -psk-file / RDP_BROKER_PSK) and UTC system clocks on both hosts are synchronized within ±30s."
 		skipRemaining(4, "skipped because Stage 4 (Knock + Session Grant) failed")
 		return report
 	}
 	report.Stages[3].Status = PreflightPass
-	report.Stages[3].Detail = fmt.Sprintf("received v3 session grant (sessionID=%08x, udp=%t, fec=%d:%d, hop=%d-%d/%ds)",
-		grant.SessionID, grant.Flags&proto.GrantFlagUDP != 0, grant.FECData, grant.FECParity, grant.PortMin, grant.PortMax, grant.HopSeconds)
+	report.Stages[3].Detail = fmt.Sprintf("received v4 session grant (sessionID=%08x)", grant.SessionID)
 
-	// Stage 5: UDP Cover Handshake.
-	threshold := transport.AutoSlowUDPThreshold(tcpRTT)
-	report.AutoThreshold = threshold
-	var udpPF *transport.UDPPreflight
-	defer func() {
-		if udpPF != nil {
-			_ = udpPF.Close()
-		}
-	}()
+	// Stage 5: Opt-in SOCKS5 Target Dial.
+	if opts.Target == "" {
+		report.Stages[4].Status = PreflightSkip
+		report.Stages[4].Detail = "skipped (pass -doctor-target <host:port> to test end-to-end proxy stream dial)"
+		report.TotalDuration = time.Since(totalStart)
+		return report
+	}
 
 	s5Start := time.Now()
-	if mode == transport.TransportTCP {
-		report.Stages[4].Status = PreflightSkip
-		report.Stages[4].Detail = fmt.Sprintf("skipped because -transport is set to tcp (tcp_rtt=%v, auto_threshold=%v)", tcpRTT, threshold)
-	} else if grant.Flags&proto.GrantFlagUDP == 0 {
-		report.Stages[4].Status = PreflightSkip
-		report.Stages[4].Detail = "skipped because server session grant disabled UDP"
-	} else {
-		udpOpts := buildClientSessionOptions(cfg, udpAddr, udpPinned, mode, tcpRTT, opts.UDPHandshakeTimeout, log.New(io.Discard, "", 0))
-		pf, uerr := transport.RunUDPCoverHandshake(ctx, grant, udpOpts)
-		report.Stages[4].Duration = time.Since(s5Start)
-		if uerr != nil {
-			report.Stages[4].Status = PreflightFail
-			report.Stages[4].Detail = fmt.Sprintf("UDP cover handshake failed (udp_addr=%s, tcp_rtt=%v, auto_threshold=%v): %v",
-				udpAddr, tcpRTT, threshold, uerr)
-			report.Stages[4].Remediation = "Check server UDP firewall/port range (or hop range), NAT UDP path, or -udp override; -transport auto or -transport tcp can still use the TCP control channel."
-		} else {
-			udpPF = pf
-			ures := pf.Result()
-			report.UDPRTT = ures.RTT
-			report.AutoThreshold = ures.AutoThreshold
-			if ures.AutoSelects == transport.TransportUDP {
-				report.Stages[4].Status = PreflightPass
-				report.Stages[4].Detail = fmt.Sprintf("UDP cover handshake succeeded (udp_rtt=%v, tcp_rtt=%v, auto_threshold=%v): -transport auto selects UDP",
-					ures.RTT, tcpRTT, ures.AutoThreshold)
-			} else if mode == transport.TransportAuto {
-				report.Stages[4].Status = PreflightWarn
-				report.Stages[4].Detail = fmt.Sprintf("UDP cover handshake succeeded (udp_rtt=%v > auto_threshold=%v, tcp_rtt=%v): -transport auto selects TCP",
-					ures.RTT, ures.AutoThreshold, tcpRTT)
-				report.Stages[4].Remediation = "UDP works but latency exceeds the auto threshold; -transport auto will start on TCP until probes recover, or pass -transport udp to force UDP."
-			} else {
-				report.Stages[4].Status = PreflightPass
-				report.Stages[4].Detail = fmt.Sprintf("UDP cover handshake succeeded (udp_rtt=%v > auto_threshold=%v, tcp_rtt=%v): -transport auto would select TCP, but -transport udp keeps UDP",
-					ures.RTT, ures.AutoThreshold, tcpRTT)
-			}
-		}
-	}
-
-	// Stage 6: Opt-in SOCKS5 Target Dial.
-	if opts.Target == "" {
-		report.Stages[5].Status = PreflightSkip
-		report.Stages[5].Detail = "skipped (pass -doctor-target <host:port> to test end-to-end proxy stream dial)"
-		report.TotalDuration = time.Since(totalStart)
-		return report
-	}
-
-	s6Start := time.Now()
 	rawAddr, err := proto.EncodeSOCKS5Addr(opts.Target)
 	if err != nil {
-		report.Stages[5].Duration = time.Since(s6Start)
-		report.Stages[5].Status = PreflightFail
-		report.Stages[5].Detail = fmt.Sprintf("invalid -doctor-target %q: %v", opts.Target, err)
-		report.Stages[5].Remediation = "Pass -doctor-target in host:port form (e.g. 198.51.100.10:443 or [2001:db8::1]:443)."
+		report.Stages[4].Duration = time.Since(s5Start)
+		report.Stages[4].Status = PreflightFail
+		report.Stages[4].Detail = fmt.Sprintf("invalid -doctor-target %q: %v", opts.Target, err)
+		report.Stages[4].Remediation = "Pass -doctor-target in host:port form (e.g. 198.51.100.10:443 or [2001:db8::1]:443)."
 		report.TotalDuration = time.Since(totalStart)
 		return report
 	}
 
-	sessionOpts := buildClientSessionOptions(cfg, udpAddr, udpPinned, mode, tcpRTT, 0, log.New(io.Discard, "", 0))
-	var router *transport.FailoverRouter
-	if udpPF != nil {
-		router, err = udpPF.DialRouter(tlsConn, sessionOpts)
-	} else {
-		sessionOpts.Transport = transport.TransportTCP
-		router, err = transport.DialClientSession(ctx, tlsConn, grant, sessionOpts)
-	}
+	sess, err := transport.DialClientSession(tlsConn, grant, transport.ClientSessionOptions{
+		ServerAddr: cfg.ServerAddr,
+		TCPRTT:     tcpRTT,
+		Logger:     log.New(io.Discard, "", 0),
+	})
 	if err != nil {
-		report.Stages[5].Duration = time.Since(s6Start)
-		report.Stages[5].Status = PreflightFail
-		report.Stages[5].Detail = fmt.Sprintf("failed to open isolated proxy mux session: %v", err)
-		report.Stages[5].Remediation = "Check server stability and control channel connectivity."
+		report.Stages[4].Duration = time.Since(s5Start)
+		report.Stages[4].Status = PreflightFail
+		report.Stages[4].Detail = fmt.Sprintf("failed to open isolated proxy mux session: %v", err)
+		report.Stages[4].Remediation = "Check server stability and control channel connectivity."
 		report.TotalDuration = time.Since(totalStart)
 		return report
 	}
-	activeConn = nil // Ownership transferred to router.
-	defer router.Close()
+	activeConn = nil // Ownership transferred to sess.
+	defer sess.Close()
 
-	plane := router.ActivePlane()
-	stream, err := router.OpenProxyStream(rawAddr)
-	report.Stages[5].Duration = time.Since(s6Start)
+	stream, err := sess.OpenProxyStream(rawAddr)
+	report.Stages[4].Duration = time.Since(s5Start)
 	if err != nil {
-		report.Stages[5].Status = PreflightFail
+		report.Stages[4].Status = PreflightFail
 		if errors.Is(err, proto.ErrTargetUnreachable) {
-			report.Stages[5].Detail = fmt.Sprintf("target %s unreachable from server (%v; possible egress ACL block or closed destination port)", opts.Target, err)
-			report.Stages[5].Remediation = "Verify the target host:port is reachable from rdp-broker-server; if targeting a loopback, private, or link-local IP, note that rdp-broker-server blocks non-public egress by default unless -allow-private is enabled."
+			report.Stages[4].Detail = fmt.Sprintf("target %s unreachable from server (%v; possible egress ACL block or closed destination port)", opts.Target, err)
+			report.Stages[4].Remediation = "Verify the target host:port is reachable from rdp-broker-server; if targeting a loopback, private, or link-local IP, note that rdp-broker-server blocks non-public egress by default unless -allow-private is enabled."
 		} else {
-			report.Stages[5].Detail = fmt.Sprintf("transport failure opening proxy stream to %s: %v", opts.Target, err)
-			report.Stages[5].Remediation = "Control channel or mux failed while opening the proxy stream; verify server health and network connectivity."
+			report.Stages[4].Detail = fmt.Sprintf("transport failure opening proxy stream to %s: %v", opts.Target, err)
+			report.Stages[4].Remediation = "Control channel or mux failed while opening the proxy stream; verify server health and network connectivity."
 		}
 		report.TotalDuration = time.Since(totalStart)
 		return report
 	}
 	_ = stream.Close()
 
-	report.Stages[5].Status = PreflightPass
-	report.Stages[5].Detail = fmt.Sprintf("proxy stream dial to %s succeeded (plane=%s)", opts.Target, router.ActivePlane())
-	if plane != "" && plane != router.ActivePlane() {
-		report.Stages[5].Detail = fmt.Sprintf("proxy stream dial to %s succeeded (plane=%s, initial=%s)", opts.Target, router.ActivePlane(), plane)
-	}
+	report.Stages[4].Status = PreflightPass
+	report.Stages[4].Detail = fmt.Sprintf("proxy stream dial to %s succeeded (transport=TCP)", opts.Target)
 	report.TotalDuration = time.Since(totalStart)
 	return report
 }

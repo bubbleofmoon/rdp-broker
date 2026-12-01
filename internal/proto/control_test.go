@@ -54,14 +54,9 @@ func TestClientControlHandshakeSuccessAndSelectedProtocols(t *testing.T) {
 	cert, pin := selfSignedControlCert(t)
 	tlsCfg := &tls.Config{Certificates: []tls.Certificate{cert}, MinVersion: tls.VersionTLS12}
 	wantGrant := SessionGrant{
-		Version:    GrantVersion,
-		Flags:      GrantFlagUDP | GrantFlagHop,
-		SessionID:  0xaabbccdd,
-		FECData:    4,
-		FECParity:  1,
-		PortMin:    42100,
-		PortMax:    42199,
-		HopSeconds: 60,
+		Version:   GrantVersion,
+		Flags:     0,
+		SessionID: 0xaabbccdd,
 	}
 
 	for _, sel := range []uint32{RDPProtocolSSL, RDPProtocolHybrid, RDPProtocolHybridEx} {

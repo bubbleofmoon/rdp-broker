@@ -52,8 +52,6 @@ func TestE2EServerTelemetryAdminPprofAndTeardown(t *testing.T) {
 			ListenAddr:   "127.0.0.1:0",
 			FallbackAddr: decoyAddr,
 			PSK:          testPSK,
-			UDPPorts:     "42400-42419",
-			HopInterval:  5 * time.Second,
 			AdminAddr:    "127.0.0.1:0",
 			AdminToken:   adminToken,
 			Pprof:        true,
@@ -73,12 +71,11 @@ func TestE2EServerTelemetryAdminPprofAndTeardown(t *testing.T) {
 		}()
 
 		cl := client.New(client.Config{
-			ServerAddr:  srv.Addr().String(),
-			SOCKSAddr:   "127.0.0.1:0",
-			PSK:         testPSK,
-			Insecure:    true,
-			ProbeJitter: fastTestProbeJitter,
-			Logger:      logger,
+			ServerAddr: srv.Addr().String(),
+			SOCKSAddr:  "127.0.0.1:0",
+			PSK:        testPSK,
+			Insecure:   true,
+			Logger:     logger,
 		})
 		if err := cl.Start(); err != nil {
 			t.Fatalf("client.Start: %v", err)
@@ -96,19 +93,7 @@ func TestE2EServerTelemetryAdminPprofAndTeardown(t *testing.T) {
 			t.Fatal("expected loopback SOCKS5 dial to be blocked by egress ACL")
 		}
 
-		// 2. Send a malformed UDP packet to trigger bad_header.
-		udpTarget, err := net.ResolveUDPAddr("udp", srv.Addr().String())
-		if err != nil {
-			t.Fatal(err)
-		}
-		udpSender, err := net.ListenPacket("udp", "127.0.0.1:0")
-		if err != nil {
-			t.Fatal(err)
-		}
-		_, _ = udpSender.WriteTo([]byte{0xde, 0xad, 0xbe, 0xef}, udpTarget)
-		_ = udpSender.Close()
-
-		// 3. Send a non-TLS X.224 probe and an invalid-HMAC ClientHello probe and verify decoy parity.
+		// 2. Send a non-TLS X.224 probe and an invalid-HMAC ClientHello probe and verify decoy parity.
 		legacyConn, err := net.DialTimeout("tcp", srv.Addr().String(), 2*time.Second)
 		if err != nil {
 			t.Fatal(err)
@@ -175,9 +160,7 @@ func TestE2EServerTelemetryAdminPprofAndTeardown(t *testing.T) {
 				snap.Knocks.InvalidHMAC >= 1 &&
 				snap.DecoySplices.NonTLSX224 >= 1 &&
 				snap.DecoySplices.FailedKnock >= 1 &&
-				snap.UDPDrops.BadHeader >= 1 &&
-				snap.EgressBlocked >= 1 &&
-				len(snap.ActiveHopPorts) > 0 {
+				snap.EgressBlocked >= 1 {
 				break
 			}
 			if time.Now().After(deadline) {
@@ -185,13 +168,8 @@ func TestE2EServerTelemetryAdminPprofAndTeardown(t *testing.T) {
 			}
 			time.Sleep(25 * time.Millisecond)
 		}
-		for _, p := range snap.ActiveHopPorts {
-			if p < 42400 || p > 42419 {
-				t.Fatalf("ActiveHopPorts contains out-of-range port %d: %v", p, snap.ActiveHopPorts)
-			}
-		}
 
-		// 5. Verify /api/v1/logs and /debug/pprof/
+		// 3. Verify /api/v1/logs and /debug/pprof/
 		rLogs, logsBody := adminGet(t, base+"/api/v1/logs?level=warn&limit=20", adminToken)
 		if rLogs.StatusCode != http.StatusOK {
 			t.Fatalf("GET /api/v1/logs = %d", rLogs.StatusCode)
@@ -223,7 +201,7 @@ func TestE2EServerTelemetryAdminPprofAndTeardown(t *testing.T) {
 		closedSrv = true
 	}
 
-	// Warm up one-time global kcp-go/stdlib pools before capturing baseline.
+	// Warm up one-time global stdlib pools before capturing baseline.
 	runCycle()
 	baseline := runtime.NumGoroutine() + 2 // tolerate startDecoy listener registered on t.Cleanup
 

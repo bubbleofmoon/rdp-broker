@@ -32,7 +32,7 @@ import (
 // TestRealClientSChannelWireProfile verifies the real client.Client emits a
 // Windows 11 25H2 SChannel ClientHello (32-byte legacy_session_id, 0x0301 record
 // version, no GREASE, no ALPN, conditional SNI, 20 ciphers, 10 extensions,
-// exact JA3/JA4) and completes a full SOCKS5-over-UDP-and-TLS tunnel request.
+// exact JA3/JA4) and completes a full SOCKS5-over-TLS tunnel request.
 func TestRealClientSChannelWireProfile(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct {
@@ -51,7 +51,6 @@ func TestRealClientSChannelWireProfile(t *testing.T) {
 
 			cl := client.New(client.Config{
 				ServerAddr: tapAddr,
-				UDPAddr:    srv.Addr().String(),
 				SOCKSAddr:  "127.0.0.1:0",
 				PSK:        testPSK,
 				SNI:        tc.sni,
@@ -373,10 +372,7 @@ func TestClientAcceptsSelectedProtocolVariants(t *testing.T) {
 					defer tc.Close()
 					_ = proto.WriteSessionGrant(tc, proto.SessionGrant{
 						Version:   proto.GrantVersion,
-						Flags:     0,
 						SessionID: 0x01020304,
-						FECData:   10,
-						FECParity: 3,
 					})
 					_, _ = io.Copy(io.Discard, tc)
 				}(c)
@@ -479,8 +475,8 @@ func TestServerAcceptsStructuralX224Variants(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ReadSessionGrant: %v", err)
 	}
-	if grant.Version != 3 {
-		t.Fatalf("grant.Version = %d, want 3", grant.Version)
+	if grant.Version != proto.GrantVersion {
+		t.Fatalf("grant.Version = %d, want %d", grant.Version, proto.GrantVersion)
 	}
 
 	// 2. Same valid Cookie + CorrelationInfo CR without knock is spliced cleanly to decoy.
@@ -800,40 +796,23 @@ func assertProbeSplicedToDecoy(t *testing.T, followUp []byte) {
 	}
 }
 
-// startTestServer avoids Windows Hyper-V/WinNAT UDP excluded ephemeral port
-// collisions (e.g. 61872-62071) when server.Start binds UDP on the TCP port.
 func startTestServer(t *testing.T, logger *log.Logger, fallback string) *server.Server {
 	t.Helper()
-	var lastErr error
-	for attempt := 0; attempt < 8; attempt++ {
-		addr := "127.0.0.1:0"
-		if attempt > 0 {
-			pc, err := net.ListenPacket("udp", "127.0.0.1:0")
-			if err == nil {
-				addr = pc.LocalAddr().String()
-				_ = pc.Close()
-			}
-		}
-		srv, err := server.New(server.Config{
-			ListenAddr:   addr,
-			FallbackAddr: fallback,
-			PSK:          testPSK,
-			AllowPrivate: true,
-			Logger:       logger,
-		})
-		if err != nil {
-			t.Fatalf("server.New: %v", err)
-		}
-		if err := srv.Start(); err != nil {
-			_ = srv.Close()
-			lastErr = err
-			continue
-		}
-		t.Cleanup(func() { _ = srv.Close() })
-		return srv
+	srv, err := server.New(server.Config{
+		ListenAddr:   "127.0.0.1:0",
+		FallbackAddr: fallback,
+		PSK:          testPSK,
+		AllowPrivate: true,
+		Logger:       logger,
+	})
+	if err != nil {
+		t.Fatalf("server.New: %v", err)
 	}
-	t.Fatalf("server.Start failed after retries: %v", lastErr)
-	return nil
+	if err := srv.Start(); err != nil {
+		t.Fatalf("server.Start: %v", err)
+	}
+	t.Cleanup(func() { _ = srv.Close() })
+	return srv
 }
 
 func buildUTLSClientHelloBytes(t *testing.T, keep32ByteSessionID bool, random, sessionID []byte) []byte {

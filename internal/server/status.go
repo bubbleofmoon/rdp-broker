@@ -2,8 +2,6 @@ package server
 
 import (
 	"time"
-
-	"github.com/bubbleofmoon/rdp-broker/internal/transport"
 )
 
 // Version identifies the server build generation exposed in telemetry snapshots.
@@ -34,20 +32,18 @@ type KnockStats struct {
 
 // ServerStatusSnapshot is a point-in-time read-only telemetry view of Server.
 type ServerStatusSnapshot struct {
-	Version        string                       `json:"version"`
-	ListenAddr     string                       `json:"listen_addr"`
-	CertPin        string                       `json:"cert_pin"`
-	CertNotAfter   time.Time                    `json:"cert_not_after"`
-	UptimeSeconds  int64                        `json:"uptime_seconds"`
-	StartedAt      time.Time                    `json:"started_at"`
-	ActiveSessions int64                        `json:"active_sessions"`
-	PendingConns   SemaphoreUsage               `json:"pending_conns"`
-	FallbackConns  SemaphoreUsage               `json:"fallback_conns"`
-	DecoySplices   DecoySpliceStats             `json:"decoy_splices"`
-	Knocks         KnockStats                   `json:"knocks"`
-	UDPDrops       transport.ServerUDPDropStats `json:"udp_drops"`
-	EgressBlocked  uint64                       `json:"egress_blocked"`
-	ActiveHopPorts []uint16                     `json:"active_hop_ports"`
+	Version        string           `json:"version"`
+	ListenAddr     string           `json:"listen_addr"`
+	CertPin        string           `json:"cert_pin"`
+	CertNotAfter   time.Time        `json:"cert_not_after"`
+	UptimeSeconds  int64            `json:"uptime_seconds"`
+	StartedAt      time.Time        `json:"started_at"`
+	ActiveSessions int64            `json:"active_sessions"`
+	PendingConns   SemaphoreUsage   `json:"pending_conns"`
+	FallbackConns  SemaphoreUsage   `json:"fallback_conns"`
+	DecoySplices   DecoySpliceStats `json:"decoy_splices"`
+	Knocks         KnockStats       `json:"knocks"`
+	EgressBlocked  uint64           `json:"egress_blocked"`
 }
 
 // Status returns a point-in-time read-only telemetry snapshot backed by
@@ -67,14 +63,6 @@ func (s *Server) Status() ServerStatusSnapshot {
 		}
 	}
 
-	var hopPorts []uint16
-	if s.udp != nil {
-		hopPorts = s.udp.ActiveHopPorts()
-	}
-	if hopPorts == nil {
-		hopPorts = []uint16{}
-	}
-
 	return ServerStatusSnapshot{
 		Version:        Version,
 		ListenAddr:     listenAddr,
@@ -87,8 +75,6 @@ func (s *Server) Status() ServerStatusSnapshot {
 		FallbackConns:  s.gate.fallbackUsage(),
 		DecoySplices:   s.gate.decoyStats(),
 		Knocks:         s.gate.knockStats(),
-		UDPDrops:       s.udp.DropStats(),
 		EgressBlocked:  s.egressBlocked.Load(),
-		ActiveHopPorts: hopPorts,
 	}
 }

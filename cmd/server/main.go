@@ -12,7 +12,6 @@ import (
 
 	"github.com/bubbleofmoon/rdp-broker/internal/cli"
 	"github.com/bubbleofmoon/rdp-broker/internal/obs"
-	"github.com/bubbleofmoon/rdp-broker/internal/proto"
 	"github.com/bubbleofmoon/rdp-broker/internal/server"
 )
 
@@ -27,16 +26,12 @@ func parseServerArgs(args []string, errOut io.Writer) (server.Config, error) {
 	if errOut != nil {
 		fs.SetOutput(errOut)
 	}
-	listenAddr := fs.String("listen", ":3389", "TCP+UDP listen address")
+	listenAddr := fs.String("listen", ":3389", "TCP listen address")
 	fallbackAddr := fs.String("fallback", "127.0.0.1:33890", "Real xrdp decoy backend for active probes")
 	pskStr := fs.String("psk", cli.DefaultDevPSK, "Pre-shared key (prefer -psk-file or RDP_BROKER_PSK)")
 	pskFile := fs.String("psk-file", "", "Path to file containing pre-shared key (overrides -psk and RDP_BROKER_PSK)")
 	certFile := fs.String("cert", "", "Optional TLS cert PEM (with -key; auto-persists ./rdp-broker-cert.pem if both omitted)")
 	keyFile := fs.String("key", "", "Optional TLS key PEM (with -cert; auto-persists ./rdp-broker-key.pem if both omitted)")
-	fecStr := fs.String("fec", proto.DefaultFEC, "Reed-Solomon FEC shards <data>:<parity> (0:0 disables FEC)")
-	mbps := fs.Int("mbps", 50, "Max UDP KCP rate ceiling in Mbps (0 = unlimited)")
-	udpPorts := fs.String("udp-ports", "", "Optional UDP port-hopping range <min>-<max> (empty disables hopping)")
-	hopInterval := fs.Duration("hop-interval", proto.DefaultHopInterval, "UDP port-hopping bucket interval (1s..3600s)")
 	allowPrivate := fs.Bool("allow-private", false, "Allow proxy egress to loopback/private/link-local targets (dev/test only)")
 	replayFile := fs.String("replay-file", defaultReplayFile, "Path to persistent knock replay log (empty disables disk persistence)")
 	logLevel := fs.String("log-level", "info", "Log verbosity: info or debug")
@@ -49,12 +44,6 @@ func parseServerArgs(args []string, errOut io.Writer) (server.Config, error) {
 	if strings.TrimSpace(*logLevel) == "" {
 		return server.Config{}, errors.New("invalid -log-level: empty value")
 	}
-	if *fecStr == "" {
-		return server.Config{}, errors.New("invalid -fec: empty value")
-	}
-	if *hopInterval == 0 {
-		return server.Config{}, errors.New("invalid -hop-interval: must be non-zero (1s..3600s)")
-	}
 	psk, err := cli.ResolvePSKFromFlagSet(fs, *pskFile, *pskStr)
 	if err != nil {
 		return server.Config{}, err
@@ -65,10 +54,6 @@ func parseServerArgs(args []string, errOut io.Writer) (server.Config, error) {
 		PSK:          psk,
 		CertFile:     *certFile,
 		KeyFile:      *keyFile,
-		FEC:          *fecStr,
-		UDPPorts:     *udpPorts,
-		HopInterval:  *hopInterval,
-		MaxMbps:      *mbps,
 		AllowPrivate: *allowPrivate,
 		ReplayFile:   *replayFile,
 		LogLevel:     strings.ToLower(strings.TrimSpace(*logLevel)),

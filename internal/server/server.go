@@ -1,6 +1,5 @@
 // Package server implements the rdp-broker server: an RDP-shaped TCP listener that
-// transparently falls back to a real RDP daemon for unauthenticated probes,
-// plus the authenticated UDP data plane.
+// transparently falls back to a real RDP daemon for unauthenticated probes.
 package server
 
 import (
@@ -35,8 +34,7 @@ const (
 )
 
 type Config struct {
-	// ListenAddr is the TCP+UDP listen address. Port 0 picks a free port that
-	// is then reused for UDP.
+	// ListenAddr is the TCP listen address.
 	ListenAddr string
 	// FallbackAddr is a real xrdp/RDP decoy endpoint used to answer active probes.
 	// Empty disables the decoy (synthesizes local X.224 CC and drops probes).
@@ -46,16 +44,6 @@ type Config struct {
 	KeyFile      string
 	AutoCertFile string
 	AutoKeyFile  string
-	// FEC configures Reed-Solomon data:parity shards (e.g. "10:3", "0:0" disables; empty defaults to "10:3").
-	FEC string
-	// UDPPorts optionally enables dynamic UDP port hopping across "<min>-<max>".
-	// Empty disables hopping.
-	UDPPorts string
-	// HopInterval configures the UDP hop bucket duration (1s..3600s, whole
-	// seconds; zero defaults to 180s when UDPPorts is non-empty).
-	HopInterval time.Duration
-	// MaxMbps bounds the per-session UDP KCP sending rate in Mbps (0 = unlimited).
-	MaxMbps int
 	// MaxPendingConns caps concurrent pre-auth connections (0 defaults to 64).
 	MaxPendingConns int
 	// MaxFallbackConns caps active spliced decoy connections (0 defaults to 128).
@@ -93,15 +81,8 @@ type Server struct {
 	certNotAfter   time.Time
 	replay         *replayGuard
 	gate           *controlGate
-	fecData        uint8
-	fecParity      uint8
-	portMin        uint16
-	portMax        uint16
-	hopSeconds     uint16
 	adminLoopback  bool
 	tcpLn          net.Listener
-	udpConn        net.PacketConn
-	udp            *transport.ServerUDPRouter
 	adminLn        net.Listener
 	adminSrv       *http.Server
 	startedAt      atomic.Pointer[time.Time]
@@ -117,19 +98,14 @@ type Server struct {
 }
 
 type validatedConfig struct {
-	fecData             uint8
-	fecParity           uint8
-	portMin             uint16
-	portMax             uint16
-	hopSeconds          uint16
 	maxPendingConns     int
 	maxFallbackConns    int
 	fallbackIdleTimeout time.Duration
 	adminLoopback       bool
 }
 
-// Validate checks server configuration parameters (PSK, cert/key pairs, FEC,
-// MaxMbps, UDPPorts, HopInterval, and slowloris concurrency/idle bounds).
+// Validate checks server configuration parameters (PSK, cert/key pairs,
+// admin config, and slowloris concurrency/idle bounds).
 func (cfg Config) Validate() error {
 	_, err := cfg.parseAndValidate()
 	return err
@@ -144,9 +120,6 @@ func (cfg Config) parseAndValidate() (validatedConfig, error) {
 	}
 	if (cfg.AutoCertFile != "") != (cfg.AutoKeyFile != "") {
 		return validatedConfig{}, errors.New("both AutoCertFile and AutoKeyFile must be provided together")
-	}
-	if cfg.MaxMbps < 0 {
-		return validatedConfig{}, errors.New("negative max mbps")
 	}
 	if cfg.MaxPendingConns < 0 {
 		return validatedConfig{}, errors.New("negative max pending conns")
@@ -178,36 +151,7 @@ func (cfg Config) parseAndValidate() (validatedConfig, error) {
 	if fallbackIdle == 0 {
 		fallbackIdle = DefaultFallbackIdleTimeout
 	}
-	fecData, fecParity := proto.DefaultFECData, proto.DefaultFECParity
-	if cfg.FEC != "" {
-		var err error
-		fecData, fecParity, err = proto.ParseFEC(cfg.FEC)
-		if err != nil {
-			return validatedConfig{}, fmt.Errorf("invalid FEC config: %w", err)
-		}
-	}
-	portMin, portMax, err := proto.ParsePortRange(cfg.UDPPorts)
-	if err != nil {
-		return validatedConfig{}, fmt.Errorf("invalid UDPPorts config: %w", err)
-	}
-	var hopSeconds uint16
-	if cfg.HopInterval != 0 {
-		hopSeconds, err = proto.ValidateHopInterval(cfg.HopInterval)
-		if err != nil {
-			return validatedConfig{}, err
-		}
-	} else if portMin > 0 {
-		hopSeconds = proto.DefaultHopSeconds
-	}
-	if portMin == 0 {
-		hopSeconds = 0
-	}
 	return validatedConfig{
-		fecData:             fecData,
-		fecParity:           fecParity,
-		portMin:             portMin,
-		portMax:             portMax,
-		hopSeconds:          hopSeconds,
 		maxPendingConns:     maxPending,
 		maxFallbackConns:    maxFallback,
 		fallbackIdleTimeout: fallbackIdle,
@@ -250,11 +194,6 @@ func New(cfg Config) (*Server, error) {
 		certPin:       certPin,
 		certNotAfter:  certNotAfter,
 		replay:        replay,
-		fecData:       vc.fecData,
-		fecParity:     vc.fecParity,
-		portMin:       vc.portMin,
-		portMax:       vc.portMax,
-		hopSeconds:    vc.hopSeconds,
 		adminLoopback: vc.adminLoopback,
 		conns:         make(map[net.Conn]struct{}),
 		ctx:           ctx,
@@ -314,64 +253,19 @@ func (s *Server) CertPin() string {
 	return s.certPin.String()
 }
 
-// listenServerSockets binds a matching TCP listener and UDP packet socket on
-// addr. When addr specifies port 0, it binds UDP first so the OS skips any
-// UDP-excluded ephemeral port ranges, then binds TCP on that same port.
-func listenServerSockets(addr string) (net.Listener, net.PacketConn, error) {
-	host, port, splitErr := net.SplitHostPort(addr)
-	if splitErr != nil || port != "0" {
-		tcpLn, err := net.Listen("tcp", addr)
-		if err != nil {
-			return nil, nil, err
-		}
-		udpConn, err := net.ListenPacket("udp", tcpLn.Addr().String())
-		if err != nil {
-			_ = tcpLn.Close()
-			return nil, nil, err
-		}
-		return tcpLn, udpConn, nil
-	}
-
-	var lastErr error
-	for range 16 {
-		udpConn, err := net.ListenPacket("udp", addr)
-		if err != nil {
-			return nil, nil, err
-		}
-		_, chosenPort, err := net.SplitHostPort(udpConn.LocalAddr().String())
-		if err != nil {
-			_ = udpConn.Close()
-			return nil, nil, err
-		}
-		tcpLn, err := net.Listen("tcp", net.JoinHostPort(host, chosenPort))
-		if err == nil {
-			return tcpLn, udpConn, nil
-		}
-		_ = udpConn.Close()
-		lastErr = err
-	}
-	return nil, nil, lastErr
-}
-
-// Start binds TCP and UDP and begins serving.
+// Start binds TCP and begins serving.
 func (s *Server) Start() error {
-	tcpLn, udpConn, err := listenServerSockets(s.cfg.ListenAddr)
+	tcpLn, err := net.Listen("tcp", s.cfg.ListenAddr)
 	if err != nil {
 		return err
 	}
 	s.tcpLn = tcpLn
-	s.udpConn = udpConn
-	s.udp = transport.NewServerUDPRouter(udpConn, transport.ServerUDPRouterOptions{
-		PSK:    s.cfg.PSK,
-		Logger: s.logger,
-	})
 	now := time.Now().UTC()
 	s.startedAt.Store(&now)
 
 	if s.cfg.AdminAddr != "" {
 		adminLn, aerr := net.Listen("tcp", s.cfg.AdminAddr)
 		if aerr != nil {
-			_ = s.udp.Close()
 			_ = tcpLn.Close()
 			return aerr
 		}
@@ -392,13 +286,11 @@ func (s *Server) Start() error {
 		}()
 	}
 
-	s.slog.Info(fmt.Sprintf("[server] listening on TCP+UDP %s (fallback=%q, cert_pin=%s, udp_ports=%q, hop_interval=%ds, allow_private=%v)",
-		tcpLn.Addr(), s.cfg.FallbackAddr, s.CertPin(), s.cfg.UDPPorts, s.hopSeconds, s.cfg.AllowPrivate))
+	s.slog.Info(fmt.Sprintf("[server] listening on TCP %s (fallback=%q, cert_pin=%s, allow_private=%v)",
+		tcpLn.Addr(), s.cfg.FallbackAddr, s.CertPin(), s.cfg.AllowPrivate))
 	s.slog.Debug("server configuration active",
 		"listen_addr", tcpLn.Addr().String(),
 		"cert_pin", s.CertPin(),
-		"fec", fmt.Sprintf("%d:%d", s.fecData, s.fecParity),
-		"max_mbps", s.cfg.MaxMbps,
 		"allow_private", s.cfg.AllowPrivate,
 	)
 
@@ -442,9 +334,6 @@ func (s *Server) Close() error {
 		}
 		if s.tcpLn != nil {
 			err = s.tcpLn.Close()
-		}
-		if s.udp != nil {
-			_ = s.udp.Close()
 		}
 		s.replay.Close()
 
@@ -518,7 +407,7 @@ func (s *Server) handleTCP(raw net.Conn) {
 	if err != nil {
 		return
 	}
-	sess, err := transport.OpenServerSession(tlsConn, s.udp, grant, s.cfg.MaxMbps, s.logger)
+	sess, err := transport.OpenServerSession(tlsConn, grant, s.logger)
 	if err != nil {
 		return
 	}
@@ -535,19 +424,7 @@ func (s *Server) newGrant() (proto.SessionGrant, error) {
 		return g, err
 	}
 	g.Version = proto.GrantVersion
-	g.Flags = proto.GrantFlagUDP
 	g.SessionID = binary.BigEndian.Uint32(idBuf[:])
-	if _, err := rand.Read(g.UDPKey[:]); err != nil {
-		return g, err
-	}
-	g.FECData = s.fecData
-	g.FECParity = s.fecParity
-	if s.portMin > 0 {
-		g.Flags |= proto.GrantFlagHop
-		g.PortMin = s.portMin
-		g.PortMax = s.portMax
-		g.HopSeconds = s.hopSeconds
-	}
 	return g, nil
 }
 
