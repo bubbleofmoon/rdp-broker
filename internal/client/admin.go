@@ -43,7 +43,7 @@ func (c *Client) newAdminHTTPServer() *http.Server {
 		Handler:           handler,
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       10 * time.Second,
-		WriteTimeout:      0, // Streaming speedtest controls its own write deadline via ResponseController.
+		WriteTimeout:      0, // check:allow-write-timeout-zero (handlers enforce per-request ResponseController deadlines).
 		IdleTimeout:       60 * time.Second,
 		MaxHeaderBytes:    1 << 16,
 		ErrorLog:          c.logger,

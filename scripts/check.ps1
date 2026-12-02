@@ -6,10 +6,35 @@ param(
     [switch]$Linux,
     [switch]$LintOnly,
     [string]$E2E = "",
+    [string[]]$Pkg = @(),
+    [string]$Run = "",
     [string]$FuzzTime = "3s"
 )
 
 $ErrorActionPreference = "Stop"
+
+function Invoke-GoTestWithTimingWarn {
+    param([string[]]$TestArgs)
+    $lines = New-Object System.Collections.Generic.List[string]
+    & go @TestArgs | ForEach-Object {
+        Write-Host $_
+        $lines.Add([string]$_)
+    }
+    $rc = $LASTEXITCODE
+    if ($rc -ne 0) {
+        throw "go test failed with exit $rc"
+    }
+    foreach ($line in $lines) {
+        if ($line -match '^ok\s+(\S+)\s+([0-9]+(?:\.[0-9]+)?)s\b') {
+            $pkgName = $Matches[1]
+            $sec = [double]$Matches[2]
+            $threshold = if ($pkgName -match '/internal/(updater|e2e)($|/)') { 35.0 } else { 15.0 }
+            if ($sec -gt $threshold) {
+                Write-Warning "[check][warn] slow test package $pkgName took ${sec}s (threshold ${threshold}s)"
+            }
+        }
+    }
+}
 
 function Resolve-GoBin {
     $cmd = Get-Command go -ErrorAction SilentlyContinue
@@ -284,6 +309,37 @@ try {
         throw "package-level *Fn/*Hook var found in production code (use explicit dependency injection seams)"
     }
 
+    Write-Host "[check] non-test unbounded WriteTimeout check"
+    $wtHits = Get-ChildItem -Path $modDir -Include "*.go" -Exclude "*_test.go" -Recurse |
+        Select-String -Pattern '\bWriteTimeout\s*:\s*0\b' |
+        Where-Object { $_.Line -notmatch '//\s*check:allow-write-timeout-zero' }
+    if ($wtHits) {
+        $wtHits | ForEach-Object { Write-Host "$($_.Path):$($_.LineNumber): $($_.Line.Trim())" }
+        throw "unbounded WriteTimeout: 0 found in production code (enforce a deadline or annotate // check:allow-write-timeout-zero)"
+    }
+
+    Write-Host "[check] raw os.Executable() symlink check"
+    $exeFiles = Get-ChildItem -Path $modDir -Include "*.go" -Exclude "*_test.go" -Recurse |
+        Select-String -Pattern '\bos\.Executable\s*\(' |
+        Select-Object -ExpandProperty Path -Unique
+    foreach ($exeFile in $exeFiles) {
+        $content = Get-Content -Raw $exeFile
+        if ($content -notmatch '\bEvalSymlinks\b' -and $content -notmatch '//\s*check:allow-raw-executable') {
+            throw "raw os.Executable() without EvalSymlinks found in $exeFile (resolve symlinks or annotate // check:allow-raw-executable)"
+        }
+    }
+
+    Write-Host "[check] Windows os.TempDir() canonicalization check"
+    $winTempFiles = Get-ChildItem -Path $modDir -Include "*_windows.go" -Exclude "*_test.go" -Recurse |
+        Select-String -Pattern '\bos\.TempDir\s*\(' |
+        Select-Object -ExpandProperty Path -Unique
+    foreach ($tempFile in $winTempFiles) {
+        $content = Get-Content -Raw $tempFile
+        if ($content -notmatch '\bEvalSymlinks\b' -and $content -notmatch '//\s*check:allow-raw-tempdir') {
+            throw "raw os.TempDir() without EvalSymlinks canonicalization found in $tempFile (resolve 8.3/symlink aliases or annotate // check:allow-raw-tempdir)"
+        }
+    }
+
     $unitPkgs = @(& go list ./... | Where-Object { $_ -notmatch '/internal/e2e($|/)' })
     if ($LASTEXITCODE -ne 0 -or $unitPkgs.Count -eq 0) {
         throw "go list ./... failed to resolve unit packages"
@@ -336,18 +392,26 @@ try {
         Write-Host "[check] go test -count=1 ./internal/e2e -run $E2E"
         & go test -count=1 ./internal/e2e -run $E2E
         if ($LASTEXITCODE -ne 0) { throw "e2e test run '$E2E' failed with exit $LASTEXITCODE" }
+    } elseif (($Pkg.Count -gt 0 -or -not [string]::IsNullOrWhiteSpace($Run)) -and [string]::IsNullOrWhiteSpace($E2E)) {
+        $targetPkgs = if ($Pkg.Count -gt 0) { $Pkg } else { @("./...") }
+        $targetedArgs = @("test", "-count=1")
+        if (-not [string]::IsNullOrWhiteSpace($Run)) {
+            $targetedArgs += @("-v", "-run", $Run)
+        }
+        $targetedArgs += $targetPkgs
+        Write-Host "[check] go $($targetedArgs -join ' ')"
+        & go @targetedArgs
+        if ($LASTEXITCODE -ne 0) { throw "targeted go test failed with exit $LASTEXITCODE" }
     } elseif ($Fast -and -not $Linux) {
         Write-Host "[check] go test -count=1 (unit packages)"
-        & go test -count=1 @unitPkgs
-        if ($LASTEXITCODE -ne 0) { throw "go test failed with exit $LASTEXITCODE" }
+        Invoke-GoTestWithTimingWarn -TestArgs (@("test", "-count=1") + $unitPkgs)
     } elseif ($LintOnly -and -not $Fuzz -and -not $Smoke -and -not $Linux) {
         Write-Host "[check] lint-only mode: static checks passed"
     } elseif ($Linux -and -not $Smoke -and -not $Fuzz) {
         Write-Host "[check] -Linux mode: skipping host go test in favor of WSL Linux unit tests"
     } elseif (-not $Fuzz -or $Smoke) {
         Write-Host "[check] go test -count=1 ./..."
-        & go test -count=1 ./...
-        if ($LASTEXITCODE -ne 0) { throw "go test failed with exit $LASTEXITCODE" }
+        Invoke-GoTestWithTimingWarn -TestArgs @("test", "-count=1", "./...")
     }
 
     if ($Linux) {

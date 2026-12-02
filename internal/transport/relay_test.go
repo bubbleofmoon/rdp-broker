@@ -136,12 +136,12 @@ func TestRelayOptionsIdleTimeout(t *testing.T) {
 	go func() {
 		defer close(done)
 		RelayOptions{
-			IdleTimeout: 60 * time.Millisecond,
+			IdleTimeout: 200 * time.Millisecond,
 			OnAToB:      func(n int64) { aToB.Add(n) },
 		}.Relay(a, b)
 	}()
 
-	// Active writes every 20ms for 100ms keep the relay alive past the 60ms idle timeout.
+	// Active writes every 40ms for ~200ms keep the relay alive past the 200ms idle timeout with headroom over Windows' 15.6ms timer tick.
 	for i := 0; i < 5; i++ {
 		if _, err := aPeer.Write([]byte("ping")); err != nil {
 			t.Fatalf("active write %d: %v", i, err)
@@ -150,13 +150,13 @@ func TestRelayOptionsIdleTimeout(t *testing.T) {
 		if _, err := io.ReadFull(bPeer, buf[:]); err != nil {
 			t.Fatalf("active read %d: %v", i, err)
 		}
-		time.Sleep(20 * time.Millisecond)
+		time.Sleep(40 * time.Millisecond)
 	}
 	if got := aToB.Load(); got != 20 {
 		t.Fatalf("OnAToB = %d, want 20", got)
 	}
 
-	// Now go silent; relay must close after ~60ms idle timeout.
+	// Now go silent; relay must close after ~200ms idle timeout.
 	select {
 	case <-done:
 	case <-time.After(time.Second):
