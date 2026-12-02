@@ -2,15 +2,19 @@ package tui
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
+	"strings"
 	"time"
 
 	tea "github.com/charmbracelet/bubbletea"
 
 	"github.com/bubbleofmoon/rdp-broker/internal/client"
 	"github.com/bubbleofmoon/rdp-broker/internal/obs"
+	"github.com/bubbleofmoon/rdp-broker/internal/updater"
+	"github.com/bubbleofmoon/rdp-broker/internal/version"
 )
 
 const defaultTickInterval = 500 * time.Millisecond
@@ -24,20 +28,54 @@ type Client interface {
 	RunPreflight(ctx context.Context, opts client.PreflightOptions) client.PreflightReport
 	RunSpeedTest(ctx context.Context, opts client.SpeedTestOptions, onProgress func(client.SpeedTestProgress)) client.SpeedTestReport
 	ExportDiagnosticBundle(path string, opts client.DiagnosticBundleOptions) (string, error)
+	AttachMode() bool
+	CanRestartDaemon() bool
+	Sync(ctx context.Context) error
+	Disconnected() bool
+	Shutdown(ctx context.Context, restart bool) error
+}
+
+type localClient struct {
+	*client.Client
+}
+
+// NewLocalClient adapts an in-process *client.Client to the unified tui.Client
+// interface for foreground dashboard mode.
+func NewLocalClient(c *client.Client) Client {
+	return &localClient{Client: c}
+}
+
+func (*localClient) AttachMode() bool           { return false }
+func (*localClient) CanRestartDaemon() bool     { return false }
+func (*localClient) Sync(context.Context) error { return nil }
+func (*localClient) Disconnected() bool         { return false }
+func (*localClient) Shutdown(context.Context, bool) error {
+	return errors.New("daemon shutdown unsupported")
 }
 
 // Options configures TUI initialization and runtime program execution.
 type Options struct {
-	TickInterval time.Duration
-	Version      string
-	Input        io.Reader
-	Output       io.Writer
-	NoAltScreen  bool
+	TickInterval  time.Duration
+	Version       string
+	Input         io.Reader
+	Output        io.Writer
+	NoAltScreen   bool
+	NoUpdateCheck bool
+	Updater       UpdateService
 }
 
 type tickMsg time.Time
 
 type logEventMsg struct{}
+
+type remoteSyncMsg struct {
+	disconnected bool
+	err          error
+}
+
+type shutdownResultMsg struct {
+	err error
+}
 
 type actionResultMsg struct {
 	toast   string
@@ -61,12 +99,11 @@ type speedTestResultMsg struct {
 
 // Model is the Bubble Tea state machine for the rdp-broker-client dashboard.
 type Model struct {
+	dashboardShell
+
 	client Client
 	opts   Options
 	ctx    context.Context
-
-	width  int
-	height int
 
 	snap client.ClientStatusSnapshot
 
@@ -75,15 +112,6 @@ type Model struct {
 	tputHist       sparkHistory
 	rttHist        sparkHistory
 
-	logs          []obs.LogEntry
-	pausedLogs    []obs.LogEntry
-	logsPaused    bool
-	logScrollBack int
-	filterEditing bool
-	filterQuery   string
-
-	privacy       bool
-	showHelp      bool
 	showPreflight bool
 	showSpeedTest bool
 
@@ -97,9 +125,12 @@ type Model struct {
 	speedProgress client.SpeedTestProgress
 	speedReport   *client.SpeedTestReport
 
-	toast      string
-	toastIsErr bool
-	quitting   bool
+	confirmStopDaemon  bool
+	daemonDisconnected bool
+	daemonSyncErr      string
+	syncInFlight       bool
+
+	update updateState
 }
 
 // NewModel constructs an initialized TUI state machine bound to c.
@@ -107,21 +138,22 @@ func NewModel(c Client, opts Options) Model {
 	if opts.TickInterval <= 0 {
 		opts.TickInterval = defaultTickInterval
 	}
-	snap := c.Snapshot()
-	var entries []obs.LogEntry
-	if store := c.LogStore(); store != nil {
-		entries = store.Entries()
+	if strings.TrimSpace(opts.Version) == "" {
+		opts.Version = version.Version
 	}
+	snap := c.Snapshot()
+	shell := newDashboardShell()
+	shell.refreshLogs(c.LogStore())
 	m := Model{
-		client:   c,
-		opts:     opts,
-		ctx:      context.Background(),
-		width:    100,
-		height:   32,
-		snap:     snap,
-		tputHist: newSparkHistory(32),
-		rttHist:  newSparkHistory(32),
-		logs:     entries,
+		dashboardShell:     shell,
+		client:             c,
+		opts:               opts,
+		ctx:                context.Background(),
+		snap:               snap,
+		tputHist:           newSparkHistory(32),
+		rttHist:            newSparkHistory(32),
+		daemonDisconnected: c.Disconnected(),
+		update:             newUpdateState(updater.RoleClient, c.AttachMode(), c.CanRestartDaemon(), opts),
 	}
 	m.recordSample(snap)
 	return m
@@ -130,17 +162,21 @@ func NewModel(c Client, opts Options) Model {
 // Run launches the interactive Bubble Tea program on the terminal and blocks
 // until the user quits or ctx is cancelled.
 func Run(ctx context.Context, c Client, opts Options) error {
+	m := NewModel(c, opts)
+	if ctx != nil {
+		m.ctx = ctx
+	}
+	return runProgram(ctx, m, c.LogStore(), opts, opts.Output)
+}
+
+func runProgram(ctx context.Context, model tea.Model, store *obs.LogStore, opts Options, out io.Writer) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	store := c.LogStore()
 	if store != nil {
 		// Prevent plain stderr lines from corrupting the alternate screen.
 		store.SetPlainWriter(nil)
 	}
-
-	m := NewModel(c, opts)
-	m.ctx = ctx
 
 	var progOpts []tea.ProgramOption
 	if !opts.NoAltScreen {
@@ -149,12 +185,12 @@ func Run(ctx context.Context, c Client, opts Options) error {
 	if opts.Input != nil {
 		progOpts = append(progOpts, tea.WithInput(opts.Input))
 	}
-	if opts.Output != nil {
-		progOpts = append(progOpts, tea.WithOutput(opts.Output))
+	if out != nil {
+		progOpts = append(progOpts, tea.WithOutput(out))
 	}
 	progOpts = append(progOpts, tea.WithContext(ctx))
 
-	p := tea.NewProgram(m, progOpts...)
+	p := tea.NewProgram(model, progOpts...)
 
 	var cancelSub func()
 	subDone := make(chan struct{})
@@ -187,18 +223,32 @@ func Run(ctx context.Context, c Client, opts Options) error {
 	return err
 }
 
-func (m Model) Init() tea.Cmd {
-	return m.tickCmd()
-}
-
-func (m Model) tickCmd() tea.Cmd {
-	interval := m.opts.TickInterval
+func tickCmdWithInterval(interval time.Duration) tea.Cmd {
 	if interval <= 0 {
 		interval = defaultTickInterval
 	}
 	return tea.Tick(interval, func(t time.Time) tea.Msg {
 		return tickMsg(t)
 	})
+}
+
+func (m Model) updateSOCKSAddr() string {
+	if m.daemonDisconnected || m.snap.State != client.StateConnected {
+		return ""
+	}
+	return strings.TrimSpace(m.snap.SOCKSAddr)
+}
+
+func (m Model) Init() tea.Cmd {
+	tick := m.tickCmd()
+	if startup := m.update.startupCheckCmd(m.ctx, m.updateSOCKSAddr()); startup != nil {
+		return tea.Batch(tick, startup)
+	}
+	return tick
+}
+
+func (m Model) tickCmd() tea.Cmd {
+	return tickCmdWithInterval(m.opts.TickInterval)
 }
 
 func (m *Model) redactor() *obs.Redactor {
@@ -212,15 +262,7 @@ func (m *Model) refreshAll() {
 	snap := m.client.Snapshot()
 	m.snap = snap
 	m.recordSample(snap)
-	m.refreshLogs()
-}
-
-func (m *Model) refreshLogs() {
-	store := m.client.LogStore()
-	if store == nil {
-		return
-	}
-	m.logs = store.Entries()
+	m.refreshLogs(m.client.LogStore())
 }
 
 func (m *Model) recordSample(snap client.ClientStatusSnapshot) {
@@ -247,26 +289,66 @@ func (m *Model) recordSample(snap client.ClientStatusSnapshot) {
 func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	switch msg := msg.(type) {
 	case tea.WindowSizeMsg:
-		m.width = msg.Width
-		m.height = msg.Height
+		m.handleWindowSize(msg)
 		return m, nil
 
 	case tickMsg:
 		if m.quitting {
 			return m, nil
 		}
+		if m.client.AttachMode() {
+			if m.syncInFlight {
+				return m, m.tickCmd()
+			}
+			m.syncInFlight = true
+			return m, tea.Batch(m.tickCmd(), syncRemoteCmd(m.ctx, m.client))
+		}
 		m.refreshAll()
 		return m, m.tickCmd()
 
+	case remoteSyncMsg:
+		m.syncInFlight = false
+		m.daemonDisconnected = msg.disconnected
+		if msg.err != nil {
+			m.daemonSyncErr = msg.err.Error()
+		} else {
+			m.daemonSyncErr = ""
+			m.refreshAll()
+		}
+		return m, nil
+
 	case logEventMsg:
-		m.refreshLogs()
+		m.refreshLogs(m.client.LogStore())
 		return m, nil
 
 	case actionResultMsg:
-		m.toast = msg.toast
-		m.toastIsErr = msg.isErr
+		m.setToast(msg.toast, msg.isErr)
 		if msg.refresh {
-			m.refreshAll()
+			if m.client.AttachMode() {
+				if !m.syncInFlight {
+					m.syncInFlight = true
+					return m, syncRemoteCmd(m.ctx, m.client)
+				}
+			} else {
+				m.refreshAll()
+			}
+		}
+		return m, nil
+
+	case shutdownResultMsg:
+		if msg.err != nil {
+			m.toast = fmt.Sprintf("Daemon stop failed: %v", msg.err)
+			m.toastIsErr = true
+			return m, nil
+		}
+		m.toast = "Stopping client daemon..."
+		m.toastIsErr = false
+		m.quitting = true
+		return m, tea.Quit
+
+	case updateCheckResultMsg, updateInstallResultMsg:
+		if _, setToast, toast, isErr := m.update.handleMsg(msg); setToast {
+			m.setToast(toast, isErr)
 		}
 		return m, nil
 
@@ -275,19 +357,27 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		rep := msg.report
 		m.preflightReport = &rep
 		if rep.Passed() {
-			m.toast = "Preflight check passed"
-			m.toastIsErr = false
+			m.setToast("Preflight check passed", false)
 		} else {
-			m.toast = "Preflight check detected failure"
-			m.toastIsErr = true
+			if rep.Conflict {
+				detail := "preflight or speedtest already in progress"
+				for _, st := range rep.Stages {
+					if st.Status == client.PreflightFail && st.Detail != "" {
+						detail = st.Detail
+						break
+					}
+				}
+				m.setToast("Preflight check conflict: "+detail, true)
+			} else {
+				m.setToast("Preflight check detected failure", true)
+			}
 		}
 		return m, nil
 
 	case speedTestProgressMsg:
 		if msg.runID == m.speedRunID && m.speedRunning {
 			m.speedProgress = msg.progress
-			m.toast = fmt.Sprintf("Speed test [%d/%d]: %s", msg.progress.Phase, msg.progress.Total, msg.progress.Message)
-			m.toastIsErr = false
+			m.setToast(fmt.Sprintf("Speed test [%d/%d]: %s", msg.progress.Phase, msg.progress.Total, msg.progress.Message), false)
 			if m.speedEventCh != nil {
 				return m, waitSpeedEventCmd(m.speedEventCh)
 			}
@@ -303,19 +393,22 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.speedReport = &rep
 			switch {
 			case rep.Cancelled:
-				m.toast = "Speed test cancelled"
-				m.toastIsErr = false
+				m.setToast("Speed test cancelled", false)
 			case rep.Passed():
 				ulText := fmt.Sprintf("UL %.2f MB/s", rep.SingleUpload.MBps)
 				if rep.SingleUpload.Skipped {
 					ulText = "UL skipped"
 				}
-				m.toast = fmt.Sprintf("Speed test PASS: DL %.2f MB/s (%dx %.2f MB/s), %s",
-					rep.SingleDownload.MBps, max(1, rep.MultiStreams), rep.MultiDownload.MBps, ulText)
-				m.toastIsErr = false
+				m.setToast(fmt.Sprintf("Speed test PASS: DL %.2f MB/s (%dx %.2f MB/s), %s",
+					rep.SingleDownload.MBps, max(1, rep.MultiStreams), rep.MultiDownload.MBps, ulText), false)
+			case rep.Conflict:
+				msg := rep.Latency.Error
+				if msg == "" {
+					msg = "preflight or speedtest already in progress"
+				}
+				m.setToast("Speed test conflict: "+msg, true)
 			default:
-				m.toast = "Speed test detected failure"
-				m.toastIsErr = true
+				m.setToast("Speed test detected failure", true)
 			}
 		}
 		return m, nil
@@ -324,6 +417,19 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m.handleKey(msg)
 	}
 	return m, nil
+}
+
+func syncRemoteCmd(ctx context.Context, c Client) tea.Cmd {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return func() tea.Msg {
+		err := c.Sync(ctx)
+		return remoteSyncMsg{
+			disconnected: c.Disconnected(),
+			err:          err,
+		}
+	}
 }
 
 func waitSpeedEventCmd(ch <-chan tea.Msg) tea.Cmd {
@@ -345,41 +451,46 @@ func (m Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		return m, tea.Quit
 	}
 
-	if m.filterEditing {
-		switch msg.Type {
-		case tea.KeyEsc:
-			m.filterEditing = false
-			m.filterQuery = ""
-			m.logScrollBack = 0
-			m.toast = "Log filter cleared"
+	if m.confirmStopDaemon {
+		switch {
+		case msg.Type == tea.KeyEsc || strings.EqualFold(msg.String(), "n"):
+			m.confirmStopDaemon = false
+			m.toast = "Daemon stop cancelled"
 			m.toastIsErr = false
 			return m, nil
-		case tea.KeyEnter:
-			m.filterEditing = false
-			m.logScrollBack = 0
-			if m.filterQuery == "" {
-				m.toast = "Log filter cleared"
-			} else {
-				m.toast = fmt.Sprintf("Log filter: %q", m.filterQuery)
+		case strings.EqualFold(msg.String(), "y"):
+			m.confirmStopDaemon = false
+			if m.client.AttachMode() {
+				ctx := m.ctx
+				if ctx == nil {
+					ctx = context.Background()
+				}
+				c := m.client
+				return m, func() tea.Msg {
+					return shutdownResultMsg{err: c.Shutdown(ctx, false)}
+				}
 			}
-			m.toastIsErr = false
-			return m, nil
-		case tea.KeyBackspace, tea.KeyDelete:
-			r := []rune(m.filterQuery)
-			if len(r) > 0 {
-				m.filterQuery = string(r[:len(r)-1])
-				m.logScrollBack = 0
+			return m, func() tea.Msg {
+				return shutdownResultMsg{err: errors.New("daemon shutdown unsupported")}
 			}
-			return m, nil
-		case tea.KeySpace:
-			m.filterQuery += " "
-			m.logScrollBack = 0
-			return m, nil
-		case tea.KeyRunes:
-			m.filterQuery += string(msg.Runes)
-			m.logScrollBack = 0
+		default:
 			return m, nil
 		}
+	}
+
+	if handled, toast, isErr, cmd := m.update.handleConfirmKey(msg, m.ctx, m.updateSOCKSAddr()); handled {
+		if toast != "" || isErr {
+			m.setToast(toast, isErr)
+		}
+		return m, cmd
+	}
+
+	if m.filterEditing {
+		m.handleFilterEditKey(msg)
+		return m, nil
+	}
+
+	if m.handleLogScrollKey(msg) {
 		return m, nil
 	}
 
@@ -392,8 +503,7 @@ func (m Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		if m.showSpeedTest {
 			if m.speedRunning && m.speedCancel != nil {
 				m.speedCancel()
-				m.toast = "Cancelling speed test..."
-				m.toastIsErr = false
+				m.setToast("Cancelling speed test...", false)
 				return m, nil
 			}
 			m.showSpeedTest = false
@@ -404,30 +514,7 @@ func (m Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 		if m.filterQuery != "" {
-			m.filterQuery = ""
-			m.logScrollBack = 0
-			m.toast = "Log filter cleared"
-			m.toastIsErr = false
-		}
-		return m, nil
-	case tea.KeyUp:
-		if m.logsPaused {
-			m.logScrollBack++
-		}
-		return m, nil
-	case tea.KeyDown:
-		if m.logsPaused && m.logScrollBack > 0 {
-			m.logScrollBack--
-		}
-		return m, nil
-	case tea.KeyPgUp:
-		if m.logsPaused {
-			m.logScrollBack += 5
-		}
-		return m, nil
-	case tea.KeyPgDown:
-		if m.logsPaused {
-			m.logScrollBack = max(0, m.logScrollBack-5)
+			m.clearFilter()
 		}
 		return m, nil
 	}
@@ -440,6 +527,14 @@ func (m Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		m.quitting = true
 		return m, tea.Quit
 
+	case "Q":
+		if m.client.AttachMode() {
+			m.confirmStopDaemon = true
+			m.showHelp = false
+			return m, nil
+		}
+		return m, nil
+
 	case "?":
 		m.showHelp = !m.showHelp
 		return m, nil
@@ -450,27 +545,11 @@ func (m Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		return m, nil
 
 	case "p":
-		m.logsPaused = !m.logsPaused
-		m.logScrollBack = 0
-		if m.logsPaused {
-			m.pausedLogs = make([]obs.LogEntry, len(m.logs))
-			copy(m.pausedLogs, m.logs)
-			m.toast = "Log scroll paused"
-		} else {
-			m.pausedLogs = nil
-			m.toast = "Log scroll resumed"
-		}
-		m.toastIsErr = false
+		m.togglePause()
 		return m, nil
 
 	case "x":
-		m.privacy = !m.privacy
-		if m.privacy {
-			m.toast = "Privacy redaction ON (host, cert pin, targets masked)"
-		} else {
-			m.toast = "Privacy redaction OFF"
-		}
-		m.toastIsErr = false
+		m.togglePrivacy("Privacy redaction ON (host, cert pin, targets masked)", "Privacy redaction OFF")
 		return m, nil
 
 	case "r":
@@ -571,6 +650,28 @@ func (m Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 				toast: fmt.Sprintf("Exported diagnostic bundle: %s", written),
 			}
 		}
+
+	case "u":
+		toast, isErr, cmd := m.update.trigger(m.ctx, m.updateSOCKSAddr())
+		m.showHelp = false
+		if toast != "" || isErr {
+			m.toast = toast
+			m.toastIsErr = isErr
+		}
+		return m, cmd
+
+	case "R":
+		if m.client.AttachMode() && m.client.CanRestartDaemon() && m.update.phase == updateSucceeded {
+			ctx := m.ctx
+			if ctx == nil {
+				ctx = context.Background()
+			}
+			c := m.client
+			return m, func() tea.Msg {
+				return shutdownResultMsg{err: c.Shutdown(ctx, true)}
+			}
+		}
+		return m, nil
 	}
 
 	return m, nil

@@ -1,6 +1,7 @@
 package transport
 
 import (
+	"context"
 	"errors"
 	"log"
 	"net"
@@ -10,6 +11,14 @@ import (
 	"github.com/bubbleofmoon/rdp-broker/internal/proto"
 
 	"github.com/xtaci/smux"
+)
+
+const (
+	// DefaultMaxConcurrentStreams caps concurrent active mux streams accepted per ServerSession.
+	DefaultMaxConcurrentStreams = 256
+
+	streamHeaderReadTimeout        = 10 * time.Second
+	defaultProxyStreamSetupTimeout = 15 * time.Second
 )
 
 func newSmuxConfig() *smux.Config {
@@ -26,6 +35,7 @@ func newSmuxConfig() *smux.Config {
 // the TLS control channel.
 type ServerSession struct {
 	tcpMux    *smux.Session
+	streamSem chan struct{}
 	closeOnce sync.Once
 }
 
@@ -44,22 +54,38 @@ func OpenServerSession(controlConn net.Conn, grant proto.SessionGrant, logger *l
 	if err != nil {
 		return nil, err
 	}
-	return &ServerSession{tcpMux: tcpMux}, nil
+	return &ServerSession{
+		tcpMux:    tcpMux,
+		streamSem: make(chan struct{}, DefaultMaxConcurrentStreams),
+	}, nil
 }
 
 // Serve accepts mux streams on the TCP control channel until it closes,
 // dispatching proxy streams to handleProxy and joining active stream handlers.
 func (s *ServerSession) Serve(handleProxy func(stream net.Conn, target string)) {
+	streamSem := s.streamSem
+	if streamSem == nil {
+		streamSem = make(chan struct{}, DefaultMaxConcurrentStreams)
+	}
 	var wg sync.WaitGroup
 	for {
 		stream, err := s.tcpMux.AcceptStream()
 		if err != nil {
 			break
 		}
+		select {
+		case streamSem <- struct{}{}:
+		default:
+			_ = stream.Close()
+			continue
+		}
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
+			defer func() { <-streamSem }()
+			_ = stream.SetReadDeadline(time.Now().Add(streamHeaderReadTimeout))
 			st, target, err := proto.ReadStreamHeader(stream)
+			_ = stream.SetReadDeadline(time.Time{})
 			if err != nil || st != proto.StreamTypeProxy {
 				_ = stream.Close()
 				return
@@ -117,23 +143,107 @@ func DialClientSession(controlConn net.Conn, grant proto.SessionGrant, opts Clie
 }
 
 // OpenProxyStream opens a muxed proxy stream to the target encoded in rawAddr
-// and waits for the server's dial-status byte.
-func (c *ClientSession) OpenProxyStream(rawAddr []byte) (net.Conn, error) {
-	stream, err := c.tcpMux.OpenStream()
-	if err != nil {
+// and waits for the server's dial-status byte within ctx or a 15s setup bound.
+func (c *ClientSession) OpenProxyStream(ctx context.Context, rawAddr []byte) (net.Conn, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	dialCtx, cancel := context.WithTimeout(ctx, defaultProxyStreamSetupTimeout)
+	defer cancel()
+	if err := dialCtx.Err(); err != nil {
 		return nil, err
 	}
+
+	type openStreamResult struct {
+		stream *smux.Stream
+		err    error
+	}
+	openCh := make(chan openStreamResult)
+	abandoned := make(chan struct{})
+	go func() {
+		s, oerr := c.tcpMux.OpenStream()
+		select {
+		case openCh <- openStreamResult{stream: s, err: oerr}:
+		case <-abandoned:
+			if s != nil {
+				_ = s.Close()
+			}
+		}
+	}()
+
+	var stream *smux.Stream
+	select {
+	case <-dialCtx.Done():
+		close(abandoned)
+		return nil, dialCtx.Err()
+	case res := <-openCh:
+		if res.err != nil {
+			return nil, res.err
+		}
+		stream = res.stream
+	}
+
+	var closeOnce sync.Once
+	closeDone := make(chan struct{})
+	abortStream := func() {
+		_ = stream.SetDeadline(time.Now())
+		closeOnce.Do(func() {
+			go func() {
+				defer close(closeDone)
+				_ = stream.Close()
+			}()
+		})
+	}
+	closeStreamBounded := func() {
+		abortStream()
+		select {
+		case <-closeDone:
+		case <-dialCtx.Done():
+		}
+	}
+
+	done := make(chan struct{})
+	var wg sync.WaitGroup
+	var stopOnce sync.Once
+	stopWatcher := func() {
+		stopOnce.Do(func() {
+			close(done)
+			wg.Wait()
+		})
+	}
+	wg.Add(1)
+	defer stopWatcher()
+	go func() {
+		defer wg.Done()
+		select {
+		case <-dialCtx.Done():
+			abortStream()
+		case <-done:
+		}
+	}()
+
+	if deadline, ok := dialCtx.Deadline(); ok {
+		_ = stream.SetDeadline(deadline)
+	}
+
 	if err := proto.WriteProxyHeader(stream, rawAddr); err != nil {
-		_ = stream.Close()
+		closeStreamBounded()
 		return nil, err
 	}
 	if err := proto.ReadProxyDialStatus(stream); err != nil {
-		_ = stream.Close()
+		closeStreamBounded()
 		if errors.Is(err, proto.ErrTargetUnreachable) {
 			return nil, proto.ErrTargetUnreachable
 		}
 		return nil, err
 	}
+
+	stopWatcher()
+	if err := dialCtx.Err(); err != nil {
+		closeStreamBounded()
+		return nil, err
+	}
+	_ = stream.SetDeadline(time.Time{})
 	return stream, nil
 }
 

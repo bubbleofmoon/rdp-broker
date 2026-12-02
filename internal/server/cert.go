@@ -13,8 +13,12 @@ import (
 	"math/big"
 	"os"
 	"path/filepath"
+	"runtime"
+	"strings"
+	"syscall"
 	"time"
 
+	"github.com/bubbleofmoon/rdp-broker/internal/adminapi"
 	"github.com/bubbleofmoon/rdp-broker/internal/proto"
 )
 
@@ -69,12 +73,348 @@ func loadKeyPair(certFile, keyFile string) (tls.Certificate, proto.CertPin, erro
 	return cert, proto.CertPinFromDER(cert.Certificate[0]), nil
 }
 
-func loadOrPersistCert(certFile, keyFile string) (tls.Certificate, proto.CertPin, error) {
+const (
+	certLockWaitTimeout   = 10 * time.Second
+	certLockRetryInterval = 10 * time.Millisecond
+)
+
+func certLockPath(certFile string) string {
+	return certFile + ".lock"
+}
+
+func splitRawDirBase(p string) (string, string) {
+	vol := filepath.VolumeName(p)
+	rest := p[len(vol):]
+	idx := strings.LastIndexByte(rest, '/')
+	if runtime.GOOS == "windows" {
+		if bIdx := strings.LastIndexByte(rest, '\\'); bIdx > idx {
+			idx = bIdx
+		}
+	}
+	if idx < 0 {
+		if vol != "" {
+			return vol + ".", rest
+		}
+		return ".", rest
+	}
+	if idx == 0 {
+		return vol + rest[:1], rest[1:]
+	}
+	return vol + rest[:idx], rest[idx+1:]
+}
+
+func rawParentDir(p string) string {
+	dir, _ := splitRawDirBase(p)
+	return dir
+}
+
+func retryWindowsDeletePending[T any](fn func() (T, error)) (T, error) {
+	const maxAttempts = 5
+	for attempt := 0; attempt < maxAttempts; attempt++ {
+		v, err := fn()
+		if err == nil || runtime.GOOS != "windows" || !errors.Is(err, os.ErrPermission) || attempt+1 == maxAttempts {
+			return v, err
+		}
+		// On Windows, concurrent os.Remove(lockPath) leaves a brief
+		// STATUS_DELETE_PENDING window that surfaces as ERROR_ACCESS_DENIED.
+		time.Sleep(time.Millisecond)
+	}
+	return fn()
+}
+
+func resolveCertAliasPath(p string) (string, error) {
+	cur, queue, err := initAliasWalk(p)
+	if err != nil {
+		return "", err
+	}
+
+	const maxSymlinkHops = 40
+	hops := 0
+	missing := false
+	var missingTail []string
+
+	for len(queue) > 0 {
+		comp := queue[0]
+		queue = queue[1:]
+		if comp == "" || comp == "." {
+			continue
+		}
+		if missing {
+			if comp == ".." {
+				if len(missingTail) > 0 && missingTail[len(missingTail)-1] != ".." {
+					missingTail = missingTail[:len(missingTail)-1]
+				} else {
+					cur = filepath.Dir(cur)
+				}
+			} else {
+				missingTail = append(missingTail, comp)
+			}
+			continue
+		}
+
+		if comp == ".." {
+			cur = filepath.Dir(cur)
+			continue
+		}
+
+		next := filepath.Join(cur, comp)
+		info, lerr := retryWindowsDeletePending(func() (os.FileInfo, error) { return os.Lstat(next) })
+		if lerr == nil {
+			if info.Mode()&os.ModeSymlink == 0 {
+				if len(queue) > 0 && !info.IsDir() {
+					return "", fmt.Errorf("%q is not a directory: %w", next, syscall.ENOTDIR)
+				}
+				cur = next
+				continue
+			}
+			hops++
+			if hops > maxSymlinkHops {
+				return "", fmt.Errorf("too many levels of symbolic links resolving %q", p)
+			}
+			target, rerr := os.Readlink(next)
+			if rerr != nil {
+				return "", rerr
+			}
+			newRoot, targetComps, terr := splitAliasTarget(cur, target)
+			if terr != nil {
+				return "", terr
+			}
+			cur = newRoot
+			queue = append(targetComps, queue...)
+			continue
+		}
+		if errors.Is(lerr, os.ErrNotExist) {
+			missing = true
+			missingTail = append(missingTail, comp)
+			continue
+		}
+		return "", lerr
+	}
+
+	if resolvedCur, rerr := retryWindowsDeletePending(func() (string, error) { return evalExistingPrefix(cur) }); rerr == nil {
+		cur = resolvedCur
+	} else if !errors.Is(rerr, os.ErrNotExist) {
+		return "", rerr
+	}
+
+	if len(missingTail) > 0 {
+		args := make([]string, 0, 1+len(missingTail))
+		args = append(args, cur)
+		args = append(args, missingTail...)
+		cur = filepath.Join(args...)
+	}
+	abs, err := filepath.Abs(cur)
+	if err != nil {
+		return "", err
+	}
+	if runtime.GOOS == "windows" {
+		abs = strings.ToLower(abs)
+	}
+	return abs, nil
+}
+
+func splitRawPathComponents(p string) (string, bool, []string) {
+	vol := filepath.VolumeName(p)
+	rest := p[len(vol):]
+	rooted := len(rest) > 0 && (rest[0] == '/' || (runtime.GOOS == "windows" && rest[0] == '\\'))
+	if rooted {
+		rest = rest[1:]
+	}
+	parts := strings.FieldsFunc(rest, func(r rune) bool {
+		return r == '/' || (runtime.GOOS == "windows" && r == '\\')
+	})
+	comps := make([]string, 0, len(parts))
+	for _, part := range parts {
+		if part == "" || part == "." {
+			continue
+		}
+		comps = append(comps, part)
+	}
+	return vol, rooted, comps
+}
+
+func resolveAnchorBase(anchor string) (string, error) {
+	absBase, err := filepath.Abs(anchor)
+	if err != nil {
+		return "", err
+	}
+	if resolvedBase, rerr := retryWindowsDeletePending(func() (string, error) { return evalExistingPrefix(absBase) }); rerr == nil {
+		return resolvedBase, nil
+	} else if !errors.Is(rerr, os.ErrNotExist) {
+		return "", rerr
+	}
+	return absBase, nil
+}
+
+func initAliasWalk(p string) (string, []string, error) {
+	vol, rooted, comps := splitRawPathComponents(p)
+	if rooted {
+		if runtime.GOOS == "windows" && vol == "" {
+			root, err := filepath.Abs(string(filepath.Separator))
+			if err != nil {
+				return "", nil, err
+			}
+			return root, comps, nil
+		}
+		return vol + string(filepath.Separator), comps, nil
+	}
+	baseAnchor := "."
+	if vol != "" {
+		baseAnchor = vol + "."
+	}
+	absBase, err := resolveAnchorBase(baseAnchor)
+	if err != nil {
+		return "", nil, err
+	}
+	return absBase, comps, nil
+}
+
+func splitAliasTarget(cur, target string) (string, []string, error) {
+	vol, rooted, comps := splitRawPathComponents(target)
+	if rooted {
+		if runtime.GOOS == "windows" && vol == "" {
+			if curVol := filepath.VolumeName(cur); curVol != "" {
+				return curVol + string(filepath.Separator), comps, nil
+			}
+			root, err := filepath.Abs(string(filepath.Separator))
+			if err != nil {
+				return "", nil, err
+			}
+			return root, comps, nil
+		}
+		return vol + string(filepath.Separator), comps, nil
+	}
+	if vol != "" {
+		absBase, err := resolveAnchorBase(vol + ".")
+		if err != nil {
+			return "", nil, err
+		}
+		return absBase, comps, nil
+	}
+	return cur, comps, nil
+}
+
+func checkCertLockSafe(lockPath, keyFile string) error {
+	lockLstat, lockErr := retryWindowsDeletePending(func() (os.FileInfo, error) { return os.Lstat(lockPath) })
+	if lockErr == nil {
+		if lockLstat.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("cert lock path %q must not be a symlink", lockPath)
+		}
+		if lockLstat.IsDir() {
+			return fmt.Errorf("cert lock path %q is a directory", lockPath)
+		}
+		if keyFile != "" {
+			keyInfo, keyErr := os.Stat(keyFile)
+			if keyErr == nil && os.SameFile(keyInfo, lockLstat) {
+				return fmt.Errorf("key path %q aliases reserved cert lock %q", keyFile, lockPath)
+			}
+			if keyErr != nil && !errors.Is(keyErr, os.ErrNotExist) {
+				return keyErr
+			}
+		}
+	} else if !errors.Is(lockErr, os.ErrNotExist) {
+		return lockErr
+	}
+	return nil
+}
+
+func validateCertPairPaths(certFile, keyFile string) error {
+	if certFile == "" || keyFile == "" {
+		return nil
+	}
+	lockPath := certLockPath(certFile)
+	canonCert, err := resolveCertAliasPath(certFile)
+	if err != nil {
+		return err
+	}
+	canonKey, err := resolveCertAliasPath(keyFile)
+	if err != nil {
+		return err
+	}
+	canonLock, err := resolveCertAliasPath(lockPath)
+	if err != nil {
+		return err
+	}
+	if canonCert == canonKey {
+		return fmt.Errorf("certificate and key paths must be distinct (%q)", certFile)
+	}
+	if certInfo, cerr := os.Stat(certFile); cerr == nil {
+		if keyInfo, kerr := os.Stat(keyFile); kerr == nil && os.SameFile(certInfo, keyInfo) {
+			return fmt.Errorf("certificate and key paths refer to the same file (%q)", certFile)
+		} else if kerr != nil && !errors.Is(kerr, os.ErrNotExist) {
+			return kerr
+		}
+	} else if !errors.Is(cerr, os.ErrNotExist) {
+		return cerr
+	}
+	if canonKey == canonLock {
+		return fmt.Errorf("key path %q collides with reserved cert lock %q", keyFile, lockPath)
+	}
+	return checkCertLockSafe(lockPath, keyFile)
+}
+
+func acquireCertLock(certFile, keyFile string) (*adminapi.FileLock, error) {
+	if err := validateCertPairPaths(certFile, keyFile); err != nil {
+		return nil, err
+	}
+	return adminapi.AcquireFileLock(certLockPath(certFile))
+}
+
+func acquireCertLockWait(certFile, keyFile string, timeout time.Duration) (*adminapi.FileLock, error) {
+	if err := validateCertPairPaths(certFile, keyFile); err != nil {
+		return nil, err
+	}
+	lockPath := certLockPath(certFile)
+	deadline := time.Now().Add(timeout)
+	for {
+		if err := checkCertLockSafe(lockPath, keyFile); err != nil {
+			return nil, err
+		}
+		lock, err := adminapi.AcquireFileLock(lockPath)
+		if err == nil {
+			return lock, nil
+		}
+		if !errors.Is(err, adminapi.ErrLockContention) || time.Now().After(deadline) {
+			return nil, err
+		}
+		time.Sleep(certLockRetryInterval)
+	}
+}
+
+func loadOrPersistCert(certFile, keyFile string) (retCert tls.Certificate, retPin proto.CertPin, retErr error) {
+	if err := validateCertPairPaths(certFile, keyFile); err != nil {
+		return tls.Certificate{}, proto.CertPin{}, err
+	}
 	certExists, err := fileExists(certFile)
 	if err != nil {
 		return tls.Certificate{}, proto.CertPin{}, err
 	}
 	keyExists, err := fileExists(keyFile)
+	if err != nil {
+		return tls.Certificate{}, proto.CertPin{}, err
+	}
+	if certExists && keyExists {
+		return loadKeyPair(certFile, keyFile)
+	}
+
+	lockPath := certLockPath(certFile)
+	lock, err := acquireCertLockWait(certFile, keyFile, certLockWaitTimeout)
+	if err != nil {
+		return tls.Certificate{}, proto.CertPin{}, err
+	}
+	defer func() {
+		if rerr := lock.Release(); rerr != nil {
+			retCert = tls.Certificate{}
+			retPin = proto.CertPin{}
+			retErr = errors.Join(retErr, fmt.Errorf("release cert lock %q: %w", lockPath, rerr))
+		}
+	}()
+
+	certExists, err = fileExists(certFile)
+	if err != nil {
+		return tls.Certificate{}, proto.CertPin{}, err
+	}
+	keyExists, err = fileExists(keyFile)
 	if err != nil {
 		return tls.Certificate{}, proto.CertPin{}, err
 	}
@@ -89,7 +429,7 @@ func loadOrPersistCert(certFile, keyFile string) (tls.Certificate, proto.CertPin
 	if err != nil {
 		return tls.Certificate{}, proto.CertPin{}, err
 	}
-	if err := writeCertPairAtomic(certFile, keyFile, der, priv); err != nil {
+	if err := writeCertPairAtomicLocked(certFile, keyFile, der, priv, replaceFileDurable); err != nil {
 		return tls.Certificate{}, proto.CertPin{}, err
 	}
 	return cert, proto.CertPinFromDER(der), nil
@@ -109,7 +449,44 @@ func fileExists(path string) (bool, error) {
 	return false, err
 }
 
-func writeCertPairAtomic(certFile, keyFile string, der []byte, priv *ecdsa.PrivateKey) error {
+func writeCertPairAtomicWith(certFile, keyFile string, der []byte, priv *ecdsa.PrivateKey, replaceFn func(string, string) error) (retErr error) {
+	lockPath := certLockPath(certFile)
+	lock, err := acquireCertLock(certFile, keyFile)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		if rerr := lock.Release(); rerr != nil {
+			retErr = errors.Join(retErr, fmt.Errorf("release cert lock %q: %w", lockPath, rerr))
+		}
+	}()
+	return writeCertPairAtomicLocked(certFile, keyFile, der, priv, replaceFn)
+}
+
+func writeCertPairAtomicLocked(certFile, keyFile string, der []byte, priv *ecdsa.PrivateKey, replaceFn func(string, string) error) error {
+
+	certExists, err := fileExists(certFile)
+	if err != nil {
+		return err
+	}
+	keyExists, err := fileExists(keyFile)
+	if err != nil {
+		return err
+	}
+	var origCert, origKey []byte
+	if certExists {
+		origCert, err = os.ReadFile(certFile)
+		if err != nil {
+			return err
+		}
+	}
+	if keyExists {
+		origKey, err = os.ReadFile(keyFile)
+		if err != nil {
+			return err
+		}
+	}
+
 	keyDER, err := x509.MarshalECPrivateKey(priv)
 	if err != nil {
 		return err
@@ -117,38 +494,72 @@ func writeCertPairAtomic(certFile, keyFile string, der []byte, priv *ecdsa.Priva
 	certPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
 	keyPEM := pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: keyDER})
 
-	tmpCert, err := writeTempFile(filepath.Dir(certFile), ".rdp-broker-cert-*", certPEM, 0o644)
+	tmpCert, err := writeTempFile(rawParentDir(certFile), ".rdp-broker-cert-*", certPEM, 0o644)
 	if err != nil {
 		return err
 	}
-	cleanupCert := true
-	defer func() {
-		if cleanupCert {
-			_ = os.Remove(tmpCert)
-		}
-	}()
+	defer func() { _ = os.Remove(tmpCert) }()
 
-	tmpKey, err := writeTempFile(filepath.Dir(keyFile), ".rdp-broker-key-*", keyPEM, 0o600)
+	tmpKey, err := writeTempFile(rawParentDir(keyFile), ".rdp-broker-key-*", keyPEM, 0o600)
 	if err != nil {
 		return err
 	}
-	cleanupKey := true
-	defer func() {
-		if cleanupKey {
-			_ = os.Remove(tmpKey)
+	defer func() { _ = os.Remove(tmpKey) }()
+
+	rollbackFile := func(dst string, existed bool, orig []byte, perm os.FileMode) error {
+		if !existed {
+			if rerr := os.Remove(dst); rerr != nil {
+				return fmt.Errorf("rollback remove %q: %w", dst, rerr)
+			}
+			if serr := syncDir(rawParentDir(dst)); serr != nil {
+				return fmt.Errorf("rollback sync dir %q: %w", rawParentDir(dst), serr)
+			}
+			return nil
 		}
-	}()
-
-	if err := os.Rename(tmpCert, certFile); err != nil {
-		return err
+		backupTmp, berr := writeTempFile(rawParentDir(dst), ".rdp-broker-restore-*", orig, perm)
+		if berr != nil {
+			return fmt.Errorf("rollback stage %q: %w", dst, berr)
+		}
+		if rerr := replaceFn(backupTmp, dst); rerr != nil {
+			if remErr := os.Remove(backupTmp); remErr != nil && !errors.Is(remErr, os.ErrNotExist) {
+				return fmt.Errorf("rollback restore %q: %w", dst, errors.Join(rerr, fmt.Errorf("remove temp %q: %w", backupTmp, remErr)))
+			}
+			return fmt.Errorf("rollback restore %q: %w", dst, rerr)
+		}
+		return nil
 	}
-	cleanupCert = false
 
-	if err := os.Rename(tmpKey, keyFile); err != nil {
-		_ = os.Remove(certFile)
-		return err
+	var certReplaced, keyReplaced bool
+	rollback := func(primaryErr error) error {
+		errs := []error{primaryErr}
+		if certReplaced {
+			if rerr := rollbackFile(certFile, certExists, origCert, 0o644); rerr != nil {
+				errs = append(errs, rerr)
+			}
+		}
+		if keyReplaced {
+			if rerr := rollbackFile(keyFile, keyExists, origKey, 0o600); rerr != nil {
+				errs = append(errs, rerr)
+			}
+		}
+		return errors.Join(errs...)
 	}
-	cleanupKey = false
+
+	if err := replaceFn(tmpCert, certFile); err != nil {
+		if _, serr := os.Stat(tmpCert); errors.Is(serr, os.ErrNotExist) {
+			certReplaced = true
+		}
+		return rollback(err)
+	}
+	certReplaced = true
+
+	if err := replaceFn(tmpKey, keyFile); err != nil {
+		if _, serr := os.Stat(tmpKey); errors.Is(serr, os.ErrNotExist) {
+			keyReplaced = true
+		}
+		return rollback(err)
+	}
+	keyReplaced = true
 	return nil
 }
 

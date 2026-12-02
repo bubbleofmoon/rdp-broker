@@ -12,11 +12,8 @@ import (
 
 	"github.com/bubbleofmoon/rdp-broker/internal/obs"
 	"github.com/bubbleofmoon/rdp-broker/internal/proto"
+	"github.com/bubbleofmoon/rdp-broker/internal/version"
 )
-
-// DefaultClientVersion is reported in diagnostic bundles when no explicit
-// version or VCS build info is embedded.
-const DefaultClientVersion = "v5-dev"
 
 // DiagnosticBuildInfo records build and platform metadata for a diagnostic bundle.
 type DiagnosticBuildInfo struct {
@@ -63,12 +60,15 @@ type DiagnosticBundle struct {
 
 // DiagnosticBundleOptions configures diagnostic bundle generation.
 type DiagnosticBundleOptions struct {
-	Privacy bool
-	Version string
+	Privacy bool   `json:"privacy,omitempty"`
+	Version string `json:"version,omitempty"`
 }
 
 func resolveVersion(override string) string {
 	if v := strings.TrimSpace(override); v != "" {
+		return v
+	}
+	if v := strings.TrimSpace(version.Version); v != "" && v != "dev" {
 		return v
 	}
 	if bi, ok := debug.ReadBuildInfo(); ok {
@@ -76,22 +76,10 @@ func resolveVersion(override string) string {
 			return v
 		}
 	}
-	return DefaultClientVersion
-}
-
-func redactText(r *obs.Redactor, s string, privacy bool) string {
-	out := r.StripSecrets(s)
-	if privacy {
-		out = r.PrivacyText(out)
+	if v := strings.TrimSpace(version.Version); v != "" {
+		return v
 	}
-	return out
-}
-
-func redactHostIf(r *obs.Redactor, host string, privacy bool) string {
-	if !privacy || host == "" {
-		return host
-	}
-	return r.MaskHost(host)
+	return "dev"
 }
 
 func formatCertPins(pins []proto.CertPin) []string {
@@ -111,10 +99,7 @@ func redactCertPinStrings(pins []string, r *obs.Redactor, privacy bool) []string
 	}
 	out := make([]string, len(pins))
 	for i, ps := range pins {
-		if privacy {
-			ps = r.MaskCertPin(ps)
-		}
-		out[i] = ps
+		out[i] = r.MaskCertPinIf(ps, privacy)
 	}
 	return out
 }
@@ -134,8 +119,8 @@ func (c *Client) BuildDiagnosticBundle(opts DiagnosticBundleOptions) DiagnosticB
 	if pins == nil {
 		pins = []string{}
 	}
-	serverAddr := redactHostIf(redactor, cfg.ServerAddr, opts.Privacy)
-	sni := redactHostIf(redactor, cfg.SNI, opts.Privacy)
+	serverAddr := redactor.MaskHostIf(cfg.ServerAddr, opts.Privacy)
+	sni := redactor.MaskHostIf(cfg.SNI, opts.Privacy)
 
 	logLevel := cfg.LogLevel
 	if c.logStore != nil {
@@ -187,12 +172,18 @@ func (c *Client) BuildDiagnosticBundle(opts DiagnosticBundleOptions) DiagnosticB
 // (or ./rdp-broker-diag-<UTC>.json when path is empty) with mode 0600, returning
 // the written file path.
 func (c *Client) ExportDiagnosticBundle(path string, opts DiagnosticBundleOptions) (string, error) {
+	return WriteDiagnosticBundleFile(path, c.BuildDiagnosticBundle(opts))
+}
+
+// WriteDiagnosticBundleFile writes bundle as indented JSON to path (or
+// ./rdp-broker-diag-<UTC>.json when path is empty) with mode 0600 (on Unix),
+// returning the written file path.
+func WriteDiagnosticBundleFile(path string, bundle DiagnosticBundle) (string, error) {
 	outPath := strings.TrimSpace(path)
 	if outPath == "" {
 		outPath = filepath.Join(".", fmt.Sprintf("rdp-broker-diag-%s.json", time.Now().UTC().Format("20060102T150405Z")))
 	}
 
-	bundle := c.BuildDiagnosticBundle(opts)
 	data, err := json.MarshalIndent(bundle, "", "  ")
 	if err != nil {
 		return "", fmt.Errorf("marshal diagnostic bundle: %w", err)

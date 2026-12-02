@@ -13,10 +13,13 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"os"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
+	"github.com/bubbleofmoon/rdp-broker/internal/adminapi"
 	"github.com/bubbleofmoon/rdp-broker/internal/obs"
 	"github.com/bubbleofmoon/rdp-broker/internal/proto"
 	"github.com/bubbleofmoon/rdp-broker/internal/transport"
@@ -27,6 +30,8 @@ const (
 	DefaultMaxPendingConns = 64
 	// DefaultMaxFallbackConns bounds concurrent active spliced decoy connections.
 	DefaultMaxFallbackConns = 128
+	// DefaultMaxActiveSessions bounds concurrent authenticated client sessions.
+	DefaultMaxActiveSessions = 64
 	// DefaultFallbackIdleTimeout closes silent spliced decoy connections.
 	DefaultFallbackIdleTimeout = 5 * time.Minute
 
@@ -36,6 +41,9 @@ const (
 type Config struct {
 	// ListenAddr is the TCP listen address.
 	ListenAddr string
+	// PublicHost optionally overrides the public host[:port] advertised in
+	// status snapshots and generated rdpbroker:// connection links.
+	PublicHost string
 	// FallbackAddr is a real xrdp/RDP decoy endpoint used to answer active probes.
 	// Empty disables the decoy (synthesizes local X.224 CC and drops probes).
 	FallbackAddr string
@@ -48,6 +56,8 @@ type Config struct {
 	MaxPendingConns int
 	// MaxFallbackConns caps active spliced decoy connections (0 defaults to 128).
 	MaxFallbackConns int
+	// MaxActiveSessions caps concurrent authenticated client sessions (0 defaults to 64).
+	MaxActiveSessions int
 	// FallbackIdleTimeout closes idle spliced decoy connections (0 defaults to 5m).
 	FallbackIdleTimeout time.Duration
 	// AllowPrivate permits proxy dialing to loopback, private, and link-local
@@ -61,10 +71,13 @@ type Config struct {
 	LogLevel string
 	// LogStore optionally provides a shared structured LogStore (created if nil).
 	LogStore *obs.LogStore
-	// AdminAddr optionally enables the headless read-only HTTP admin endpoint (e.g. "127.0.0.1:9090").
+	// AdminAddr optionally enables the HTTP admin endpoint (e.g. "127.0.0.1:9090").
 	AdminAddr string
 	// AdminToken optionally sets a Bearer secret for AdminAddr (required for non-loopback binds).
 	AdminToken string
+	// StateFile optionally specifies the 0600 runtime state file path written when
+	// AdminAddr is enabled and removed on clean Close().
+	StateFile string
 	// Pprof enables /debug/pprof/ on AdminAddr when AdminAddr is also set.
 	Pprof bool
 	// Now optionally overrides the wall clock used for knock verification
@@ -73,33 +86,38 @@ type Config struct {
 }
 
 type Server struct {
-	cfg            Config
-	logStore       *obs.LogStore
-	slog           *slog.Logger
-	logger         *log.Logger
-	certPin        proto.CertPin
-	certNotAfter   time.Time
-	replay         *replayGuard
-	gate           *controlGate
-	adminLoopback  bool
-	tcpLn          net.Listener
-	adminLn        net.Listener
-	adminSrv       *http.Server
-	startedAt      atomic.Pointer[time.Time]
-	activeSessions atomic.Int64
-	egressBlocked  atomic.Uint64
-	connMu         sync.Mutex
-	conns          map[net.Conn]struct{}
-	ctx            context.Context
-	cancel         context.CancelFunc
-	closeOne       sync.Once
-	closed         chan struct{}
-	wg             sync.WaitGroup
+	cfg                       Config
+	logStore                  *obs.LogStore
+	slog                      *slog.Logger
+	logger                    *log.Logger
+	certPin                   proto.CertPin
+	certNotAfter              time.Time
+	replay                    *replayGuard
+	gate                      *controlGate
+	sessionSem                chan struct{}
+	adminLoopback             bool
+	adminToken                string
+	adminRequireTokenForReads bool
+	stateLease                *adminapi.StateLease
+	tcpLn                     net.Listener
+	adminLn                   net.Listener
+	adminSrv                  *http.Server
+	startedAt                 atomic.Pointer[time.Time]
+	activeSessions            atomic.Int64
+	egressBlocked             atomic.Uint64
+	connMu                    sync.Mutex
+	conns                     map[net.Conn]struct{}
+	ctx                       context.Context
+	cancel                    context.CancelFunc
+	closeOne                  sync.Once
+	closed                    chan struct{}
+	wg                        sync.WaitGroup
 }
 
 type validatedConfig struct {
 	maxPendingConns     int
 	maxFallbackConns    int
+	maxActiveSessions   int
 	fallbackIdleTimeout time.Duration
 	adminLoopback       bool
 }
@@ -121,11 +139,17 @@ func (cfg Config) parseAndValidate() (validatedConfig, error) {
 	if (cfg.AutoCertFile != "") != (cfg.AutoKeyFile != "") {
 		return validatedConfig{}, errors.New("both AutoCertFile and AutoKeyFile must be provided together")
 	}
+	if err := validateCertPairPaths(cfg.AutoCertFile, cfg.AutoKeyFile); err != nil {
+		return validatedConfig{}, err
+	}
 	if cfg.MaxPendingConns < 0 {
 		return validatedConfig{}, errors.New("negative max pending conns")
 	}
 	if cfg.MaxFallbackConns < 0 {
 		return validatedConfig{}, errors.New("negative max fallback conns")
+	}
+	if cfg.MaxActiveSessions < 0 {
+		return validatedConfig{}, errors.New("negative max active sessions")
 	}
 	if cfg.FallbackIdleTimeout < 0 {
 		return validatedConfig{}, errors.New("negative fallback idle timeout")
@@ -147,6 +171,10 @@ func (cfg Config) parseAndValidate() (validatedConfig, error) {
 	if maxFallback == 0 {
 		maxFallback = DefaultMaxFallbackConns
 	}
+	maxSessions := cfg.MaxActiveSessions
+	if maxSessions == 0 {
+		maxSessions = DefaultMaxActiveSessions
+	}
 	fallbackIdle := cfg.FallbackIdleTimeout
 	if fallbackIdle == 0 {
 		fallbackIdle = DefaultFallbackIdleTimeout
@@ -154,6 +182,7 @@ func (cfg Config) parseAndValidate() (validatedConfig, error) {
 	return validatedConfig{
 		maxPendingConns:     maxPending,
 		maxFallbackConns:    maxFallback,
+		maxActiveSessions:   maxSessions,
 		fallbackIdleTimeout: fallbackIdle,
 		adminLoopback:       adminLoopback,
 	}, nil
@@ -166,7 +195,16 @@ func New(cfg Config) (*Server, error) {
 	}
 	store := obs.ResolveLogStore(cfg.LogStore, cfg.LogLevel, cfg.Logger)
 	store.Redactor().RegisterSecret(cfg.PSK)
-	store.Redactor().RegisterSecretString(cfg.AdminToken)
+	adminToken := cfg.AdminToken
+	adminRequireTokenForReads := cfg.AdminToken != ""
+	if strings.TrimSpace(cfg.AdminAddr) != "" && adminToken == "" {
+		var gerr error
+		adminToken, gerr = adminapi.GenerateToken()
+		if gerr != nil {
+			return nil, gerr
+		}
+	}
+	store.Redactor().RegisterSecretString(adminToken)
 	slogger := store.Logger("server")
 	stdLogger := store.StdLogger("server")
 
@@ -181,24 +219,28 @@ func New(cfg Config) (*Server, error) {
 	replay, err := newReplayGuard(cfg.PSK, replayGuardOptions{
 		ReplayFile: cfg.ReplayFile,
 		Now:        cfg.Now,
+		Slog:       slogger,
 	})
 	if err != nil {
 		return nil, err
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	s := &Server{
-		cfg:           cfg,
-		logStore:      store,
-		slog:          slogger,
-		logger:        stdLogger,
-		certPin:       certPin,
-		certNotAfter:  certNotAfter,
-		replay:        replay,
-		adminLoopback: vc.adminLoopback,
-		conns:         make(map[net.Conn]struct{}),
-		ctx:           ctx,
-		cancel:        cancel,
-		closed:        make(chan struct{}),
+		cfg:                       cfg,
+		logStore:                  store,
+		slog:                      slogger,
+		logger:                    stdLogger,
+		certPin:                   certPin,
+		certNotAfter:              certNotAfter,
+		replay:                    replay,
+		sessionSem:                make(chan struct{}, vc.maxActiveSessions),
+		adminLoopback:             vc.adminLoopback,
+		adminToken:                adminToken,
+		adminRequireTokenForReads: adminRequireTokenForReads,
+		conns:                     make(map[net.Conn]struct{}),
+		ctx:                       ctx,
+		cancel:                    cancel,
+		closed:                    make(chan struct{}),
 	}
 
 	var dialDecoy func(context.Context) (net.Conn, error)
@@ -267,14 +309,41 @@ func (s *Server) Start() error {
 		adminLn, aerr := net.Listen("tcp", s.cfg.AdminAddr)
 		if aerr != nil {
 			_ = tcpLn.Close()
+			s.tcpLn = nil
 			return aerr
 		}
+		adminLn = s.wrapAdminListener(adminLn)
+		adminSrv := s.newAdminHTTPServer(s.adminLoopback)
+		if statePath := strings.TrimSpace(s.cfg.StateFile); statePath != "" {
+			adminScheme := "http"
+			certPin := ""
+			if !s.adminLoopback {
+				adminScheme = "https"
+				certPin = s.CertPin()
+			}
+			lease, werr := adminapi.AcquireRuntimeState(statePath, adminapi.RuntimeState{
+				PID:         os.Getpid(),
+				AdminAddr:   adminLn.Addr().String(),
+				AdminScheme: adminScheme,
+				CertPin:     certPin,
+				Token:       s.adminToken,
+				StartedAt:   now,
+			})
+			if werr != nil {
+				_ = adminLn.Close()
+				_ = tcpLn.Close()
+				s.tcpLn = nil
+				return werr
+			}
+			s.stateLease = lease
+		}
 		s.adminLn = adminLn
-		s.adminSrv = s.newAdminHTTPServer(s.adminLoopback)
-		s.slog.Info("[server] admin HTTP endpoint listening",
+		s.adminSrv = adminSrv
+		s.slog.Info("[server] admin endpoint listening",
 			"admin_addr", adminLn.Addr().String(),
 			"loopback_only", s.adminLoopback,
-			"token_auth", s.cfg.AdminToken != "",
+			"tls", !s.adminLoopback,
+			"token_auth", s.adminRequireTokenForReads,
 			"pprof", s.cfg.Pprof,
 		)
 		s.wg.Add(1)
@@ -331,6 +400,10 @@ func (s *Server) Close() error {
 				_ = s.adminSrv.Close()
 			}
 			cancel()
+		}
+		if s.stateLease != nil {
+			_ = s.stateLease.Release()
+			s.stateLease = nil
 		}
 		if s.tcpLn != nil {
 			err = s.tcpLn.Close()
@@ -393,6 +466,16 @@ func (s *Server) acceptLoop() {
 	}
 }
 
+func (s *Server) wrapAdminListener(ln net.Listener) net.Listener {
+	if s.adminLoopback {
+		return ln
+	}
+	adminTLS := s.gate.tlsCfg.Clone()
+	adminTLS.MinVersion = tls.VersionTLS12
+	adminTLS.NextProtos = []string{"http/1.1"}
+	return tls.NewListener(ln, adminTLS)
+}
+
 func (s *Server) handleTCP(raw net.Conn) {
 	defer raw.Close()
 
@@ -402,6 +485,14 @@ func (s *Server) handleTCP(raw net.Conn) {
 	}
 	defer s.untrackConn(raw)
 	defer tlsConn.Close()
+
+	select {
+	case s.sessionSem <- struct{}{}:
+	default:
+		s.slog.Warn("[server] active session cap reached, rejecting", "cap", cap(s.sessionSem), "remote", raw.RemoteAddr().String())
+		return
+	}
+	defer func() { <-s.sessionSem }()
 
 	grant, err := s.newGrant()
 	if err != nil {

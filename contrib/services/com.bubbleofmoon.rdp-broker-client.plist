@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.bubbleofmoon.rdp-broker-client</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/usr/local/bin/rdp-broker-client</string>
+    <string>-daemon</string>
+    <string>-link-file</string>
+    <string>/Users/REPLACE_WITH_USERNAME/.config/rdp-broker/client.link</string>
+    <string>-socks</string>
+    <string>127.0.0.1:1080</string>
+  </array>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <dict>
+    <key>SuccessfulExit</key>
+    <false/>
+  </dict>
+  <key>StandardOutPath</key>
+  <string>/tmp/rdp-broker-client.out.log</string>
+  <key>StandardErrorPath</key>
+  <string>/tmp/rdp-broker-client.err.log</string>
+</dict>
+</plist>

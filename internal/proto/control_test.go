@@ -233,6 +233,126 @@ func TestClientControlHandshakePinMismatchAndInvalidCC(t *testing.T) {
 	})
 }
 
+func TestClientControlHandshakeStageHooksAndRemediation(t *testing.T) {
+	psk := []byte("control-stage-hook-psk")
+	cert, pin := selfSignedControlCert(t)
+	wrongPin, _ := ParseCertPin("sha256:" + strings.Repeat("a", 64))
+	wantGrant := SessionGrant{Version: GrantVersion, SessionID: 0x01020304}
+
+	t.Run("on_stage_success_reports_all_stages", func(t *testing.T) {
+		cSide, sSide := net.Pipe()
+		defer cSide.Close()
+		go func() {
+			defer sSide.Close()
+			_, _ = ReadTPKT(sSide)
+			_, _ = sSide.Write(makeTestCC(0x02, RDPProtocolHybrid))
+			rawHello, body, err := ReadTLSClientHello(sSide)
+			if err != nil {
+				return
+			}
+			if _, ok := verifyKnock(psk, body, time.Now()); !ok {
+				return
+			}
+			tc := tls.Server(NewPrefixConn(sSide, rawHello), &tls.Config{
+				Certificates: []tls.Certificate{cert},
+				MinVersion:   tls.VersionTLS12,
+			})
+			if err := tc.Handshake(); err != nil {
+				return
+			}
+			defer tc.Close()
+			_ = WriteSessionGrant(tc, wantGrant)
+			var ping [1]byte
+			_, _ = tc.Read(ping[:])
+		}()
+
+		var events []StageEvent
+		conn, grant, err := ClientControlHandshake(context.Background(), cSide, ControlClientOptions{
+			PSK:          psk,
+			CertPins:     []CertPin{pin},
+			StageTimeout: 2 * time.Second,
+			OnStage: func(ev StageEvent) {
+				events = append(events, ev)
+			},
+		})
+		if err != nil {
+			t.Fatalf("ClientControlHandshake: %v", err)
+		}
+		_ = conn.Close()
+		if grant != wantGrant {
+			t.Fatalf("grant = %+v, want %+v", grant, wantGrant)
+		}
+		if len(events) != 3 {
+			t.Fatalf("events len = %d, want 3: %+v", len(events), events)
+		}
+		if events[0].Stage != StageX224 || events[0].Err != nil || events[0].SelectedProtocol != RDPProtocolHybrid {
+			t.Fatalf("stage 0 = %+v", events[0])
+		}
+		if events[1].Stage != StageTLS || events[1].Err != nil || events[1].PresentedPin != pin {
+			t.Fatalf("stage 1 = %+v", events[1])
+		}
+		if events[2].Stage != StageSessionGrant || events[2].Err != nil || events[2].SessionGrant != wantGrant {
+			t.Fatalf("stage 2 = %+v", events[2])
+		}
+	})
+
+	t.Run("on_stage_reports_pin_mismatch_with_presented_pin", func(t *testing.T) {
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer ln.Close()
+		go func() {
+			sConn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			defer sConn.Close()
+			_, _ = ReadTPKT(sConn)
+			_, _ = sConn.Write(X224ConnConfirm)
+			tc := tls.Server(sConn, &tls.Config{
+				Certificates: []tls.Certificate{cert},
+				MinVersion:   tls.VersionTLS12,
+			})
+			_ = tc.Handshake()
+		}()
+		cConn, err := net.Dial("tcp", ln.Addr().String())
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer cConn.Close()
+
+		var events []StageEvent
+		_, _, err = ClientControlHandshake(context.Background(), cConn, ControlClientOptions{
+			PSK:      psk,
+			CertPins: []CertPin{wrongPin},
+			OnStage:  func(ev StageEvent) { events = append(events, ev) },
+		})
+		if err == nil {
+			t.Fatal("expected pin mismatch error")
+		}
+		if len(events) != 2 || events[1].Stage != StageTLS || events[1].Category != ErrCatCertPin || events[1].PresentedPin != pin {
+			t.Fatalf("events = %+v, want StageTLS ErrCatCertPin with PresentedPin=%s", events, pin)
+		}
+	})
+
+	t.Run("remediation_covers_all_categories", func(t *testing.T) {
+		cats := []ErrorCategory{
+			ErrCatConfig, ErrCatTCPDial, ErrCatX224, ErrCatCertPin,
+			ErrCatTLS, ErrCatSessionGrant, ErrCatTransport,
+			ErrCatSOCKS5Handshake, ErrCatTargetUnreachable, ErrorCategory("unknown"),
+		}
+		for _, cat := range cats {
+			if got := Remediation(cat); strings.TrimSpace(got) == "" {
+				t.Fatalf("Remediation(%q) is empty", cat)
+			}
+		}
+		if !strings.Contains(strings.ToLower(Remediation(ErrCatCertPin)), "preflight") {
+			t.Fatalf("ErrCatCertPin remediation = %q, want mention of preflight", Remediation(ErrCatCertPin))
+		}
+	})
+}
+
 func TestExchangeX224AndHandshakeControlTLS(t *testing.T) {
 	psk := []byte("control-stage-psk")
 	cert, pin := selfSignedControlCert(t)
@@ -246,13 +366,13 @@ func TestExchangeX224AndHandshakeControlTLS(t *testing.T) {
 			_, _ = ReadTPKT(sSide)
 			_, _ = sSide.Write(makeTestCC(0x02, 0x00))
 		}()
-		_, err := ExchangeX224(cSide)
+		_, err := exchangeX224(cSide)
 		if !errors.Is(err, ErrDecoyProtocolRDP) {
-			t.Fatalf("ExchangeX224 err = %v, want ErrDecoyProtocolRDP", err)
+			t.Fatalf("exchangeX224 err = %v, want ErrDecoyProtocolRDP", err)
 		}
 		var x224Err *HandshakeError
 		if !errors.As(err, &x224Err) || x224Err.Category != ErrCatX224 {
-			t.Fatalf("ExchangeX224 HandshakeError = %+v, want ErrCatX224", x224Err)
+			t.Fatalf("exchangeX224 HandshakeError = %+v, want ErrCatX224", x224Err)
 		}
 	})
 
@@ -274,13 +394,13 @@ func TestExchangeX224AndHandshakeControlTLS(t *testing.T) {
 			})
 			_ = tc.Handshake()
 		}()
-		tlsConn, gotPin, err := HandshakeControlTLS(cSide, ControlClientOptions{
+		tlsConn, gotPin, err := handshakeControlTLS(cSide, ControlClientOptions{
 			PSK:      psk,
 			CertPins: []CertPin{pin},
 		})
 		if err != nil {
 			_ = cSide.Close()
-			t.Fatalf("HandshakeControlTLS: %v", err)
+			t.Fatalf("handshakeControlTLS: %v", err)
 		}
 		_ = tlsConn.Close()
 		if gotPin != pin {
@@ -310,7 +430,7 @@ func TestExchangeX224AndHandshakeControlTLS(t *testing.T) {
 			t.Fatal(err)
 		}
 		defer c2.Close()
-		_, _, err = HandshakeControlTLS(c2, ControlClientOptions{
+		_, _, err = handshakeControlTLS(c2, ControlClientOptions{
 			PSK:      psk,
 			CertPins: []CertPin{wrongPin},
 		})

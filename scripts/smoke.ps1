@@ -53,6 +53,24 @@ function Stop-TrackedProcess {
     }
 }
 
+function Wait-FileExists {
+    param(
+        [string]$Path,
+        [int]$Attempts = 60,
+        [int]$DelayMs = 100
+    )
+    for ($i = 0; $i -lt $Attempts; $i++) {
+        if (Test-Path $Path) {
+            $txt = Get-Content $Path -Raw -ErrorAction SilentlyContinue
+            if ($txt -and $txt.Trim().Length -gt 0) {
+                return $txt
+            }
+        }
+        Start-Sleep -Milliseconds $DelayMs
+    }
+    throw "Timed out waiting for non-empty file $Path"
+}
+
 Resolve-GoBin
 
 $repoRoot = Split-Path -Parent $PSScriptRoot
@@ -472,6 +490,36 @@ func runReplayProbe(addr, helloPath string) {
     & go build -o $helperExe $helperGo
     if ($LASTEXITCODE -ne 0) { throw "build smoke helper failed" }
 
+    $srvExe = Join-Path $binDir "rdp-broker-server.exe"
+    $clientExe = Join-Path $binDir "rdp-broker-client.exe"
+
+    # 0. Verify -version metadata output and exit code 0 on both compiled binaries.
+    $srvVerOut = (& $srvExe -version | Out-String).Trim()
+    if ($LASTEXITCODE -ne 0 -or $srvVerOut -notmatch '^rdp-broker-server\s+\S+\s+\(commit\s+\S+,\s+built\s+\S+\)$') {
+        throw "rdp-broker-server -version failed (exit=$LASTEXITCODE): $srvVerOut"
+    }
+    $cliVerOut = (& $clientExe -version | Out-String).Trim()
+    if ($LASTEXITCODE -ne 0 -or $cliVerOut -notmatch '^rdp-broker-client\s+\S+\s+\(commit\s+\S+,\s+built\s+\S+\)$') {
+        throw "rdp-broker-client -version failed (exit=$LASTEXITCODE): $cliVerOut"
+    }
+
+    # 0b. Explicit PSK fail-closed check: server and client must exit non-zero without PSK/link.
+    Remove-Item Env:RDP_BROKER_PSK, Env:RDP_BROKER_LINK -ErrorAction SilentlyContinue
+    $noPskPort = Get-FreeTCPPort
+    $ErrorActionPreference = "Continue"
+    $srvNoPskOut = (& $srvExe -listen "127.0.0.1:$noPskPort" "-fallback=" "-replay-file=" 2>&1 | Out-String).Trim()
+    $srvNoPskExit = $LASTEXITCODE
+    $cliNoPskOut = (& $clientExe -doctor -server "127.0.0.1:$noPskPort" -insecure 2>&1 | Out-String).Trim()
+    $cliNoPskExit = $LASTEXITCODE
+    $global:LASTEXITCODE = 0
+    $ErrorActionPreference = "Stop"
+    if ($srvNoPskExit -eq 0) {
+        throw "rdp-broker-server unexpectedly exited 0 without PSK: $srvNoPskOut"
+    }
+    if ($cliNoPskExit -eq 0) {
+        throw "rdp-broker-client unexpectedly exited 0 without PSK: $cliNoPskOut"
+    }
+
     $targetPort = Get-FreeTCPPort
     $decoyPort = Get-FreeTCPPort
     $srv1Port = Get-FreeTCPPort
@@ -601,24 +649,34 @@ func runReplayProbe(addr, helloPath string) {
     Stop-TrackedProcess $pCliDeny
     Stop-TrackedProcess $pSrv2
 
-    # 3. Opt-in -allow-private + server -admin + client -doctor + mismatched -pin rejection
+    # 3. Opt-in -allow-private + server -admin + runtime state file + POST /api/v1/link + client -doctor / -daemon / -stop + mismatched -pin rejection
     $srv3Port = Get-FreeTCPPort
     $admin3Port = Get-FreeTCPPort
     $socks3Port = Get-FreeTCPPort
+    $socksDaemonPort = Get-FreeTCPPort
     $socksBadPort = Get-FreeTCPPort
+    $srv3StateFile = Join-Path $tmp "server-daemon.json"
 
     $srv3Out = Join-Path $tmp "srv3.out"
     $srv3Err = Join-Path $tmp "srv3.err"
-    $srv3Args = @("-listen", "127.0.0.1:$srv3Port", "-fallback=", "-replay-file=", "-psk", "smoke-v3-acl-psk", "-allow-private", "-admin", "127.0.0.1:$admin3Port")
-    $pSrv3 = Start-Process -FilePath (Join-Path $binDir "rdp-broker-server.exe") -ArgumentList $srv3Args -WorkingDirectory $tmp -NoNewWindow -PassThru -RedirectStandardOutput $srv3Out -RedirectStandardError $srv3Err
+    $srv3Args = @("-listen", "127.0.0.1:$srv3Port", "-fallback=", "-replay-file=", "-psk", "smoke-v3-acl-psk", "-allow-private", "-admin", "127.0.0.1:$admin3Port", "-state-file", $srv3StateFile)
+    $pSrv3 = Start-Process -FilePath $srvExe -ArgumentList $srv3Args -WorkingDirectory $tmp -NoNewWindow -PassThru -RedirectStandardOutput $srv3Out -RedirectStandardError $srv3Err
     $procs += $pSrv3
     $m3 = Wait-LogMatch -Path $srv3Err -Pattern 'cert_pin=(sha256:[0-9a-f]{64})'
     if ($m3[1] -ne $autoPin) {
         throw "Auto-persisted cert pin changed across restart: $($m3[1]) != $autoPin"
     }
 
-    $srv3Exe = Join-Path $binDir "rdp-broker-server.exe"
-    $clientExe = Join-Path $binDir "rdp-broker-client.exe"
+    $srv3StateRaw = Wait-FileExists -Path $srv3StateFile
+    if ($srv3StateRaw -match 'smoke-v3-acl-psk|rdpbroker://') {
+        throw "Server runtime state file leaked secrets: $srv3StateRaw"
+    }
+    $srv3State = $srv3StateRaw | ConvertFrom-Json
+    if ($srv3State.pid -ne $pSrv3.Id -or $srv3State.admin_addr -ne "127.0.0.1:$admin3Port" -or [string]::IsNullOrWhiteSpace($srv3State.token) -or [string]::IsNullOrWhiteSpace($srv3State.started_at)) {
+        throw "Unexpected server runtime state JSON: $srv3StateRaw"
+    }
+
+    $srv3Exe = $srvExe
 
     # Verify -print-link -> RDP_BROKER_LINK -> -doctor and -speedtest end-to-end.
     Push-Location $tmp
@@ -691,7 +749,23 @@ func runReplayProbe(addr, helloPath string) {
     $procs += $pCli3
     Wait-LogMatch -Path $cli3Err -Pattern 'transport=TCP' | Out-Null
 
-    # Verify rdp-broker-server -admin status/logs and /debug/pprof/ 404 gating without -pprof.
+    # Verify rdp-broker-server -admin token-gated POST /api/v1/link, secret-free status/logs, and /debug/pprof/ 404 gating without -pprof.
+    $linkUnauthBody = Join-Path $tmp "link-unauth.body"
+    $linkUnauthStatus = (& curl.exe -s -o $linkUnauthBody -w "%{http_code}" --max-time 5 -X POST -H "Content-Type: application/json" -d "{}" "http://127.0.0.1:$admin3Port/api/v1/link").Trim()
+    if ($LASTEXITCODE -ne 0 -or $linkUnauthStatus -ne "401") {
+        throw "Expected HTTP 401 for unauthenticated POST /api/v1/link, got status=$linkUnauthStatus (exit=$LASTEXITCODE)"
+    }
+    $linkAuthBody = Join-Path $tmp "link-auth.body"
+    $linkAuthStatus = (& curl.exe -s -o $linkAuthBody -w "%{http_code}" --max-time 5 -X POST -H "Authorization: Bearer $($srv3State.token)" -H "Content-Type: application/json" -d "{}" "http://127.0.0.1:$admin3Port/api/v1/link").Trim()
+    if ($LASTEXITCODE -ne 0 -or $linkAuthStatus -ne "200") {
+        $errBody = if (Test-Path $linkAuthBody) { Get-Content -Raw $linkAuthBody } else { "" }
+        throw "Expected HTTP 200 for authenticated POST /api/v1/link, got status=$linkAuthStatus (exit=$LASTEXITCODE): $errBody"
+    }
+    $linkAuthJson = (Get-Content -Raw $linkAuthBody) | ConvertFrom-Json
+    if ($linkAuthJson.link -ne $printedLink) {
+        throw "POST /api/v1/link returned '$($linkAuthJson.link)', expected '$printedLink'"
+    }
+
     $adminStatusRaw = (& curl.exe -sS --max-time 5 "http://127.0.0.1:$admin3Port/api/v1/status" | Out-String)
     if ($LASTEXITCODE -ne 0) {
         throw "GET /api/v1/status failed with exit $LASTEXITCODE"
@@ -700,21 +774,114 @@ func runReplayProbe(addr, helloPath string) {
     if ($adminStatus.cert_pin -ne $autoPin) {
         throw "Admin /api/v1/status cert_pin=$($adminStatus.cert_pin), expected $autoPin"
     }
-    if ($adminStatusRaw -match 'smoke-v3-acl-psk' -or ($adminStatus.PSObject.Properties.Name -contains 'psk')) {
-        throw "Admin /api/v1/status leaked PSK: $adminStatusRaw"
+    if (-not $adminStatus.link_available -or $adminStatus.public_host -ne "127.0.0.1") {
+        throw "Admin /api/v1/status missing expected link_available/public_host: $adminStatusRaw"
     }
-    $adminLogsRaw = (& curl.exe -sS --max-time 5 "http://127.0.0.1:$admin3Port/api/v1/logs?limit=20" | Out-String)
-    if ($LASTEXITCODE -ne 0 -or $adminLogsRaw -match 'smoke-v3-acl-psk') {
-        throw "Admin /api/v1/logs failed or leaked PSK (exit=$LASTEXITCODE)"
+    if ($adminStatusRaw -match 'smoke-v3-acl-psk|rdpbroker://' -or ($adminStatus.PSObject.Properties.Name -contains 'psk')) {
+        throw "Admin /api/v1/status leaked secret: $adminStatusRaw"
+    }
+    $adminLogsRaw = (& curl.exe -sS --max-time 5 "http://127.0.0.1:$admin3Port/api/v1/logs?limit=50" | Out-String)
+    if ($LASTEXITCODE -ne 0 -or $adminLogsRaw -match 'smoke-v3-acl-psk|rdpbroker://') {
+        throw "Admin /api/v1/logs failed or leaked secret (exit=$LASTEXITCODE)"
     }
     $pprofDiscard = Join-Path $tmp "pprof.body"
-    $pprofStatus = (& curl.exe -s -o $pprofDiscard -w "%{http_code}" --max-time 5 "http://127.0.0.1:$admin3Port/debug/pprof/").Trim()
-    if ($LASTEXITCODE -ne 0 -or $pprofStatus -ne "404") {
-        throw "Expected HTTP 404 for /debug/pprof/ without -pprof, got status=$pprofStatus (exit=$LASTEXITCODE)"
+    $pprofNoFlagUnauthStatus = (& curl.exe -s -o $pprofDiscard -w "%{http_code}" --max-time 5 "http://127.0.0.1:$admin3Port/debug/pprof/").Trim()
+    if ($LASTEXITCODE -ne 0 -or $pprofNoFlagUnauthStatus -ne "401") {
+        throw "Expected HTTP 401 for unauthenticated /debug/pprof/ without -pprof, got status=$pprofNoFlagUnauthStatus (exit=$LASTEXITCODE)"
     }
+    $pprofStatus = (& curl.exe -s -o $pprofDiscard -w "%{http_code}" --max-time 5 -H "Authorization: Bearer $($srv3State.token)" "http://127.0.0.1:$admin3Port/debug/pprof/").Trim()
+    if ($LASTEXITCODE -ne 0 -or $pprofStatus -ne "404") {
+        throw "Expected HTTP 404 for authenticated /debug/pprof/ without -pprof, got status=$pprofStatus (exit=$LASTEXITCODE)"
+    }
+
+    # Verify -admin + -pprof: unauthenticated /debug/pprof/ returns 401, authenticated returns 200, and /debug/pprof/cmdline returns 404.
+    $srvPprofPort = Get-FreeTCPPort
+    $adminPprofPort = Get-FreeTCPPort
+    $pprofStateFile = Join-Path $tmp "server-pprof.json"
+    $srvPprofOut = Join-Path $tmp "srv-pprof.out"
+    $srvPprofErr = Join-Path $tmp "srv-pprof.err"
+    $srvPprofArgs = @("-listen", "127.0.0.1:$srvPprofPort", "-fallback=", "-replay-file=", "-psk", "smoke-v3-acl-psk", "-admin", "127.0.0.1:$adminPprofPort", "-state-file", $pprofStateFile, "-pprof")
+    $pSrvPprof = Start-Process -FilePath $srvExe -ArgumentList $srvPprofArgs -WorkingDirectory $tmp -NoNewWindow -PassThru -RedirectStandardOutput $srvPprofOut -RedirectStandardError $srvPprofErr
+    $procs += $pSrvPprof
+    Wait-LogMatch -Path $srvPprofErr -Pattern 'admin endpoint listening' | Out-Null
+    $pprofState = (Wait-FileExists -Path $pprofStateFile) | ConvertFrom-Json
+    $pprofUnauthStatus = (& curl.exe -s -o $pprofDiscard -w "%{http_code}" --max-time 5 "http://127.0.0.1:$adminPprofPort/debug/pprof/").Trim()
+    if ($LASTEXITCODE -ne 0 -or $pprofUnauthStatus -ne "401") {
+        throw "Expected HTTP 401 for unauthenticated /debug/pprof/, got status=$pprofUnauthStatus (exit=$LASTEXITCODE)"
+    }
+    $pprofAuthStatus = (& curl.exe -s -o $pprofDiscard -w "%{http_code}" --max-time 5 -H "Authorization: Bearer $($pprofState.token)" "http://127.0.0.1:$adminPprofPort/debug/pprof/").Trim()
+    if ($LASTEXITCODE -ne 0 -or $pprofAuthStatus -ne "200") {
+        throw "Expected HTTP 200 for authenticated /debug/pprof/, got status=$pprofAuthStatus (exit=$LASTEXITCODE)"
+    }
+    $pprofCmdlineStatus = (& curl.exe -s -o $pprofDiscard -w "%{http_code}" --max-time 5 -H "Authorization: Bearer $($pprofState.token)" "http://127.0.0.1:$adminPprofPort/debug/pprof/cmdline").Trim()
+    if ($LASTEXITCODE -ne 0 -or $pprofCmdlineStatus -ne "404") {
+        throw "Expected HTTP 404 for /debug/pprof/cmdline, got status=$pprofCmdlineStatus (exit=$LASTEXITCODE)"
+    }
+    Stop-TrackedProcess $pSrvPprof
 
     $rAllow = & curl.exe -sS --max-time 8 --socks5-hostname "127.0.0.1:$socks3Port" "http://127.0.0.1:$targetPort/allow-private"
     if ($LASTEXITCODE -ne 0 -or $rAllow -ne "smoke-ok:/allow-private") { throw "Allow-private SOCKS5 GET failed: exit=$LASTEXITCODE body=$rAllow" }
+
+    # Verify rdp-broker-client -daemon startup, zero-secret runtime state file, SOCKS5 proxy, and -stop lifecycle.
+    $cliDaemonStateFile = Join-Path $tmp "client-daemon.json"
+    $cliDaemonOut = Join-Path $tmp "cli-daemon.out"
+    $cliDaemonErr = Join-Path $tmp "cli-daemon.err"
+    $env:RDP_BROKER_LINK = $printedLink
+    try {
+        $cliDaemonArgs = @("-daemon", "-socks", "127.0.0.1:$socksDaemonPort", "-state-file", $cliDaemonStateFile)
+        $pDaemon = Start-Process -FilePath $clientExe -ArgumentList $cliDaemonArgs -WorkingDirectory $tmp -NoNewWindow -PassThru -RedirectStandardOutput $cliDaemonOut -RedirectStandardError $cliDaemonErr
+        $procs += $pDaemon
+    }
+    finally {
+        Remove-Item Env:RDP_BROKER_LINK -ErrorAction SilentlyContinue
+    }
+    Wait-LogMatch -Path $cliDaemonErr -Pattern 'transport=TCP' | Out-Null
+    $cliDaemonStateRaw = Wait-FileExists -Path $cliDaemonStateFile
+    if ($cliDaemonStateRaw -match 'smoke-v3-acl-psk|rdpbroker://') {
+        throw "Client daemon runtime state file leaked secrets: $cliDaemonStateRaw"
+    }
+    $cliDaemonState = $cliDaemonStateRaw | ConvertFrom-Json
+    if ($cliDaemonState.pid -ne $pDaemon.Id -or
+        [string]::IsNullOrWhiteSpace($cliDaemonState.admin_addr) -or
+        [string]::IsNullOrWhiteSpace($cliDaemonState.token) -or
+        $cliDaemonState.socks_addr -ne "127.0.0.1:$socksDaemonPort" -or
+        [string]::IsNullOrWhiteSpace($cliDaemonState.started_at)) {
+        throw "Unexpected client daemon runtime state JSON: $cliDaemonStateRaw"
+    }
+
+    $cliAdminUnauthStatus = (& curl.exe -s -o (Join-Path $tmp "cli-unauth.body") -w "%{http_code}" --max-time 5 "http://$($cliDaemonState.admin_addr)/api/v1/status").Trim()
+    if ($LASTEXITCODE -ne 0 -or $cliAdminUnauthStatus -ne "401") {
+        throw "Expected HTTP 401 for unauthenticated client daemon /api/v1/status, got $cliAdminUnauthStatus"
+    }
+    $cliAdminStatusRaw = (& curl.exe -sS --max-time 5 -H "Authorization: Bearer $($cliDaemonState.token)" "http://$($cliDaemonState.admin_addr)/api/v1/status" | Out-String)
+    if ($LASTEXITCODE -ne 0 -or $cliAdminStatusRaw -match 'smoke-v3-acl-psk|rdpbroker://') {
+        throw "Client daemon GET /api/v1/status failed or leaked secrets (exit=$LASTEXITCODE)"
+    }
+
+    $rDaemon = & curl.exe -sS --max-time 8 --socks5-hostname "127.0.0.1:$socksDaemonPort" "http://127.0.0.1:$targetPort/daemon-smoke"
+    if ($LASTEXITCODE -ne 0 -or $rDaemon -ne "smoke-ok:/daemon-smoke") {
+        throw "Daemon SOCKS5 GET failed: exit=$LASTEXITCODE body=$rDaemon"
+    }
+
+    $stopOut = (& $clientExe -stop -state-file $cliDaemonStateFile | Out-String).Trim()
+    if ($LASTEXITCODE -ne 0) {
+        throw "rdp-broker-client -stop failed (exit=$LASTEXITCODE): $stopOut"
+    }
+    if (-not $pDaemon.WaitForExit(5000)) {
+        throw "Client daemon did not exit cleanly within 5s after -stop"
+    }
+    if (Test-Path $cliDaemonStateFile) {
+        throw "Client daemon runtime state file was not removed on -stop: $cliDaemonStateFile"
+    }
+
+    $ErrorActionPreference = "Continue"
+    $stopAgainOut = (& $clientExe -stop -state-file $cliDaemonStateFile 2>&1 | Out-String).Trim()
+    $stopAgainExit = $LASTEXITCODE
+    $global:LASTEXITCODE = 0
+    $ErrorActionPreference = "Stop"
+    if ($stopAgainExit -eq 0) {
+        throw "Expected non-zero exit when running -stop with no daemon running, got 0: $stopAgainOut"
+    }
 
     $badOut = Join-Path $tmp "bad.out"
     $badErr = Join-Path $tmp "bad.err"
@@ -731,7 +898,7 @@ func runReplayProbe(addr, helloPath string) {
     if ($badExit -eq 0) { throw "Mismatched pin unexpectedly succeeded: $badBody" }
     Wait-LogMatch -Path $badErr -Pattern 'pin mismatch' -Attempts 20 -DelayMs 50 | Out-Null
 
-    Write-Host "[smoke] PASS shared_pin=$sharedPin auto_pin=$autoPin tcp_get=$rSingle replay=SPLICED_TO_DECOY acl_deny_exit=$denyExit doctor_fail_exit=$doctorFailExit link_speedtest=PASS admin_pprof=$pprofStatus allow_get=$rAllow bad_pin_exit=$badExit"
+    Write-Host "[smoke] PASS shared_pin=$sharedPin auto_pin=$autoPin no_psk_exit=$srvNoPskExit/$cliNoPskExit tcp_get=$rSingle replay=SPLICED_TO_DECOY acl_deny_exit=$denyExit doctor_fail_exit=$doctorFailExit link_speedtest=PASS admin_link=200 admin_pprof=$pprofStatus pprof_auth=$pprofUnauthStatus/$pprofAuthStatus/$pprofCmdlineStatus allow_get=$rAllow daemon_get=$rDaemon daemon_stop_again_exit=$stopAgainExit bad_pin_exit=$badExit"
 }
 finally {
     if ($null -eq $savedEnvPSK) {

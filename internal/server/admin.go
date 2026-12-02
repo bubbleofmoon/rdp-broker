@@ -1,113 +1,65 @@
 package server
 
 import (
-	"crypto/subtle"
-	"encoding/json"
 	"errors"
-	"fmt"
-	"net"
 	"net/http"
 	"net/http/pprof"
-	"net/netip"
-	"strconv"
+	"path"
 	"strings"
 	"time"
 
+	"github.com/bubbleofmoon/rdp-broker/internal/adminapi"
 	"github.com/bubbleofmoon/rdp-broker/internal/obs"
 )
 
+const maxServerAdminBodyBytes = 4096
+
 func validateAdminConfig(adminAddr, adminToken string, pprofEnabled bool) (loopbackOnly bool, err error) {
-	addr := strings.TrimSpace(adminAddr)
-	if addr == "" {
+	if strings.TrimSpace(adminAddr) == "" {
 		if pprofEnabled {
 			return false, errors.New("-pprof requires -admin to be set")
 		}
 		return false, nil
 	}
-	host, port, err := net.SplitHostPort(addr)
-	if err != nil {
-		return false, fmt.Errorf("invalid -admin address %q: %w", adminAddr, err)
-	}
-	if !validPortString(port) {
-		return false, fmt.Errorf("invalid -admin port %q", port)
-	}
-	loopbackOnly = isLoopbackAdminHost(host)
-	if !loopbackOnly && strings.TrimSpace(adminToken) == "" {
-		return false, fmt.Errorf("non-loopback -admin %q requires a non-empty -admin-token", adminAddr)
-	}
-	return loopbackOnly, nil
+	return adminapi.ValidateAdminConfig(adminAddr, adminToken)
 }
 
-func validPortString(port string) bool {
-	if port == "" {
-		return false
-	}
-	n, err := strconv.Atoi(port)
-	return err == nil && n >= 0 && n <= 65535
-}
-
-func isLoopbackAdminHost(host string) bool {
-	h := strings.TrimSpace(host)
-	if h == "" {
-		return false
-	}
-	if strings.EqualFold(h, "localhost") {
-		return true
-	}
-	ip, err := netip.ParseAddr(h)
-	if err != nil {
-		return false
-	}
-	return ip.Unmap().IsLoopback()
-}
-
-func isLoopbackRequestHost(rawHost string) bool {
-	h := strings.TrimSpace(rawHost)
-	if h == "" {
-		return false
-	}
-	if strings.HasPrefix(h, "[") {
-		if strings.HasSuffix(h, "]") {
-			return isLoopbackAdminHost(h[1 : len(h)-1])
-		}
-		host, port, err := net.SplitHostPort(h)
-		if err != nil || !validPortString(port) {
-			return false
-		}
-		return isLoopbackAdminHost(host)
-	}
-	if strings.Count(h, ":") == 1 {
-		host, port, err := net.SplitHostPort(h)
-		if err != nil || !validPortString(port) {
-			return false
-		}
-		return isLoopbackAdminHost(host)
-	}
-	return isLoopbackAdminHost(h)
-}
-
-func validLogQueryLevel(raw string) bool {
-	switch strings.ToLower(strings.TrimSpace(raw)) {
-	case "", "debug", "info", "warn", "warning", "error":
-		return true
-	default:
-		return false
-	}
+func isLegacyUnauthenticatedReadRoute(p string) bool {
+	return p == "/api/v1/status" || p == "/api/v1/logs"
 }
 
 func (s *Server) newAdminHTTPServer(loopbackOnly bool) *http.Server {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/api/v1/status", s.handleAdminStatus)
 	mux.HandleFunc("/api/v1/logs", s.handleAdminLogs)
+	mux.HandleFunc("/api/v1/log-level", s.handleAdminLogLevel)
+	mux.HandleFunc("/api/v1/link", s.handleAdminLink)
 	if s.cfg.Pprof {
-		mux.HandleFunc("/debug/pprof/", pprof.Index)
-		mux.HandleFunc("/debug/pprof/cmdline", pprof.Cmdline)
+		mux.HandleFunc("/debug/pprof/cmdline", http.NotFound)
+		mux.HandleFunc("/debug/pprof/cmdline/", http.NotFound)
+		mux.HandleFunc("/debug/pprof/", func(w http.ResponseWriter, r *http.Request) {
+			cleaned := strings.ToLower(path.Clean(r.URL.Path))
+			if cleaned == "/debug/pprof/cmdline" || strings.HasPrefix(cleaned, "/debug/pprof/cmdline/") {
+				http.NotFound(w, r)
+				return
+			}
+			pprof.Index(w, r)
+		})
 		mux.HandleFunc("/debug/pprof/profile", pprof.Profile)
 		mux.HandleFunc("/debug/pprof/symbol", pprof.Symbol)
 		mux.HandleFunc("/debug/pprof/trace", pprof.Trace)
 	}
 
-	handler := s.wrapAdminMiddleware(mux, loopbackOnly)
+	handler := adminapi.Middleware(adminapi.MiddlewareOptions{
+		LoopbackOnly: loopbackOnly,
+		Token:        s.adminToken,
+		RequireTokenFunc: func(r *http.Request) bool {
+			if s.adminRequireTokenForReads {
+				return true
+			}
+			return !isLegacyUnauthenticatedReadRoute(r.URL.Path)
+		},
+	}, mux)
 	return &http.Server{
 		Handler:           handler,
 		ReadHeaderTimeout: 5 * time.Second,
@@ -119,81 +71,73 @@ func (s *Server) newAdminHTTPServer(loopbackOnly bool) *http.Server {
 	}
 }
 
-func (s *Server) wrapAdminMiddleware(next http.Handler, loopbackOnly bool) http.Handler {
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if loopbackOnly && !isLoopbackRequestHost(r.Host) {
-			http.Error(w, "forbidden host", http.StatusForbidden)
-			return
-		}
-		if s.cfg.AdminToken != "" {
-			if !bearerTokenMatches(r.Header.Get("Authorization"), s.cfg.AdminToken) {
-				w.Header().Set("WWW-Authenticate", "Bearer")
-				http.Error(w, "unauthorized", http.StatusUnauthorized)
-				return
-			}
-		}
-		next.ServeHTTP(w, r)
-	})
-}
-
-func bearerTokenMatches(authHeader, wantToken string) bool {
-	const prefix = "Bearer "
-	if len(authHeader) < len(prefix) || !strings.EqualFold(authHeader[:len(prefix)], prefix) {
-		return false
-	}
-	got := authHeader[len(prefix):]
-	return subtle.ConstantTimeCompare([]byte(got), []byte(wantToken)) == 1
-}
-
-func requireReadOnlyMethod(w http.ResponseWriter, r *http.Request) bool {
-	if r.Method == http.MethodGet || r.Method == http.MethodHead {
-		return true
-	}
-	w.Header().Set("Allow", "GET, HEAD")
-	http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
-	return false
-}
-
 func (s *Server) handleAdminStatus(w http.ResponseWriter, r *http.Request) {
-	if !requireReadOnlyMethod(w, r) {
+	if !adminapi.RequireReadOnlyMethod(w, r) {
 		return
 	}
-	writeJSON(w, s.Status())
+	adminapi.WriteJSON(w, http.StatusOK, s.Status())
 }
 
 func (s *Server) handleAdminLogs(w http.ResponseWriter, r *http.Request) {
-	if !requireReadOnlyMethod(w, r) {
+	if !adminapi.RequireReadOnlyMethod(w, r) {
 		return
 	}
-	q := r.URL.Query()
-	level := strings.TrimSpace(q.Get("level"))
-	if !validLogQueryLevel(level) {
-		http.Error(w, "invalid level parameter", http.StatusBadRequest)
+	q, err := adminapi.ParseLogsQuery(r)
+	if err != nil {
+		adminapi.WriteError(w, http.StatusBadRequest, err.Error())
 		return
-	}
-	limit := 0
-	if rawLimit := strings.TrimSpace(q.Get("limit")); rawLimit != "" {
-		n, err := strconv.Atoi(rawLimit)
-		if err != nil || n < 0 {
-			http.Error(w, "invalid limit parameter", http.StatusBadRequest)
-			return
-		}
-		limit = n
 	}
 
-	entries := s.logStore.Query(level, limit)
+	entries := s.logStore.QuerySince(q.Level, q.SinceSeq, q.Limit)
 	redactor := s.logStore.Redactor()
 	out := make([]obs.LogEntry, len(entries))
 	for i, e := range entries {
 		out[i] = redactor.RedactEntry(e, false)
 	}
-	writeJSON(w, out)
+	adminapi.WriteJSON(w, http.StatusOK, out)
 }
 
-func writeJSON(w http.ResponseWriter, v any) {
-	w.Header().Set("Content-Type", "application/json; charset=utf-8")
-	w.Header().Set("Cache-Control", "no-store")
-	enc := json.NewEncoder(w)
-	enc.SetEscapeHTML(false)
-	_ = enc.Encode(v)
+func (s *Server) handleAdminLogLevel(w http.ResponseWriter, r *http.Request) {
+	if !adminapi.RequirePostMethod(w, r) {
+		return
+	}
+	var req struct {
+		Level string `json:"level"`
+	}
+	if err := adminapi.DecodeJSONBody(w, r, maxServerAdminBodyBytes, &req); err != nil {
+		adminapi.WriteError(w, http.StatusBadRequest, "invalid JSON body")
+		return
+	}
+	if err := s.SetLogLevel(req.Level); err != nil {
+		adminapi.WriteError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	normalized := strings.ToLower(strings.TrimSpace(s.logStore.Level().String()))
+	adminapi.WriteJSON(w, http.StatusOK, map[string]string{"level": normalized})
+}
+
+func (s *Server) handleAdminLink(w http.ResponseWriter, r *http.Request) {
+	if !adminapi.RequirePostMethod(w, r) {
+		return
+	}
+	var req struct {
+		Host string `json:"host"`
+	}
+	if err := adminapi.DecodeJSONBody(w, r, maxServerAdminBodyBytes, &req); err != nil {
+		adminapi.WriteError(w, http.StatusBadRequest, "invalid JSON body")
+		return
+	}
+	link, publicHost, err := s.buildConnectionLink(req.Host)
+	if err != nil {
+		status := http.StatusBadRequest
+		if errors.Is(err, ErrPublicHostUnresolved) {
+			status = http.StatusUnprocessableEntity
+		}
+		adminapi.WriteError(w, status, err.Error())
+		return
+	}
+	adminapi.WriteJSON(w, http.StatusOK, map[string]string{
+		"link":        link,
+		"public_host": publicHost,
+	})
 }

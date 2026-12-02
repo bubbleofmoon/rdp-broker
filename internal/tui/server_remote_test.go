@@ -1,0 +1,413 @@
+package tui
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/bubbleofmoon/rdp-broker/internal/adminapi"
+	"github.com/bubbleofmoon/rdp-broker/internal/obs"
+	"github.com/bubbleofmoon/rdp-broker/internal/proto"
+	"github.com/bubbleofmoon/rdp-broker/internal/server"
+)
+
+type mockAdminServer struct {
+	mu          sync.Mutex
+	snap        server.ServerStatusSnapshot
+	token       string
+	requireRead bool
+	logStore    *obs.LogStore
+	logQueries  []string
+	linkHostErr error
+	nextLink    string
+	linkCalls   []string
+	levelCalls  []string
+}
+
+func newMockAdminServer(snap server.ServerStatusSnapshot, token string) *mockAdminServer {
+	store := obs.NewLogStore(obs.LogStoreOptions{LevelString: snap.LogLevel})
+	store.Redactor().RegisterSecretString(token)
+	return &mockAdminServer{
+		snap:     snap,
+		token:    token,
+		logStore: store,
+	}
+}
+
+func (m *mockAdminServer) handler() http.Handler {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/api/v1/status", func(w http.ResponseWriter, r *http.Request) {
+		m.mu.Lock()
+		defer m.mu.Unlock()
+		if m.requireRead && r.Header.Get("Authorization") != "Bearer "+m.token {
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(m.snap)
+	})
+	mux.HandleFunc("/api/v1/logs", func(w http.ResponseWriter, r *http.Request) {
+		m.mu.Lock()
+		defer m.mu.Unlock()
+		if m.requireRead && r.Header.Get("Authorization") != "Bearer "+m.token {
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		m.logQueries = append(m.logQueries, r.URL.RawQuery)
+		var sinceSeq uint64
+		if raw := r.URL.Query().Get("since_seq"); raw != "" {
+			sinceSeq, _ = strconv.ParseUint(raw, 10, 64)
+		}
+		limit := 0
+		if raw := r.URL.Query().Get("limit"); raw != "" {
+			limit, _ = strconv.Atoi(raw)
+		}
+		entries := m.logStore.QuerySince("", sinceSeq, limit)
+		_ = json.NewEncoder(w).Encode(entries)
+	})
+	mux.HandleFunc("/api/v1/log-level", func(w http.ResponseWriter, r *http.Request) {
+		m.mu.Lock()
+		defer m.mu.Unlock()
+		if m.token != "" && r.Header.Get("Authorization") != "Bearer "+m.token {
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		if ct := r.Header.Get("Content-Type"); !strings.HasPrefix(ct, "application/json") {
+			http.Error(w, "bad content-type", http.StatusUnsupportedMediaType)
+			return
+		}
+		var req struct {
+			Level string `json:"level"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		m.levelCalls = append(m.levelCalls, req.Level)
+		if err := m.logStore.SetLevelString(req.Level); err != nil {
+			w.WriteHeader(http.StatusBadRequest)
+			_ = json.NewEncoder(w).Encode(map[string]string{"error": err.Error()})
+			return
+		}
+		m.snap.LogLevel = strings.ToLower(req.Level)
+		_ = json.NewEncoder(w).Encode(map[string]string{"level": m.snap.LogLevel})
+	})
+	mux.HandleFunc("/api/v1/link", func(w http.ResponseWriter, r *http.Request) {
+		m.mu.Lock()
+		defer m.mu.Unlock()
+		if m.token != "" && r.Header.Get("Authorization") != "Bearer "+m.token {
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		if ct := r.Header.Get("Content-Type"); !strings.HasPrefix(ct, "application/json") {
+			http.Error(w, "bad content-type", http.StatusUnsupportedMediaType)
+			return
+		}
+		var req struct {
+			Host string `json:"host"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		m.linkCalls = append(m.linkCalls, req.Host)
+		if m.linkHostErr != nil && strings.TrimSpace(req.Host) == "" {
+			w.WriteHeader(http.StatusUnprocessableEntity)
+			_ = json.NewEncoder(w).Encode(map[string]string{"error": m.linkHostErr.Error()})
+			return
+		}
+		host := strings.TrimSpace(req.Host)
+		if host == "" {
+			host = m.snap.PublicHost
+		}
+		link := m.nextLink
+		if link == "" {
+			addr, rerr := proto.ResolvePublicServerAddr(host, m.snap.ListenAddr)
+			if rerr != nil {
+				addr = host
+			}
+			link = fmt.Sprintf("rdpbroker://mock-secret-psk@%s?pin=%s", addr, m.snap.CertPin)
+		}
+		_ = json.NewEncoder(w).Encode(map[string]string{
+			"link":        link,
+			"public_host": host,
+		})
+	})
+	return mux
+}
+
+func TestRemoteServerBackendPollSyncsStatusAndLogsWithoutDuplicates(t *testing.T) {
+	t.Parallel()
+
+	const token = "remote-poll-bearer-token-01"
+	snap := testServerSnapshot()
+	mock := newMockAdminServer(snap, token)
+	mock.requireRead = true
+	mock.logStore.Logger("server").Info("first remote entry", "token", token)
+	mock.logStore.Logger("server").Info("second remote entry")
+
+	ts := httptest.NewServer(mock.handler())
+	defer ts.Close()
+
+	b, err := NewRemoteServerBackend(adminapi.ClientConfig{
+		AdminAddr: strings.TrimPrefix(ts.URL, "http://"),
+		Token:     token,
+		LogLimit:  50,
+	})
+	if err != nil {
+		t.Fatalf("NewRemoteServerBackend: %v", err)
+	}
+	defer b.Close()
+
+	if err := b.Sync(context.Background()); err != nil {
+		t.Fatalf("first Poll: %v", err)
+	}
+	gotSnap := b.Snapshot()
+	if gotSnap.ActiveSessions != snap.ActiveSessions || gotSnap.PublicHost != snap.PublicHost {
+		t.Fatalf("Snapshot() = %+v, want %+v", gotSnap, snap)
+	}
+	entries := b.LogStore().Entries()
+	if len(entries) != 2 {
+		t.Fatalf("len(LogStore().Entries()) = %d, want 2", len(entries))
+	}
+	if strings.Contains(entries[0].FormatPlain(), token) {
+		t.Fatalf("local LogStore leaked token: %s", entries[0].FormatPlain())
+	}
+
+	// Second poll with no new logs sends since_seq=2 and appends zero duplicates.
+	if err := b.Sync(context.Background()); err != nil {
+		t.Fatalf("second Poll: %v", err)
+	}
+	if len(b.LogStore().Entries()) != 2 {
+		t.Fatalf("len(LogStore().Entries()) after idle poll = %d, want 2 (no duplicates)", len(b.LogStore().Entries()))
+	}
+
+	// Emit a third entry and verify incremental cursor sync.
+	mock.logStore.Logger("server").Info("third remote entry")
+	if err := b.Sync(context.Background()); err != nil {
+		t.Fatalf("third Poll: %v", err)
+	}
+	entries = b.LogStore().Entries()
+	if len(entries) != 3 || entries[2].Message != "third remote entry" {
+		t.Fatalf("entries after third poll = %+v, want 3 entries ending in third remote entry", entries)
+	}
+
+	mock.mu.Lock()
+	queries := append([]string(nil), mock.logQueries...)
+	mock.mu.Unlock()
+	if len(queries) != 3 || !strings.Contains(queries[0], "since_seq=0") || !strings.Contains(queries[1], "since_seq=2") || !strings.Contains(queries[2], "since_seq=2") {
+		t.Fatalf("unexpected log queries: %v", queries)
+	}
+}
+
+func TestRemoteServerBackendMutationsLogLevelLinkAndErrors(t *testing.T) {
+	t.Parallel()
+
+	const token = "remote-mutate-token-01"
+	snap := testServerSnapshot()
+	mock := newMockAdminServer(snap, token)
+	mock.linkHostErr = server.ErrPublicHostUnresolved
+
+	ts := httptest.NewServer(mock.handler())
+	defer ts.Close()
+
+	b, err := NewRemoteServerBackend(adminapi.ClientConfig{
+		AdminAddr: strings.TrimPrefix(ts.URL, "http://"),
+		Token:     token,
+	})
+	if err != nil {
+		t.Fatalf("NewRemoteServerBackend: %v", err)
+	}
+	defer b.Close()
+
+	if err := b.SetLogLevel("debug"); err != nil {
+		t.Fatalf("SetLogLevel(debug): %v", err)
+	}
+	if b.Snapshot().LogLevel != "debug" {
+		t.Fatalf("Snapshot().LogLevel = %q, want debug", b.Snapshot().LogLevel)
+	}
+
+	// 422 Unprocessable Entity maps to server.ErrPublicHostUnresolved for inline prompt.
+	if _, err := b.BuildConnectionLink(""); !errors.Is(err, server.ErrPublicHostUnresolved) {
+		t.Fatalf("BuildConnectionLink('') err = %v, want errors.Is(server.ErrPublicHostUnresolved)", err)
+	}
+
+	// Supplying host override succeeds and registers returned link/PSK on local Redactor.
+	link, err := b.BuildConnectionLink("vpn.remote.test:8443")
+	if err != nil {
+		t.Fatalf("BuildConnectionLink(override): %v", err)
+	}
+	parsed, err := proto.ParseConnectionLink(link)
+	if err != nil || parsed.ServerAddr != "vpn.remote.test:8443" {
+		t.Fatalf("unexpected link %q: %v", link, err)
+	}
+	if stripped := b.LogStore().Redactor().StripSecrets("generated " + link); strings.Contains(stripped, "mock-secret-psk") || strings.Contains(stripped, "rdpbroker://") {
+		t.Fatalf("local redactor did not strip generated link/PSK: %q", stripped)
+	}
+
+	// Missing/bad token returns clean auth error without crashing or leaking token.
+	bBad, err := NewRemoteServerBackend(adminapi.ClientConfig{
+		AdminAddr: strings.TrimPrefix(ts.URL, "http://"),
+		Token:     "wrong-token-value",
+	})
+	if err != nil {
+		t.Fatalf("NewRemoteServerBackend(bad): %v", err)
+	}
+	defer bBad.Close()
+	if err := bBad.SetLogLevel("info"); err == nil || strings.Contains(err.Error(), "wrong-token-value") {
+		t.Fatalf("SetLogLevel with bad token = %v, want non-secret error", err)
+	}
+	if _, err := bBad.BuildConnectionLink("vpn.remote.test"); err == nil || strings.Contains(err.Error(), "wrong-token-value") {
+		t.Fatalf("BuildConnectionLink with bad token = %v, want non-secret error", err)
+	}
+}
+
+func TestRemoteServerBackendDisconnectAndStateFileAutoReattach(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	statePath := filepath.Join(dir, adminapi.ServerStateFile)
+
+	// Server 1 starts and records its runtime state file.
+	snap1 := testServerSnapshot()
+	snap1.StartedAt = time.Now().Add(-10 * time.Minute).UTC()
+	snap1.ActiveSessions = 2
+	const token1 = "boot-token-server-1"
+	mock1 := newMockAdminServer(snap1, token1)
+	mock1.requireRead = true
+	mock1.logStore.Logger("server").Info("srv1-entry-1")
+	mock1.logStore.Logger("server").Info("srv1-entry-2")
+	ts1 := httptest.NewServer(mock1.handler())
+
+	addr1 := strings.TrimPrefix(ts1.URL, "http://")
+	lease1, err := adminapi.AcquireRuntimeState(statePath, adminapi.RuntimeState{
+		PID:       os.Getpid(),
+		AdminAddr: addr1,
+		Token:     token1,
+		StartedAt: snap1.StartedAt,
+	})
+	if err != nil {
+		ts1.Close()
+		t.Fatal(err)
+	}
+	defer func() { _ = lease1.Release() }()
+
+	b, err := NewRemoteServerBackend(adminapi.ClientConfig{
+		AdminAddr:        addr1,
+		Token:            token1,
+		StateFile:        statePath,
+		AllowStateReload: true,
+		Timeout:          500 * time.Millisecond,
+	})
+	if err != nil {
+		ts1.Close()
+		t.Fatal(err)
+	}
+	defer b.Close()
+
+	if err := b.Sync(context.Background()); err != nil {
+		ts1.Close()
+		t.Fatalf("initial Poll: %v", err)
+	}
+	if disc, _ := b.Disconnected(); disc {
+		ts1.Close()
+		t.Fatal("expected Disconnected() == false after initial Poll")
+	}
+
+	// Stop Server 1 and release state lease -> Poll fails and reports disconnected while keeping last snapshot.
+	ts1.Close()
+	_ = lease1.Release()
+
+	if err := b.Sync(context.Background()); err == nil {
+		t.Fatal("expected Poll error after Server 1 stopped")
+	}
+	if disc, msg := b.Disconnected(); !disc || msg == "" {
+		t.Fatalf("Disconnected() = (%v, %q), want (true, non-empty)", disc, msg)
+	}
+	if b.Snapshot().ActiveSessions != 2 {
+		t.Fatalf("expected cached ActiveSessions=2 while disconnected, got %d", b.Snapshot().ActiveSessions)
+	}
+
+	// Server 2 starts on a NEW ephemeral port + NEW per-boot token and writes the state file.
+	snap2 := testServerSnapshot()
+	snap2.StartedAt = time.Now().UTC()
+	snap2.ActiveSessions = 7
+	const token2 = "boot-token-server-2"
+	mock2 := newMockAdminServer(snap2, token2)
+	mock2.requireRead = true
+	mock2.logStore.Logger("server").Info("srv2-fresh-entry")
+	ts2 := httptest.NewServer(mock2.handler())
+	defer ts2.Close()
+
+	addr2 := strings.TrimPrefix(ts2.URL, "http://")
+	lease2, err := adminapi.AcquireRuntimeState(statePath, adminapi.RuntimeState{
+		PID:       os.Getpid(),
+		AdminAddr: addr2,
+		Token:     token2,
+		StartedAt: snap2.StartedAt,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = lease2.Release() }()
+
+	// Next Poll reloads state file, resets since_seq for the new server instance, and auto-reattaches.
+	if err := b.Sync(context.Background()); err != nil {
+		t.Fatalf("Poll after Server 2 start: %v", err)
+	}
+	if disc, msg := b.Disconnected(); disc {
+		t.Fatalf("expected auto-reattach to clear Disconnected(), got (%v, %q)", disc, msg)
+	}
+	if b.Snapshot().ActiveSessions != 7 {
+		t.Fatalf("Snapshot().ActiveSessions = %d, want 7 from Server 2", b.Snapshot().ActiveSessions)
+	}
+	entries := b.LogStore().Entries()
+	if len(entries) != 3 || entries[2].Message != "srv2-fresh-entry" {
+		t.Fatalf("entries after reattach = %+v, want [srv1-entry-1, srv1-entry-2, srv2-fresh-entry]", entries)
+	}
+	// Verify token2 was registered with local redactor and never leaks.
+	if stripped := b.LogStore().Redactor().StripSecrets("leak " + token2); strings.Contains(stripped, token2) {
+		t.Fatalf("reloaded token2 not registered with local redactor: %q", stripped)
+	}
+}
+
+func TestRemoteServerBackendSharesSuppliedRedactor(t *testing.T) {
+	t.Parallel()
+
+	const token = "server-shared-redactor-tok"
+	const extraSecret = "server-caller-secret-xyz"
+	mock := newMockAdminServer(testServerSnapshot(), token)
+	mock.logStore.Logger("server").Info("contains " + extraSecret)
+	ts := httptest.NewServer(mock.handler())
+	defer ts.Close()
+
+	callerRedactor := obs.NewLogStore(obs.LogStoreOptions{}).Redactor()
+	callerRedactor.RegisterSecretString(extraSecret)
+
+	b, err := NewRemoteServerBackend(adminapi.ClientConfig{
+		AdminAddr: strings.TrimPrefix(ts.URL, "http://"),
+		Token:     token,
+		Redactor:  callerRedactor,
+	})
+	if err != nil {
+		t.Fatalf("NewRemoteServerBackend: %v", err)
+	}
+	defer b.Close()
+
+	if b.LogStore().Redactor() != callerRedactor {
+		t.Fatal("expected RemoteServerBackend LogStore to share caller-supplied Redactor")
+	}
+	if err := b.Sync(context.Background()); err != nil {
+		t.Fatalf("Sync: %v", err)
+	}
+	entries := b.LogStore().Entries()
+	if len(entries) != 1 || strings.Contains(entries[0].FormatPlain(), extraSecret) {
+		t.Fatalf("ingested server log leaked secret: %+v", entries)
+	}
+}

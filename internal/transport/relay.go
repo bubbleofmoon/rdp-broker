@@ -42,8 +42,7 @@ func RelayWithIdleTimeout(a, b net.Conn, idle time.Duration) {
 // (CloseWrite) semantics.
 func (o RelayOptions) Relay(a, b net.Conn) {
 	bump := func() {}
-	closeOnErr := o.IdleTimeout > 0
-	if closeOnErr {
+	if o.IdleTimeout > 0 {
 		bump = func() {
 			dl := time.Now().Add(o.IdleTimeout)
 			_ = a.SetDeadline(dl)
@@ -56,16 +55,16 @@ func (o RelayOptions) Relay(a, b net.Conn) {
 	wg.Add(2)
 	go func() {
 		defer wg.Done()
-		relayHalf(b, a, bump, closeOnErr, o.OnAToB)
+		relayHalf(b, a, bump, o.OnAToB)
 	}()
 	go func() {
 		defer wg.Done()
-		relayHalf(a, b, bump, closeOnErr, o.OnBToA)
+		relayHalf(a, b, bump, o.OnBToA)
 	}()
 	wg.Wait()
 }
 
-func relayHalf(dst, src net.Conn, bump func(), closeOnWriteErr bool, onBytes func(int64)) {
+func relayHalf(dst, src net.Conn, bump func(), onBytes func(int64)) {
 	bufPtr := relayBufPool.Get().(*[]byte)
 	defer relayBufPool.Put(bufPtr)
 	buf := *bufPtr
@@ -79,22 +78,22 @@ func relayHalf(dst, src net.Conn, bump func(), closeOnWriteErr bool, onBytes fun
 				onBytes(int64(written))
 			}
 			if werr != nil {
-				if closeOnWriteErr {
-					_ = dst.Close()
-					_ = src.Close()
-				}
+				_ = dst.Close()
+				_ = src.Close()
 				return
 			}
 			bump()
 		}
 		if rerr != nil {
-			if closeOnWriteErr && rerr != io.EOF {
+			if rerr != io.EOF {
 				_ = dst.Close()
 				_ = src.Close()
 				return
 			}
 			if cw, ok := dst.(interface{ CloseWrite() error }); ok {
 				_ = cw.CloseWrite()
+			} else {
+				_ = dst.Close()
 			}
 			return
 		}

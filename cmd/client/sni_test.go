@@ -6,7 +6,7 @@ import (
 )
 
 func TestClientDefaultSNIIsEmpty(t *testing.T) {
-	cfg, err := parseClientArgs([]string{"-insecure"}, io.Discard)
+	cfg, err := parseClientArgs([]string{"-insecure", "-psk", "sni-test-psk"}, io.Discard)
 	if err != nil {
 		t.Fatalf("parseClientArgs(-insecure): %v", err)
 	}
@@ -14,7 +14,7 @@ func TestClientDefaultSNIIsEmpty(t *testing.T) {
 		t.Fatalf("default SNI = %q, want empty", cfg.SNI)
 	}
 
-	cfgWithSNI, err := parseClientArgs([]string{"-insecure", "-sni", "rdp.example.test"}, io.Discard)
+	cfgWithSNI, err := parseClientArgs([]string{"-insecure", "-psk", "sni-test-psk", "-sni", "rdp.example.test"}, io.Discard)
 	if err != nil {
 		t.Fatalf("parseClientArgs(-sni): %v", err)
 	}

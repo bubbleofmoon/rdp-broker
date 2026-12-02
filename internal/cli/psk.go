@@ -1,52 +1,40 @@
 package cli
 
 import (
-	"bytes"
+	"errors"
 	"flag"
-	"fmt"
-	"os"
-	"unicode"
 )
 
-// DefaultDevPSK is the insecure development pre-shared key used when no
-// -psk-file, -psk flag, or RDP_BROKER_PSK environment variable is configured.
-const DefaultDevPSK = "change-this-super-secret-key"
+// EnvPSK is the environment variable carrying the tunnel pre-shared key.
+const EnvPSK = "RDP_BROKER_PSK"
+
+// ErrMissingPSK is returned when no PSK is supplied via -psk-file, -psk, or RDP_BROKER_PSK.
+var ErrMissingPSK = errors.New("missing PSK: set -psk, -psk-file, or RDP_BROKER_PSK")
 
 // ResolvePSKFromFlagSet inspects fs to determine whether -psk was explicitly
-// set to a non-default value and resolves the PSK via ResolvePSK.
+// set and resolves the PSK via ResolvePSK.
 func ResolvePSKFromFlagSet(fs *flag.FlagSet, pskFile, pskFlag string) ([]byte, error) {
-	pskExplicit := false
-	if fs != nil {
-		fs.Visit(func(f *flag.Flag) {
-			if f.Name == "psk" && pskFlag != DefaultDevPSK {
-				pskExplicit = true
-			}
-		})
-	}
-	return ResolvePSK(pskFile, pskFlag, pskExplicit)
+	return ResolvePSK(pskFile, pskFlag, flagVisited(fs, "psk"))
 }
 
-// ResolvePSK selects the pre-shared key using precedence:
-// pskFile > explicit -psk flag (pskExplicit) > RDP_BROKER_PSK env var > DefaultDevPSK.
-// When pskFile is non-empty, it must be readable and non-empty after trimming
-// trailing whitespace and newlines.
+// ResolvePSK selects the pre-shared key using strict precedence:
+// pskFile > explicit -psk flag (pskExplicit) > RDP_BROKER_PSK env var.
+// Fails closed with ErrMissingPSK when none of them supplies a non-empty key.
 func ResolvePSK(pskFile, pskFlag string, pskExplicit bool) ([]byte, error) {
-	if pskFile != "" {
-		raw, err := os.ReadFile(pskFile)
-		if err != nil {
-			return nil, fmt.Errorf("read -psk-file %q: %w", pskFile, err)
-		}
-		trimmed := bytes.TrimRightFunc(raw, unicode.IsSpace)
-		if len(trimmed) == 0 {
-			return nil, fmt.Errorf("empty PSK in -psk-file %q", pskFile)
-		}
-		return trimmed, nil
+	raw, src, err := resolveSecret(secretSpec{
+		FlagName:     "psk",
+		FileFlagName: "psk-file",
+		EnvVar:       EnvPSK,
+		FilePath:     pskFile,
+		FlagValue:    pskFlag,
+		FlagExplicit: pskExplicit,
+		EmptyFlagErr: "empty -psk value",
+	})
+	if err != nil {
+		return nil, err
 	}
-	if pskExplicit {
-		return []byte(pskFlag), nil
+	if src == secretSourceNone {
+		return nil, ErrMissingPSK
 	}
-	if env := os.Getenv("RDP_BROKER_PSK"); env != "" {
-		return []byte(env), nil
-	}
-	return []byte(DefaultDevPSK), nil
+	return raw, nil
 }

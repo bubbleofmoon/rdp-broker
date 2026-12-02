@@ -232,6 +232,7 @@ func (g *controlGate) accept(raw net.Conn) (*tls.Conn, bool) {
 	// 2. Proxy X.224 CR -> CC through the pre-dialed decoy when configured, or
 	// synthesize local X.224 CC (flags=0x01, PROTOCOL_SSL) when disabled.
 	ccPDU := proto.X224ConnConfirm
+	nonTLSConfirm := false
 	if backend != nil {
 		var err error
 		ccPDU, err = exchangeDecoyX224(backend, initial)
@@ -241,10 +242,19 @@ func (g *controlGate) accept(raw net.Conn) (*tls.Conn, bool) {
 			return nil, false
 		}
 		if _, err := proto.ParseX224ConnConfirm(ccPDU); errors.Is(err, proto.ErrDecoyProtocolRDP) {
+			nonTLSConfirm = true
 			g.slog.Warn("[server] WARNING: decoy returned non-TLS X.224 CC selectedProtocol=0x0 (PROTOCOL_RDP); check decoy TLS configuration (e.g. `usermod -a -G ssl-cert xrdp`)", "remote", remote)
 		}
 	}
 	if _, err := raw.Write(ccPDU); err != nil {
+		g.untrackConn(raw)
+		return nil, false
+	}
+	if nonTLSConfirm {
+		releasePending()
+		if g.spliceDecoy(raw, backend, nil) {
+			g.decoyNonTLSX224.Add(1)
+		}
 		g.untrackConn(raw)
 		return nil, false
 	}
@@ -280,16 +290,17 @@ func (g *controlGate) accept(raw net.Conn) (*tls.Conn, bool) {
 		g.untrackConn(backend)
 		_ = backend.Close()
 	}
-	releasePending()
-	_ = raw.SetDeadline(time.Time{})
 
-	// 4. Complete a genuine TLS handshake using the buffered ClientHello.
+	// 4. Complete a genuine TLS handshake using the buffered ClientHello while
+	// keeping the pending slot and pre-auth deadline active until completion.
 	tlsConn := tls.Server(proto.NewPrefixConn(raw, helloRaw), g.tlsCfg)
 	if err := tlsConn.Handshake(); err != nil {
 		g.slog.Warn("[server] TLS handshake failed", "remote", remote, "err", err.Error())
 		g.untrackConn(raw)
 		return nil, false
 	}
+	_ = raw.SetDeadline(time.Time{})
+	releasePending()
 	return tlsConn, true
 }
 

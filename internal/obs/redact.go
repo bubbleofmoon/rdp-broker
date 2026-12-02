@@ -3,6 +3,7 @@ package obs
 import (
 	"encoding/base64"
 	"encoding/hex"
+	"fmt"
 	"net"
 	"net/netip"
 	"net/url"
@@ -10,6 +11,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"unicode/utf8"
 )
 
 // RedactedPlaceholder replaces stripped secret values in logs and diagnostics.
@@ -240,6 +242,32 @@ func (r *Redactor) MaskCertPin(pin string) string {
 	return "<redacted-pin>"
 }
 
+// RedactText unconditionally strips secrets from s and, when privacy is true,
+// also masks hostnames, IP addresses, and cert pins.
+func (r *Redactor) RedactText(s string, privacy bool) string {
+	out := r.StripSecrets(s)
+	if privacy {
+		out = r.PrivacyText(out)
+	}
+	return out
+}
+
+// MaskHostIf strips secrets from addr and masks the host portion when privacy is true.
+func (r *Redactor) MaskHostIf(addr string, privacy bool) string {
+	if !privacy {
+		return r.StripSecrets(addr)
+	}
+	return r.MaskHost(addr)
+}
+
+// MaskCertPinIf strips secrets from pin and masks the fingerprint when privacy is true.
+func (r *Redactor) MaskCertPinIf(pin string, privacy bool) string {
+	if !privacy {
+		return r.StripSecrets(pin)
+	}
+	return r.MaskCertPin(pin)
+}
+
 // PrivacyText masks cert pins, IPv4/IPv6 addresses, and domain hostnames in
 // free-form log text while preserving non-host tokens like fec=10:3 and
 // config filenames like rdp-broker-cert.pem.
@@ -274,18 +302,89 @@ func (r *Redactor) PrivacyText(s string) string {
 	return out
 }
 
-// RedactEntry returns a copy of e with secrets stripped unconditionally and,
-// when privacy is true, hosts, cert pins, and targets masked.
+// SanitizeTerminal escapes ASCII C0/DEL control bytes, C1 control runes
+// (U+0080..U+009F), and invalid single-byte UTF-8 sequences so untrusted
+// error, target, or log strings cannot inject ANSI/OSC terminal escape sequences.
+func SanitizeTerminal(s string) string {
+	if s == "" {
+		return s
+	}
+	needs := false
+	for i := 0; i < len(s); {
+		b := s[i]
+		if b < 0x20 || b == 0x7f {
+			needs = true
+			break
+		}
+		if b < 0x80 {
+			i++
+			continue
+		}
+		r, size := utf8.DecodeRuneInString(s[i:])
+		if (r == utf8.RuneError && size == 1) || (r >= 0x80 && r <= 0x9f) {
+			needs = true
+			break
+		}
+		i += size
+	}
+	if !needs {
+		return s
+	}
+	var out strings.Builder
+	out.Grow(len(s) + 8)
+	for i := 0; i < len(s); {
+		b := s[i]
+		if b < 0x80 {
+			switch b {
+			case '\n':
+				out.WriteString(`\n`)
+			case '\r':
+				out.WriteString(`\r`)
+			case '\t':
+				out.WriteString(`\t`)
+			default:
+				if b < 0x20 || b == 0x7f {
+					fmt.Fprintf(&out, `\x%02x`, b)
+				} else {
+					out.WriteByte(b)
+				}
+			}
+			i++
+			continue
+		}
+		r, size := utf8.DecodeRuneInString(s[i:])
+		if r == utf8.RuneError && size == 1 {
+			fmt.Fprintf(&out, `\x%02x`, b)
+			i++
+			continue
+		}
+		if r >= 0x80 && r <= 0x9f {
+			fmt.Fprintf(&out, `\x%02x`, r)
+			i += size
+			continue
+		}
+		out.WriteRune(r)
+		i += size
+	}
+	return out.String()
+}
+
+// RedactEntry returns a copy of e with secrets stripped unconditionally,
+// terminal control sequences escaped, and, when privacy is true, hosts, cert
+// pins, and targets masked.
 func (r *Redactor) RedactEntry(e LogEntry, privacy bool) LogEntry {
 	out := e.Clone()
-	out.Message = r.StripSecrets(out.Message)
+	out.Level = SanitizeTerminal(out.Level)
+	out.Component = SanitizeTerminal(out.Component)
+	out.Message = SanitizeTerminal(r.StripSecrets(out.Message))
 	for i := range out.Attrs {
-		out.Attrs[i].Value = r.StripAttrValue(out.Attrs[i].Key, out.Attrs[i].Value)
+		out.Attrs[i].Key = SanitizeTerminal(out.Attrs[i].Key)
+		out.Attrs[i].Value = SanitizeTerminal(r.StripAttrValue(out.Attrs[i].Key, out.Attrs[i].Value))
 	}
 	if !privacy {
 		return out
 	}
-	out.Message = r.PrivacyText(out.Message)
+	out.Message = SanitizeTerminal(r.PrivacyText(out.Message))
 	for i := range out.Attrs {
 		if out.Attrs[i].Value == RedactedPlaceholder {
 			continue
@@ -295,14 +394,14 @@ func (r *Redactor) RedactEntry(e LogEntry, privacy bool) LogEntry {
 			key = key[idx+1:]
 		}
 		if _, isHost := hostAttrKeys[key]; isHost {
-			out.Attrs[i].Value = r.MaskHost(out.Attrs[i].Value)
+			out.Attrs[i].Value = SanitizeTerminal(r.MaskHost(out.Attrs[i].Value))
 			continue
 		}
 		if _, isPin := pinAttrKeys[key]; isPin {
-			out.Attrs[i].Value = r.MaskCertPin(out.Attrs[i].Value)
+			out.Attrs[i].Value = SanitizeTerminal(r.MaskCertPin(out.Attrs[i].Value))
 			continue
 		}
-		out.Attrs[i].Value = r.PrivacyText(out.Attrs[i].Value)
+		out.Attrs[i].Value = SanitizeTerminal(r.PrivacyText(out.Attrs[i].Value))
 	}
 	return out
 }

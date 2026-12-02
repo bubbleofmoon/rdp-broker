@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/bubbleofmoon/rdp-broker/internal/obs"
 	"github.com/bubbleofmoon/rdp-broker/internal/proto"
 	"github.com/bubbleofmoon/rdp-broker/internal/transport"
 )
@@ -39,9 +40,9 @@ type PreflightStage struct {
 type PreflightOptions struct {
 	// Target is an optional host:port destination for opt-in Stage 5 proxy
 	// stream dialing. Empty skips Stage 5 so no third-party traffic is emitted.
-	Target string
+	Target string `json:"target,omitempty"`
 	// Timeout bounds individual preflight network stages (0 defaults to 5s).
-	Timeout time.Duration
+	Timeout time.Duration `json:"timeout,omitempty"`
 }
 
 // PreflightReport summarizes all 5 stages of an isolated client preflight check.
@@ -52,11 +53,42 @@ type PreflightReport struct {
 	TCPRTT        time.Duration    `json:"tcp_rtt,omitempty"`
 	Stages        []PreflightStage `json:"stages"`
 	TotalDuration time.Duration    `json:"total_duration"`
+	Conflict      bool             `json:"conflict,omitempty"`
+}
+
+// Redacted returns a copy of r with secrets stripped and, when privacy is true,
+// ServerAddr, Target, PresentedPin, and stage details/remediation masked.
+func (r PreflightReport) Redacted(red *obs.Redactor, privacy bool) PreflightReport {
+	if red == nil {
+		red = &obs.Redactor{}
+	}
+	out := r
+	out.ServerAddr = red.MaskHostIf(out.ServerAddr, privacy)
+	if out.PresentedPin != "" {
+		out.PresentedPin = red.MaskCertPinIf(out.PresentedPin, privacy)
+	}
+	if out.Target != "" {
+		if privacy {
+			out.Target = red.MaskTarget(out.Target)
+		} else {
+			out.Target = red.StripSecrets(out.Target)
+		}
+	}
+	if len(r.Stages) > 0 {
+		stages := make([]PreflightStage, len(r.Stages))
+		copy(stages, r.Stages)
+		for i := range stages {
+			stages[i].Detail = red.RedactText(stages[i].Detail, privacy)
+			stages[i].Remediation = red.RedactText(stages[i].Remediation, privacy)
+		}
+		out.Stages = stages
+	}
+	return out
 }
 
 // Passed reports whether no preflight stage failed.
 func (r PreflightReport) Passed() bool {
-	return !r.HasFailures()
+	return !r.Conflict && !r.HasFailures()
 }
 
 // HasFailures reports whether any preflight stage recorded PreflightFail.
@@ -139,7 +171,7 @@ func RunPreflight(ctx context.Context, cfg Config, opts PreflightOptions) Prefli
 	if err := cfg.Validate(); err != nil {
 		report.Stages[0].Status = PreflightFail
 		report.Stages[0].Detail = fmt.Sprintf("invalid client configuration: %v", err)
-		report.Stages[0].Remediation = "Fix the invalid client configuration flags (e.g. provide -pin or -insecure and non-empty PSK)."
+		report.Stages[0].Remediation = proto.Remediation(proto.ErrCatConfig)
 		skipRemaining(1, "skipped because configuration validation failed")
 		return report
 	}
@@ -152,111 +184,111 @@ func RunPreflight(ctx context.Context, cfg Config, opts PreflightOptions) Prefli
 	if err != nil {
 		report.Stages[0].Status = PreflightFail
 		report.Stages[0].Detail = fmt.Sprintf("TCP dial to %s failed: %v", cfg.ServerAddr, err)
-		report.Stages[0].Remediation = "Verify -server host/port, host or network firewalls, and that rdp-broker-server is listening on TCP."
+		report.Stages[0].Remediation = proto.Remediation(proto.ErrCatTCPDial)
 		skipRemaining(1, "skipped because Stage 1 (TCP Dial) failed")
 		return report
 	}
 	report.Stages[0].Status = PreflightPass
 	report.Stages[0].Detail = fmt.Sprintf("connected to %s (tcp_dial_rtt=%v)", cfg.ServerAddr, s1Dur)
 
-	var activeConn net.Conn = rawTCP
-	cancelDone := make(chan struct{})
-	defer close(cancelDone)
-	go func() {
-		select {
-		case <-ctx.Done():
-			_ = activeConn.Close()
-		case <-cancelDone:
+	var controlConn net.Conn
+	var sess *transport.ClientSession
+	defer func() {
+		if sess != nil {
+			_ = sess.Close()
+		} else if controlConn != nil {
+			_ = controlConn.Close()
+		} else {
+			_ = rawTCP.Close()
 		}
 	}()
-	cleanupConn := func() {
-		if activeConn != nil {
-			_ = activeConn.Close()
-			activeConn = nil
-		}
-	}
-	defer cleanupConn()
 
-	// Stage 2: X.224 CR/CC.
-	s2Start := time.Now()
-	_ = rawTCP.SetDeadline(time.Now().Add(stageTimeout))
-	sel, err := proto.ExchangeX224(rawTCP)
-	s2Dur := time.Since(s2Start)
-	report.Stages[1].Duration = s2Dur
-	tcpRTT := max(s1Dur, s2Dur)
-	report.TCPRTT = tcpRTT
-	if err != nil {
-		report.Stages[1].Status = PreflightFail
-		if errors.Is(err, proto.ErrDecoyProtocolRDP) {
-			report.Stages[1].Detail = fmt.Sprintf("decoy/server returned non-TLS X.224 CC selectedProtocol=0x0 (PROTOCOL_RDP): %v", err)
-			report.Stages[1].Remediation = "Configure TLS on the xrdp decoy (set security_layer=tls or negotiate in /etc/xrdp/xrdp.ini, verify cert/key_file permissions, and add xrdp to ssl-cert: usermod -a -G ssl-cert xrdp)."
-		} else {
-			report.Stages[1].Detail = fmt.Sprintf("X.224 CR/CC exchange failed: %v", err)
-			report.Stages[1].Remediation = "Verify the server speaks RDP X.224 and, if -fallback is configured on rdp-broker-server, that the decoy backend is reachable."
-		}
-		skipRemaining(2, "skipped because Stage 2 (X.224 CR/CC) failed")
-		return report
-	}
-	report.Stages[1].Status = PreflightPass
-	report.Stages[1].Detail = fmt.Sprintf("X.224 CC accepted (selectedProtocol=0x%x, rtt=%v)", sel, s2Dur)
+	// Stages 2-4: X.224 CR/CC, uTLS + Cert Pin, and Knock + Session Grant.
+	var tcpRTT time.Duration
+	var grant proto.SessionGrant
+	failedStageIdx := -1
+	controlConn, grant, err = proto.ClientControlHandshake(ctx, rawTCP, proto.ControlClientOptions{
+		PSK:          cfg.PSK,
+		SNI:          cfg.SNI,
+		CertPins:     cfg.CertPins,
+		Insecure:     cfg.Insecure,
+		StageTimeout: stageTimeout,
+		OnStage: func(ev proto.StageEvent) {
+			switch ev.Stage {
+			case proto.StageX224:
+				report.Stages[1].Duration = ev.Duration
+				tcpRTT = max(s1Dur, ev.Duration)
+				report.TCPRTT = tcpRTT
+				if ev.Err != nil {
+					failedStageIdx = 1
+					report.Stages[1].Status = PreflightFail
+					if errors.Is(ev.Err, proto.ErrDecoyProtocolRDP) {
+						report.Stages[1].Detail = fmt.Sprintf("decoy/server returned non-TLS X.224 CC selectedProtocol=0x0 (PROTOCOL_RDP): %v", ev.Err)
+						report.Stages[1].Remediation = "Configure TLS on the xrdp decoy (set security_layer=tls or negotiate in /etc/xrdp/xrdp.ini, verify cert/key_file permissions, and add xrdp to ssl-cert: usermod -a -G ssl-cert xrdp)."
+					} else {
+						report.Stages[1].Detail = fmt.Sprintf("X.224 CR/CC exchange failed: %v", ev.Err)
+						report.Stages[1].Remediation = proto.Remediation(proto.ErrCatX224)
+					}
+					return
+				}
+				report.Stages[1].Status = PreflightPass
+				report.Stages[1].Detail = fmt.Sprintf("X.224 CC accepted (selectedProtocol=0x%x, rtt=%v)", ev.SelectedProtocol, ev.Duration)
 
-	// Stage 3: uTLS + Cert Pin.
-	s3Start := time.Now()
-	_ = rawTCP.SetDeadline(time.Now().Add(stageTimeout))
-	tlsConn, presentedPin, err := proto.HandshakeControlTLS(rawTCP, proto.ControlClientOptions{
-		PSK:      cfg.PSK,
-		SNI:      cfg.SNI,
-		CertPins: cfg.CertPins,
-		Insecure: cfg.Insecure,
-	})
-	s3Dur := time.Since(s3Start)
-	report.Stages[2].Duration = s3Dur
-	var zeroPin proto.CertPin
-	if presentedPin != zeroPin {
-		report.PresentedPin = presentedPin.String()
-	}
-	if err != nil {
-		report.Stages[2].Status = PreflightFail
-		var pinErr *proto.CertPinMismatchError
-		if errors.As(err, &pinErr) {
-			configured := make([]string, 0, len(pinErr.Configured))
-			for _, p := range pinErr.Configured {
-				configured = append(configured, p.String())
+			case proto.StageTLS:
+				report.Stages[2].Duration = ev.Duration
+				var zeroPin proto.CertPin
+				if ev.PresentedPin != zeroPin {
+					report.PresentedPin = ev.PresentedPin.String()
+				}
+				if ev.Err != nil {
+					failedStageIdx = 2
+					report.Stages[2].Status = PreflightFail
+					var pinErr *proto.CertPinMismatchError
+					if errors.As(ev.Err, &pinErr) {
+						configured := make([]string, 0, len(pinErr.Configured))
+						for _, p := range pinErr.Configured {
+							configured = append(configured, p.String())
+						}
+						report.Stages[2].Detail = fmt.Sprintf("TLS cert pin mismatch: presented=%s configured=[%s]",
+							pinErr.Presented, strings.Join(configured, ", "))
+						report.Stages[2].Remediation = fmt.Sprintf("Verify the server was not MITMed; if the server rotated its certificate, update -pin to %s.", pinErr.Presented)
+					} else {
+						report.Stages[2].Detail = fmt.Sprintf("uTLS handshake failed: %v", ev.Err)
+						report.Stages[2].Remediation = proto.Remediation(proto.ErrCatTLS)
+					}
+					return
+				}
+				report.Stages[2].Status = PreflightPass
+				if cfg.Insecure {
+					report.Stages[2].Detail = fmt.Sprintf("uTLS handshake succeeded (presented_pin=%s, cert pin check bypassed by -insecure)", ev.PresentedPin)
+				} else {
+					report.Stages[2].Detail = fmt.Sprintf("uTLS handshake succeeded and cert pin matched (%s)", ev.PresentedPin)
+				}
+
+			case proto.StageSessionGrant:
+				report.Stages[3].Duration = ev.Duration
+				if ev.Err != nil {
+					failedStageIdx = 3
+					report.Stages[3].Status = PreflightFail
+					report.Stages[3].Detail = fmt.Sprintf("failed to read 8-byte v4 session grant (%v); server likely rejected knock and spliced connection to decoy", ev.Err)
+					report.Stages[3].Remediation = proto.Remediation(proto.ErrCatSessionGrant)
+					return
+				}
+				report.Stages[3].Status = PreflightPass
+				report.Stages[3].Detail = fmt.Sprintf("received v4 session grant (sessionID=%08x)", ev.SessionGrant.SessionID)
 			}
-			report.Stages[2].Detail = fmt.Sprintf("TLS cert pin mismatch: presented=%s configured=[%s]",
-				pinErr.Presented, strings.Join(configured, ", "))
-			report.Stages[2].Remediation = fmt.Sprintf("Verify the server was not MITMed; if the server rotated its certificate, update -pin to %s.", pinErr.Presented)
-		} else {
-			report.Stages[2].Detail = fmt.Sprintf("uTLS handshake failed: %v", err)
-			report.Stages[2].Remediation = "Verify the server completes TLS after X.224 CC and check -sni; if rdp-broker-server runs without -fallback, an immediate close after ClientHello can also indicate a PSK mismatch or UTC clock drift past ±30s."
-		}
-		skipRemaining(3, "skipped because Stage 3 (uTLS + Cert Pin) failed")
-		return report
-	}
-	activeConn = tlsConn
-	report.Stages[2].Status = PreflightPass
-	if cfg.Insecure {
-		report.Stages[2].Detail = fmt.Sprintf("uTLS handshake succeeded (presented_pin=%s, cert pin check bypassed by -insecure)", presentedPin)
-	} else {
-		report.Stages[2].Detail = fmt.Sprintf("uTLS handshake succeeded and cert pin matched (%s)", presentedPin)
-	}
-
-	// Stage 4: Knock + Session Grant.
-	s4Start := time.Now()
-	_ = tlsConn.SetDeadline(time.Now().Add(stageTimeout))
-	grant, err := proto.ReadSessionGrant(tlsConn)
-	s4Dur := time.Since(s4Start)
-	report.Stages[3].Duration = s4Dur
-	_ = tlsConn.SetDeadline(time.Time{})
+		},
+	})
 	if err != nil {
-		report.Stages[3].Status = PreflightFail
-		report.Stages[3].Detail = fmt.Sprintf("failed to read 8-byte v4 session grant (%v); server likely rejected knock and spliced connection to decoy", err)
-		report.Stages[3].Remediation = "Verify client and server PSKs match (-psk / -psk-file / RDP_BROKER_PSK) and UTC system clocks on both hosts are synchronized within ±30s."
-		skipRemaining(4, "skipped because Stage 4 (Knock + Session Grant) failed")
+		if failedStageIdx < 0 {
+			failedStageIdx = 1
+			report.Stages[1].Status = PreflightFail
+			report.Stages[1].Detail = fmt.Sprintf("X.224 CR/CC exchange failed: %v", err)
+			report.Stages[1].Remediation = proto.Remediation(proto.ErrCatX224)
+		}
+		skipRemaining(failedStageIdx+1, fmt.Sprintf("skipped because Stage %d (%s) failed", report.Stages[failedStageIdx].Number, report.Stages[failedStageIdx].Name))
 		return report
 	}
-	report.Stages[3].Status = PreflightPass
-	report.Stages[3].Detail = fmt.Sprintf("received v4 session grant (sessionID=%08x)", grant.SessionID)
 
 	// Stage 5: Opt-in SOCKS5 Target Dial.
 	if opts.Target == "" {
@@ -277,7 +309,7 @@ func RunPreflight(ctx context.Context, cfg Config, opts PreflightOptions) Prefli
 		return report
 	}
 
-	sess, err := transport.DialClientSession(tlsConn, grant, transport.ClientSessionOptions{
+	sess, err = transport.DialClientSession(controlConn, grant, transport.ClientSessionOptions{
 		ServerAddr: cfg.ServerAddr,
 		TCPRTT:     tcpRTT,
 		Logger:     log.New(io.Discard, "", 0),
@@ -290,19 +322,19 @@ func RunPreflight(ctx context.Context, cfg Config, opts PreflightOptions) Prefli
 		report.TotalDuration = time.Since(totalStart)
 		return report
 	}
-	activeConn = nil // Ownership transferred to sess.
-	defer sess.Close()
 
-	stream, err := sess.OpenProxyStream(rawAddr)
+	stage5Ctx, stage5Cancel := context.WithTimeout(ctx, stageTimeout)
+	stream, err := sess.OpenProxyStream(stage5Ctx, rawAddr)
+	stage5Cancel()
 	report.Stages[4].Duration = time.Since(s5Start)
 	if err != nil {
 		report.Stages[4].Status = PreflightFail
 		if errors.Is(err, proto.ErrTargetUnreachable) {
 			report.Stages[4].Detail = fmt.Sprintf("target %s unreachable from server (%v; possible egress ACL block or closed destination port)", opts.Target, err)
-			report.Stages[4].Remediation = "Verify the target host:port is reachable from rdp-broker-server; if targeting a loopback, private, or link-local IP, note that rdp-broker-server blocks non-public egress by default unless -allow-private is enabled."
+			report.Stages[4].Remediation = proto.Remediation(proto.ErrCatTargetUnreachable)
 		} else {
 			report.Stages[4].Detail = fmt.Sprintf("transport failure opening proxy stream to %s: %v", opts.Target, err)
-			report.Stages[4].Remediation = "Control channel or mux failed while opening the proxy stream; verify server health and network connectivity."
+			report.Stages[4].Remediation = proto.Remediation(proto.ErrCatTransport)
 		}
 		report.TotalDuration = time.Since(totalStart)
 		return report

@@ -1,0 +1,113 @@
+package updater
+
+import (
+	"bufio"
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"os"
+	"strings"
+)
+
+const maxReleaseAssetBytes = int64(128 << 20)
+
+var errAssetTooLarge = errors.New("release asset exceeds size limit")
+
+func (u *Updater) fetchExpectedSHA256(ctx context.Context, client *http.Client, sumsURL, assetName string) (string, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, sumsURL, nil)
+	if err != nil {
+		return "", err
+	}
+	req.Header.Set("User-Agent", "rdp-broker-updater")
+	resp, err := client.Do(req)
+	if err != nil {
+		return "", fmt.Errorf("download SHA256SUMS.txt: %w", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return "", fmt.Errorf("download SHA256SUMS.txt returned HTTP %d", resp.StatusCode)
+	}
+	sums, err := parseSHA256SUMS(io.LimitReader(resp.Body, 1<<20))
+	if err != nil {
+		return "", err
+	}
+	expected, ok := sums[assetName]
+	if !ok {
+		return "", fmt.Errorf("SHA256SUMS.txt does not contain %s", assetName)
+	}
+	return expected, nil
+}
+
+func parseSHA256SUMS(r io.Reader) (map[string]string, error) {
+	sums := make(map[string]string)
+	scanner := bufio.NewScanner(r)
+	for scanner.Scan() {
+		line := strings.TrimSpace(scanner.Text())
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		fields := strings.Fields(line)
+		if len(fields) < 2 {
+			continue
+		}
+		digest := strings.ToLower(strings.TrimSpace(fields[0]))
+		if len(digest) != 64 {
+			continue
+		}
+		if _, err := hex.DecodeString(digest); err != nil {
+			continue
+		}
+		name := strings.TrimPrefix(fields[len(fields)-1], "*")
+		name = strings.TrimPrefix(name, "./")
+		if name != "" {
+			sums[name] = digest
+		}
+	}
+	if err := scanner.Err(); err != nil {
+		return nil, fmt.Errorf("read SHA256SUMS.txt: %w", err)
+	}
+	if len(sums) == 0 {
+		return nil, errors.New("SHA256SUMS.txt contained no valid checksums")
+	}
+	return sums, nil
+}
+
+func (u *Updater) downloadToTempFile(ctx context.Context, client *http.Client, assetURL string, dst *os.File) (string, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, assetURL, nil)
+	if err != nil {
+		return "", err
+	}
+	req.Header.Set("User-Agent", "rdp-broker-updater")
+	resp, err := client.Do(req)
+	if err != nil {
+		return "", fmt.Errorf("download asset: %w", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return "", fmt.Errorf("download asset returned HTTP %d", resp.StatusCode)
+	}
+	maxBytes := u.opts.maxAssetBytes
+	if maxBytes <= 0 {
+		maxBytes = maxReleaseAssetBytes
+	}
+	if resp.ContentLength > maxBytes {
+		return "", fmt.Errorf("%w: declared %d bytes > %d", errAssetTooLarge, resp.ContentLength, maxBytes)
+	}
+
+	hasher := sha256.New()
+	n, err := io.Copy(io.MultiWriter(dst, hasher), io.LimitReader(resp.Body, maxBytes+1))
+	if err != nil {
+		return "", fmt.Errorf("write staged asset: %w", err)
+	}
+	if n > maxBytes {
+		return "", fmt.Errorf("%w: streamed > %d bytes", errAssetTooLarge, maxBytes)
+	}
+	if resp.ContentLength > 0 && n != resp.ContentLength {
+		return "", fmt.Errorf("truncated asset download: got %d bytes, want %d", n, resp.ContentLength)
+	}
+	return hex.EncodeToString(hasher.Sum(nil)), nil
+}

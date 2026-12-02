@@ -9,14 +9,23 @@ import (
 	"log"
 	"log/slog"
 	"net"
+	"net/http"
+	"os"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
+	"github.com/bubbleofmoon/rdp-broker/internal/adminapi"
 	"github.com/bubbleofmoon/rdp-broker/internal/obs"
 	"github.com/bubbleofmoon/rdp-broker/internal/proto"
 	"github.com/bubbleofmoon/rdp-broker/internal/transport"
+)
+
+const (
+	// DefaultMaxSOCKSConns caps concurrent active SOCKS5 client connections
+	// admitted by acceptLoop.
+	DefaultMaxSOCKSConns = 256
 )
 
 type Config struct {
@@ -24,19 +33,33 @@ type Config struct {
 	ServerAddr string
 	// SOCKSAddr is the local SOCKS5 listen address.
 	SOCKSAddr string
-	PSK       []byte
-	SNI       string
-	CertPins  []proto.CertPin
-	Insecure  bool
-	Logger    *log.Logger
+	// AllowNonLoopbackSOCKS permits binding SOCKSAddr on a non-loopback
+	// interface without SOCKS5 authentication.
+	AllowNonLoopbackSOCKS bool
+	PSK                   []byte
+	SNI                   string
+	CertPins              []proto.CertPin
+	Insecure              bool
+	// MaxSOCKSConns caps concurrent SOCKS5 connections (<=0 uses DefaultMaxSOCKSConns).
+	MaxSOCKSConns int
+	Logger        *log.Logger
 	// LogLevel configures structured log verbosity ("info" or "debug"; empty defaults to "info").
 	LogLevel string
 	// LogStore optionally provides a shared structured LogStore (created if nil).
 	LogStore *obs.LogStore
+	// AdminAddr optionally enables the loopback/authenticated HTTP Admin API
+	// (e.g. "127.0.0.1:0" in -daemon mode).
+	AdminAddr string
+	// AdminToken optionally sets a Bearer secret for AdminAddr (auto-generated
+	// 256-bit per-boot token when AdminAddr is set and AdminToken is empty).
+	AdminToken string
+	// StateFile optionally specifies the 0600 runtime state file path written
+	// when AdminAddr is enabled and removed on clean Close().
+	StateFile string
 }
 
 // Validate checks client configuration constraints before dialing or listening
-// (non-empty PSK, explicit certificate verification, and log level).
+// (non-empty PSK, explicit certificate verification, admin config, and log level).
 func (c Config) Validate() error {
 	if len(c.PSK) == 0 {
 		return errors.New("empty PSK")
@@ -44,26 +67,57 @@ func (c Config) Validate() error {
 	if !c.Insecure && len(c.CertPins) == 0 {
 		return errors.New("refusing to connect without TLS certificate pin (specify -pin or -insecure)")
 	}
+	if c.MaxSOCKSConns < 0 {
+		return errors.New("negative MaxSOCKSConns")
+	}
+	trimmedSOCKS := strings.TrimSpace(c.SOCKSAddr)
+	if trimmedSOCKS == "" {
+		return errors.New("empty -socks address")
+	}
+	host, portStr, err := net.SplitHostPort(trimmedSOCKS)
+	if err != nil {
+		return fmt.Errorf("invalid SOCKS5 listen address %q: %w", c.SOCKSAddr, err)
+	}
+	if strings.TrimSpace(portStr) == "" {
+		return fmt.Errorf("invalid SOCKS5 listen address %q: empty port", c.SOCKSAddr)
+	}
+	if !c.AllowNonLoopbackSOCKS && !adminapi.IsLoopbackHost(host) {
+		return fmt.Errorf("non-loopback -socks %q requires -socks-allow-non-loopback (unauthenticated SOCKS5 proxy)", c.SOCKSAddr)
+	}
 	if c.LogLevel != "" {
 		if _, err := obs.ParseLogLevel(c.LogLevel); err != nil {
+			return err
+		}
+	}
+	if strings.TrimSpace(c.AdminAddr) != "" {
+		if err := adminapi.ValidateLoopbackAdminConfig(c.AdminAddr); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-type tunnel struct {
-	cfg      Config
-	logger   *log.Logger
-	slog     *slog.Logger
-	redactor *obs.Redactor
-	ctx      context.Context
-	cancel   context.CancelFunc
+type dialAttempt struct {
+	done chan struct{}
+	ctx  context.Context
+	sess *transport.ClientSession
+	err  error
+}
 
+type tunnel struct {
+	cfg       Config
+	logger    *log.Logger
+	slog      *slog.Logger
+	redactor  *obs.Redactor
+	connectFn func(context.Context, Config) (*transport.ClientSession, proto.ErrorCategory, error)
+	ctx       context.Context
+	cancel    context.CancelFunc
+
+	wg             sync.WaitGroup
 	mu             sync.Mutex
-	connectMu      sync.Mutex
 	closed         bool
 	connecting     bool
+	inFlight       *dialAttempt
 	attemptCancel  context.CancelFunc
 	sess           *transport.ClientSession
 	connectedAt    time.Time
@@ -126,6 +180,8 @@ func (t *tunnel) beginReconnect() error {
 	cancelAttempt := t.attemptCancel
 	stale := t.sess
 	t.sess = nil
+	t.inFlight = nil
+	t.attemptCancel = nil
 	t.connecting = true
 	t.reconnectCount++
 	t.mu.Unlock()
@@ -137,25 +193,16 @@ func (t *tunnel) beginReconnect() error {
 	return nil
 }
 
-func (t *tunnel) ensureSession() (*transport.ClientSession, error) {
-	t.mu.Lock()
-	if t.closed {
-		t.mu.Unlock()
-		return nil, net.ErrClosed
+func (t *tunnel) ensureSession(ctx context.Context) (*transport.ClientSession, error) {
+	if ctx == nil {
+		ctx = context.Background()
 	}
-	if t.sess != nil && !t.sess.IsClosed() {
-		s := t.sess
-		t.mu.Unlock()
-		return s, nil
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
-	t.mu.Unlock()
-
-	t.connectMu.Lock()
-	defer t.connectMu.Unlock()
 
 	t.mu.Lock()
 	if t.closed {
-		t.connecting = false
 		t.mu.Unlock()
 		return nil, net.ErrClosed
 	}
@@ -163,41 +210,78 @@ func (t *tunnel) ensureSession() (*transport.ClientSession, error) {
 	if t.sess != nil {
 		if !t.sess.IsClosed() {
 			s := t.sess
-			t.connecting = false
 			t.mu.Unlock()
 			return s, nil
 		}
 		stale = t.sess
 		t.sess = nil
 	}
-	attemptCtx, attemptCancel := context.WithCancel(t.ctx)
-	t.attemptCancel = attemptCancel
-	t.connecting = true
-	cfg := t.cfg
+	attempt := t.inFlight
+	if attempt == nil {
+		attemptCtx, attemptCancel := context.WithCancel(t.ctx)
+		attempt = &dialAttempt{done: make(chan struct{}), ctx: attemptCtx}
+		t.inFlight = attempt
+		t.attemptCancel = attemptCancel
+		t.connecting = true
+		cfg := t.cfg
+		t.wg.Add(1)
+		go t.runDialAttempt(attempt, attemptCtx, attemptCancel, cfg)
+	}
 	t.mu.Unlock()
-
-	defer func() {
-		attemptCancel()
-		t.mu.Lock()
-		t.attemptCancel = nil
-		t.connecting = false
-		t.mu.Unlock()
-	}()
 
 	t.retireSession(stale)
 
-	s, errCat, err := t.connect(attemptCtx, cfg)
-	if err != nil {
-		if attemptCtx.Err() == nil {
-			t.recordError(errCat, err.Error())
-		}
-		return nil, err
+	select {
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case <-attempt.done:
+		return attempt.sess, attempt.err
 	}
+}
+
+func (t *tunnel) runDialAttempt(attempt *dialAttempt, attemptCtx context.Context, attemptCancel context.CancelFunc, cfg Config) {
+	defer t.wg.Done()
+	defer close(attempt.done)
+	defer attemptCancel()
+
+	connect := t.connect
+	if t.connectFn != nil {
+		connect = t.connectFn
+	}
+	s, errCat, err := connect(attemptCtx, cfg)
+
 	t.mu.Lock()
-	if t.closed || attemptCtx.Err() != nil {
+	current := t.inFlight == attempt
+	if current {
+		t.inFlight = nil
+		t.attemptCancel = nil
+		t.connecting = false
+	}
+	closed := t.closed
+	ctxErr := attemptCtx.Err()
+	canceled := ctxErr != nil
+	if err != nil || closed || canceled || !current {
+		if err == nil {
+			if ctxErr != nil && !closed {
+				err = ctxErr
+			} else {
+				err = net.ErrClosed
+			}
+		} else if current && !canceled && !closed {
+			msg := err.Error()
+			if t.redactor != nil {
+				msg = t.redactor.StripSecrets(msg)
+			}
+			t.lastError = msg
+			t.lastErrorCat = errCat
+			t.lastErrorAt = time.Now()
+		}
 		t.mu.Unlock()
-		_ = s.Close()
-		return nil, net.ErrClosed
+		if s != nil {
+			_ = s.Close()
+		}
+		attempt.err = err
+		return
 	}
 	t.sess = s
 	t.connectedAt = time.Now()
@@ -205,15 +289,18 @@ func (t *tunnel) ensureSession() (*transport.ClientSession, error) {
 	t.lastErrorCat = ""
 	t.lastErrorAt = time.Time{}
 	t.mu.Unlock()
-	return s, nil
+
+	attempt.sess = s
 }
 
 func (t *tunnel) close() {
 	t.mu.Lock()
 	t.closed = true
 	t.connecting = false
+	t.inFlight = nil
 	cancel := t.cancel
 	attemptCancel := t.attemptCancel
+	t.attemptCancel = nil
 	s := t.sess
 	t.sess = nil
 	t.mu.Unlock()
@@ -225,6 +312,7 @@ func (t *tunnel) close() {
 		cancel()
 	}
 	t.retireSession(s)
+	t.wg.Wait()
 }
 
 func classifyHandshakeError(err error) proto.ErrorCategory {
@@ -286,6 +374,7 @@ type Client struct {
 	logger   *log.Logger
 	tunnel   *tunnel
 	ln       net.Listener
+	socksSem chan struct{}
 	started  atomic.Bool
 	connMu   sync.Mutex
 	conns    map[net.Conn]struct{}
@@ -305,22 +394,53 @@ type Client struct {
 	socksHandshakeErrs atomic.Uint64
 	socksTargetErrs    atomic.Uint64
 	socksTransportErrs atomic.Uint64
+
+	adminLoopback    bool
+	adminToken       string
+	adminTokenErr    error
+	stateLease       *adminapi.StateLease
+	adminLn          net.Listener
+	adminSrv         *http.Server
+	activeTest       atomic.Bool
+	shutdownOnce     sync.Once
+	restartRequested atomic.Bool
+}
+
+// RestartRequested reports whether a graceful Admin API shutdown requested a
+// supervisor restart (causing -daemon to exit with RestartExitCode).
+func (c *Client) RestartRequested() bool {
+	return c.restartRequested.Load()
 }
 
 func New(cfg Config) *Client {
 	store := obs.ResolveLogStore(cfg.LogStore, cfg.LogLevel, cfg.Logger)
 	store.Redactor().RegisterSecret(cfg.PSK)
+	adminLoopback := true
+	adminToken := cfg.AdminToken
+	var adminTokenErr error
+	if strings.TrimSpace(cfg.AdminAddr) != "" && adminToken == "" {
+		adminToken, adminTokenErr = adminapi.GenerateToken()
+	}
+	store.Redactor().RegisterSecretString(adminToken)
 	slogger := store.Logger("client")
 	stdLogger := store.StdLogger("client")
+	maxSOCKS := cfg.MaxSOCKSConns
+	if maxSOCKS <= 0 {
+		maxSOCKS = DefaultMaxSOCKSConns
+	}
 	return &Client{
 		cfg:           cfg,
 		logStore:      store,
 		slog:          slogger,
 		logger:        stdLogger,
 		tunnel:        newTunnel(cfg, stdLogger, slogger, store.Redactor()),
+		socksSem:      make(chan struct{}, maxSOCKS),
 		conns:         make(map[net.Conn]struct{}),
 		activeStreams: make(map[uint64]*activeStream),
 		closed:        make(chan struct{}),
+		adminLoopback: adminLoopback,
+		adminToken:    adminToken,
+		adminTokenErr: adminTokenErr,
 	}
 }
 
@@ -348,28 +468,15 @@ func (c *Client) DialContext(ctx context.Context, network, address string) (net.
 		return nil, err
 	}
 
-	type sessionResult struct {
-		sess *transport.ClientSession
-		err  error
-	}
-	ch := make(chan sessionResult, 1)
-	go func() {
-		s, serr := c.tunnel.ensureSession()
-		ch <- sessionResult{sess: s, err: serr}
-	}()
+	dialCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
 
-	var sess *transport.ClientSession
-	select {
-	case <-ctx.Done():
-		return nil, ctx.Err()
-	case res := <-ch:
-		if res.err != nil {
-			return nil, res.err
-		}
-		sess = res.sess
+	sess, err := c.tunnel.ensureSession(dialCtx)
+	if err != nil {
+		return nil, err
 	}
 
-	stream, err := sess.OpenProxyStream(rawAddr)
+	stream, err := sess.OpenProxyStream(dialCtx, rawAddr)
 	if err != nil {
 		return nil, err
 	}
@@ -417,10 +524,52 @@ func (c *Client) Start() error {
 	if err := c.cfg.Validate(); err != nil {
 		return err
 	}
+	if c.adminTokenErr != nil {
+		return c.adminTokenErr
+	}
 	ln, err := net.Listen("tcp", c.cfg.SOCKSAddr)
 	if err != nil {
 		return err
 	}
+	if strings.TrimSpace(c.cfg.AdminAddr) != "" {
+		adminLn, aerr := net.Listen("tcp", c.cfg.AdminAddr)
+		if aerr != nil {
+			_ = ln.Close()
+			return aerr
+		}
+		adminSrv := c.newAdminHTTPServer()
+		if statePath := strings.TrimSpace(c.cfg.StateFile); statePath != "" {
+			lease, werr := adminapi.AcquireRuntimeState(statePath, adminapi.RuntimeState{
+				PID:         os.Getpid(),
+				AdminAddr:   adminLn.Addr().String(),
+				AdminScheme: "http",
+				Token:       c.adminToken,
+				SOCKSAddr:   ln.Addr().String(),
+				ExecID:      adminapi.CurrentExecID(),
+				StartedAt:   time.Now().UTC(),
+			})
+			if werr != nil {
+				_ = adminLn.Close()
+				_ = ln.Close()
+				return werr
+			}
+			c.stateLease = lease
+		}
+		c.adminLn = adminLn
+		c.adminSrv = adminSrv
+		c.slog.Info("[client] admin HTTP endpoint listening",
+			"admin_addr", adminLn.Addr().String(),
+			"loopback_only", c.adminLoopback,
+		)
+		c.wg.Add(1)
+		go func() {
+			defer c.wg.Done()
+			if serr := c.adminSrv.Serve(adminLn); serr != nil && !errors.Is(serr, http.ErrServerClosed) {
+				c.slog.Warn("[client] admin HTTP server exited", "err", serr.Error())
+			}
+		}()
+	}
+
 	c.ln = ln
 	c.started.Store(true)
 	c.slog.Info(fmt.Sprintf("[client] SOCKS5 proxy listening on %s", ln.Addr()))
@@ -440,7 +589,7 @@ func (c *Client) Start() error {
 	c.wg.Add(1)
 	go func() {
 		defer c.wg.Done()
-		if _, err := c.tunnel.ensureSession(); err != nil && !errors.Is(err, net.ErrClosed) {
+		if _, err := c.tunnel.ensureSession(c.tunnel.ctx); err != nil && !errors.Is(err, net.ErrClosed) {
 			c.slog.Warn(fmt.Sprintf("[client] initial connect failed (will retry on traffic): %v", err))
 		}
 	}()
@@ -454,10 +603,24 @@ func (c *Client) Addr() net.Addr {
 	return c.ln.Addr()
 }
 
+// AdminAddr returns the bound HTTP Admin API listen address, or nil if disabled.
+func (c *Client) AdminAddr() net.Addr {
+	if c.adminLn == nil {
+		return nil
+	}
+	return c.adminLn.Addr()
+}
+
+// Done returns a channel that is closed when Close() begins tearing down the client.
+func (c *Client) Done() <-chan struct{} {
+	return c.closed
+}
+
 func (c *Client) Close() error {
 	var err error
 	c.once.Do(func() {
 		close(c.closed)
+		c.tunnel.close()
 		if c.ln != nil {
 			err = c.ln.Close()
 		}
@@ -466,7 +629,17 @@ func (c *Client) Close() error {
 			_ = conn.Close()
 		}
 		c.connMu.Unlock()
-		c.tunnel.close()
+		if c.adminSrv != nil {
+			shutCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			if serr := c.adminSrv.Shutdown(shutCtx); serr != nil {
+				_ = c.adminSrv.Close()
+			}
+			cancel()
+		}
+		if c.stateLease != nil {
+			_ = c.stateLease.Release()
+			c.stateLease = nil
+		}
 	})
 	c.wg.Wait()
 	return err
@@ -505,9 +678,17 @@ func (c *Client) acceptLoop() {
 			}
 			return
 		}
+		select {
+		case c.socksSem <- struct{}{}:
+		default:
+			c.slog.Warn("[client] SOCKS5 connection cap reached, rejecting", "cap", cap(c.socksSem), "remote", conn.RemoteAddr().String())
+			_ = conn.Close()
+			continue
+		}
 		c.wg.Add(1)
 		go func() {
 			defer c.wg.Done()
+			defer func() { <-c.socksSem }()
 			c.handleSOCKS5(conn)
 		}()
 	}
@@ -617,7 +798,7 @@ func (c *Client) handleSOCKS5(conn net.Conn) {
 	}
 	streamStart := time.Now()
 
-	sess, err := c.tunnel.ensureSession()
+	sess, err := c.tunnel.ensureSession(c.tunnel.ctx)
 	if err != nil {
 		if !c.isClosed() && !errors.Is(err, net.ErrClosed) {
 			c.socksTransportErrs.Add(1)
@@ -628,7 +809,9 @@ func (c *Client) handleSOCKS5(conn net.Conn) {
 		return
 	}
 
-	stream, err := sess.OpenProxyStream(rawAddr)
+	dialCtx, cancel := context.WithTimeout(c.tunnel.ctx, 15*time.Second)
+	stream, err := sess.OpenProxyStream(dialCtx, rawAddr)
+	cancel()
 	if err != nil {
 		if errors.Is(err, proto.ErrTargetUnreachable) {
 			c.socksTargetErrs.Add(1)

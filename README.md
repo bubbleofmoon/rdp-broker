@@ -1,6 +1,6 @@
 ﻿# rdp-broker
 
-An RDP-shaped (`mstsc` / port `3389/tcp`) **emulated endpoint** tunnel over TCP/TLS with a local SOCKS5 front end, single-line `rdpbroker://` share links (`-print-link`, `-link`), fail-closed TLS **cert pinning**, Windows 11 25H2 SChannel `ClientHello` shaping, full-`ClientHello`-bound **knocks** with persistent replay protection, **decoy**-proxied `X.224` with shared-cert **decoy parity**, `smux` stream multiplexing with padded SOCKS5 headers, default-deny server egress ACL, structured `log/slog` observability, a pure-Go Bubble Tea client CLI TUI (`-tui`), a built-in latency/bandwidth speed test (`-speedtest`, TUI `s`), a 5-stage **preflight check** (`-doctor`), redacted **diagnostic bundle** export (`-diag-out`), and opt-in loopback server admin/pprof endpoints (`-admin`, `-pprof`).
+An RDP-shaped (`mstsc` / port `3389/tcp`) **emulated endpoint** tunnel over TCP/TLS with a local SOCKS5 front end, single-line `rdpbroker://` share links (`-print-link`, `-link`), fail-closed TLS **cert pinning**, Windows 11 25H2 SChannel `ClientHello` shaping, full-`ClientHello`-bound **knocks** with persistent replay protection, **decoy**-proxied `X.224` with shared-cert **decoy parity**, `smux` stream multiplexing with padded SOCKS5 headers, default-deny server egress ACL, structured `log/slog` observability, pure-Go Bubble Tea client and server TUIs (`-tui=auto|on|off`, `-attach`) with background client `-daemon` / `-stop` and OS service templates (`contrib/services/`), one-key OSC 52 **connection link** copy (`c` / `v`), a built-in latency/bandwidth speed test (`-speedtest`, TUI `s`), a 5-stage **preflight check** (`-doctor`), redacted **diagnostic bundle** export (`-diag-out`), opt-in loopback **admin API**/pprof endpoints (`-admin`, `-pprof`), and verified GitHub Releases self-updates (`-version`, `-update`, in-TUI `u`).
 
 > **Wire format (v4 TCP-only):** `rdp-broker` runs exclusively over TCP (`3389/tcp` default), carrying an 8-byte `GrantVersion = 4` **session grant** inside the authenticated TLS **control channel** followed by `smux` v2 multiplexed SOCKS5 streams. Emitting zero UDP datagrams matches stock Linux `xrdp` behavior (`3389/tcp` only) and eliminates carrier-throttled UDP paths.
 
@@ -14,15 +14,19 @@ An RDP-shaped (`mstsc` / port `3389/tcp`) **emulated endpoint** tunnel over TCP/
 
 | Path | Purpose |
 |---|---|
-| `internal/cli/` | Credential & link loaders (`psk.go`, `link.go`): `-psk-file` > `-psk` > `RDP_BROKER_PSK` and `-link-file` > `-link` > `RDP_BROKER_LINK` |
+| `internal/adminapi/` | **Admin API** middleware (`Host` + constant-time Bearer auth), per-boot token generation, HTTP/NDJSON client (`client.go`), JSON helpers (`http.go`), shared OS file locks (`lock.go`, `lock_*.go`), and OS-locked `0600` / NTFS owner-only zero-secret **runtime state file** leases (`state.go`, `acl_*.go`) |
+| `internal/cli/` | Unified `file > flag > env` secret/link/token loaders (`secret.go`, `psk.go`, `link.go`) and shared CLI runtime/signal/update helpers (`runtime.go`) |
 | `internal/obs/` | `log/slog` structured logging (`obs.go`), bounded 1,000-entry ring buffer, dynamic level switching, non-blocking TUI log subscriptions, and secret/privacy redaction (`redact.go`) |
 | `internal/proto/` | Win11 25H2 `X.224 CR`/`CC` templates & structural parsers (`rdp.go`), SChannel `uTLS` profile (`tls_profile.go`), **control channel** handshake (`control.go`), **cert pin** (`pin.go`), single-line `rdpbroker://` share link parser/formatter (`link.go`), 8-byte v4 **session grant** (`grant.go`), SOCKS5 framing (`socks5.go`), and wire `Fuzz*` targets (`fuzz_test.go`) |
 | `internal/transport/` | TCP `smux` v2 session management (`session.go`) and pooled bidirectional relay (`relay.go`) |
-| `internal/server/` | TCP listener (`server.go`), `controlGate` pre-auth bounds/decoy `X.224` proxy & `selectedProtocol=0x0` diagnostic (`control_gate.go`), persistent `replayGuard` with typed failure attribution (`replay.go`), auto/shared TLS cert lifecycle (`cert.go`), default-deny private egress ACL (`egress.go`), `ServerStatusSnapshot` telemetry (`status.go`), read-only loopback `-admin` + `-pprof` HTTP server (`admin.go`), and replay `Fuzz*` targets (`fuzz_test.go`) |
-| `internal/client/` | Fail-closed **cert pin** check, TCP **control channel** RTT measurement, `DialContext`, live `Reconnect` (`client.go`), `ClientStatusSnapshot` telemetry (`telemetry.go`), isolated 5-stage **preflight check** (`preflight.go`), built-in latency & download/upload speed test (`speedtest.go`), redacted **diagnostic bundle** export (`diag.go`), and SOCKS5 listener |
-| `internal/tui/` | Pure-Go Bubble Tea + Lip Gloss interactive CLI dashboard (`mode.go`, `model.go`, `view.go`, `sparkline.go`) with `-tui=auto|on|off` TTY auto-detection |
-| `internal/e2e/` | Loopback end-to-end suite (SOCKS5, Win11 SChannel, **decoy parity**, ACL, goroutine-leak teardown `leak_test.go`, `preflight_test.go`, `server_admin_test.go`, `telemetry_test.go`) |
-| `cmd/{server,client}` | CLI binaries (`rdp-broker-server`, `rdp-broker-client`) and flag/PSK/doctor/startup validation tests |
+| `internal/server/` | TCP listener (`server.go`), `controlGate` pre-auth bounds/decoy `X.224` proxy & `selectedProtocol=0x0` diagnostic (`control_gate.go`), persistent `replayGuard` with typed failure attribution (`replay.go`), auto/shared TLS cert lifecycle (`cert.go`), default-deny private egress ACL (`egress.go`), `ServerStatusSnapshot` telemetry (`status.go`), loopback `-admin` + token-gated `POST /api/v1/link` + `-pprof` HTTP server (`admin.go`), and replay `Fuzz*` targets (`fuzz_test.go`) |
+| `internal/client/` | Fail-closed **cert pin** check, TCP **control channel** RTT measurement, `DialContext`, live `Reconnect` (`client.go`), loopback `-daemon` **admin API** (`admin.go`), `ClientStatusSnapshot` telemetry (`telemetry.go`), isolated 5-stage **preflight check** (`preflight.go`), built-in latency & download/upload speed test (`speedtest.go`), redacted **diagnostic bundle** export (`diag.go`), and SOCKS5 listener |
+| `internal/tui/` | Pure-Go Bubble Tea + Lip Gloss interactive client and server dashboards (`shell.go`, `model.go`, `view.go`, `server_model.go`, `server_view.go`, `remote_client.go`, `server_remote.go`, `update_state.go`, `sparkline.go`) with `-tui=auto|on|off` TTY/service detection and `-attach` mode |
+| `internal/updater/` | GitHub Releases checker (`api.github.com` 1h `ETag` cache + `403`/`429` redirect fallback), SOCKS5-first/direct asset downloader, `SHA256SUMS.txt` & `-version` verification, and atomic binary swap (`updater.go`) |
+| `internal/version/` | Build-time version metadata (`Version`, `Commit`, `BuildDate`) injected via `-ldflags` (`version.go`) |
+| `internal/e2e/` | Loopback end-to-end suite (SOCKS5, Win11 SChannel, **decoy parity**, ACL, goroutine-leak teardown `leak_test.go`, `preflight_test.go`, `server_admin_test.go`, `client_daemon_test.go`, `updater_tui_test.go`, `telemetry_test.go`) |
+| `contrib/services/` | Static OS service templates (`systemd --user`, Linux `systemd` server, macOS `launchd`, Windows Task Scheduler) and setup guide |
+| `cmd/{server,client}` | CLI binaries (`rdp-broker-server`, `rdp-broker-client`) and flag/PSK/doctor/daemon/startup validation tests |
 
 ## Build
 
@@ -58,30 +62,37 @@ Remove-Item Env:GOOS, Env:GOARCH
 
 ### Pre-Shared Key Precedence (`rdp-broker-server` & `rdp-broker-client`)
 
-Both CLIs resolve the PSK in strict precedence order:
+Both CLIs resolve the PSK in strict precedence order and fail closed if none is configured:
 1. `-psk-file <path>` (reads file, trims trailing whitespace/newlines; fails startup if unreadable or empty)
 2. Explicit `-psk <value>` flag (avoid on shared hosts where `/proc` or `ps` is visible)
 3. `RDP_BROKER_PSK` environment variable (recommended when not using `-psk-file`)
-4. Built-in development default (`change-this-super-secret-key`, for local dev only)
 
 ### `rdp-broker-server`
 
 | Flag | Default | Description |
 |---|---|---|
 | `-listen` | `:3389` | TCP **control channel** listen address |
+| `-public-host` | `""` | Optional public `host[:port]` advertised in `/api/v1/status`, TUI header, and `rdpbroker://` **connection links** (defaults to non-wildcard `-listen` host or a non-private local interface IP) |
 | `-fallback` | `127.0.0.1:33890` | Real `xrdp`/RDP **decoy** endpoint. Pre-dialed per connection to proxy `X.224 CR 鈫?CC` verbatim and splice **probes**; fails closed if unreachable. Empty `""` synthesizes local `X.224 CC` (`flags=0x01`) and drops probes. |
-| `-psk` | `change-this-super-secret-key` | Pre-shared key (prefer `-psk-file` or `RDP_BROKER_PSK`) |
+| `-psk` | `""` | Pre-shared key (required unless `-psk-file` or `RDP_BROKER_PSK` is set; prefer `-psk-file` or `RDP_BROKER_PSK`) |
 | `-psk-file` | `""` | Path to file containing pre-shared key (overrides `-psk` and `RDP_BROKER_PSK`) |
 | `-cert`, `-key` | `""`, `""` | Optional TLS PEM paths. Point to `xrdp`'s cert/key PEM pair for shared-cert **decoy parity**. If both are omitted, auto-generates and persists `./rdp-broker-cert.pem` (`0644`) and `./rdp-broker-key.pem` (`0600`) across restarts. |
 | `-replay-file` | `./rdp-broker-replay.log` | Persistent **knock** replay log path. Loads unexpired entries on startup (tolerating a truncated trailing line), compacts expired entries, and syncs accepted nonces to disk. Fails loudly at startup if unwritable; `""` disables disk persistence. |
 | `-allow-private` | `false` | Allow proxy egress to loopback, RFC1918/RFC4193 private, link-local, CGNAT, multicast, and unspecified targets (dev/test only; default `false` enforces default-deny egress ACL) |
 | `-log-level` | `info` | Structured `log/slog` verbosity (`info` or `debug`) mirrored into the 1,000-entry in-memory log ring buffer |
-| `-admin` | `""` | Optional read-only HTTP admin listen address (e.g. `127.0.0.1:9090`). Serves `/api/v1/status` and `/api/v1/logs` with loopback `Host` header validation; fails closed on non-loopback binds unless `-admin-token` is set. |
-| `-admin-token` | `""` | Optional `Authorization: Bearer <token>` secret for `-admin` (required whenever `-admin` binds a non-loopback address) |
-| `-pprof` | `false` | Mount `net/http/pprof` handlers under `/debug/pprof/` on `-admin` (requires `-admin`; `/debug/pprof/` returns `404` when `false`) |
+| `-tui` | `auto` | Interactive Bubble Tea server TUI mode: `auto` (launches in interactive TTYs when not running under `systemd` `INVOCATION_ID` or `TERM=dumb`, staying headless in pipes/services), `on`, or `off` |
+| `-attach` | `false` | Open a zero-flag **attach session** to a running server via its **runtime state file** (or explicit `-admin` + `-admin-token`); exiting detaches without stopping the server |
+| `-admin` | `""` | Optional **admin API** listen address (e.g. `127.0.0.1:9090`). Serves secret-free `GET /api/v1/status` and `/api/v1/logs`, token-gated `POST /api/v1/log-level` and `POST /api/v1/link`, and writes a `0600` **runtime state file** with an auto-generated per-boot Bearer token unless `-admin-token` is set. Refuses non-loopback binds without `-admin-token`, and wraps non-loopback binds in TLS (never plaintext HTTP). |
+| `-admin-token` | `""` | Optional `Authorization: Bearer <token>` secret for `-admin` / `-attach` (prefer `-admin-token-file` or `RDP_BROKER_ADMIN_TOKEN`; required on non-loopback `-admin` binds and mutating/link routes) |
+| `-admin-token-file` | `""` | Path to file containing Bearer token for `-admin` / `-attach` (overrides `-admin-token` and `RDP_BROKER_ADMIN_TOKEN`) |
+| `-state-file` | `""` | Override server **runtime state file** path (defaults to `os.UserConfigDir()/rdp-broker/server-daemon.json` when `-admin` is set; pass `-state-file=` to disable) |
+| `-pprof` | `false` | Mount `net/http/pprof` handlers under `/debug/pprof/` on `-admin` (requires `-admin` and Bearer token; `/debug/pprof/` returns `404` when `false`; `/debug/pprof/cmdline` always returns `404`) |
 | `-print-link` | `""` | Print a single-line `rdpbroker://<psk>@<host>:<port>?pin=<hex>` share link for `<host[:port]>` (inheriting `-listen` port if omitted) to stdout and exit `0` |
+| `-version` | `false` | Print build version, commit, and build date, and exit `0` |
+| `-update` | `false` | Check GitHub Releases, verify `SHA256SUMS.txt` and `<tmp> -version`, swap the binary, and exit |
+| `-no-update-check` | `false` | Disable the automatic non-blocking GitHub release check on interactive TUI startup |
 
-On startup, `rdp-broker-server` logs its leaf **cert pin** as `cert_pin=sha256:<64-lowercase-hex>`. Its TLS config sets `SessionTicketsDisabled: true` so authenticated TLS 1.3 flights emit zero post-handshake `NewSessionTicket` records.
+On startup, `rdp-broker-server` logs its leaf **cert pin** as `cert_pin=sha256:<64-lowercase-hex>`. Its TLS config sets `SessionTicketsDisabled: true` so authenticated TLS 1.3 flights emit zero post-handshake `NewSessionTicket` records. When `-admin` is enabled and another live server owns the **runtime state file**, running `rdp-broker-server` prints a hint to run `rdp-broker-server -attach`.
 
 ### `rdp-broker-client`
 
@@ -90,8 +101,9 @@ On startup, `rdp-broker-server` logs its leaf **cert pin** as `cert_pin=sha256:<
 | `-link` | `""` | Single-line `rdpbroker://` share link (prefer `-link-file` or `RDP_BROKER_LINK`; cannot combine with `-server`/`-pin`/`-sni`/`-psk`/`-psk-file`/`-insecure`) |
 | `-link-file` | `""` | Path to file containing `rdpbroker://` share link (overrides `-link` and `RDP_BROKER_LINK`) |
 | `-server` | `127.0.0.1:3389` | Server TCP **control channel** address (`host:port`) |
-| `-socks` | `127.0.0.1:1080` | Local SOCKS5 listen address (`CONNECT` only, no auth) |
-| `-psk` | `change-this-super-secret-key` | Pre-shared key (prefer `-psk-file` or `RDP_BROKER_PSK`; must match server) |
+| `-socks` | `127.0.0.1:1080` | Local SOCKS5 listen address (`CONNECT` only, no auth; non-loopback requires `-socks-allow-non-loopback`) |
+| `-socks-allow-non-loopback` | `false` | Allow `-socks` to bind on non-loopback addresses without SOCKS5 authentication |
+| `-psk` | `""` | Pre-shared key (required unless `-link`/`-link-file`/`RDP_BROKER_LINK` or `-psk-file`/`RDP_BROKER_PSK` is set; must match server) |
 | `-psk-file` | `""` | Path to file containing pre-shared key (overrides `-psk` and `RDP_BROKER_PSK`) |
 | `-sni` | `""` | Optional TLS SNI hostname (omitted by default to match direct-IP `mstsc.exe`) |
 | `-pin` | `""` | Comma-separated allowed server leaf **cert pin**(s) (`sha256:<64-hex>`; `sha256:` prefix optional, supports multi-pin rotation) |
@@ -107,12 +119,22 @@ On startup, `rdp-broker-server` logs its leaf **cert pin** as `cert_pin=sha256:<
 | `-speedtest-latency-url` | `https://cp.cloudflare.com/generate_204` | Latency probe URL for `-speedtest` |
 | `-speedtest-no-upload` | `false` | Skip the upload phase during `-speedtest` |
 | `-diag-out` | `""` | Optional file path to export a redacted **diagnostic bundle** JSON (`0600`, stripping `PSK` and connection links) on startup failure or clean exit |
+| `-daemon` | `false` | Run non-forking and headlessly with a loopback **admin API** (`127.0.0.1:0` unless `-admin` is set), per-boot Bearer token, and `0600` **runtime state file** (`contrib/services/` has OS templates) |
+| `-attach` | `false` | Open a zero-flag **attach session** to a running `-daemon` via its **runtime state file** (or explicit `-admin` + `-admin-token`). Multiple concurrent **attach sessions** are supported. |
+| `-stop` | `false` | Discover a running `-daemon` via its **runtime state file** (or explicit `-admin` + `-admin-token`), call `POST /api/v1/shutdown`, wait for clean exit and state file removal, and exit (`1` if no daemon is running) |
+| `-admin` | `""` | Loopback-only HTTP **admin API** listen address (defaults to `127.0.0.1:0` when `-daemon` is set; non-loopback binds are rejected) |
+| `-admin-token` | `""` | Optional Bearer token for `-admin` / `-attach` / `-stop` (prefer `-admin-token-file` or `RDP_BROKER_ADMIN_TOKEN`; auto-generated per boot when unset on loopback) |
+| `-admin-token-file` | `""` | Path to file containing Bearer token for `-admin` / `-attach` / `-stop` |
+| `-state-file` | `""` | Override **runtime state file** path (defaults to `os.UserConfigDir()/rdp-broker/client-daemon.json` when `-daemon`, `-stop`, or `-attach` is used; `-state-file=` disables in `-daemon`). Never stores `PSK` or **connection links**. |
+| `-version` | `false` | Print build version, commit, and build date, and exit `0` |
+| `-update` | `false` | Check GitHub Releases (direct / standard proxy env vars), verify `SHA256SUMS.txt` and `<tmp> -version`, swap the binary, and exit |
+| `-no-update-check` | `false` | Disable the automatic non-blocking GitHub release check on interactive TUI startup |
 
-**Fail-closed validation:** `rdp-broker-client` refuses to start or dial if both `-pin` (or `-link`) is empty and `-insecure` is `false`, rejects mixing a link with `-server`/`-pin`/`-sni`/`-psk`/`-psk-file`/`-insecure`, rejects combining `-doctor` with `-speedtest`, rejects invalid `-tui` or `-log-level` values, and rejects `-doctor-target` / `-speedtest-*` when their parent mode flag is not set. `rdp-broker-server` rejects `-pprof` when `-admin` is empty and rejects non-loopback `-admin` addresses when `-admin-token` is empty.
+**Fail-closed validation:** `rdp-broker-client` refuses to start or dial if both `-pin` (or `-link`) is empty and `-insecure` is `false`, rejects mixing a link with `-server`/`-pin`/`-sni`/`-psk`/`-psk-file`/`-insecure`, rejects combining `-doctor`, `-speedtest`, `-daemon`, `-attach`, `-stop`, or `-update` with incompatible modes, rejects invalid `-tui` or `-log-level` values, and rejects `-doctor-target` / `-speedtest-*` when their parent mode flag is not set. `rdp-broker-server` rejects `-pprof` when `-admin` is empty, rejects non-loopback `-admin` addresses when `-admin-token` is empty, and rejects mixing `-attach` or `-update` with server startup flags.
 
-### Client Interactive TUI Hotkeys (`-tui=auto|on`)
+### Client Interactive TUI Hotkeys (`-tui=auto|on` / `-attach`)
 
-When attached to an interactive terminal (or forced with `-tui=on`), `rdp-broker-client` renders a pure-Go dashboard with a 4-state connection banner (`CONNECTED (TCP)`, `CONNECTING`, `ERROR / BLOCKED`, `DISCONNECTED`), live TCP RTT & throughput sparklines, active & recent SOCKS5 streams, and live logs:
+When attached to an interactive terminal (or forced with `-tui=on`, or attached to a running daemon with `-attach`), `rdp-broker-client` renders a pure-Go dashboard with a 4-state connection banner (`CONNECTED (TCP)`, `CONNECTING`, `ERROR / BLOCKED`, `DISCONNECTED`), live TCP RTT & throughput sparklines, active & recent SOCKS5 streams, and live logs. In `-attach` mode, if the daemon restarts or stops, the banner switches to `DAEMON DISCONNECTED (retrying...)` and automatically reattaches when the daemon returns.
 
 | Key | Action |
 |---|---|
@@ -121,11 +143,29 @@ When attached to an interactive terminal (or forced with `-tui=on`), `rdp-broker
 | `d` | Run the isolated 5-stage **preflight check** and open the results drawer (`Esc` closes drawer) |
 | `s` | Run the built-in 4-phase **latency & speed test** overlay (`Esc` cancels while running, or closes when finished) |
 | `e` | Export a redacted **diagnostic bundle** JSON to `./rdp-broker-diag-<UTC>.json` (`0600`, respecting privacy mode) |
+| `u` | Check GitHub Releases for a newer version (`y/N` confirmation; routes through the active local SOCKS5 **tunnel** when connected). Post-update: in `-attach` mode press `R` to stop the daemon for supervisor restart; in foreground mode quit & restart `rdp-broker-client`. |
 | `/` | Filter live logs (`Enter` applies filter, `Esc` clears) |
 | `p` | Pause / resume log scroll (`Up` / `Down` / `PgUp` / `PgDn` scroll while paused) |
 | `x` | Toggle privacy screenshot redaction (masks server host, **cert pin**, and stream target hosts on screen and in subsequent `e` exports) |
 | `?` | Toggle keybinding help overlay (`?` or `Esc` closes) |
-| `q` or `Ctrl+C` | Quit and restore terminal state cleanly |
+| `q` or `Ctrl+C` | Quit and restore terminal state cleanly (in `-attach` mode, `[q] detach` detaches without stopping the daemon) |
+| `Q` (`Shift+Q`) | `-attach` mode only: stop the background client daemon after `y/N` confirmation |
+
+### Server Interactive TUI Hotkeys (`-tui=auto|on` / `-attach`)
+
+Running `rdp-broker-server` in an interactive terminal opens the server dashboard automatically (`-tui=auto`), while `systemd` (`INVOCATION_ID`), pipes, or `TERM=dumb` stay headless. Running `rdp-broker-server -attach` connects an **attach session** over the server's **admin API** without stopping it on detach:
+
+| Key | Action |
+|---|---|
+| `c` | Copy the single-line `rdpbroker://` **connection link** to clipboard via OSC 52 (`go-osc52/v2`, works over SSH without `xclip`/`pbcopy`) |
+| `v` | Toggle the masked-by-default **connection link** reveal drawer (`m` unmasks/masks, `c` copies via OSC 52, `h` sets public `host[:port]` inline) |
+| `l` | Toggle log level (`info` 鈫?`debug`) |
+| `u` | Check GitHub Releases for a newer version (`y/N` confirmation; prints `sudo systemctl restart rdp-broker-server` after update) |
+| `/` | Filter live logs (`Enter` applies filter, `Esc` clears) |
+| `p` | Pause / resume log scroll (`Up` / `Down` / `PgUp` / `PgDn` scroll while paused) |
+| `x` | Toggle privacy redaction (masks listen/public host, **cert pin**, logs, and keeps the link drawer masked) |
+| `?` | Toggle keybinding help overlay (`?` or `Esc` closes) |
+| `q` or `Ctrl+C` | Stop foreground server cleanly, or detach without stopping the server in `-attach` mode |
 
 ## Run & Deploy
 
@@ -238,36 +278,80 @@ export PIN="sha256:<64-hex-from-server-log>"
   ```
 - **Local smoke testing:** pass `-allow-private` on the local test server and `-insecure` only in dev/test.
 
-### 4. Headless Server Loopback Admin & Profiling (`-admin`, `-admin-token`, `-pprof`)
+### 4. Background Client Daemon, Attach Sessions & OS Services (`-daemon`, `-attach`, `-stop`)
 
-Enable `-admin 127.0.0.1:9090` on `rdp-broker-server` to expose strictly read-only JSON telemetry and recent ring-buffer logs (`PSK` and private keys are never exposed):
+Run `rdp-broker-client -daemon` non-forking in the background with a loopback **admin API** (`127.0.0.1:0` unless `-admin` is set), a fresh 256-bit per-boot Bearer token, and a `0600` zero-secret **runtime state file** (`client-daemon.json` under `os.UserConfigDir()/rdp-broker/`, overridable with `-state-file`). Neither `PSK` nor **connection links** are ever written to the **runtime state file**:
+
+```bash
+# Start non-forking daemon (prefer RDP_BROKER_LINK or -link-file over -link)
+export RDP_BROKER_LINK="rdpbroker://<psk>@203.0.113.10:3389?pin=<64-hex>"
+./bin/rdp-broker-client -daemon -socks 127.0.0.1:1080
+
+# Open a zero-flag attach session (q or Ctrl+C detaches; Q stops the daemon after y/N)
+./bin/rdp-broker-client -attach
+
+# Stop the running daemon cleanly (removes the runtime state file; exits non-zero if not running)
+./bin/rdp-broker-client -stop
+```
+
+Ready-to-use OS service templates and setup instructions ship under [`contrib/services/`](contrib/services/README.md):
+- **Linux (`systemd --user` client daemon):** [`contrib/services/rdp-broker-client.service`](contrib/services/rdp-broker-client.service)
+- **Linux (`systemd` system server):** [`contrib/services/rdp-broker-server.service`](contrib/services/rdp-broker-server.service)
+- **macOS (`launchd` user agent):** [`contrib/services/com.bubbleofmoon.rdp-broker-client.plist`](contrib/services/com.bubbleofmoon.rdp-broker-client.plist)
+- **Windows (Task Scheduler & hidden launch):** [`contrib/services/rdp-broker-client-task.xml`](contrib/services/rdp-broker-client-task.xml)
+
+### 5. Server TUI, Attach Mode & Loopback Admin API (`-tui`, `-attach`, `-admin`, `-pprof`)
+
+Running `rdp-broker-server` in an interactive terminal launches its TUI automatically (`-tui=auto`), while `systemd` (`INVOCATION_ID`), pipes, or `TERM=dumb` stay headless. Pass `-admin 127.0.0.1:9090` (with optional `-public-host`) to write a `0600` server **runtime state file** and attach live over SSH without restarting the server:
 
 ```bash
 # On VPS: bind admin strictly to loopback (add -pprof only when profiling)
 ./bin/rdp-broker-server-linux-amd64 \
   -listen :3389 \
+  -public-host 203.0.113.10 \
   -fallback 127.0.0.1:33890 \
   -cert /etc/xrdp/cert.pem \
   -key /etc/xrdp/key.pem \
   -psk-file /etc/rdp-broker/psk \
   -log-level info \
   -admin 127.0.0.1:9090
+
+# Over SSH: open an attach session using the server runtime state file (q detaches)
+ssh -t user@vps 'rdp-broker-server -attach'
 ```
 
-Inspect live server state over SSH without restarting the daemon:
+Inside the server TUI (foreground or `-attach`), press `c` to copy the one-line `rdpbroker://` **connection link** via OSC 52, or `v` to open the masked-by-default reveal drawer (`m` unmasks/masks, `h` sets public `host[:port]`).
+
+Inspect live server state or mint the link via HTTP over SSH (without leaking `PSK` or links into `/api/v1/status` or `/api/v1/logs`):
 
 ```bash
-# Option A: query directly inside an SSH session
+# Option A: query secret-free read-only endpoints inside an SSH session
 ssh user@vps 'curl -sS http://127.0.0.1:9090/api/v1/status'
 ssh user@vps 'curl -sS "http://127.0.0.1:9090/api/v1/logs?level=warn&limit=50"'
 
-# Option B: forward loopback admin port over SSH local port forwarding
-ssh -N -L 9090:127.0.0.1:9090 user@vps
-curl -sS http://127.0.0.1:9090/api/v1/status
+# Option B: token-gated link minting (read token from the 0600 server runtime state file)
+TOKEN="$(jq -r .token ~/.config/rdp-broker/server-daemon.json)"
+curl -sS -X POST -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" -d '{}' \
+  http://127.0.0.1:9090/api/v1/link
 ```
 
-- **Bearer auth & non-loopback safety:** pass `-admin-token <secret>` to require `Authorization: Bearer <secret>` on all admin requests (`-admin` refuses non-loopback binds unless `-admin-token` is set, and loopback binds validate a loopback `Host` header).
-- **`pprof` double-gating:** `/debug/pprof/` returns `404` unless **both** `-admin` and `-pprof` are enabled (e.g. `go tool pprof http://127.0.0.1:9090/debug/pprof/goroutine`).
+- **Bearer auth & non-loopback safety:** loopback `GET /api/v1/status` and `/api/v1/logs` remain backward-compatible when `-admin-token` is unset; `POST /api/v1/log-level`, `POST /api/v1/link`, and all `/debug/pprof/*` routes **always** require the Bearer token (`-admin` refuses non-loopback binds unless `-admin-token` is set, wraps non-loopback listeners in TLS, and loopback binds validate a loopback `Host` header).
+- **`pprof` double-gating:** `/debug/pprof/` returns `404` unless **both** `-admin` and `-pprof` are enabled, always requires Bearer auth (even on loopback using the per-boot token), and disables `/debug/pprof/cmdline` (`404`).
+
+### 6. Self-Updates & Version Metadata (`-version`, `-update`, `-no-update-check`, `u`)
+
+Both binaries expose `-version` (printing version, commit, and build date; `dev` on un-injected local builds) and `-update` for verified upgrades from [GitHub Releases](https://github.com/bubbleofmoon/rdp-broker/releases):
+
+```bash
+./bin/rdp-broker-client -version
+./bin/rdp-broker-client -update
+./bin/rdp-broker-server -version
+./bin/rdp-broker-server -update
+```
+
+- **Routing & opt-out:** Interactive TUIs run one non-blocking background check on startup (silent on error, skipped on `"dev"` builds and headless runs, disabled via `-no-update-check`; stable releases only). Inside the client TUI (`u`), when connected, checks and asset downloads route strictly through the active local SOCKS5 **tunnel** without falling back silently to the direct network (`AllowDirectFallback` is off by default); when disconnected or in standalone `-update`, checks use the direct path (respecting standard proxy environment variables), and the server always connects directly (respecting standard proxy environment variables).
+- **Verification & atomic swap:** Checks `api.github.com` with a 1-hour `ETag` cache (`os.UserCacheDir()/rdp-broker/update-check.json`) and falls back to `github.com/bubbleofmoon/rdp-broker/releases/latest` redirect on `403`/`429`. Enforces HTTPS-only GitHub hosts, serializes per-target updates via `<target>.update.lock`, verifies `SHA256SUMS.txt` and canonical `<tmp> -version` output, atomically replaces Unix binaries (`0755`), and on Windows moves the running `.exe` to a unique `<target>.<pid>.old` backup (attempting restore-on-failure and sweeping stale `.old` / `.*.old` files on next startup).
+- **Conservative restart guidance:** The updater never silently kills an unmanaged daemon or runs `sudo`. After a successful in-TUI `u` update, foreground clients prompt you to quit and restart, client `-attach` sessions offer `[R]` to stop the daemon for supervisor restart, and the server prints `sudo systemctl restart rdp-broker-server`.
 
 ## Test
 
@@ -280,7 +364,7 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/check.ps1 -Fast
 # Full suite (includes internal/e2e goroutine-leak, decoy parity, ACL, and admin tests)
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/check.ps1
 
-# Full suite + cross-compiled Windows/Linux amd64 binaries + live CLI loopback smoke test (-doctor, -admin, non-TTY -tui=auto)
+# Full suite + cross-compiled Windows/Linux amd64 binaries + live CLI loopback smoke test (-version, -doctor, -daemon/-stop, -admin POST /api/v1/link)
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/check.ps1 -Smoke
 
 # Native Go Fuzz* bursts across internal/proto and internal/server (default -FuzzTime 3s per target)
@@ -295,14 +379,14 @@ Or directly with Go:
 ```bash
 go vet ./...
 go test -count=1 ./...        # unit + package-contract + CLI + full-stack e2e + leak + fuzz seeds
-go test -v ./internal/e2e     # full-stack SOCKS5, Win11 SChannel, decoy parity, leak, preflight, admin
+go test -v ./internal/e2e     # full-stack SOCKS5, Win11 SChannel, decoy parity, leak, preflight, admin, daemon, updater
 go test -race -count=1 ./...  # race detector (requires CGO / gcc)
 ```
 
-- **`internal/cli`, `internal/obs`, `internal/proto` & `cmd/{server,client}`:** Win11 25H2 `ClientHello` fixture diff (`JA3`/`JA4`), structural `X.224 CR`/`CC` parsing, full-`ClientHello`-bound **knock**, **cert pin** matching, single-line `rdpbroker://` URI parsing (`-print-link`, `-link`, `-link-file`, `RDP_BROKER_LINK`), 8-byte v4 **session grant**, `ResolvePSK`, log redaction, `-tui`/`-doctor`/`-speedtest`/`-diag-out`/`-log-level`/`-admin`/`-admin-token`/`-pprof` CLI validation, and wire `Fuzz*` targets.
-- **`internal/tui`:** deterministic Bubble Tea `Update`/`View` state-machine coverage for the 4-state banner, every hotkey (`r`, `l`, `d`, `s`, `e`, `/`, `p`, `x`, `?`, `q`), privacy redaction, and terminal resize.
+- **`internal/adminapi`, `internal/cli`, `internal/obs`, `internal/proto`, `internal/updater`, `internal/version` & `cmd/{server,client}`:** Loopback `Host` + Bearer auth middleware, atomic `0600` zero-secret **runtime state file** lifecycle, Win11 25H2 `ClientHello` fixture diff (`JA3`/`JA4`), structural `X.224 CR`/`CC` parsing, full-`ClientHello`-bound **knock**, **cert pin** matching, single-line `rdpbroker://` URI parsing, 8-byte v4 **session grant**, `ResolvePSK`, log redaction, GitHub Releases `ETag`/redirect/checksum/swap tests, CLI flag/daemon/attach/stop/version validation, and wire `Fuzz*` targets.
+- **`internal/tui`:** Deterministic Bubble Tea `Update`/`View` state-machine coverage for client and server dashboards (foreground and `-attach`), `c` OSC 52 copy, `v`/`m`/`h` link drawer, `u` update banner/confirmation, privacy redaction, and terminal resize.
 - **`internal/transport`:** `smux` v2 sessions (`ServerSession` / `ClientSession`), `ErrTargetUnreachable` preservation, half-close propagation, and pooled bidirectional relay.
-- **`internal/server` & `internal/e2e`:** drives real `server.Server` 鈫?`client.Client` pairs over loopback TCP via SOCKS5 against an in-process HTTP origin and a strict `xrdp`-like **decoy**, plus lifecycle goroutine-leak checks, `replayGuard` failure-reason attribution, `-admin`/`-pprof` HTTP enforcement, `RunPreflight`, redacted **diagnostic bundle** export, and replay `Fuzz*` targets.
+- **`internal/server` & `internal/e2e`:** Drives real `server.Server` 鈫?`client.Client` pairs over loopback TCP via SOCKS5 against an in-process HTTP origin and a strict `xrdp`-like **decoy**, plus lifecycle goroutine-leak checks, `replayGuard` failure-reason attribution, `-admin`/`POST /api/v1/link`/`-pprof` HTTP enforcement, client `-daemon` reconnect/attach/stop, SOCKS5-routed self-updates, `RunPreflight`, redacted **diagnostic bundle** export, and replay `Fuzz*` targets.
 
 ## Wire Contracts (v4 TCP-Only)
 

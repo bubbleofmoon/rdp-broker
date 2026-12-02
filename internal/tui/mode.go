@@ -1,5 +1,5 @@
 // Package tui implements the pure-Go Bubble Tea + Lip Gloss interactive CLI
-// dashboard for rdp-broker-client.
+// dashboards for rdp-broker-client and rdp-broker-server.
 package tui
 
 import (
@@ -11,7 +11,7 @@ import (
 	"github.com/mattn/go-isatty"
 )
 
-// Mode controls when rdp-broker-client launches the interactive CLI TUI.
+// Mode controls when rdp-broker binaries launch the interactive CLI TUI.
 type Mode string
 
 const (
@@ -36,16 +36,29 @@ func ParseMode(raw string) (Mode, error) {
 
 // ShouldEnableTUI decides whether the interactive TUI should run given the
 // configured mode and output writers. Under ModeAuto, both stdout and stderr
-// must be interactive terminals; piped or redirected runs fall back cleanly to
-// plain structured logs.
+// must be interactive terminals, INVOCATION_ID must be unset (not under systemd),
+// and TERM must not be "dumb".
 func ShouldEnableTUI(mode Mode, stdout, stderr io.Writer) bool {
+	return shouldEnableTUI(mode, isTerminalWriter(stdout) && isTerminalWriter(stderr))
+}
+
+func shouldEnableTUI(mode Mode, isTTY bool) bool {
 	switch mode {
 	case ModeOn:
 		return true
 	case ModeOff:
 		return false
 	case ModeAuto:
-		return isTerminalWriter(stdout) && isTerminalWriter(stderr)
+		if !isTTY {
+			return false
+		}
+		if strings.TrimSpace(os.Getenv("INVOCATION_ID")) != "" {
+			return false
+		}
+		if strings.EqualFold(strings.TrimSpace(os.Getenv("TERM")), "dumb") {
+			return false
+		}
+		return true
 	default:
 		return false
 	}

@@ -2,6 +2,7 @@ package proto
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"io"
 	"net"
@@ -179,6 +180,28 @@ func TestAcceptSOCKS5(t *testing.T) {
 		go func() { _, _ = c.Write([]byte{0x04, 0x01}) }()
 		if _, err := AcceptSOCKS5(s); err == nil {
 			t.Fatal("accepted SOCKS4 version")
+		}
+	})
+
+	t.Run("no_acceptable_auth_method_sends_0xff", func(t *testing.T) {
+		c, s := net.Pipe()
+		defer c.Close()
+		defer s.Close()
+		errCh := make(chan error, 1)
+		go func() {
+			_, err := AcceptSOCKS5(s)
+			errCh <- err
+		}()
+		_, _ = c.Write([]byte{0x05, 0x01, 0x02}) // only username/password auth (0x02)
+		var method [2]byte
+		if _, err := io.ReadFull(c, method[:]); err != nil {
+			t.Fatalf("read method reply: %v", err)
+		}
+		if method != [2]byte{0x05, 0xff} {
+			t.Fatalf("method reply = %x, want 05ff", method)
+		}
+		if <-errCh == nil {
+			t.Fatal("expected error when 0x00 no-auth method is not offered")
 		}
 	})
 
@@ -395,4 +418,170 @@ func TestEncodeSOCKS5Addr(t *testing.T) {
 			}
 		}
 	})
+}
+
+func TestDialSOCKS5Context(t *testing.T) {
+	t.Parallel()
+
+	t.Run("happy_path_and_domain_reply", func(t *testing.T) {
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer ln.Close()
+
+		srvErr := make(chan error, 1)
+		go func() {
+			s, err := ln.Accept()
+			if err != nil {
+				srvErr <- err
+				return
+			}
+			defer s.Close()
+			raw, err := AcceptSOCKS5(s)
+			if err != nil {
+				srvErr <- err
+				return
+			}
+			target, err := FormatSOCKS5Addr(raw)
+			if err != nil || target != "api.github.com:443" {
+				srvErr <- errors.New("unexpected target: " + target)
+				return
+			}
+			// Reply with domain bound address (0x03) to exercise domain reply drain.
+			if _, err := s.Write([]byte{0x05, 0x00, 0x00, 0x03, 4, 'h', 'o', 's', 't', 0x01, 0xbb}); err != nil {
+				srvErr <- err
+				return
+			}
+			var ping [4]byte
+			if _, err := io.ReadFull(s, ping[:]); err != nil {
+				srvErr <- err
+				return
+			}
+			_, err = s.Write([]byte("pong"))
+			srvErr <- err
+		}()
+
+		conn, err := DialSOCKS5Context(context.Background(), ln.Addr().String(), "tcp", "api.github.com:443")
+		if err != nil {
+			t.Fatalf("DialSOCKS5Context: %v", err)
+		}
+		defer conn.Close()
+		if _, err := conn.Write([]byte("ping")); err != nil {
+			t.Fatalf("conn.Write: %v", err)
+		}
+		var pong [4]byte
+		if _, err := io.ReadFull(conn, pong[:]); err != nil {
+			t.Fatalf("conn.Read: %v", err)
+		}
+		if string(pong[:]) != "pong" {
+			t.Fatalf("pong = %q, want pong", pong[:])
+		}
+		if err := <-srvErr; err != nil {
+			t.Fatalf("server err: %v", err)
+		}
+	})
+
+	t.Run("rejects_bad_network_and_connect_failure", func(t *testing.T) {
+		if _, err := DialSOCKS5Context(context.Background(), "127.0.0.1:1", "udp", "example.com:443"); err == nil {
+			t.Fatal("expected error for udp network")
+		}
+
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer ln.Close()
+		go func() {
+			s, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			defer s.Close()
+			_, _ = AcceptSOCKS5(s)
+			_ = SendSOCKS5Reply(s, 0x05)
+		}()
+		if _, err := DialSOCKS5Context(context.Background(), ln.Addr().String(), "tcp", "example.com:443"); err == nil {
+			t.Fatal("expected error on SOCKS5 reply 0x05")
+		}
+	})
+
+	t.Run("context_cancellation_aborts_stalled_handshake", func(t *testing.T) {
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer ln.Close()
+		accepted := make(chan net.Conn, 1)
+		go func() {
+			s, err := ln.Accept()
+			if err == nil {
+				accepted <- s
+			}
+		}()
+
+		ctx, cancel := context.WithCancel(context.Background())
+		time.AfterFunc(30*time.Millisecond, cancel)
+		_, err = DialSOCKS5Context(ctx, ln.Addr().String(), "tcp", "example.com:443")
+		if err == nil {
+			t.Fatal("expected error on canceled context")
+		}
+		select {
+		case s := <-accepted:
+			_ = s.Close()
+		default:
+		}
+	})
+}
+
+func TestSOCKS5RejectsControlCharsAndWhitespaceDomains(t *testing.T) {
+	t.Parallel()
+
+	badDomains := []string{
+		"   ",
+		"\t\r\n",
+		"evil\x1b[31m.example.com",
+		"evil\x1b]52;c;YQ==\x07.com",
+		"evil\r\n.com",
+		"evil\x7f.com",
+		"evil\u009b31m.com",
+		"bad host.com",
+	}
+
+	for _, dom := range badDomains {
+		if _, err := EncodeSOCKS5Addr(dom + ":80"); err == nil {
+			t.Fatalf("EncodeSOCKS5Addr(%q) succeeded, want error", dom)
+		}
+
+		raw := append([]byte{0x03, byte(len(dom))}, []byte(dom)...)
+		raw = append(raw, 0x00, 0x50)
+		if _, err := FormatSOCKS5Addr(raw); err == nil {
+			t.Fatalf("FormatSOCKS5Addr(%q) succeeded, want error", dom)
+		}
+
+		var hdr bytes.Buffer
+		_ = WriteProxyHeader(&hdr, raw)
+		if _, _, err := ReadStreamHeader(&hdr); err == nil {
+			t.Fatalf("ReadStreamHeader(%q) succeeded, want error", dom)
+		}
+
+		c, s := net.Pipe()
+		errCh := make(chan error, 1)
+		go func() {
+			_, aerr := AcceptSOCKS5(s)
+			errCh <- aerr
+			_ = s.Close()
+		}()
+		_, _ = c.Write([]byte{0x05, 0x01, 0x00})
+		var method [2]byte
+		_, _ = io.ReadFull(c, method[:])
+		req := append([]byte{0x05, 0x01, 0x00}, raw...)
+		_, _ = c.Write(req)
+		var rep [10]byte
+		_, _ = io.ReadFull(c, rep[:])
+		_ = c.Close()
+		if aerr := <-errCh; aerr == nil {
+			t.Fatalf("AcceptSOCKS5(%q) succeeded, want error", dom)
+		}
+	}
 }

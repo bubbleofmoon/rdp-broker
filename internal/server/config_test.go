@@ -16,6 +16,7 @@ func TestServerConfigSlowlorisBoundsValidation(t *testing.T) {
 			PSK:                 []byte("psk"),
 			MaxPendingConns:     1,
 			MaxFallbackConns:    1,
+			MaxActiveSessions:   4,
 			FallbackIdleTimeout: 100 * time.Millisecond,
 		},
 		{
@@ -28,6 +29,8 @@ func TestServerConfigSlowlorisBoundsValidation(t *testing.T) {
 		{PSK: []byte("psk"), AdminAddr: "[::1]:9090"},
 		{PSK: []byte("psk"), AdminAddr: "localhost:9090", Pprof: true},
 		{PSK: []byte("psk"), AdminAddr: "0.0.0.0:9090", AdminToken: "secret-admin-token", Pprof: true},
+		{PSK: []byte("psk"), CertFile: "cert.pem", KeyFile: "cert.pem"},
+		{PSK: []byte("psk"), CertFile: "./cert.pem", KeyFile: "cert.pem"},
 	}
 	for i, cfg := range valid {
 		if err := cfg.Validate(); err != nil {
@@ -41,11 +44,15 @@ func TestServerConfigSlowlorisBoundsValidation(t *testing.T) {
 	}{
 		{name: "negative_max_pending_conns", cfg: Config{PSK: []byte("psk"), MaxPendingConns: -1}},
 		{name: "negative_max_fallback_conns", cfg: Config{PSK: []byte("psk"), MaxFallbackConns: -1}},
+		{name: "negative_max_active_sessions", cfg: Config{PSK: []byte("psk"), MaxActiveSessions: -1}},
 		{name: "negative_fallback_idle_timeout", cfg: Config{PSK: []byte("psk"), FallbackIdleTimeout: -time.Second}},
 		{name: "cert_without_key", cfg: Config{PSK: []byte("psk"), CertFile: "cert.pem"}},
 		{name: "key_without_cert", cfg: Config{PSK: []byte("psk"), KeyFile: "key.pem"}},
 		{name: "autocert_without_autokey", cfg: Config{PSK: []byte("psk"), AutoCertFile: "cert.pem"}},
 		{name: "autokey_without_autocert", cfg: Config{PSK: []byte("psk"), AutoKeyFile: "key.pem"}},
+		{name: "autocert_equals_autokey", cfg: Config{PSK: []byte("psk"), AutoCertFile: "cert.pem", AutoKeyFile: "cert.pem"}},
+		{name: "autokey_collides_with_cert_lock", cfg: Config{PSK: []byte("psk"), AutoCertFile: "cert.pem", AutoKeyFile: "cert.pem.lock"}},
+		{name: "autokey_collides_with_cert_lock_unclean", cfg: Config{PSK: []byte("psk"), AutoCertFile: "./cert.pem", AutoKeyFile: "cert.pem.lock"}},
 		{name: "invalid_log_level", cfg: Config{PSK: []byte("psk"), LogLevel: "warn"}},
 		{name: "pprof_without_admin", cfg: Config{PSK: []byte("psk"), Pprof: true}},
 		{name: "admin_non_loopback_colon_without_token", cfg: Config{PSK: []byte("psk"), AdminAddr: ":9090"}},

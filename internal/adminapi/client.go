@@ -1,0 +1,820 @@
+package adminapi
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"crypto/tls"
+	"crypto/x509"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/netip"
+	"net/url"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/bubbleofmoon/rdp-broker/internal/obs"
+	"github.com/bubbleofmoon/rdp-broker/internal/proto"
+)
+
+const (
+	defaultClientTimeout  = 5 * time.Second
+	defaultClientLogLimit = 500
+	maxLogSyncPages       = 10
+	maxJSONResponseBytes  = 8 << 20
+	maxStreamLineBytes    = 4 << 20
+)
+
+var (
+	// ErrUnauthorized indicates an HTTP 401 Unauthorized Admin API response.
+	ErrUnauthorized = errors.New("admin API unauthorized")
+	// ErrForbidden indicates an HTTP 403 Forbidden Admin API response.
+	ErrForbidden = errors.New("admin API forbidden")
+)
+
+// StatusError captures a non-2xx HTTP response from an Admin API server.
+type StatusError struct {
+	StatusCode int
+	Message    string
+}
+
+func (e *StatusError) Error() string {
+	if e == nil {
+		return ""
+	}
+	return fmt.Sprintf("HTTP %d %s: %s", e.StatusCode, http.StatusText(e.StatusCode), e.Message)
+}
+
+func (e *StatusError) Unwrap() error {
+	if e == nil {
+		return nil
+	}
+	switch e.StatusCode {
+	case http.StatusUnauthorized:
+		return ErrUnauthorized
+	case http.StatusForbidden:
+		return ErrForbidden
+	case http.StatusConflict:
+		return ErrConflict
+	default:
+		return nil
+	}
+}
+
+// ClientConfig configures an Admin API HTTP/HTTPS client.
+type ClientConfig struct {
+	AdminAddr        string
+	AdminScheme      string
+	CertPin          string
+	ExplicitCertPin  bool
+	Token            string
+	ExplicitToken    bool
+	StateFile        string
+	AllowStateReload bool
+	TLSConfig        *tls.Config
+	HTTPClient       *http.Client
+	StreamClient     *http.Client
+	Timeout          time.Duration
+	LogLimit         int
+	Redactor         *obs.Redactor
+}
+
+// Client is a thread-safe HTTP/HTTPS client for the rdp-broker Admin API
+// supporting Bearer authentication, JSON requests, NDJSON streaming, runtime
+// state file reload on disconnect, and cursor-based log synchronization.
+type Client struct {
+	stateFile          string
+	allowStateReload   bool
+	explicitToken      bool
+	explicitCertPin    bool
+	baseTLSConfig      *tls.Config
+	timeout            time.Duration
+	customHTTPClient   bool
+	customStreamClient bool
+	baseCheckRedirect  func(*http.Request, []*http.Request) error
+	logLimit           int
+	redactor           *obs.Redactor
+
+	mu           sync.RWMutex
+	httpClient   *http.Client
+	streamClient *http.Client
+	baseURL      string
+	adminAddr    string
+	adminScheme  string
+	certPin      string
+	token        string
+	lastState    RuntimeState
+	lastSeq      uint64
+	disconnected bool
+	lastErr      string
+}
+
+func verifyConnectionCertPin(pinCheck func([][]byte, [][]*x509.Certificate) error) func(tls.ConnectionState) error {
+	return func(cs tls.ConnectionState) error {
+		rawCerts := make([][]byte, len(cs.PeerCertificates))
+		for i, cert := range cs.PeerCertificates {
+			if cert != nil {
+				rawCerts[i] = cert.Raw
+			}
+		}
+		return pinCheck(rawCerts, cs.VerifiedChains)
+	}
+}
+
+func buildAdminTLSConfig(base *tls.Config, rawPin string) (*tls.Config, string, error) {
+	pinStr := strings.TrimSpace(rawPin)
+	var parsedPin proto.CertPin
+	hasPin := false
+	if pinStr != "" {
+		var err error
+		parsedPin, err = proto.ParseCertPin(pinStr)
+		if err != nil {
+			return nil, "", fmt.Errorf("invalid admin cert pin: %w", err)
+		}
+		pinStr = parsedPin.String()
+		hasPin = true
+	}
+	if base != nil {
+		cloned := base.Clone()
+		if cloned.MinVersion == 0 {
+			cloned.MinVersion = tls.VersionTLS12
+		}
+		if hasPin {
+			pinCheck := proto.VerifyPeerCertPin(parsedPin)
+			connPinCheck := verifyConnectionCertPin(pinCheck)
+			cloned.ClientSessionCache = nil
+			cloned.SessionTicketsDisabled = true
+
+			prevVerifyConn := cloned.VerifyConnection
+			cloned.VerifyConnection = func(cs tls.ConnectionState) error {
+				if err := connPinCheck(cs); err != nil {
+					return err
+				}
+				if prevVerifyConn != nil {
+					return prevVerifyConn(cs)
+				}
+				return nil
+			}
+			if cloned.InsecureSkipVerify {
+				prevVerify := cloned.VerifyPeerCertificate
+				cloned.VerifyPeerCertificate = func(rawCerts [][]byte, verifiedChains [][]*x509.Certificate) error {
+					if err := pinCheck(rawCerts, verifiedChains); err != nil {
+						return err
+					}
+					if prevVerify != nil {
+						return prevVerify(rawCerts, verifiedChains)
+					}
+					return nil
+				}
+			}
+		}
+		return cloned, pinStr, nil
+	}
+	if hasPin {
+		pinCheck := proto.VerifyPeerCertPin(parsedPin)
+		return &tls.Config{
+			MinVersion:             tls.VersionTLS12,
+			InsecureSkipVerify:     true,
+			ClientSessionCache:     nil,
+			SessionTicketsDisabled: true,
+			VerifyPeerCertificate:  pinCheck,
+			VerifyConnection:       verifyConnectionCertPin(pinCheck),
+		}, pinStr, nil
+	}
+	return nil, "", nil
+}
+
+func rejectAdminRedirect(prev func(*http.Request, []*http.Request) error) func(*http.Request, []*http.Request) error {
+	return func(req *http.Request, via []*http.Request) error {
+		if prev != nil {
+			if err := prev(req, via); err != nil {
+				return err
+			}
+		}
+		return http.ErrUseLastResponse
+	}
+}
+
+func cloneClientRejectingRedirects(src *http.Client) *http.Client {
+	if src == nil {
+		return nil
+	}
+	cloned := *src
+	cloned.CheckRedirect = rejectAdminRedirect(src.CheckRedirect)
+	return &cloned
+}
+
+func newDefaultAdminHTTPClient(tlsCfg *tls.Config, checkRedirect func(*http.Request, []*http.Request) error) *http.Client {
+	return &http.Client{
+		Transport: &http.Transport{
+			DisableKeepAlives: true,
+			TLSClientConfig:   tlsCfg,
+		},
+		CheckRedirect: rejectAdminRedirect(checkRedirect),
+	}
+}
+
+func newAdminHTTPClients(tlsCfg *tls.Config) (hc, sc *http.Client) {
+	return newDefaultAdminHTTPClient(tlsCfg, nil), newDefaultAdminHTTPClient(tlsCfg, nil)
+}
+
+// NewClient validates cfg and constructs an Admin API Client.
+func NewClient(cfg ClientConfig) (*Client, error) {
+	stateFile := strings.TrimSpace(cfg.StateFile)
+	rawAddr := strings.TrimSpace(cfg.AdminAddr)
+	token := strings.TrimSpace(cfg.Token)
+	if stateFile == "" && rawAddr == "" {
+		return nil, errors.New("admin client requires AdminAddr or StateFile")
+	}
+
+	adminScheme := strings.ToLower(strings.TrimSpace(cfg.AdminScheme))
+	if adminScheme != "" && adminScheme != "http" && adminScheme != "https" {
+		return nil, fmt.Errorf("invalid admin scheme %q (expected http or https)", cfg.AdminScheme)
+	}
+
+	tlsCfg, normPin, err := buildAdminTLSConfig(cfg.TLSConfig, cfg.CertPin)
+	if err != nil {
+		return nil, err
+	}
+
+	var baseURL, addr, resolvedScheme string
+	useTLS := tlsCfg != nil || adminScheme == "https"
+	if rawAddr != "" {
+		baseURL, addr, resolvedScheme, err = normalizeAdminBaseURL(rawAddr, adminScheme, useTLS)
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	timeout := cfg.Timeout
+	if timeout <= 0 {
+		timeout = defaultClientTimeout
+	}
+	limit := cfg.LogLimit
+	if limit <= 0 {
+		limit = defaultClientLogLimit
+	}
+
+	customHTTPClient := cfg.HTTPClient != nil
+	customStreamClient := cfg.StreamClient != nil || (cfg.HTTPClient != nil && cfg.HTTPClient.Transport != nil)
+	var baseCheckRedirect func(*http.Request, []*http.Request) error
+	if cfg.HTTPClient != nil {
+		baseCheckRedirect = cfg.HTTPClient.CheckRedirect
+	}
+	hc := cloneClientRejectingRedirects(cfg.HTTPClient)
+	sc := cloneClientRejectingRedirects(cfg.StreamClient)
+	if hc == nil {
+		defaultHC, defaultSC := newAdminHTTPClients(tlsCfg)
+		hc = defaultHC
+		if sc == nil {
+			sc = defaultSC
+		}
+	} else if sc == nil {
+		var tr http.RoundTripper
+		if cfg.HTTPClient.Transport != nil {
+			tr = cfg.HTTPClient.Transport
+		} else {
+			tr = &http.Transport{
+				DisableKeepAlives: true,
+				TLSClientConfig:   tlsCfg,
+			}
+		}
+		sc = &http.Client{
+			Transport:     tr,
+			CheckRedirect: rejectAdminRedirect(baseCheckRedirect),
+		}
+	}
+
+	var baseTLSConfig *tls.Config
+	if cfg.TLSConfig != nil {
+		baseTLSConfig = cfg.TLSConfig.Clone()
+	}
+
+	if token != "" && cfg.Redactor != nil {
+		cfg.Redactor.RegisterSecretString(token)
+	}
+
+	return &Client{
+		stateFile:          stateFile,
+		allowStateReload:   cfg.AllowStateReload,
+		explicitToken:      cfg.ExplicitToken,
+		explicitCertPin:    cfg.ExplicitCertPin,
+		baseTLSConfig:      baseTLSConfig,
+		timeout:            timeout,
+		customHTTPClient:   customHTTPClient,
+		customStreamClient: customStreamClient,
+		baseCheckRedirect:  baseCheckRedirect,
+		logLimit:           limit,
+		redactor:           cfg.Redactor,
+		httpClient:         hc,
+		streamClient:       sc,
+		baseURL:            baseURL,
+		adminAddr:          addr,
+		adminScheme:        resolvedScheme,
+		certPin:            normPin,
+		token:              token,
+	}, nil
+}
+
+func normalizeAdminBaseURL(raw, adminScheme string, useTLS bool) (baseURL, addr, scheme string, err error) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return "", "", "", errors.New("empty admin address")
+	}
+	if !strings.Contains(s, "://") {
+		sch := "http"
+		switch strings.ToLower(strings.TrimSpace(adminScheme)) {
+		case "https":
+			sch = "https"
+		case "http":
+			sch = "http"
+		case "":
+			if useTLS {
+				sch = "https"
+			}
+		default:
+			return "", "", "", fmt.Errorf("invalid admin scheme %q", adminScheme)
+		}
+		s = sch + "://" + NormalizeLoopbackAddr(s)
+	}
+	u, err := url.Parse(s)
+	if err != nil {
+		return "", "", "", fmt.Errorf("invalid admin address %q: %w", raw, err)
+	}
+	u.Scheme = strings.ToLower(u.Scheme)
+	if (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		return "", "", "", fmt.Errorf("invalid admin address %q", raw)
+	}
+	if err := validateAdminURLSecurity(u); err != nil {
+		return "", "", "", err
+	}
+	return strings.TrimRight(u.String(), "/"), u.Host, u.Scheme, nil
+}
+
+func validateAdminURLSecurity(u *url.URL) error {
+	if u == nil {
+		return errors.New("missing admin URL")
+	}
+	if !strings.EqualFold(u.Scheme, "https") && !IsLoopbackHost(u.Hostname()) {
+		return fmt.Errorf("refusing plaintext %s admin connection to non-loopback host %q (use https://)", u.Scheme, u.Host)
+	}
+	return nil
+}
+
+// Close releases idle HTTP transport resources held by Client.
+func (c *Client) Close() {
+	if c == nil {
+		return
+	}
+	c.mu.RLock()
+	hc := c.httpClient
+	sc := c.streamClient
+	c.mu.RUnlock()
+	if hc != nil {
+		hc.CloseIdleConnections()
+	}
+	if sc != nil {
+		sc.CloseIdleConnections()
+	}
+}
+
+// HasTarget reports whether Client currently has a resolved base URL.
+func (c *Client) HasTarget() bool {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.baseURL != ""
+}
+
+// LastState returns the most recently loaded RuntimeState snapshot.
+func (c *Client) LastState() RuntimeState {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.lastState
+}
+
+// Disconnected reports whether the most recent Admin API request marked the
+// target disconnected.
+func (c *Client) Disconnected() bool {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.disconnected
+}
+
+// LastError returns the redacted error string recorded by MarkDisconnected.
+func (c *Client) LastError() string {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.lastErr
+}
+
+// MarkDisconnected marks Client as disconnected with a redacted error message.
+func (c *Client) MarkDisconnected(err error) {
+	msg := ""
+	if err != nil {
+		msg = err.Error()
+		if c.redactor != nil {
+			msg = c.redactor.StripSecrets(msg)
+		}
+	}
+	c.mu.Lock()
+	c.disconnected = true
+	c.lastErr = msg
+	c.mu.Unlock()
+}
+
+// MarkConnected clears the disconnected state and last error.
+func (c *Client) MarkConnected() {
+	c.mu.Lock()
+	c.disconnected = false
+	c.lastErr = ""
+	c.mu.Unlock()
+}
+
+// ResetLogCursor resets the incremental since_seq cursor to 0.
+func (c *Client) ResetLogCursor() {
+	c.mu.Lock()
+	c.lastSeq = 0
+	c.mu.Unlock()
+}
+
+// ReloadState re-reads the configured RuntimeState file and updates the target
+// address and token if a live process owns the file. It reports whether the
+// target instance or credentials changed.
+func (c *Client) ReloadState() (bool, error) {
+	if c.stateFile == "" {
+		return false, errors.New("no state file configured")
+	}
+	st, err := ReadRuntimeState(c.stateFile)
+	if err != nil {
+		return false, err
+	}
+	if !IsProcessAlive(st.PID) {
+		return false, fmt.Errorf("daemon pid %d is not running", st.PID)
+	}
+
+	c.mu.RLock()
+	curCertPin := c.certPin
+	c.mu.RUnlock()
+
+	rawPin := strings.TrimSpace(st.CertPin)
+	if c.explicitCertPin {
+		rawPin = curCertPin
+	}
+	tlsCfg, normPin, err := buildAdminTLSConfig(c.baseTLSConfig, rawPin)
+	if err != nil {
+		return false, err
+	}
+	useTLS := tlsCfg != nil || strings.EqualFold(strings.TrimSpace(st.AdminScheme), "https")
+	newBase, newAddr, newScheme, err := normalizeAdminBaseURL(st.AdminAddr, st.AdminScheme, useTLS)
+	if err != nil {
+		return false, err
+	}
+
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if !c.allowStateReload && c.adminAddr != "" && !SameAdminAddr(newAddr, c.adminAddr) {
+		return false, fmt.Errorf("runtime state admin_addr %q does not match %q", newAddr, c.adminAddr)
+	}
+	if !c.allowStateReload && c.adminScheme != "" && newScheme != c.adminScheme {
+		return false, fmt.Errorf("runtime state admin_scheme %q does not match %q", newScheme, c.adminScheme)
+	}
+	addrChanged := (c.allowStateReload || c.baseURL == "") && newBase != c.baseURL
+	pinChanged := !c.explicitCertPin && normPin != c.certPin
+	tokenChanged := !c.explicitToken && st.Token != "" && st.Token != c.token
+	changed := addrChanged || pinChanged || tokenChanged || runtimeStateChanged(c.lastState, st)
+	if c.allowStateReload || c.baseURL == "" {
+		if c.baseURL != "" && c.baseURL != newBase && c.httpClient != nil {
+			c.httpClient.CloseIdleConnections()
+		}
+		if pinChanged {
+			c.rebuildDefaultClientsLocked(tlsCfg)
+			c.certPin = normPin
+		}
+		c.baseURL = newBase
+		c.adminAddr = newAddr
+		c.adminScheme = newScheme
+	} else if pinChanged {
+		c.rebuildDefaultClientsLocked(tlsCfg)
+		c.certPin = normPin
+	}
+	if tokenChanged {
+		c.token = st.Token
+		if c.redactor != nil {
+			c.redactor.RegisterSecretString(st.Token)
+		}
+	}
+	c.lastState = st
+	if changed {
+		c.lastSeq = 0
+	}
+	return changed, nil
+}
+
+func stripURLSchemeAndSlash(raw string) string {
+	s := strings.TrimSpace(raw)
+	if idx := strings.Index(s, "://"); idx >= 0 {
+		s = s[idx+3:]
+	}
+	return strings.TrimRight(s, "/")
+}
+
+// SameAdminAddr reports whether two Admin API addresses refer to the same
+// host:port endpoint (normalizing wildcard loopback binds and IPv4-mapped IPv6
+// addresses without equating distinct loopback hosts).
+func SameAdminAddr(a, b string) bool {
+	na := NormalizeLoopbackAddr(stripURLSchemeAndSlash(a))
+	nb := NormalizeLoopbackAddr(stripURLSchemeAndSlash(b))
+	if na == "" || nb == "" {
+		return false
+	}
+	if strings.EqualFold(na, nb) {
+		return true
+	}
+	ha, pa, errA := net.SplitHostPort(na)
+	hb, pb, errB := net.SplitHostPort(nb)
+	if errA != nil || errB != nil || pa != pb {
+		return false
+	}
+	ipA, errIPA := netip.ParseAddr(ha)
+	ipB, errIPB := netip.ParseAddr(hb)
+	if errIPA == nil && errIPB == nil {
+		return ipA.Unmap() == ipB.Unmap()
+	}
+	return strings.EqualFold(ha, hb)
+}
+
+func (c *Client) rebuildDefaultClientsLocked(tlsCfg *tls.Config) {
+	if !c.customHTTPClient {
+		if c.httpClient != nil {
+			c.httpClient.CloseIdleConnections()
+		}
+		c.httpClient = newDefaultAdminHTTPClient(tlsCfg, nil)
+	}
+	if !c.customStreamClient {
+		if c.streamClient != nil {
+			c.streamClient.CloseIdleConnections()
+		}
+		c.streamClient = newDefaultAdminHTTPClient(tlsCfg, c.baseCheckRedirect)
+	}
+}
+
+func runtimeStateChanged(prev, cur RuntimeState) bool {
+	return prev.PID != cur.PID ||
+		prev.AdminAddr != cur.AdminAddr ||
+		prev.AdminScheme != cur.AdminScheme ||
+		prev.CertPin != cur.CertPin ||
+		prev.ExecID != cur.ExecID ||
+		prev.Token != cur.Token ||
+		!prev.StartedAt.Equal(cur.StartedAt)
+}
+
+func (c *Client) target(stream bool) (baseURL, token string, hc *http.Client) {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	if stream {
+		return c.baseURL, c.token, c.streamClient
+	}
+	return c.baseURL, c.token, c.httpClient
+}
+
+func (c *Client) openRequest(ctx context.Context, stream bool, method, reqPath string, reqBody any) (*http.Response, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	baseURL, token, hc := c.target(stream)
+	if baseURL == "" {
+		return nil, errors.New("missing admin API address")
+	}
+	u, err := url.Parse(baseURL)
+	if err != nil {
+		return nil, fmt.Errorf("invalid admin URL: %w", err)
+	}
+	if err := validateAdminURLSecurity(u); err != nil {
+		return nil, err
+	}
+	var bodyReader io.Reader
+	if reqBody != nil {
+		encoded, err := json.Marshal(reqBody)
+		if err != nil {
+			return nil, fmt.Errorf("encode request: %w", err)
+		}
+		bodyReader = bytes.NewReader(encoded)
+	}
+	req, err := http.NewRequestWithContext(ctx, method, baseURL+reqPath, bodyReader)
+	if err != nil {
+		return nil, err
+	}
+	if token != "" {
+		req.Header.Set("Authorization", "Bearer "+token)
+	}
+	if reqBody != nil || isMutatingMethod(method) {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	resp, err := hc.Do(req)
+	if err != nil {
+		return nil, c.redactErr(err)
+	}
+	return resp, nil
+}
+
+// DoJSON performs an HTTP/HTTPS JSON request and decodes a 2xx response into
+// dst when dst is non-nil. Non-2xx responses return *StatusError.
+func (c *Client) DoJSON(ctx context.Context, method, reqPath string, reqBody, dst any) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if _, hasDeadline := ctx.Deadline(); !hasDeadline && !c.customHTTPClient && c.timeout > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, c.timeout)
+		defer cancel()
+	}
+	resp, err := c.openRequest(ctx, false, method, reqPath, reqBody)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxJSONResponseBytes))
+	if err != nil {
+		return c.redactErr(err)
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return c.formatStatusError(resp.StatusCode, raw)
+	}
+	if dst == nil || len(bytes.TrimSpace(raw)) == 0 {
+		return nil
+	}
+	if err := json.Unmarshal(raw, dst); err != nil {
+		return fmt.Errorf("decode admin response: %w", err)
+	}
+	return nil
+}
+
+// PostNDJSON sends a POST JSON request and invokes onLine for each non-empty
+// NDJSON line streamed in the response.
+func (c *Client) PostNDJSON(ctx context.Context, reqPath string, reqBody any, onLine func([]byte) error) error {
+	resp, err := c.openRequest(ctx, true, http.MethodPost, reqPath, reqBody)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 8192))
+		return c.formatStatusError(resp.StatusCode, body)
+	}
+
+	scanner := bufio.NewScanner(resp.Body)
+	scanner.Buffer(make([]byte, 0, 64*1024), maxStreamLineBytes)
+	for scanner.Scan() {
+		line := bytes.TrimSpace(scanner.Bytes())
+		if len(line) == 0 {
+			continue
+		}
+		if onLine != nil {
+			if err := onLine(line); err != nil {
+				return err
+			}
+		}
+	}
+	if err := scanner.Err(); err != nil {
+		return c.redactErr(err)
+	}
+	return nil
+}
+
+// SyncLogs cursor-polls GET /api/v1/logs?since_seq=...&limit=... into store,
+// detecting daemon restarts and resetting the sequence cursor when needed.
+func (c *Client) SyncLogs(ctx context.Context, store *obs.LogStore) error {
+	c.mu.RLock()
+	sinceSeq := c.lastSeq
+	wasDisconnected := c.disconnected
+	limit := c.logLimit
+	c.mu.RUnlock()
+
+	if wasDisconnected && sinceSeq > 0 {
+		latest, err := c.fetchLogs(ctx, 0, 1)
+		if err == nil && (len(latest) == 0 || latest[0].Seq < sinceSeq) {
+			sinceSeq = 0
+		}
+	}
+
+	for page := 0; page < maxLogSyncPages; page++ {
+		entries, err := c.fetchLogs(ctx, sinceSeq, limit)
+		if err != nil {
+			c.MarkDisconnected(err)
+			return err
+		}
+		prevSeq := sinceSeq
+		for _, entry := range entries {
+			if entry.Seq <= sinceSeq {
+				continue
+			}
+			sinceSeq = entry.Seq
+			if store != nil {
+				store.IngestRemote(entry)
+			}
+		}
+		if sinceSeq > prevSeq {
+			c.mu.Lock()
+			if sinceSeq > c.lastSeq {
+				c.lastSeq = sinceSeq
+			}
+			c.mu.Unlock()
+		}
+		if len(entries) < limit || sinceSeq == 0 || sinceSeq == prevSeq {
+			break
+		}
+	}
+
+	c.mu.Lock()
+	c.lastSeq = sinceSeq
+	c.disconnected = false
+	c.lastErr = ""
+	c.mu.Unlock()
+	return nil
+}
+
+func (c *Client) fetchLogs(ctx context.Context, sinceSeq uint64, limit int) ([]obs.LogEntry, error) {
+	q := url.Values{}
+	q.Set("since_seq", strconv.FormatUint(sinceSeq, 10))
+	if limit > 0 {
+		q.Set("limit", strconv.Itoa(limit))
+	}
+	var entries []obs.LogEntry
+	if err := c.DoJSON(ctx, http.MethodGet, "/api/v1/logs?"+q.Encode(), nil, &entries); err != nil {
+		return nil, err
+	}
+	return entries, nil
+}
+
+func (c *Client) formatStatusError(statusCode int, raw []byte) *StatusError {
+	msg := extractErrorField(raw, http.StatusText(statusCode))
+	if c.redactor != nil {
+		msg = c.redactor.StripSecrets(msg)
+	}
+	msg = obs.SanitizeTerminal(msg)
+	return &StatusError{
+		StatusCode: statusCode,
+		Message:    msg,
+	}
+}
+
+type redactedError struct {
+	msg string
+	err error
+}
+
+func (e *redactedError) Error() string { return e.msg }
+func (e *redactedError) Unwrap() error { return e.err }
+
+func (c *Client) redactErr(err error) error {
+	if err == nil || c.redactor == nil {
+		return err
+	}
+	return sanitizeErr(err, c.redactor.StripSecrets)
+}
+
+func sanitizeErr(err error, strip func(string) string) error {
+	if err == nil {
+		return nil
+	}
+	if ue, ok := err.(*url.Error); ok {
+		return &url.Error{
+			Op:  strip(ue.Op),
+			URL: strip(ue.URL),
+			Err: sanitizeErr(ue.Err, strip),
+		}
+	}
+	rawMsg := err.Error()
+	redacted := strip(rawMsg)
+	if redacted == rawMsg {
+		return err
+	}
+	if unwrapper, ok := err.(interface{ Unwrap() error }); ok {
+		return &redactedError{
+			msg: redacted,
+			err: sanitizeErr(unwrapper.Unwrap(), strip),
+		}
+	}
+	return errors.New(redacted)
+}
+
+func extractErrorField(body []byte, fallback string) string {
+	var parsed struct {
+		Error string `json:"error"`
+	}
+	if len(body) > 0 && json.Unmarshal(body, &parsed) == nil && strings.TrimSpace(parsed.Error) != "" {
+		return strings.TrimSpace(parsed.Error)
+	}
+	if trimmed := strings.TrimSpace(string(body)); trimmed != "" {
+		return trimmed
+	}
+	return fallback
+}

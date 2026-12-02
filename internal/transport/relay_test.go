@@ -2,8 +2,10 @@ package transport
 
 import (
 	"bytes"
+	"errors"
 	"io"
 	"net"
+	"runtime"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -211,4 +213,60 @@ func TestRelayUsesPooledBuffers(t *testing.T) {
 		t.Fatalf("pooled buffer len = %d, want %d", len(*ptr), relayBufSize)
 	}
 	relayBufPool.Put(ptr)
+}
+
+func TestRelayClosesBothSidesOnHardErrorWithoutIdleTimeout(t *testing.T) {
+	// Not parallel so runtime.NumGoroutine() leak check stays deterministic.
+	runCycle := func() {
+		aPeer, a := tcpRelayPair(t)
+		b, bPeer := tcpRelayPair(t)
+
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			Relay(a, b) // IdleTimeout == 0
+		}()
+
+		// Exchange one byte to ensure both relayHalf goroutines are running.
+		if _, err := aPeer.Write([]byte("x")); err != nil {
+			t.Fatalf("aPeer.Write: %v", err)
+		}
+		var one [1]byte
+		if _, err := io.ReadFull(bPeer, one[:]); err != nil {
+			t.Fatalf("bPeer.Read: %v", err)
+		}
+
+		// Simulate carrier drop (non-EOF I/O error on a) while bPeer remains completely silent.
+		if err := a.Close(); err != nil {
+			t.Fatalf("a.Close: %v", err)
+		}
+
+		select {
+		case <-done:
+		case <-time.After(2 * time.Second):
+			t.Fatal("Relay hung with silent target after carrier hard error")
+		}
+
+		// Verify target side b was closed so bPeer sees EOF promptly.
+		_ = bPeer.SetReadDeadline(time.Now().Add(time.Second))
+		var eofBuf [1]byte
+		if n, err := bPeer.Read(eofBuf[:]); n != 0 || !errors.Is(err, io.EOF) {
+			t.Fatalf("bPeer.Read after carrier drop = (%d, %v), want (0, io.EOF)", n, err)
+		}
+		_ = aPeer.Close()
+		_ = bPeer.Close()
+	}
+
+	// Warm up before taking goroutine baseline.
+	runCycle()
+	baseline := runtime.NumGoroutine()
+	runCycle()
+
+	deadline := time.Now().Add(2 * time.Second)
+	for runtime.NumGoroutine() > baseline && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if got := runtime.NumGoroutine(); got > baseline {
+		t.Fatalf("goroutine leak after Relay hard error: got %d, baseline %d", got, baseline)
+	}
 }

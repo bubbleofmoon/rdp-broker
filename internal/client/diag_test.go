@@ -25,6 +25,7 @@ import (
 
 	"github.com/bubbleofmoon/rdp-broker/internal/proto"
 	"github.com/bubbleofmoon/rdp-broker/internal/transport"
+	"github.com/bubbleofmoon/rdp-broker/internal/version"
 )
 
 func TestClientDiagnosticBundleDefaultPathAndPermissions(t *testing.T) {
@@ -429,5 +430,28 @@ func TestClientDiagnosticBundleRealSOCKS5StreamAndRecentStreams(t *testing.T) {
 			t.Fatalf("expected bounded 16 RecentStreams newest-first (port 1017), got len=%d top=%+v", len(snap.RecentStreams), snap.RecentStreams)
 		}
 		time.Sleep(15 * time.Millisecond)
+	}
+}
+
+func TestClientDiagnosticBundleUsesSharedVersion(t *testing.T) {
+	cl := New(Config{
+		ServerAddr: "127.0.0.1:1",
+		SOCKSAddr:  "127.0.0.1:0",
+		PSK:        []byte("version-diag-psk"),
+		Insecure:   true,
+		Logger:     log.New(io.Discard, "", 0),
+	})
+	defer cl.Close()
+
+	if got := cl.BuildDiagnosticBundle(DiagnosticBundleOptions{}).Build.Version; got != "dev" {
+		t.Fatalf("default Build.Version = %q, want %q", got, "dev")
+	}
+
+	origVersion := version.Version
+	t.Cleanup(func() { version.Version = origVersion })
+	version.Version = "v2.4.0"
+
+	if got := cl.BuildDiagnosticBundle(DiagnosticBundleOptions{}).Build.Version; got != "v2.4.0" {
+		t.Fatalf("injected Build.Version = %q, want %q", got, "v2.4.0")
 	}
 }

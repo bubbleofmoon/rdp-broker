@@ -1,11 +1,21 @@
 package server
 
 import (
+	"errors"
+	"fmt"
+	"net"
+	"net/netip"
+	"strings"
 	"time"
+
+	"github.com/bubbleofmoon/rdp-broker/internal/obs"
+	"github.com/bubbleofmoon/rdp-broker/internal/proto"
+	"github.com/bubbleofmoon/rdp-broker/internal/version"
 )
 
-// Version identifies the server build generation exposed in telemetry snapshots.
-const Version = "v5"
+// ErrPublicHostUnresolved is returned when no local public host can be
+// determined for building a connection link without an explicit override.
+var ErrPublicHostUnresolved = errors.New("public host could not be resolved locally; set -public-host or supply a host")
 
 // SemaphoreUsage reports current in-use permits and total capacity for a bounded gate.
 type SemaphoreUsage struct {
@@ -31,9 +41,13 @@ type KnockStats struct {
 }
 
 // ServerStatusSnapshot is a point-in-time read-only telemetry view of Server.
+// It never includes PSK, AdminToken, or connection links.
 type ServerStatusSnapshot struct {
 	Version        string           `json:"version"`
 	ListenAddr     string           `json:"listen_addr"`
+	PublicHost     string           `json:"public_host,omitempty"`
+	LinkAvailable  bool             `json:"link_available"`
+	LogLevel       string           `json:"log_level"`
 	CertPin        string           `json:"cert_pin"`
 	CertNotAfter   time.Time        `json:"cert_not_after"`
 	UptimeSeconds  int64            `json:"uptime_seconds"`
@@ -46,12 +60,116 @@ type ServerStatusSnapshot struct {
 	EgressBlocked  uint64           `json:"egress_blocked"`
 }
 
+// Redacted returns a copy of the snapshot with secrets stripped and, when
+// privacy is true, listen/public hosts and the cert pin masked.
+func (s ServerStatusSnapshot) Redacted(r *obs.Redactor, privacy bool) ServerStatusSnapshot {
+	if r == nil {
+		r = &obs.Redactor{}
+	}
+	out := s
+	out.ListenAddr = r.StripSecrets(out.ListenAddr)
+	out.PublicHost = r.StripSecrets(out.PublicHost)
+	if !privacy {
+		return out
+	}
+	out.ListenAddr = r.MaskHost(out.ListenAddr)
+	if out.PublicHost != "" {
+		out.PublicHost = r.MaskHost(out.PublicHost)
+	}
+	if out.CertPin != "" {
+		out.CertPin = r.MaskCertPin(out.CertPin)
+	}
+	return out
+}
+
+func (s *Server) currentListenAddr() string {
+	if s.tcpLn != nil {
+		return s.tcpLn.Addr().String()
+	}
+	return s.cfg.ListenAddr
+}
+
+func (s *Server) resolvedPublicHost() string {
+	return resolvePublicHost(s.cfg.PublicHost, s.currentListenAddr(), net.InterfaceAddrs)
+}
+
+func resolvePublicHost(publicHost, listenAddr string, ifaceAddrs func() ([]net.Addr, error)) string {
+	if h := strings.TrimSpace(publicHost); h != "" {
+		return h
+	}
+	if host, _, err := net.SplitHostPort(strings.TrimSpace(listenAddr)); err == nil {
+		h := strings.Trim(strings.TrimSpace(host), "[]")
+		if !isWildcardHost(h) {
+			return h
+		}
+	}
+	return resolveLocalNonPrivateIP(ifaceAddrs)
+}
+
+func resolveLocalNonPrivateIP(ifaceAddrs func() ([]net.Addr, error)) string {
+	if ifaceAddrs == nil {
+		return ""
+	}
+	addrs, err := ifaceAddrs()
+	if err != nil {
+		return ""
+	}
+	var firstV4, firstV6 string
+	for _, a := range addrs {
+		ip := extractNetIP(a)
+		if ip == nil {
+			continue
+		}
+		addr, ok := netip.AddrFromSlice(ip)
+		if !ok {
+			continue
+		}
+		addr = addr.Unmap().WithZone("")
+		if !addr.IsValid() || !addr.IsGlobalUnicast() || CheckEgressIP(addr) != nil {
+			continue
+		}
+		if addr.Is4() && firstV4 == "" {
+			firstV4 = addr.String()
+		} else if addr.Is6() && firstV6 == "" {
+			firstV6 = addr.String()
+		}
+	}
+	if firstV4 != "" {
+		return firstV4
+	}
+	return firstV6
+}
+
+func isWildcardHost(host string) bool {
+	h := strings.Trim(strings.TrimSpace(host), "[]")
+	if h == "" || h == "0.0.0.0" || h == "::" || h == "*" {
+		return true
+	}
+	if ip, err := netip.ParseAddr(h); err == nil {
+		return ip.Unmap().IsUnspecified()
+	}
+	return false
+}
+
+func extractNetIP(a net.Addr) net.IP {
+	switch v := a.(type) {
+	case *net.IPNet:
+		return v.IP
+	case *net.IPAddr:
+		return v.IP
+	default:
+		return nil
+	}
+}
+
 // Status returns a point-in-time read-only telemetry snapshot backed by
 // atomic counters and lightweight state reads.
 func (s *Server) Status() ServerStatusSnapshot {
-	listenAddr := s.cfg.ListenAddr
-	if s.tcpLn != nil {
-		listenAddr = s.tcpLn.Addr().String()
+	listenAddr := s.currentListenAddr()
+	publicHost := s.resolvedPublicHost()
+	logLevel := "info"
+	if s.logStore != nil {
+		logLevel = strings.ToLower(s.logStore.Level().String())
 	}
 
 	var startedAt time.Time
@@ -64,8 +182,11 @@ func (s *Server) Status() ServerStatusSnapshot {
 	}
 
 	return ServerStatusSnapshot{
-		Version:        Version,
+		Version:        version.Version,
 		ListenAddr:     listenAddr,
+		PublicHost:     publicHost,
+		LinkAvailable:  publicHost != "" && len(s.cfg.PSK) > 0 && s.CertPin() != "",
+		LogLevel:       logLevel,
 		CertPin:        s.CertPin(),
 		CertNotAfter:   s.certNotAfter,
 		UptimeSeconds:  uptimeSec,
@@ -77,4 +198,45 @@ func (s *Server) Status() ServerStatusSnapshot {
 		Knocks:         s.gate.knockStats(),
 		EgressBlocked:  s.egressBlocked.Load(),
 	}
+}
+
+// SetLogLevel dynamically updates the server's structured log threshold ("info" or "debug").
+func (s *Server) SetLogLevel(level string) error {
+	if s.logStore == nil {
+		return errors.New("log store unavailable")
+	}
+	return s.logStore.SetLevelString(level)
+}
+
+// BuildConnectionLink builds the single-line rdpbroker:// share link using
+// hostOverride if non-empty or the locally resolved public host otherwise.
+func (s *Server) BuildConnectionLink(hostOverride string) (string, error) {
+	link, _, err := s.buildConnectionLink(hostOverride)
+	return link, err
+}
+
+func (s *Server) buildConnectionLink(hostOverride string) (string, string, error) {
+	effectiveHost := strings.TrimSpace(hostOverride)
+	if effectiveHost == "" {
+		effectiveHost = s.resolvedPublicHost()
+	}
+	if effectiveHost == "" {
+		return "", "", ErrPublicHostUnresolved
+	}
+	serverAddr, err := proto.ResolvePublicServerAddr(effectiveHost, s.currentListenAddr())
+	if err != nil {
+		return "", "", fmt.Errorf("invalid public host: %w", err)
+	}
+	uri, err := proto.FormatConnectionLink(proto.ConnectionLink{
+		ServerAddr: serverAddr,
+		PSK:        s.cfg.PSK,
+		CertPins:   []proto.CertPin{s.certPin},
+	})
+	if err != nil {
+		return "", "", err
+	}
+	if s.logStore != nil {
+		s.logStore.Redactor().RegisterLink(uri, s.cfg.PSK)
+	}
+	return uri, effectiveHost, nil
 }

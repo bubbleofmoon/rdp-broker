@@ -96,6 +96,26 @@ func TestLogStoreRingBufferWraparoundAndQuery(t *testing.T) {
 	if infoOnly[0].Seq != 10 || infoOnly[1].Seq != 11 {
 		t.Fatalf("Query(info, 2) seqs = [%d, %d], want [10, 11]", infoOnly[0].Seq, infoOnly[1].Seq)
 	}
+
+	// QuerySince returns entries strictly after sinceSeq in chronological order.
+	since9 := store.QuerySince("", 9, 0)
+	if len(since9) != 3 || since9[0].Seq != 10 || since9[1].Seq != 11 || since9[2].Seq != 12 {
+		t.Fatalf("QuerySince('', 9, 0) = %+v, want seqs [10, 11, 12]", since9)
+	}
+	// With sinceSeq > 0 and limit > 0, return oldest up to limit so cursor polling never skips entries.
+	since8Lim2 := store.QuerySince("", 8, 2)
+	if len(since8Lim2) != 2 || since8Lim2[0].Seq != 9 || since8Lim2[1].Seq != 10 {
+		t.Fatalf("QuerySince('', 8, 2) = %+v, want seqs [9, 10]", since8Lim2)
+	}
+	// Level filtering combined with sinceSeq.
+	since8Info := store.QuerySince("info", 8, 0)
+	if len(since8Info) != 2 || since8Info[0].Seq != 10 || since8Info[1].Seq != 11 {
+		t.Fatalf("QuerySince('info', 8, 0) = %+v, want seqs [10, 11]", since8Info)
+	}
+	// Cursor at or past latest sequence returns empty slice.
+	if tail := store.QuerySince("", 12, 10); len(tail) != 0 {
+		t.Fatalf("QuerySince('', 12, 10) = %+v, want empty", tail)
+	}
 }
 
 func TestLogStoreDynamicLevelSwitching(t *testing.T) {
@@ -311,6 +331,70 @@ func TestLogStorePlainWriterAndLegacyLoggerBridge(t *testing.T) {
 	})
 }
 
+func TestLogStoreIngestRemotePreservesSeqNotifiesSubscribersAndRedacts(t *testing.T) {
+	t.Parallel()
+
+	var plain bytes.Buffer
+	store := NewLogStore(LogStoreOptions{
+		Capacity:    2,
+		Level:       slog.LevelInfo,
+		PlainWriter: &plain,
+	})
+	store.Redactor().RegisterSecretString("super-secret-psk")
+
+	subCh, cancel := store.Subscribe(4)
+	defer cancel()
+
+	ts := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+	store.IngestRemote(LogEntry{
+		Seq:       42,
+		Time:      ts,
+		Level:     "INFO",
+		Component: "client",
+		Message:   "connected psk=super-secret-psk",
+		Attrs:     []LogAttr{{Key: "token", Value: "raw-token"}},
+	})
+	store.IngestRemote(LogEntry{
+		Seq:       43,
+		Time:      ts.Add(time.Second),
+		Level:     "DEBUG",
+		Component: "client",
+		Message:   "second entry",
+	})
+	store.IngestRemote(LogEntry{
+		Seq:       44,
+		Time:      ts.Add(2 * time.Second),
+		Level:     "WARN",
+		Component: "client",
+		Message:   "third entry wraps ring",
+	})
+
+	if plain.Len() != 0 {
+		t.Fatalf("expected IngestRemote not to emit to PlainWriter, got %q", plain.String())
+	}
+
+	entries := store.Entries()
+	if len(entries) != 2 || entries[0].Seq != 43 || entries[1].Seq != 44 {
+		t.Fatalf("unexpected ring entries after wrap: %+v", entries)
+	}
+
+	var got []LogEntry
+	for i := 0; i < 3; i++ {
+		select {
+		case e := <-subCh:
+			got = append(got, e)
+		case <-time.After(time.Second):
+			t.Fatalf("timed out waiting for subscriber entry %d", i)
+		}
+	}
+	if got[0].Seq != 42 || strings.Contains(got[0].Message, "super-secret-psk") {
+		t.Fatalf("unexpected first subscriber entry: %+v", got[0])
+	}
+	if len(got[0].Attrs) != 1 || got[0].Attrs[0].Value != "[REDACTED]" {
+		t.Fatalf("expected token attr redacted, got %+v", got[0].Attrs)
+	}
+}
+
 type syncBufWriter struct {
 	mu  *sync.Mutex
 	buf *bytes.Buffer
@@ -320,4 +404,61 @@ func (w syncBufWriter) Write(p []byte) (int, error) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	return w.buf.Write(p)
+}
+
+func TestLogStoreIngestRemoteAssignsSeqAndNotifiesSubscribers(t *testing.T) {
+	t.Parallel()
+
+	store := NewLogStore(LogStoreOptions{Level: slog.LevelInfo})
+	store.Redactor().RegisterSecretString("super-secret-bearer")
+
+	subCh, cancel := store.Subscribe(8)
+	defer cancel()
+
+	store.IngestRemote(
+		LogEntry{
+			Time:      time.Date(2026, 12, 2, 1, 2, 3, 0, time.UTC),
+			Level:     "DEBUG",
+			Component: "server",
+			Message:   "remote log with super-secret-bearer",
+			Attrs: []LogAttr{
+				{Key: "token", Value: "abc"},
+				{Key: "peer", Value: "198.51.100.5:3389"},
+			},
+		},
+		LogEntry{
+			Time:      time.Date(2026, 12, 2, 1, 2, 4, 0, time.UTC),
+			Level:     "INFO",
+			Component: "server",
+			Message:   "second entry",
+		},
+	)
+
+	entries := store.Entries()
+	if len(entries) != 2 {
+		t.Fatalf("len(Entries()) = %d, want 2", len(entries))
+	}
+	if entries[0].Seq != 1 || entries[1].Seq != 2 {
+		t.Fatalf("seqs = [%d, %d], want [1, 2]", entries[0].Seq, entries[1].Seq)
+	}
+	if strings.Contains(entries[0].Message, "super-secret-bearer") {
+		t.Fatalf("IngestRemote did not strip secret from message: %q", entries[0].Message)
+	}
+	if entries[0].Attrs[0].Value != RedactedPlaceholder {
+		t.Fatalf("token attr = %q, want %q", entries[0].Attrs[0].Value, RedactedPlaceholder)
+	}
+	if entries[0].Attrs[1].Value != "198.51.100.5:3389" {
+		t.Fatalf("peer attr = %q, want unmasked host when privacy=false", entries[0].Attrs[1].Value)
+	}
+
+	for i := 0; i < 2; i++ {
+		select {
+		case got := <-subCh:
+			if got.Seq != uint64(i+1) {
+				t.Fatalf("subscriber entry[%d].Seq = %d, want %d", i, got.Seq, i+1)
+			}
+		case <-time.After(time.Second):
+			t.Fatalf("timed out waiting for subscriber entry %d", i)
+		}
+	}
 }

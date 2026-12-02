@@ -209,3 +209,71 @@ func TestConnectionLinkAndRawPinRedaction(t *testing.T) {
 		t.Fatalf("PrivacyText failed to mask raw hex pin: %q", priv)
 	}
 }
+
+func TestRedactorConvenienceHelpers(t *testing.T) {
+	t.Parallel()
+
+	r := &Redactor{}
+	r.RegisterSecret([]byte("my-secret-psk-99"))
+	const pin = "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+
+	// RedactText strips secrets unconditionally and masks hosts/pins when privacy=true.
+	noPriv := r.RedactText("psk=my-secret-psk-99 server=203.0.113.10:3389", false)
+	if strings.Contains(noPriv, "my-secret-psk-99") || !strings.Contains(noPriv, "203.0.113.10:3389") {
+		t.Fatalf("RedactText(privacy=false) = %q", noPriv)
+	}
+	withPriv := r.RedactText("psk=my-secret-psk-99 server=203.0.113.10:3389", true)
+	if strings.Contains(withPriv, "my-secret-psk-99") || strings.Contains(withPriv, "203.0.113.10") || !strings.Contains(withPriv, "<redacted-host>:3389") {
+		t.Fatalf("RedactText(privacy=true) = %q", withPriv)
+	}
+
+	// MaskHostIf / MaskCertPinIf respect privacy flag and strip secrets when false.
+	if got := r.MaskHostIf("203.0.113.10:3389", false); got != "203.0.113.10:3389" {
+		t.Fatalf("MaskHostIf(false) = %q", got)
+	}
+	if got := r.MaskHostIf("203.0.113.10:3389", true); got != "<redacted-host>:3389" {
+		t.Fatalf("MaskHostIf(true) = %q", got)
+	}
+	if got := r.MaskCertPinIf(pin, false); got != pin {
+		t.Fatalf("MaskCertPinIf(false) = %q", got)
+	}
+	if got := r.MaskCertPinIf(pin, true); got != "sha256:<redacted>" {
+		t.Fatalf("MaskCertPinIf(true) = %q", got)
+	}
+}
+
+func TestSanitizeTerminalControlAndANSIInjection(t *testing.T) {
+	t.Parallel()
+
+	r := &Redactor{}
+	entry := LogEntry{
+		Level:     "WARN",
+		Component: "server",
+		Message:   "dial failed \x1b[31mRED\x1b[0m and \x1b]52;c;cHdu\x07\r\nforged line",
+		Attrs: []LogAttr{
+			{Key: "target", Value: "evil\x9b2J\x7f.example.com:80"},
+		},
+	}
+
+	for _, s := range []string{
+		entry.FormatPlain(),
+		entry.FormatBody(),
+		r.RedactEntry(entry, false).FormatPlain(),
+		r.RedactEntry(entry, true).FormatPlain(),
+	} {
+		for _, forbidden := range []string{"\x1b", "\x07", "\r", "\n", "\x7f", "\x9b"} {
+			if strings.Contains(s, forbidden) {
+				t.Fatalf("formatted log contained raw control byte %q in %q", forbidden, s)
+			}
+		}
+		if !strings.Contains(s, `\x1b`) || !strings.Contains(s, `\n`) {
+			t.Fatalf("expected escaped control markers in %q", s)
+		}
+	}
+
+	// Valid UTF-8 punctuation / symbols must be preserved intact.
+	const utf8Msg = "✓ connected → 127.0.0.1:3389 — ok"
+	if got := SanitizeTerminal(utf8Msg); got != utf8Msg {
+		t.Fatalf("SanitizeTerminal(%q) = %q", utf8Msg, got)
+	}
+}

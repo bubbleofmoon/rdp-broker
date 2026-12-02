@@ -3,6 +3,7 @@ package tui
 import (
 	"bytes"
 	"context"
+	"errors"
 	"log/slog"
 	"strings"
 	"sync"
@@ -13,6 +14,7 @@ import (
 
 	"github.com/bubbleofmoon/rdp-broker/internal/client"
 	"github.com/bubbleofmoon/rdp-broker/internal/obs"
+	"github.com/bubbleofmoon/rdp-broker/internal/version"
 )
 
 type fakeClient struct {
@@ -119,6 +121,14 @@ func (f *fakeClient) ExportDiagnosticBundle(path string, opts client.DiagnosticB
 	return f.exportPath, nil
 }
 
+func (*fakeClient) AttachMode() bool           { return false }
+func (*fakeClient) CanRestartDaemon() bool     { return false }
+func (*fakeClient) Sync(context.Context) error { return nil }
+func (*fakeClient) Disconnected() bool         { return false }
+func (*fakeClient) Shutdown(context.Context, bool) error {
+	return errors.New("daemon shutdown unsupported")
+}
+
 func applyKey(t *testing.T, m Model, msg tea.KeyMsg) Model {
 	t.Helper()
 	next, cmd := m.Update(msg)
@@ -172,6 +182,41 @@ func TestModeParseAndShouldEnableTUI(t *testing.T) {
 	if !ShouldEnableTUI(ModeOn, &buf, &buf) {
 		t.Fatal("ShouldEnableTUI(ModeOn, non-TTY) = false, want true")
 	}
+}
+
+func TestShouldEnableTUIRespectsInvocationIDAndDumbTerm(t *testing.T) {
+	t.Run("invocation_id_disables_auto_even_on_tty", func(t *testing.T) {
+		t.Setenv("INVOCATION_ID", "systemd-unit-1234")
+		t.Setenv("TERM", "xterm-256color")
+		if shouldEnableTUI(ModeAuto, true) {
+			t.Fatal("shouldEnableTUI(ModeAuto, tty=true) with INVOCATION_ID = true, want false")
+		}
+		if !shouldEnableTUI(ModeOn, true) {
+			t.Fatal("shouldEnableTUI(ModeOn, tty=true) with INVOCATION_ID = false, want true")
+		}
+	})
+
+	t.Run("term_dumb_disables_auto_even_on_tty", func(t *testing.T) {
+		t.Setenv("INVOCATION_ID", "")
+		t.Setenv("TERM", "dumb")
+		if shouldEnableTUI(ModeAuto, true) {
+			t.Fatal("shouldEnableTUI(ModeAuto, tty=true) with TERM=dumb = true, want false")
+		}
+		if !shouldEnableTUI(ModeOn, true) {
+			t.Fatal("shouldEnableTUI(ModeOn, tty=true) with TERM=dumb = false, want true")
+		}
+	})
+
+	t.Run("interactive_tty_enables_auto", func(t *testing.T) {
+		t.Setenv("INVOCATION_ID", "")
+		t.Setenv("TERM", "xterm-256color")
+		if !shouldEnableTUI(ModeAuto, true) {
+			t.Fatal("shouldEnableTUI(ModeAuto, tty=true) = false, want true")
+		}
+		if shouldEnableTUI(ModeAuto, false) {
+			t.Fatal("shouldEnableTUI(ModeAuto, tty=false) = true, want false")
+		}
+	})
 }
 
 func TestTUIModelFourStateBannerAndMetrics(t *testing.T) {
@@ -625,5 +670,425 @@ func TestTUIViewRendersRecentStreamsWithoutActiveStreams(t *testing.T) {
 	}
 	if !strings.Contains(privView, "<redacted-host>:443") {
 		t.Fatalf("privacy view missing redacted recent stream target:\n%s", privView)
+	}
+}
+
+func TestTUIModelHeaderDisplaysVersion(t *testing.T) {
+	fc := newFakeClient(client.ClientStatusSnapshot{
+		State:      client.StateConnected,
+		ServerAddr: "203.0.113.10:3389",
+		SOCKSAddr:  "127.0.0.1:1080",
+	})
+
+	t.Run("defaults_to_version_package_dev", func(t *testing.T) {
+		m := NewModel(fc, Options{})
+		next, _ := m.Update(tea.WindowSizeMsg{Width: 120, Height: 32})
+		m = next.(Model)
+		view := m.View()
+		if !strings.Contains(view, "rdp-broker-client (dev)") {
+			t.Fatalf("header missing default version:\n%s", view)
+		}
+	})
+
+	t.Run("explicit_options_version", func(t *testing.T) {
+		m := NewModel(fc, Options{Version: "v1.5.0"})
+		next, _ := m.Update(tea.WindowSizeMsg{Width: 120, Height: 32})
+		m = next.(Model)
+		view := m.View()
+		if !strings.Contains(view, "rdp-broker-client (v1.5.0)") {
+			t.Fatalf("header missing explicit version:\n%s", view)
+		}
+	})
+
+	t.Run("injected_package_version", func(t *testing.T) {
+		origVersion := version.Version
+		t.Cleanup(func() { version.Version = origVersion })
+		version.Version = "v2.3.4"
+
+		m := NewModel(fc, Options{})
+		next, _ := m.Update(tea.WindowSizeMsg{Width: 120, Height: 32})
+		m = next.(Model)
+		view := m.View()
+		if !strings.Contains(view, "rdp-broker-client (v2.3.4)") {
+			t.Fatalf("header missing injected version:\n%s", view)
+		}
+	})
+}
+
+type fakeAttachClient struct {
+	*fakeClient
+	syncErr          error
+	disconnected     bool
+	syncCalls        int
+	canRestart       *bool
+	shutdownCalls    int
+	shutdownRestarts []bool
+	shutdownErr      error
+}
+
+func newFakeAttachClient(snap client.ClientStatusSnapshot) *fakeAttachClient {
+	return &fakeAttachClient{fakeClient: newFakeClient(snap)}
+}
+
+func (f *fakeAttachClient) AttachMode() bool { return true }
+
+func (f *fakeAttachClient) CanRestartDaemon() bool {
+	if f.canRestart != nil {
+		return *f.canRestart
+	}
+	return true
+}
+
+func (f *fakeAttachClient) Sync(context.Context) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.syncCalls++
+	if f.syncErr != nil {
+		f.disconnected = true
+		return f.syncErr
+	}
+	f.disconnected = false
+	return nil
+}
+
+func (f *fakeAttachClient) Disconnected() bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.disconnected
+}
+
+func (f *fakeAttachClient) Shutdown(_ context.Context, restart bool) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.shutdownCalls++
+	f.shutdownRestarts = append(f.shutdownRestarts, restart)
+	return f.shutdownErr
+}
+
+func applyAttachTick(t *testing.T, m Model) Model {
+	t.Helper()
+	next, cmd := m.Update(tickMsg(time.Now()))
+	model := next.(Model)
+	if cmd == nil {
+		return model
+	}
+	msg := cmd()
+	if batch, ok := msg.(tea.BatchMsg); ok {
+		for _, subCmd := range batch {
+			if subCmd == nil {
+				continue
+			}
+			// Only execute remoteSyncCmd (do not block on tickCmd timer).
+			ch := make(chan tea.Msg, 1)
+			go func(c tea.Cmd) { ch <- c() }(subCmd)
+			select {
+			case subMsg := <-ch:
+				if _, isSync := subMsg.(remoteSyncMsg); isSync {
+					next2, _ := model.Update(subMsg)
+					model = next2.(Model)
+				}
+			case <-time.After(150 * time.Millisecond):
+			}
+		}
+	} else if _, isSync := msg.(remoteSyncMsg); isSync {
+		next2, _ := model.Update(msg)
+		model = next2.(Model)
+	}
+	return model
+}
+
+func TestTUIModelAttachModeDetachAndConfirmedStop(t *testing.T) {
+	t.Parallel()
+
+	fc := newFakeAttachClient(client.ClientStatusSnapshot{
+		State:      client.StateConnected,
+		ServerAddr: "203.0.113.10:3389",
+		SOCKSAddr:  "127.0.0.1:1080",
+	})
+
+	// Foreground mode remains unchanged.
+	fg := NewModel(newFakeClient(fc.Snapshot()), Options{})
+	next, _ := fg.Update(tea.WindowSizeMsg{Width: 140, Height: 34})
+	fg = next.(Model)
+	fgView := fg.View()
+	if !strings.Contains(fgView, "[q] quit") || strings.Contains(fgView, "[q] detach") {
+		t.Fatalf("foreground footer unexpected:\n%s", fgView)
+	}
+	fg = applyKey(t, fg, tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'Q'}})
+	if strings.Contains(fg.View(), "Stop background daemon?") {
+		t.Fatalf("foreground mode should ignore Shift+Q")
+	}
+
+	// Attach mode footer shows [q] detach and [Q] stop daemon.
+	m := NewModel(fc, Options{})
+	next, _ = m.Update(tea.WindowSizeMsg{Width: 140, Height: 34})
+	m = next.(Model)
+	view := m.View()
+	if !strings.Contains(view, "[q] detach") || !strings.Contains(view, "[Q] stop daemon") || strings.Contains(view, "[q] quit") {
+		t.Fatalf("attach footer unexpected:\n%s", view)
+	}
+
+	// 'q' and Ctrl+C detach cleanly without shutting down the daemon.
+	_, qCmd := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'q'}})
+	if qCmd == nil {
+		t.Fatal("expected tea.Quit on 'q'")
+	}
+	if _, ok := qCmd().(tea.QuitMsg); !ok {
+		t.Fatalf("expected tea.QuitMsg on 'q'")
+	}
+	_, cCmd := m.Update(tea.KeyMsg{Type: tea.KeyCtrlC})
+	if cCmd == nil {
+		t.Fatal("expected tea.Quit on Ctrl+C")
+	}
+	if _, ok := cCmd().(tea.QuitMsg); !ok {
+		t.Fatalf("expected tea.QuitMsg on Ctrl+C")
+	}
+	if fc.shutdownCalls != 0 {
+		t.Fatalf("detach must not call Shutdown, got %d", fc.shutdownCalls)
+	}
+
+	// Shift+Q opens y/N confirmation; 'n' and 'Esc' cancel.
+	m = applyKey(t, m, tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'Q'}})
+	if !strings.Contains(m.View(), "Stop background daemon? [y/N]") {
+		t.Fatalf("expected y/N prompt after Shift+Q:\n%s", m.View())
+	}
+	m = applyKey(t, m, tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'n'}})
+	if strings.Contains(m.View(), "Stop background daemon? [y/N]") || fc.shutdownCalls != 0 {
+		t.Fatalf("expected 'n' to cancel stop confirmation:\n%s", m.View())
+	}
+
+	m = applyKey(t, m, tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'Q'}})
+	m = applyKey(t, m, tea.KeyMsg{Type: tea.KeyEsc})
+	if strings.Contains(m.View(), "Stop background daemon? [y/N]") || fc.shutdownCalls != 0 {
+		t.Fatalf("expected Esc to cancel stop confirmation:\n%s", m.View())
+	}
+
+	// Shift+Q followed by 'y' calls Shutdown and returns tea.Quit.
+	m = applyKey(t, m, tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'Q'}})
+	next, yCmd := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'y'}})
+	m = next.(Model)
+	if yCmd == nil {
+		t.Fatal("expected shutdown cmd on 'y'")
+	}
+	resMsg := yCmd()
+	next, quitCmd := m.Update(resMsg)
+	m = next.(Model)
+	if fc.shutdownCalls != 1 {
+		t.Fatalf("Shutdown calls = %d, want 1", fc.shutdownCalls)
+	}
+	if quitCmd == nil {
+		t.Fatal("expected tea.Quit cmd after confirmed Shutdown")
+	}
+	if _, ok := quitCmd().(tea.QuitMsg); !ok {
+		t.Fatalf("expected tea.QuitMsg after confirmed Shutdown")
+	}
+}
+
+func TestTUIModelAttachModeDisconnectBannerReattachAndConflict(t *testing.T) {
+	t.Parallel()
+
+	fc := newFakeAttachClient(client.ClientStatusSnapshot{
+		State:      client.StateConnected,
+		ServerAddr: "198.51.100.10:3389",
+		SOCKSAddr:  "127.0.0.1:1080",
+	})
+	m := NewModel(fc, Options{})
+	next, _ := m.Update(tea.WindowSizeMsg{Width: 140, Height: 34})
+	m = next.(Model)
+
+	// Daemon drops -> tick sets DAEMON DISCONNECTED (retrying...) banner.
+	fc.mu.Lock()
+	fc.syncErr = errors.New("connection refused")
+	fc.mu.Unlock()
+	m = applyAttachTick(t, m)
+	discView := m.View()
+	if !strings.Contains(discView, "DAEMON DISCONNECTED (retrying...)") {
+		t.Fatalf("expected DAEMON DISCONNECTED banner:\n%s", discView)
+	}
+
+	// Daemon recovers with updated snapshot -> banner clears.
+	fc.mu.Lock()
+	fc.syncErr = nil
+	fc.snap.ServerAddr = "198.51.100.20:3389"
+	fc.mu.Unlock()
+	m = applyAttachTick(t, m)
+	reconnView := m.View()
+	if strings.Contains(reconnView, "DAEMON DISCONNECTED") {
+		t.Fatalf("expected DAEMON DISCONNECTED banner to clear after reattach:\n%s", reconnView)
+	}
+	if !strings.Contains(reconnView, "198.51.100.20:3389") {
+		t.Fatalf("expected updated ServerAddr after reattach:\n%s", reconnView)
+	}
+
+	// 409 Conflict surfaced clearly on preflight and speedtest via Conflict field.
+	fc.preflightReport = client.PreflightReport{
+		Conflict: true,
+		Stages: []client.PreflightStage{
+			{Number: 1, Name: "Admin API", Status: client.PreflightFail, Detail: "preflight or speedtest already in progress"},
+		},
+	}
+	m = applyKey(t, m, tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'d'}})
+	if !strings.Contains(m.View(), "Preflight check conflict") {
+		t.Fatalf("expected Preflight check conflict feedback for preflight:\n%s", m.View())
+	}
+	m = applyKey(t, m, tea.KeyMsg{Type: tea.KeyEsc})
+
+	fc.speedTestReport = client.SpeedTestReport{
+		Conflict: true,
+		Latency:  client.LatencyResult{Error: "preflight or speedtest already in progress"},
+	}
+	next, sCmd := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'s'}})
+	m = next.(Model)
+	for sCmd != nil {
+		msg := sCmd()
+		if msg == nil {
+			break
+		}
+		next, sCmd = m.Update(msg)
+		m = next.(Model)
+	}
+	if !strings.Contains(m.View(), "Speed test conflict") {
+		t.Fatalf("expected Speed test conflict feedback for speedtest:\n%s", m.View())
+	}
+}
+
+func TestClientAndServerTUISanitizeControlSequencesInLogsAndStatus(t *testing.T) {
+	t.Parallel()
+
+	fc := newFakeClient(client.ClientStatusSnapshot{
+		ServerAddr:  "203.0.113.10:3389",
+		SOCKSAddr:   "127.0.0.1:1080",
+		State:       client.StateError,
+		StateReason: "dial failed: \x1b]52;c;cHdu\x07 and \x1b[2Jclear",
+	})
+	fc.LogStore().Logger("client").Warn("bad target \x1b]0;pwned\x07", "target", "bad\x1b[31m.test:443\r\n")
+
+	m := NewModel(fc, Options{NoUpdateCheck: true})
+	next, _ := m.Update(tea.WindowSizeMsg{Width: 120, Height: 32})
+	m = next.(Model)
+	m.setToast("toast \x1b]52;c;evil\x07", true)
+	view := m.View()
+
+	for _, rawSeq := range []string{"\x1b]52", "\x1b]0", "\x1b[2J", "\x1b[31m", "\x07"} {
+		if strings.Contains(view, rawSeq) {
+			t.Fatalf("client TUI View() contained raw escape sequence %q:\n%s", rawSeq, view)
+		}
+	}
+	if !strings.Contains(view, `\x1b`) {
+		t.Fatalf("expected escaped \\x1b sequence in client TUI View():\n%s", view)
+	}
+}
+
+func TestClientTUIDrawersSanitizeControlSequences(t *testing.T) {
+	t.Parallel()
+
+	rawBadSeqs := []string{"\x1b]52", "\x1b[2J", "\x1b[31;99m", "\x07"}
+
+	t.Run("preflight_drawer", func(t *testing.T) {
+		fc := newFakeClient(client.ClientStatusSnapshot{
+			ServerAddr: "203.0.113.10:3389",
+			SOCKSAddr:  "127.0.0.1:1080",
+			State:      client.StateConnected,
+		})
+		fc.preflightReport = client.PreflightReport{
+			ServerAddr:   "203.0.113.10:3389\x1b[2J",
+			PresentedPin: "sha256:bad\x1b[31;99mpin",
+			Stages: []client.PreflightStage{
+				{
+					Number:      1,
+					Name:        "Stage\x1b[31;99mOne",
+					Status:      client.PreflightFail,
+					Detail:      "err \x1b]52;c;evil\x07 detail",
+					Remediation: "fix \x1b[2J now",
+				},
+			},
+		}
+		m := NewModel(fc, Options{NoUpdateCheck: true})
+		next, _ := m.Update(tea.WindowSizeMsg{Width: 120, Height: 36})
+		m = next.(Model)
+		m = applyKey(t, m, tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'d'}})
+		view := m.View()
+		for _, seq := range rawBadSeqs {
+			if strings.Contains(view, seq) {
+				t.Fatalf("preflight drawer View() contained raw escape %q:\n%s", seq, view)
+			}
+		}
+		if !strings.Contains(view, `\x1b`) {
+			t.Fatalf("expected escaped \\x1b in preflight drawer View():\n%s", view)
+		}
+	})
+
+	t.Run("speedtest_drawer", func(t *testing.T) {
+		fc := newFakeClient(client.ClientStatusSnapshot{
+			ServerAddr: "203.0.113.10:3389",
+			SOCKSAddr:  "127.0.0.1:1080",
+			State:      client.StateConnected,
+		})
+		fc.speedTestReport = client.SpeedTestReport{
+			ServerAddr: "203.0.113.10:3389\x1b[2J",
+			Latency:    client.LatencyResult{Error: "lat \x1b]52;c;evil\x07 fail"},
+			SingleDownload: client.ThroughputResult{
+				Error: "dl \x1b[31;99m err",
+			},
+		}
+		m := NewModel(fc, Options{NoUpdateCheck: true})
+		next, _ := m.Update(tea.WindowSizeMsg{Width: 120, Height: 36})
+		m = next.(Model)
+		m.showSpeedTest = true
+		m.speedRunning = true
+		m.speedProgress = client.SpeedTestProgress{Phase: 1, Total: 4, Message: "prog \x1b]52;c;evil\x07 msg"}
+		progView := m.View()
+		for _, seq := range rawBadSeqs {
+			if strings.Contains(progView, seq) {
+				t.Fatalf("speedtest progress View() contained raw escape %q:\n%s", seq, progView)
+			}
+		}
+
+		m.speedRunning = false
+		m.speedReport = &fc.speedTestReport
+		repView := m.View()
+		for _, seq := range rawBadSeqs {
+			if strings.Contains(repView, seq) {
+				t.Fatalf("speedtest report View() contained raw escape %q:\n%s", seq, repView)
+			}
+		}
+		if !strings.Contains(repView, `\x1b`) {
+			t.Fatalf("expected escaped \\x1b in speedtest drawer View():\n%s", repView)
+		}
+	})
+}
+
+func TestClientTUIDaemonSyncErrRedactedInPrivacyMode(t *testing.T) {
+	t.Parallel()
+
+	const secretTok = "daemon-secret-bearer-token-99"
+	fc := newFakeClient(client.ClientStatusSnapshot{
+		ServerAddr: "203.0.113.55:3389",
+		SOCKSAddr:  "127.0.0.1:1080",
+		State:      client.StateConnected,
+	})
+	fc.LogStore().Redactor().RegisterSecretString(secretTok)
+
+	m := NewModel(fc, Options{NoUpdateCheck: true})
+	next, _ := m.Update(tea.WindowSizeMsg{Width: 120, Height: 36})
+	m = next.(Model)
+
+	m.daemonDisconnected = true
+	m.daemonSyncErr = "dial tcp 203.0.113.55:9090 secret.corp:443 bearer=" + secretTok + ": connection refused"
+
+	nonPrivacy := m.View()
+	if strings.Contains(nonPrivacy, secretTok) {
+		t.Fatalf("non-privacy view leaked registered secret token:\n%s", nonPrivacy)
+	}
+	if !strings.Contains(nonPrivacy, "203.0.113.55") {
+		t.Fatalf("expected non-privacy view to show dial address:\n%s", nonPrivacy)
+	}
+
+	m = applyKey(t, m, tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'x'}})
+	privacyView := m.View()
+	for _, sensitive := range []string{"203.0.113.55", "secret.corp", secretTok} {
+		if strings.Contains(privacyView, sensitive) {
+			t.Fatalf("privacy view leaked %q in daemonSyncErr banner:\n%s", sensitive, privacyView)
+		}
 	}
 }

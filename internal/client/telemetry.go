@@ -12,6 +12,7 @@ import (
 
 	"github.com/bubbleofmoon/rdp-broker/internal/obs"
 	"github.com/bubbleofmoon/rdp-broker/internal/proto"
+	"github.com/bubbleofmoon/rdp-broker/internal/version"
 )
 
 // ConnectionState represents the client's high-level tunnel connection state.
@@ -58,6 +59,8 @@ type SOCKS5ErrorCounters struct {
 // ClientStatusSnapshot is a thread-safe, point-in-time telemetry snapshot of
 // an rdp-broker client.
 type ClientStatusSnapshot struct {
+	Version           string                 `json:"version,omitempty"`
+	LogLevel          string                 `json:"log_level,omitempty"`
 	Timestamp         time.Time              `json:"timestamp"`
 	State             ConnectionState        `json:"state"`
 	StateReason       string                 `json:"state_reason"`
@@ -90,9 +93,9 @@ func (s ClientStatusSnapshot) Redacted(r *obs.Redactor, privacy bool) ClientStat
 		r = &obs.Redactor{}
 	}
 	out := s
-	out.StateReason = redactText(r, out.StateReason, privacy)
-	out.LastError = redactText(r, out.LastError, privacy)
-	out.ServerAddr = redactHostIf(r, out.ServerAddr, privacy)
+	out.StateReason = r.RedactText(out.StateReason, privacy)
+	out.LastError = r.RedactText(out.LastError, privacy)
+	out.ServerAddr = r.MaskHostIf(out.ServerAddr, privacy)
 	out.CertPins = redactCertPinStrings(s.CertPins, r, privacy)
 	if len(s.Streams) > 0 {
 		out.Streams = make([]StreamSnapshot, len(s.Streams))
@@ -107,7 +110,7 @@ func (s ClientStatusSnapshot) Redacted(r *obs.Redactor, privacy bool) ClientStat
 		out.RecentStreams = make([]RecentStreamSnapshot, len(s.RecentStreams))
 		copy(out.RecentStreams, s.RecentStreams)
 		for i := range out.RecentStreams {
-			out.RecentStreams[i].Error = redactText(r, out.RecentStreams[i].Error, privacy)
+			out.RecentStreams[i].Error = r.RedactText(out.RecentStreams[i].Error, privacy)
 			if privacy {
 				out.RecentStreams[i].Target = r.MaskTarget(out.RecentStreams[i].Target)
 			}
@@ -176,7 +179,16 @@ func (c *Client) Snapshot() ClientStatusSnapshot {
 		return streams[i].ID < streams[j].ID
 	})
 
+	logLevel := c.cfg.LogLevel
+	if c.logStore != nil {
+		logLevel = strings.ToLower(c.logStore.Level().String())
+	} else if logLevel == "" {
+		logLevel = "info"
+	}
+
 	snap := ClientStatusSnapshot{
+		Version:        version.Version,
+		LogLevel:       logLevel,
 		Timestamp:      now,
 		ServerAddr:     serverAddr,
 		SOCKSAddr:      socksAddr,
@@ -273,7 +285,7 @@ func (c *Client) triggerAsyncReconnect() {
 	c.wg.Add(1)
 	go func() {
 		defer c.wg.Done()
-		if _, err := c.tunnel.ensureSession(); err != nil && !errors.Is(err, net.ErrClosed) {
+		if _, err := c.tunnel.ensureSession(c.tunnel.ctx); err != nil && !errors.Is(err, net.ErrClosed) {
 			c.slog.Warn(fmt.Sprintf("[client] reconnect failed: %v", err))
 		}
 	}()

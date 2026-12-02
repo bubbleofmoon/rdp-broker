@@ -3,6 +3,7 @@ param(
     [switch]$Smoke,
     [switch]$Fuzz,
     [switch]$Race,
+    [switch]$Linux,
     [switch]$LintOnly,
     [string]$E2E = "",
     [string]$FuzzTime = "3s"
@@ -41,7 +42,8 @@ function Test-WSLRaceToolchain {
     $prev = $ErrorActionPreference
     $ErrorActionPreference = "Continue"
     try {
-        & wsl -e bash -lc "command -v go >/dev/null 2>&1 && command -v gcc >/dev/null 2>&1" *> $null
+        $probeCmd = 'export PATH="/usr/local/go/bin:$HOME/go/bin:$HOME/.local/go/bin:$PATH" && command -v go >/dev/null 2>&1 && command -v gcc >/dev/null 2>&1'
+        & wsl -e bash -lc $probeCmd *> $null
         return ($LASTEXITCODE -eq 0)
     }
     finally {
@@ -62,8 +64,73 @@ function Invoke-WSLRaceTests {
     }
     $targetArgs = ($Targets -join " ")
     Write-Host "[check] go test -race -count=1 (via WSL: $targetArgs)"
-    & wsl -e bash -lc "cd '$wslPath' && go test -race -count=1 $targetArgs"
+    $raceCmd = 'export PATH="/usr/local/go/bin:$HOME/go/bin:$HOME/.local/go/bin:$PATH" && cd ''' + $wslPath + ''' && go test -race -count=1 ' + $targetArgs
+    & wsl -e bash -lc $raceCmd
     if ($LASTEXITCODE -ne 0) { throw "WSL go test -race failed with exit $LASTEXITCODE" }
+}
+
+function Invoke-WSLLinuxTests {
+    param(
+        [string]$ModuleDir,
+        [string[]]$Targets
+    )
+    $wsl = Get-Command wsl -ErrorAction SilentlyContinue
+    if (-not $wsl) {
+        throw "wsl not found; -Linux requires WSL on Windows"
+    }
+    $tmpDir = Join-Path $env:TEMP ("rdp-broker-linux-tests-" + [guid]::NewGuid().ToString("N"))
+    New-Item -ItemType Directory -Force -Path $tmpDir | Out-Null
+
+    $savedCgo = $env:CGO_ENABLED
+    $savedGOOS = $env:GOOS
+    $savedGOARCH = $env:GOARCH
+    try {
+        $env:CGO_ENABLED = "0"
+        $env:GOOS = "linux"
+        $env:GOARCH = "amd64"
+        $ran = 0
+        foreach ($pkg in $Targets) {
+            $pkgDir = (& go list -f '{{.Dir}}' $pkg).Trim()
+            if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($pkgDir)) {
+                throw "go list failed for $pkg (exit $LASTEXITCODE)"
+            }
+            $safeName = ($pkg -replace '[^A-Za-z0-9._-]+', '_').Trim('_')
+            if ([string]::IsNullOrWhiteSpace($safeName)) { $safeName = "root" }
+            $binName = "rdp-broker-$safeName.test"
+            $winBin = Join-Path $tmpDir $binName
+
+            Write-Host "[check] linux/amd64 compile $pkg"
+            & go test -c -o $winBin $pkg
+            if ($LASTEXITCODE -ne 0) { throw "linux go test -c $pkg failed with exit $LASTEXITCODE" }
+            if (-not (Test-Path $winBin)) { continue }
+
+            $ran++
+            $wslBin = (& wsl -e wslpath -a ($winBin -replace '\\', '/')).Trim()
+            if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($wslBin)) {
+                throw "failed to translate '$winBin' via wslpath"
+            }
+            $wslPkgDir = (& wsl -e wslpath -a ($pkgDir -replace '\\', '/')).Trim()
+            if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($wslPkgDir)) {
+                throw "failed to translate '$pkgDir' via wslpath"
+            }
+
+            Write-Host "[check] linux/amd64 run (via WSL) $pkg"
+            $bashCmd = 'tmpbin="/tmp/' + $binName + '"; trap ''rm -f "$tmpbin"'' EXIT; cp "' + $wslBin + '" "$tmpbin" && chmod +x "$tmpbin" && cd "' + $wslPkgDir + '" && "$tmpbin" -test.count=1'
+            & wsl -e bash -lc $bashCmd
+            if ($LASTEXITCODE -ne 0) { throw "WSL linux test for $pkg failed with exit $LASTEXITCODE" }
+        }
+        if ($ran -eq 0) {
+            throw "no Linux test binaries built for targets: $($Targets -join ' ')"
+        }
+    }
+    finally {
+        if ($null -eq $savedCgo) { Remove-Item Env:CGO_ENABLED -ErrorAction SilentlyContinue } else { $env:CGO_ENABLED = $savedCgo }
+        if ($null -eq $savedGOOS) { Remove-Item Env:GOOS -ErrorAction SilentlyContinue } else { $env:GOOS = $savedGOOS }
+        if ($null -eq $savedGOARCH) { Remove-Item Env:GOARCH -ErrorAction SilentlyContinue } else { $env:GOARCH = $savedGOARCH }
+        if (Test-Path $tmpDir) {
+            Remove-Item -Recurse -Force $tmpDir -ErrorAction SilentlyContinue
+        }
+    }
 }
 
 function Fail-MissingRaceToolchain {
@@ -167,9 +234,77 @@ try {
         throw "wildcard socket bind(s) found in *_test.go (use 127.0.0.1:0, [::1]:0, or httptest to avoid Windows Firewall prompts)"
     }
 
+    $hostGOOS = (& go env GOOS).Trim()
+    if ($LASTEXITCODE -ne 0) { throw "go env GOOS failed with exit $LASTEXITCODE" }
+    $hostGOARCH = (& go env GOARCH).Trim()
+    if ($LASTEXITCODE -ne 0) { throw "go env GOARCH failed with exit $LASTEXITCODE" }
+    $savedVetGOOS = $env:GOOS
+    $savedVetGOARCH = $env:GOARCH
+    try {
+        foreach ($target in @(@{ OS = "linux"; Arch = "amd64" }, @{ OS = "darwin"; Arch = "arm64" }, @{ OS = "windows"; Arch = "amd64" })) {
+            if ($target.OS -eq $hostGOOS -and $target.Arch -eq $hostGOARCH) { continue }
+            Write-Host "[check] go vet ./... ($($target.OS)/$($target.Arch))"
+            $env:GOOS = $target.OS
+            $env:GOARCH = $target.Arch
+            & go vet ./...
+            if ($LASTEXITCODE -ne 0) { throw "go vet ($($target.OS)/$($target.Arch)) failed with exit $LASTEXITCODE" }
+        }
+    }
+    finally {
+        if ($null -eq $savedVetGOOS) { Remove-Item Env:GOOS -ErrorAction SilentlyContinue } else { $env:GOOS = $savedVetGOOS }
+        if ($null -eq $savedVetGOARCH) { Remove-Item Env:GOARCH -ErrorAction SilentlyContinue } else { $env:GOARCH = $savedVetGOARCH }
+    }
+
+    $workflowsDir = Join-Path $repoRoot ".github\workflows"
+    if (Test-Path $workflowsDir) {
+        Write-Host "[check] workflow action SHA-pin check"
+        $unpinned = Get-ChildItem -Path $workflowsDir -Include "*.yml","*.yaml" -Recurse |
+            Select-String -Pattern 'uses:\s+[^@\s]+@(?![0-9a-f]{40}\b)'
+        if ($unpinned) {
+            $unpinned | ForEach-Object { Write-Host "$($_.Path):$($_.LineNumber): $($_.Line.Trim())" }
+            throw "unpinned GitHub Action reference(s) found (pin full 40-char commit SHA)"
+        }
+    }
+
+    Write-Host "[check] non-test error-string match check"
+    $errStrHits = Get-ChildItem -Path $modDir -Include "*.go" -Exclude "*_test.go" -Recurse |
+        Select-String -Pattern 'strings\.Contains\([^,]*\.Error\(\)' |
+        Where-Object { $_.Line -notmatch '//\s*check:allow-err-string' }
+    if ($errStrHits) {
+        $errStrHits | ForEach-Object { Write-Host "$($_.Path):$($_.LineNumber): $($_.Line.Trim())" }
+        throw "strings.Contains(err.Error(), ...) found in production code (use typed/sentinel errors with errors.Is/errors.As)"
+    }
+
+    Write-Host "[check] production package-level hook var check"
+    $hookHits = Get-ChildItem -Path $modDir -Include "*.go" -Exclude "*_test.go" -Recurse |
+        Select-String -Pattern '^var\s+\w*(?:Fn|Hook)\b' |
+        Where-Object { $_.Line -notmatch '//\s*check:allow-hook' }
+    if ($hookHits) {
+        $hookHits | ForEach-Object { Write-Host "$($_.Path):$($_.LineNumber): $($_.Line.Trim())" }
+        throw "package-level *Fn/*Hook var found in production code (use explicit dependency injection seams)"
+    }
+
     $unitPkgs = @(& go list ./... | Where-Object { $_ -notmatch '/internal/e2e($|/)' })
     if ($LASTEXITCODE -ne 0 -or $unitPkgs.Count -eq 0) {
         throw "go list ./... failed to resolve unit packages"
+    }
+
+    $linuxTargets = @()
+    if ($Linux) {
+        if ($Fast) {
+            $osFiles = Get-ChildItem -Path $modDir -Include "*.go" -Recurse |
+                Select-String -Pattern '(//go:build.*(!windows|\bunix\b|\blinux\b)|\bruntime\.GOOS\b)' |
+                Select-Object -ExpandProperty Path -Unique
+            $linuxTargets = @($osFiles | ForEach-Object {
+                $dir = Split-Path -Parent $_
+                if ($dir.Length -le $modDir.Length) { "." } else { "./" + ($dir.Substring($modDir.Length).TrimStart('\', '/') -replace '\\', '/') }
+            } | Where-Object { $_ -notmatch '^\./internal/e2e($|/)' } | Sort-Object -Unique)
+            if (-not $linuxTargets -or $linuxTargets.Count -eq 0) {
+                throw "no OS-sensitive packages found under $modDir"
+            }
+        } else {
+            $linuxTargets = $unitPkgs
+        }
     }
 
     if ($Race) {
@@ -201,16 +336,22 @@ try {
         Write-Host "[check] go test -count=1 ./internal/e2e -run $E2E"
         & go test -count=1 ./internal/e2e -run $E2E
         if ($LASTEXITCODE -ne 0) { throw "e2e test run '$E2E' failed with exit $LASTEXITCODE" }
-    } elseif ($Fast) {
+    } elseif ($Fast -and -not $Linux) {
         Write-Host "[check] go test -count=1 (unit packages)"
         & go test -count=1 @unitPkgs
         if ($LASTEXITCODE -ne 0) { throw "go test failed with exit $LASTEXITCODE" }
-    } elseif ($LintOnly -and -not $Fuzz -and -not $Smoke) {
+    } elseif ($LintOnly -and -not $Fuzz -and -not $Smoke -and -not $Linux) {
         Write-Host "[check] lint-only mode: static checks passed"
+    } elseif ($Linux -and -not $Smoke -and -not $Fuzz) {
+        Write-Host "[check] -Linux mode: skipping host go test in favor of WSL Linux unit tests"
     } elseif (-not $Fuzz -or $Smoke) {
         Write-Host "[check] go test -count=1 ./..."
         & go test -count=1 ./...
         if ($LASTEXITCODE -ne 0) { throw "go test failed with exit $LASTEXITCODE" }
+    }
+
+    if ($Linux) {
+        Invoke-WSLLinuxTests -ModuleDir $modDir -Targets $linuxTargets
     }
 
     if ($Fuzz) {

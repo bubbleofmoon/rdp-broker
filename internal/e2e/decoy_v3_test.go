@@ -892,3 +892,85 @@ func TestDecoyNonTLSSelectedProtocolZeroWarning(t *testing.T) {
 	waitLogContains(t, srvLogBuf, "ssl-cert", 5*time.Second)
 	waitLogContains(t, cliLogBuf, "invalid RDP X.224 confirm", 5*time.Second)
 }
+
+func TestDecoyPostConfirmStandardRDPExchange(t *testing.T) {
+	t.Parallel()
+	protocolRDPCC := []byte{
+		0x03, 0x00, 0x00, 0x13,
+		0x0e, 0xd0, 0x00, 0x00, 0x12, 0x34, 0x00,
+		0x02, 0x01, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, // RDP_NEG_RSP selectedProtocol=0x0 (PROTOCOL_RDP)
+	}
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func(c net.Conn) {
+				defer c.Close()
+				_ = c.SetDeadline(time.Now().Add(5 * time.Second))
+				if _, err := proto.ReadTPKT(c); err != nil {
+					return
+				}
+				if _, err := c.Write(protocolRDPCC); err != nil {
+					return
+				}
+				// Wait for non-TLS Standard RDP payload (not a TLS ClientHello) and echo a reply.
+				var buf [4]byte
+				if _, err := io.ReadFull(c, buf[:]); err != nil {
+					return
+				}
+				if string(buf[:]) == "MCS1" {
+					_, _ = c.Write([]byte("MCS2"))
+				}
+			}(c)
+		}
+	}()
+
+	srvLogger, _ := newLogger(t)
+	srv := startTestServer(t, srvLogger, ln.Addr().String())
+
+	conn, err := net.DialTimeout("tcp", srv.Addr().String(), 3*time.Second)
+	if err != nil {
+		t.Fatalf("Dial: %v", err)
+	}
+	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(3 * time.Second))
+
+	if _, err := conn.Write(proto.X224ConnReq); err != nil {
+		t.Fatalf("write CR: %v", err)
+	}
+	cc, err := proto.ReadTPKT(conn)
+	if err != nil || !bytes.Equal(cc, protocolRDPCC) {
+		t.Fatalf("CC = %x err=%v, want %x", cc, err, protocolRDPCC)
+	}
+
+	// Send a 4-byte Standard RDP follow-up (<5 bytes, so ReadTLSClientHello would block if not spliced immediately).
+	if _, err := conn.Write([]byte("MCS1")); err != nil {
+		t.Fatalf("write Standard RDP follow-up: %v", err)
+	}
+	var reply [4]byte
+	if _, err := io.ReadFull(conn, reply[:]); err != nil || string(reply[:]) != "MCS2" {
+		t.Fatalf("Standard RDP reply = %q err=%v, want MCS2", reply[:], err)
+	}
+	_ = conn.Close()
+
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		st := srv.Status()
+		if st.DecoySplices.NonTLSX224 == 1 && st.DecoySplices.MalformedHello == 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("unexpected decoy splice stats: %+v", st.DecoySplices)
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+}

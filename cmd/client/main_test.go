@@ -4,15 +4,23 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
+	"net/http"
+	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/bubbleofmoon/rdp-broker/internal/adminapi"
 	"github.com/bubbleofmoon/rdp-broker/internal/client"
 	"github.com/bubbleofmoon/rdp-broker/internal/tui"
+	"github.com/bubbleofmoon/rdp-broker/internal/updater"
+	"github.com/bubbleofmoon/rdp-broker/internal/version"
 )
 
 func TestClientCLIFailClosedAndFlags(t *testing.T) {
@@ -21,20 +29,31 @@ func TestClientCLIFailClosedAndFlags(t *testing.T) {
 	const p2Canonical = "sha256:2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824"
 
 	// Fail closed when neither -pin nor -insecure is passed.
-	if _, err := parseClientArgs([]string{"-server", "127.0.0.1:3389"}, io.Discard); err == nil {
+	if _, err := parseClientArgs([]string{"-server", "127.0.0.1:3389", "-psk", "test-psk"}, io.Discard); err == nil {
 		t.Fatal("expected fail-closed error when neither -pin nor -insecure is provided")
 	}
 
+	// Fail closed when neither PSK nor connection link is provided.
+	t.Setenv("RDP_BROKER_PSK", "")
+	t.Setenv("RDP_BROKER_LINK", "")
+	if _, err := parseClientArgs([]string{"-server", "127.0.0.1:3389", "-insecure"}, io.Discard); err == nil {
+		t.Fatal("expected fail-closed error when PSK and link are omitted")
+	}
+	var noPSKOut, noPSKErr bytes.Buffer
+	if code := runClient([]string{"-server", "127.0.0.1:3389", "-insecure", "-tui=off"}, &noPSKOut, &noPSKErr, nil); code != 1 {
+		t.Fatalf("runClient without PSK/link exited %d, want 1", code)
+	}
+
 	// Invalid -pin fails loudly, even when -insecure is also set.
-	if _, err := parseClientArgs([]string{"-pin", "bad-pin"}, io.Discard); err == nil {
+	if _, err := parseClientArgs([]string{"-pin", "bad-pin", "-psk", "test-psk"}, io.Discard); err == nil {
 		t.Fatal("expected error on invalid -pin")
 	}
-	if _, err := parseClientArgs([]string{"-pin", p1 + ",,", "-insecure"}, io.Discard); err == nil {
+	if _, err := parseClientArgs([]string{"-pin", p1 + ",,", "-insecure", "-psk", "test-psk"}, io.Discard); err == nil {
 		t.Fatal("expected error on malformed CSV -pin even with -insecure")
 	}
 
 	// Single pin.
-	cfg, err := parseClientArgs([]string{"-pin", p1}, io.Discard)
+	cfg, err := parseClientArgs([]string{"-pin", p1, "-psk", "test-psk"}, io.Discard)
 	if err != nil {
 		t.Fatalf("single -pin failed: %v", err)
 	}
@@ -43,7 +62,7 @@ func TestClientCLIFailClosedAndFlags(t *testing.T) {
 	}
 
 	// Comma-separated multi-pin with mixed prefix/casing.
-	cfg, err = parseClientArgs([]string{"-pin", p1 + ", " + p2Upper}, io.Discard)
+	cfg, err = parseClientArgs([]string{"-pin", p1 + ", " + p2Upper, "-psk", "test-psk"}, io.Discard)
 	if err != nil {
 		t.Fatalf("multi -pin failed: %v", err)
 	}
@@ -52,7 +71,7 @@ func TestClientCLIFailClosedAndFlags(t *testing.T) {
 	}
 
 	// Explicit -insecure override.
-	cfg, err = parseClientArgs([]string{"-insecure"}, io.Discard)
+	cfg, err = parseClientArgs([]string{"-insecure", "-psk", "test-psk"}, io.Discard)
 	if err != nil {
 		t.Fatalf("-insecure failed: %v", err)
 	}
@@ -62,14 +81,11 @@ func TestClientCLIFailClosedAndFlags(t *testing.T) {
 }
 
 func TestClientCLIPSKPrecedenceAndErrors(t *testing.T) {
-	t.Run("dev_default", func(t *testing.T) {
+	t.Run("missing_psk_fails_closed", func(t *testing.T) {
 		t.Setenv("RDP_BROKER_PSK", "")
-		cfg, err := parseClientArgs([]string{"-insecure"}, io.Discard)
-		if err != nil {
-			t.Fatalf("parseClientArgs: %v", err)
-		}
-		if string(cfg.PSK) != "change-this-super-secret-key" {
-			t.Fatalf("default PSK = %q", cfg.PSK)
+		t.Setenv("RDP_BROKER_LINK", "")
+		if _, err := parseClientArgs([]string{"-insecure"}, io.Discard); err == nil {
+			t.Fatal("expected error when -psk, -psk-file, and RDP_BROKER_PSK are omitted")
 		}
 	})
 
@@ -81,14 +97,6 @@ func TestClientCLIPSKPrecedenceAndErrors(t *testing.T) {
 		}
 		if string(cfg.PSK) != "env-client-psk" {
 			t.Fatalf("PSK = %q, want env-client-psk", cfg.PSK)
-		}
-
-		cfg, err = parseClientArgs([]string{"-insecure", "-psk", "change-this-super-secret-key"}, io.Discard)
-		if err != nil {
-			t.Fatalf("parseClientArgs(-psk default): %v", err)
-		}
-		if string(cfg.PSK) != "env-client-psk" {
-			t.Fatalf("explicit default -psk PSK = %q, want env-client-psk", cfg.PSK)
 		}
 
 		cfg, err = parseClientArgs([]string{"-insecure", "-psk", "flag-client-psk"}, io.Discard)
@@ -132,7 +140,7 @@ func TestClientCLIPSKPrecedenceAndErrors(t *testing.T) {
 }
 
 func TestClientCLILogLevelFlag(t *testing.T) {
-	cfg, err := parseClientArgs([]string{"-insecure"}, io.Discard)
+	cfg, err := parseClientArgs([]string{"-insecure", "-psk", "log-test-psk"}, io.Discard)
 	if err != nil {
 		t.Fatalf("default -log-level failed: %v", err)
 	}
@@ -140,7 +148,7 @@ func TestClientCLILogLevelFlag(t *testing.T) {
 		t.Fatalf("default LogLevel = %q, want info", cfg.LogLevel)
 	}
 
-	cfg, err = parseClientArgs([]string{"-insecure", "-log-level", "DEBUG"}, io.Discard)
+	cfg, err = parseClientArgs([]string{"-insecure", "-psk", "log-test-psk", "-log-level", "DEBUG"}, io.Discard)
 	if err != nil {
 		t.Fatalf("-log-level DEBUG failed: %v", err)
 	}
@@ -149,7 +157,7 @@ func TestClientCLILogLevelFlag(t *testing.T) {
 	}
 
 	for _, bad := range []string{"", "warn", "trace", "error", "verbose"} {
-		if _, err := parseClientArgs([]string{"-insecure", "-log-level", bad}, io.Discard); err == nil {
+		if _, err := parseClientArgs([]string{"-insecure", "-psk", "log-test-psk", "-log-level", bad}, io.Discard); err == nil {
 			t.Fatalf("expected error for invalid -log-level %q", bad)
 		}
 	}
@@ -157,7 +165,7 @@ func TestClientCLILogLevelFlag(t *testing.T) {
 
 func TestClientCLIDiagOutFlag(t *testing.T) {
 	diagPath := filepath.Join(t.TempDir(), "bundle.json")
-	opts, err := parseClientCLI([]string{"-insecure", "-diag-out", diagPath}, io.Discard)
+	opts, err := parseClientCLI([]string{"-insecure", "-psk", "diag-test-psk", "-diag-out", diagPath}, io.Discard)
 	if err != nil {
 		t.Fatalf("parseClientCLI(-diag-out): %v", err)
 	}
@@ -202,7 +210,7 @@ func TestClientCLIDiagOutFlag(t *testing.T) {
 func TestClientCLITUIFlagValidation(t *testing.T) {
 	t.Parallel()
 
-	opts, err := parseClientCLI([]string{"-insecure"}, io.Discard)
+	opts, err := parseClientCLI([]string{"-insecure", "-psk", "tui-test-psk"}, io.Discard)
 	if err != nil {
 		t.Fatalf("default parseClientCLI failed: %v", err)
 	}
@@ -218,7 +226,7 @@ func TestClientCLITUIFlagValidation(t *testing.T) {
 		{"ON", tui.ModeOn},
 		{" Off ", tui.ModeOff},
 	} {
-		opts, err := parseClientCLI([]string{"-insecure", "-tui", tc.raw}, io.Discard)
+		opts, err := parseClientCLI([]string{"-insecure", "-psk", "tui-test-psk", "-tui", tc.raw}, io.Discard)
 		if err != nil {
 			t.Fatalf("parseClientCLI(-tui %q) failed: %v", tc.raw, err)
 		}
@@ -228,21 +236,20 @@ func TestClientCLITUIFlagValidation(t *testing.T) {
 	}
 
 	for _, bad := range []string{"", "yes", "true", "gui"} {
-		if _, err := parseClientCLI([]string{"-insecure", "-tui", bad}, io.Discard); err == nil {
+		if _, err := parseClientCLI([]string{"-insecure", "-psk", "tui-test-psk", "-tui", bad}, io.Discard); err == nil {
 			t.Fatalf("expected error for invalid -tui %q", bad)
 		}
 	}
 }
 
 func TestClientCLINonTTYAutoFallbackAndOnDispatch(t *testing.T) {
-	origRunTUI := runTUI
-	t.Cleanup(func() { runTUI = origRunTUI })
-
 	t.Run("auto_non_tty_falls_back_to_plain_logs", func(t *testing.T) {
 		tuiCalled := false
-		runTUI = func(context.Context, tui.Client, tui.Options) error {
-			tuiCalled = true
-			return nil
+		deps := clientRunnerDeps{
+			runTUI: func(context.Context, tui.Client, tui.Options) error {
+				tuiCalled = true
+				return nil
+			},
 		}
 
 		sigCh := make(chan os.Signal, 1)
@@ -252,12 +259,13 @@ func TestClientCLINonTTYAutoFallbackAndOnDispatch(t *testing.T) {
 		}()
 
 		var stdout, stderr bytes.Buffer
-		code := runClient([]string{
+		code := runClientWithDeps([]string{
 			"-server", "127.0.0.1:1",
 			"-socks", "127.0.0.1:0",
 			"-insecure",
+			"-psk", "tui-test-psk",
 			"-tui=auto",
-		}, &stdout, &stderr, sigCh)
+		}, &stdout, &stderr, sigCh, deps)
 		if code != 0 {
 			t.Fatalf("runClient(-tui=auto) exit = %d, want 0\nstderr:\n%s", code, stderr.String())
 		}
@@ -271,9 +279,11 @@ func TestClientCLINonTTYAutoFallbackAndOnDispatch(t *testing.T) {
 
 	t.Run("tui_off_emits_plain_logs", func(t *testing.T) {
 		tuiCalled := false
-		runTUI = func(context.Context, tui.Client, tui.Options) error {
-			tuiCalled = true
-			return nil
+		deps := clientRunnerDeps{
+			runTUI: func(context.Context, tui.Client, tui.Options) error {
+				tuiCalled = true
+				return nil
+			},
 		}
 
 		sigCh := make(chan os.Signal, 1)
@@ -283,12 +293,13 @@ func TestClientCLINonTTYAutoFallbackAndOnDispatch(t *testing.T) {
 		}()
 
 		var stdout, stderr bytes.Buffer
-		code := runClient([]string{
+		code := runClientWithDeps([]string{
 			"-server", "127.0.0.1:1",
 			"-socks", "127.0.0.1:0",
 			"-insecure",
+			"-psk", "tui-test-psk",
 			"-tui=off",
-		}, &stdout, &stderr, sigCh)
+		}, &stdout, &stderr, sigCh, deps)
 		if code != 0 {
 			t.Fatalf("runClient(-tui=off) exit = %d, want 0\nstderr:\n%s", code, stderr.String())
 		}
@@ -302,21 +313,24 @@ func TestClientCLINonTTYAutoFallbackAndOnDispatch(t *testing.T) {
 
 	t.Run("tui_on_launches_tui_and_shuts_down", func(t *testing.T) {
 		tuiCalled := false
-		runTUI = func(_ context.Context, c tui.Client, _ tui.Options) error {
-			tuiCalled = true
-			if c == nil || c.LogStore() == nil {
-				t.Fatal("expected non-nil client and LogStore")
-			}
-			return nil
+		deps := clientRunnerDeps{
+			runTUI: func(_ context.Context, c tui.Client, _ tui.Options) error {
+				tuiCalled = true
+				if c == nil || c.LogStore() == nil {
+					t.Fatal("expected non-nil client and LogStore")
+				}
+				return nil
+			},
 		}
 
 		var stdout, stderr bytes.Buffer
-		code := runClient([]string{
+		code := runClientWithDeps([]string{
 			"-server", "127.0.0.1:1",
 			"-socks", "127.0.0.1:0",
 			"-insecure",
+			"-psk", "tui-test-psk",
 			"-tui=on",
-		}, &stdout, &stderr, nil)
+		}, &stdout, &stderr, nil, deps)
 		if code != 0 {
 			t.Fatalf("runClient(-tui=on) exit = %d, want 0\nstderr:\n%s", code, stderr.String())
 		}
@@ -447,6 +461,7 @@ func TestClientCLISpeedTestFlagValidation(t *testing.T) {
 
 	opts, err := parseClientCLI([]string{
 		"-insecure",
+		"-psk", "speed-test-psk",
 		"-speedtest",
 		"-speedtest-bytes", "2048",
 		"-speedtest-no-upload",
@@ -456,5 +471,966 @@ func TestClientCLISpeedTestFlagValidation(t *testing.T) {
 	}
 	if !opts.SpeedTest || opts.SpeedTestOpts.DownloadBytes != 2048 || !opts.SpeedTestOpts.SkipUpload {
 		t.Fatalf("unexpected speedtest opts: %+v", opts.SpeedTestOpts)
+	}
+}
+
+func TestClientCLIVersionFlag(t *testing.T) {
+	t.Run("default_dev_metadata_without_pin_or_insecure", func(t *testing.T) {
+		var stdout, stderr bytes.Buffer
+		code := runClient([]string{"-version"}, &stdout, &stderr, nil)
+		if code != 0 {
+			t.Fatalf("runClient(-version) exit = %d, want 0; stderr=%s", code, stderr.String())
+		}
+		if stderr.Len() != 0 {
+			t.Fatalf("expected empty stderr, got %q", stderr.String())
+		}
+		out := strings.TrimSpace(stdout.String())
+		want := "rdp-broker-client dev (commit unknown, built unknown)"
+		if out != want {
+			t.Fatalf("stdout = %q, want %q", out, want)
+		}
+	})
+
+	t.Run("injected_metadata", func(t *testing.T) {
+		origV, origC, origD := version.Version, version.Commit, version.BuildDate
+		t.Cleanup(func() {
+			version.Version = origV
+			version.Commit = origC
+			version.BuildDate = origD
+		})
+		version.Version = "v1.4.2"
+		version.Commit = "deadbeef1234"
+		version.BuildDate = "2026-12-01T20:15:00Z"
+
+		var stdout, stderr bytes.Buffer
+		code := runClient([]string{"-version"}, &stdout, &stderr, nil)
+		if code != 0 {
+			t.Fatalf("runClient(-version) exit = %d, want 0; stderr=%s", code, stderr.String())
+		}
+		out := strings.TrimSpace(stdout.String())
+		want := "rdp-broker-client v1.4.2 (commit deadbeef1234, built 2026-12-01T20:15:00Z)"
+		if out != want {
+			t.Fatalf("stdout = %q, want %q", out, want)
+		}
+	})
+}
+
+func TestClientCLIDaemonAndStopFlagValidation(t *testing.T) {
+	t.Run("daemon_defaults_and_token_precedence", func(t *testing.T) {
+		t.Setenv("RDP_BROKER_ADMIN_TOKEN", "")
+		wantState, err := adminapi.DefaultStatePath(adminapi.ClientStateFile)
+		if err != nil {
+			t.Fatalf("DefaultStatePath: %v", err)
+		}
+
+		opts, err := parseClientCLI([]string{"-insecure", "-psk", "daemon-test-psk", "-daemon"}, io.Discard)
+		if err != nil {
+			t.Fatalf("parseClientCLI(-daemon): %v", err)
+		}
+		if !opts.Daemon || opts.Stop {
+			t.Fatalf("unexpected mode flags: Daemon=%v Stop=%v", opts.Daemon, opts.Stop)
+		}
+		if opts.Config.AdminAddr != "127.0.0.1:0" {
+			t.Fatalf("default daemon AdminAddr = %q, want 127.0.0.1:0", opts.Config.AdminAddr)
+		}
+		if opts.Config.StateFile != wantState {
+			t.Fatalf("default daemon StateFile = %q, want %q", opts.Config.StateFile, wantState)
+		}
+
+		// Explicit -state-file= disables state file writing.
+		optsNoState, err := parseClientCLI([]string{"-insecure", "-psk", "daemon-test-psk", "-daemon", "-state-file="}, io.Discard)
+		if err != nil {
+			t.Fatalf("parseClientCLI(-daemon -state-file=): %v", err)
+		}
+		if optsNoState.Config.StateFile != "" {
+			t.Fatalf("StateFile = %q, want empty", optsNoState.Config.StateFile)
+		}
+
+		// Admin token precedence: -admin-token-file > -admin-token > RDP_BROKER_ADMIN_TOKEN.
+		t.Setenv("RDP_BROKER_ADMIN_TOKEN", "env-admin-tok")
+		optsEnv, err := parseClientCLI([]string{"-insecure", "-psk", "daemon-test-psk", "-daemon"}, io.Discard)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if optsEnv.Config.AdminToken != "env-admin-tok" {
+			t.Fatalf("env AdminToken = %q, want env-admin-tok", optsEnv.Config.AdminToken)
+		}
+
+		optsFlag, err := parseClientCLI([]string{"-insecure", "-psk", "daemon-test-psk", "-daemon", "-admin-token", "flag-admin-tok"}, io.Discard)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if optsFlag.Config.AdminToken != "flag-admin-tok" {
+			t.Fatalf("flag AdminToken = %q, want flag-admin-tok", optsFlag.Config.AdminToken)
+		}
+
+		tokPath := filepath.Join(t.TempDir(), "admin.tok")
+		if err := os.WriteFile(tokPath, []byte("file-admin-tok\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		optsFile, err := parseClientCLI([]string{"-insecure", "-psk", "daemon-test-psk", "-daemon", "-admin-token", "flag-admin-tok", "-admin-token-file", tokPath}, io.Discard)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if optsFile.Config.AdminToken != "file-admin-tok" {
+			t.Fatalf("file AdminToken = %q, want file-admin-tok", optsFile.Config.AdminToken)
+		}
+
+		if _, err := parseClientCLI([]string{"-insecure", "-daemon", "-admin-token-file", filepath.Join(t.TempDir(), "missing.tok")}, io.Discard); err == nil {
+			t.Fatal("expected error on missing -admin-token-file")
+		}
+	})
+
+	t.Run("stop_requires_no_link_or_pin_and_sets_default_state", func(t *testing.T) {
+		t.Setenv("RDP_BROKER_LINK", "")
+		t.Setenv("RDP_BROKER_PSK", "")
+		wantState, err := adminapi.DefaultStatePath(adminapi.ClientStateFile)
+		if err != nil {
+			t.Fatalf("DefaultStatePath: %v", err)
+		}
+		opts, err := parseClientCLI([]string{"-stop"}, io.Discard)
+		if err != nil {
+			t.Fatalf("parseClientCLI(-stop) without -pin/-insecure/-link failed: %v", err)
+		}
+		if !opts.Stop || opts.Config.StateFile != wantState {
+			t.Fatalf("unexpected -stop opts: %+v", opts)
+		}
+	})
+
+	t.Run("incompatibilities_rejected", func(t *testing.T) {
+		cases := [][]string{
+			{"-insecure", "-daemon", "-stop"},
+			{"-insecure", "-daemon", "-doctor"},
+			{"-insecure", "-daemon", "-speedtest"},
+			{"-insecure", "-daemon", "-tui=on"},
+			{"-insecure", "-daemon", "-admin="},
+			{"-stop", "-doctor"},
+			{"-stop", "-speedtest"},
+			{"-stop", "-tui=on"},
+			{"-stop", "-state-file="},
+			{"-stop", "-admin", "127.0.0.1:9090"},
+		}
+		for _, args := range cases {
+			if _, err := parseClientCLI(args, io.Discard); err == nil {
+				t.Fatalf("parseClientCLI(%v) succeeded, want incompatibility error", args)
+			}
+		}
+	})
+}
+
+func TestClientCLIDaemonLifecycleAndStopCommand(t *testing.T) {
+	deps := clientRunnerDeps{
+		runTUI: func(context.Context, tui.Client, tui.Options) error {
+			t.Fatal("runTUI must never be called in -daemon mode")
+			return nil
+		},
+	}
+
+	t.Run("daemon_starts_serves_admin_and_stop_shuts_down", func(t *testing.T) {
+		statePath := filepath.Join(t.TempDir(), "run", adminapi.ClientStateFile)
+		sigCh := make(chan os.Signal, 1)
+		doneCh := make(chan int, 1)
+		var stdout, stderr bytes.Buffer
+		go func() {
+			doneCh <- runClientWithDeps([]string{
+				"-daemon",
+				"-server", "127.0.0.1:1",
+				"-socks", "127.0.0.1:0",
+				"-insecure",
+				"-psk", "cli-daemon-secret-psk",
+				"-state-file", statePath,
+			}, &stdout, &stderr, sigCh, deps)
+		}()
+
+		var st adminapi.RuntimeState
+		deadline := time.Now().Add(3 * time.Second)
+		for {
+			var err error
+			st, err = adminapi.ReadRuntimeState(statePath)
+			if err == nil {
+				break
+			}
+			if time.Now().After(deadline) {
+				sigCh <- os.Interrupt
+				<-doneCh
+				t.Fatalf("timed out waiting for daemon state file %q (stderr=%s): %v", statePath, stderr.String(), err)
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+
+		if st.PID != os.Getpid() || st.AdminAddr == "" || st.SOCKSAddr == "" || len(st.Token) != 64 {
+			sigCh <- os.Interrupt
+			<-doneCh
+			t.Fatalf("unexpected daemon RuntimeState: %+v", st)
+		}
+
+		req, _ := http.NewRequest(http.MethodGet, "http://"+st.AdminAddr+"/api/v1/status", nil)
+		req.Header.Set("Authorization", "Bearer "+st.Token)
+		resp, err := (&http.Client{Timeout: 2 * time.Second}).Do(req)
+		if err != nil {
+			sigCh <- os.Interrupt
+			<-doneCh
+			t.Fatalf("GET /api/v1/status: %v", err)
+		}
+		statusRaw, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			sigCh <- os.Interrupt
+			<-doneCh
+			t.Fatalf("GET /api/v1/status = %d; body=%s", resp.StatusCode, string(statusRaw))
+		}
+		if strings.Contains(string(statusRaw), "cli-daemon-secret-psk") {
+			sigCh <- os.Interrupt
+			<-doneCh
+			t.Fatalf("status leaked PSK: %s", string(statusRaw))
+		}
+
+		// Execute -stop against the running daemon.
+		var stopOut, stopErr bytes.Buffer
+		stopCode := runClient([]string{"-stop", "-state-file", statePath}, &stopOut, &stopErr, nil)
+		if stopCode != 0 {
+			sigCh <- os.Interrupt
+			<-doneCh
+			t.Fatalf("runClient(-stop) = %d, want 0; stderr=%s", stopCode, stopErr.String())
+		}
+		if !strings.Contains(stopOut.String(), "stopped") {
+			t.Fatalf("expected stop confirmation on stdout, got %q", stopOut.String())
+		}
+
+		select {
+		case daemonCode := <-doneCh:
+			if daemonCode != 0 {
+				t.Fatalf("daemon exited with %d, want 0; stderr=%s", daemonCode, stderr.String())
+			}
+		case <-time.After(3 * time.Second):
+			sigCh <- os.Interrupt
+			t.Fatal("daemon did not exit after -stop")
+		}
+
+		if _, err := os.Stat(statePath); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("statePath still exists after -stop: %v", err)
+		}
+		if strings.Contains(stderr.String(), "cli-daemon-secret-psk") || strings.Contains(stderr.String(), st.Token) {
+			t.Fatalf("daemon stderr leaked secrets:\n%s", stderr.String())
+		}
+
+		// Calling -stop when no daemon is running must fail non-zero with a clear message.
+		var stopOut2, stopErr2 bytes.Buffer
+		stopCode2 := runClient([]string{"-stop", "-state-file", statePath}, &stopOut2, &stopErr2, nil)
+		if stopCode2 == 0 {
+			t.Fatal("expected non-zero exit for -stop when no daemon is running")
+		}
+		if !strings.Contains(strings.ToLower(stopErr2.String()), "no running") {
+			t.Fatalf("expected clear 'no running' error on stderr, got %q", stopErr2.String())
+		}
+
+		// Stale state file with dead PID is cleaned up and -stop exits non-zero clearly.
+		deadCmd := exec.Command(os.Args[0], "-test.run=^TestClientCLIHelperProcess$")
+		deadCmd.Env = append(os.Environ(), "RDP_BROKER_CLIENT_CLI_HELPER=1")
+		inPipe, err := deadCmd.StdinPipe()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := deadCmd.Start(); err != nil {
+			t.Fatal(err)
+		}
+		deadPID := deadCmd.Process.Pid
+		_ = inPipe.Close()
+		_ = deadCmd.Wait()
+
+		staleBytes, err := json.Marshal(adminapi.RuntimeState{
+			PID:       deadPID,
+			AdminAddr: "127.0.0.1:19995",
+			Token:     "stale-token",
+			StartedAt: time.Now().UTC(),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(filepath.Dir(statePath), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(statePath, staleBytes, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		var staleOut, staleErr bytes.Buffer
+		if code := runClient([]string{"-stop", "-state-file", statePath}, &staleOut, &staleErr, nil); code == 0 {
+			t.Fatal("expected non-zero exit for -stop on stale state file")
+		}
+		if _, err := os.Stat(statePath); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("expected stale state file to be removed, err=%v", err)
+		}
+	})
+
+	t.Run("daemon_rejects_duplicate_live_owner_and_exits_on_signal", func(t *testing.T) {
+		statePath := filepath.Join(t.TempDir(), "dup", adminapi.ClientStateFile)
+		liveCmd := exec.Command(os.Args[0], "-test.run=^TestClientCLIHelperProcess$")
+		liveCmd.Env = append(os.Environ(), "RDP_BROKER_CLIENT_CLI_HELPER=1")
+		stdinPipe, err := liveCmd.StdinPipe()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := liveCmd.Start(); err != nil {
+			t.Fatalf("start helper child: %v", err)
+		}
+		stopChild := func() {
+			_ = stdinPipe.Close()
+			_ = liveCmd.Wait()
+		}
+		defer stopChild()
+
+		liveLease, err := adminapi.AcquireRuntimeState(statePath, adminapi.RuntimeState{
+			PID:       liveCmd.Process.Pid,
+			AdminAddr: "127.0.0.1:19992",
+			Token:     "live-owner-token",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = liveLease.Release() }()
+
+		var stdout, stderr bytes.Buffer
+		code := runClient([]string{
+			"-daemon",
+			"-server", "127.0.0.1:1",
+			"-socks", "127.0.0.1:0",
+			"-insecure",
+			"-psk", "daemon-test-psk",
+			"-state-file", statePath,
+		}, &stdout, &stderr, nil)
+		if code == 0 {
+			t.Fatal("expected duplicate -daemon to exit non-zero when live owner holds state file")
+		}
+		if !strings.Contains(stderr.String(), "already") {
+			t.Fatalf("expected already-running error on stderr, got %q", stderr.String())
+		}
+
+		// Release live lease after child stops, then start daemon and stop via signal.
+		_ = liveLease.Release()
+		stopChild()
+		sigCh := make(chan os.Signal, 1)
+		doneCh := make(chan int, 1)
+		stdout.Reset()
+		stderr.Reset()
+		go func() {
+			doneCh <- runClient([]string{
+				"-daemon",
+				"-server", "127.0.0.1:1",
+				"-socks", "127.0.0.1:0",
+				"-insecure",
+				"-psk", "daemon-test-psk",
+				"-state-file", statePath,
+			}, &stdout, &stderr, sigCh)
+		}()
+
+		deadline := time.Now().Add(3 * time.Second)
+		for {
+			st, err := adminapi.ReadRuntimeState(statePath)
+			if err == nil && st.PID == os.Getpid() {
+				break
+			}
+			if time.Now().After(deadline) {
+				sigCh <- os.Interrupt
+				<-doneCh
+				t.Fatalf("timed out waiting for daemon takeover of stale state: %s", stderr.String())
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+		sigCh <- os.Interrupt
+		if code := <-doneCh; code != 0 {
+			t.Fatalf("daemon signal exit = %d, want 0; stderr=%s", code, stderr.String())
+		}
+		if _, err := os.Stat(statePath); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("statePath still exists after SIGINT: %v", err)
+		}
+	})
+}
+
+func TestClientCLIHelperProcess(t *testing.T) {
+	if os.Getenv("RDP_BROKER_CLIENT_CLI_HELPER") != "1" {
+		return
+	}
+	var buf [1]byte
+	_, _ = os.Stdin.Read(buf[:])
+	os.Exit(0)
+}
+func TestClientCLIUpdateFlag(t *testing.T) {
+	t.Run("parses_without_pin_or_link_and_rejects_invalid_combos", func(t *testing.T) {
+		bareOpts, err := parseClientCLI([]string{"-update"}, io.Discard)
+		if err != nil {
+			t.Fatalf("parseClientCLI(-update): %v", err)
+		}
+		if !bareOpts.Update || bareOpts.UpdateSOCKSAddr != "" {
+			t.Fatalf("bare -update opts = %+v, want Update=true UpdateSOCKSAddr=\"\"", bareOpts)
+		}
+
+		opts, err := parseClientCLI([]string{"-update", "-socks", "127.0.0.1:1088"}, io.Discard)
+		if err != nil {
+			t.Fatalf("parseClientCLI(-update -socks): %v", err)
+		}
+		if !opts.Update || opts.UpdateSOCKSAddr != "127.0.0.1:1088" {
+			t.Fatalf("unexpected opts: %+v", opts)
+		}
+
+		for _, bad := range [][]string{
+			{"-update", "-doctor"},
+			{"-update", "-speedtest"},
+		} {
+			if _, err := parseClientCLI(bad, io.Discard); err == nil {
+				t.Fatalf("parseClientCLI(%v) succeeded, want error", bad)
+			}
+		}
+	})
+
+	t.Run("bare_update_uses_empty_socks_for_direct_fallback", func(t *testing.T) {
+		gotSOCKS := "sentinel"
+		deps := clientRunnerDeps{
+			runUpdater: func(ctx context.Context, opts updater.Options, stdout io.Writer, restartHint string) error {
+				gotSOCKS = opts.SOCKSAddr
+				return nil
+			},
+		}
+
+		var stdout, stderr bytes.Buffer
+		code := runClientWithDeps([]string{"-update"}, &stdout, &stderr, nil, deps)
+		if code != 0 {
+			t.Fatalf("runClient(-update) exit = %d, want 0; stderr=%s", code, stderr.String())
+		}
+		if gotSOCKS != "" {
+			t.Fatalf("bare -update passed SOCKSAddr=%q, want empty string", gotSOCKS)
+		}
+	})
+
+	t.Run("executes_update_and_prints_outcome", func(t *testing.T) {
+		var gotSOCKS string
+		deps := clientRunnerDeps{
+			runUpdater: func(ctx context.Context, opts updater.Options, stdout io.Writer, restartHint string) error {
+				gotSOCKS = opts.SOCKSAddr
+				_, _ = io.WriteString(stdout, "Updated rdp-broker-client from v1.0.0 to v1.2.0 (/usr/local/bin/rdp-broker-client).\n")
+				return nil
+			},
+		}
+
+		var stdout, stderr bytes.Buffer
+		code := runClientWithDeps([]string{"-update", "-socks", "127.0.0.1:1099"}, &stdout, &stderr, nil, deps)
+		if code != 0 {
+			t.Fatalf("runClient(-update) exit = %d, want 0; stderr=%s", code, stderr.String())
+		}
+		if gotSOCKS != "127.0.0.1:1099" {
+			t.Fatalf("UpdateSOCKSAddr = %q, want 127.0.0.1:1099", gotSOCKS)
+		}
+		if !strings.Contains(stdout.String(), "Updated rdp-broker-client from v1.0.0 to v1.2.0") {
+			t.Fatalf("unexpected stdout:\n%s", stdout.String())
+		}
+	})
+
+	t.Run("returns_nonzero_on_update_error", func(t *testing.T) {
+		deps := clientRunnerDeps{
+			runUpdater: func(ctx context.Context, opts updater.Options, stdout io.Writer, restartHint string) error {
+				return errors.New("checksum mismatch")
+			},
+		}
+
+		var stdout, stderr bytes.Buffer
+		code := runClientWithDeps([]string{"-update"}, &stdout, &stderr, nil, deps)
+		if code != 1 {
+			t.Fatalf("runClient(-update) exit = %d, want 1", code)
+		}
+		if !strings.Contains(stderr.String(), "checksum mismatch") {
+			t.Fatalf("expected error on stderr, got %q", stderr.String())
+		}
+	})
+}
+
+func TestClientCLIAttachFlagsAndErrors(t *testing.T) {
+	t.Run("zero_flag_attach_uses_default_state_file", func(t *testing.T) {
+		t.Setenv("RDP_BROKER_LINK", "")
+		t.Setenv("RDP_BROKER_PSK", "")
+		t.Setenv("RDP_BROKER_ADMIN_TOKEN", "")
+		wantState, err := adminapi.DefaultStatePath(adminapi.ClientStateFile)
+		if err != nil {
+			t.Fatalf("DefaultStatePath: %v", err)
+		}
+		opts, err := parseClientCLI([]string{"-attach"}, io.Discard)
+		if err != nil {
+			t.Fatalf("parseClientCLI(-attach) failed: %v", err)
+		}
+		if !opts.Attach || opts.Config.StateFile != wantState || opts.Config.AdminAddr != "" {
+			t.Fatalf("unexpected -attach opts: %+v", opts)
+		}
+	})
+
+	t.Run("explicit_admin_and_token_sources_supported", func(t *testing.T) {
+		t.Setenv("RDP_BROKER_ADMIN_TOKEN", "env-attach-tok")
+		optsEnv, err := parseClientCLI([]string{"-attach", "-admin", "127.0.0.1:9191"}, io.Discard)
+		if err != nil {
+			t.Fatalf("parseClientCLI(-attach env token): %v", err)
+		}
+		if !optsEnv.Attach || optsEnv.Config.AdminAddr != "127.0.0.1:9191" || optsEnv.Config.AdminToken != "env-attach-tok" {
+			t.Fatalf("unexpected env opts: %+v", optsEnv)
+		}
+
+		tokPath := filepath.Join(t.TempDir(), "attach.tok")
+		if err := os.WriteFile(tokPath, []byte("file-attach-tok\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		optsFile, err := parseClientCLI([]string{"-attach", "-admin", "127.0.0.1:9191", "-admin-token-file", tokPath}, io.Discard)
+		if err != nil {
+			t.Fatalf("parseClientCLI(-attach token-file): %v", err)
+		}
+		if optsFile.Config.AdminToken != "file-attach-tok" {
+			t.Fatalf("AdminToken = %q, want file-attach-tok", optsFile.Config.AdminToken)
+		}
+
+		optsFlag, err := parseClientCLI([]string{"-attach", "-admin", "127.0.0.1:9191", "-admin-token", "flag-attach-tok"}, io.Discard)
+		if err != nil {
+			t.Fatalf("parseClientCLI(-attach -admin-token): %v", err)
+		}
+		if optsFlag.Config.AdminToken != "flag-attach-tok" {
+			t.Fatalf("AdminToken = %q, want flag-attach-tok", optsFlag.Config.AdminToken)
+		}
+	})
+
+	t.Run("incompatible_flags_rejected", func(t *testing.T) {
+		t.Setenv("RDP_BROKER_ADMIN_TOKEN", "")
+		cases := [][]string{
+			{"-attach", "-daemon", "-insecure"},
+			{"-attach", "-stop"},
+			{"-attach", "-doctor", "-insecure"},
+			{"-attach", "-speedtest", "-insecure"},
+			{"-attach", "-update"},
+			{"-attach", "-link", "rdpbroker://foo"},
+			{"-attach", "-psk", "secret"},
+			{"-attach", "-tui=off"},
+			{"-attach", "-state-file="},
+			{"-attach", "-admin", "127.0.0.1:9191"},
+		}
+		for _, args := range cases {
+			if _, err := parseClientCLI(args, io.Discard); err == nil {
+				t.Fatalf("parseClientCLI(%v) succeeded, want error", args)
+			}
+		}
+	})
+}
+
+func TestClientCLIAttachSessionLifecycle(t *testing.T) {
+	t.Run("missing_state_file_fails_clearly", func(t *testing.T) {
+		deps := clientRunnerDeps{
+			runTUI: func(context.Context, tui.Client, tui.Options) error {
+				t.Fatal("runTUI must not be called when daemon state file is missing")
+				return nil
+			},
+		}
+		missingState := filepath.Join(t.TempDir(), "missing", adminapi.ClientStateFile)
+		var stdout, stderr bytes.Buffer
+		code := runClientWithDeps([]string{"-attach", "-state-file", missingState}, &stdout, &stderr, nil, deps)
+		if code == 0 {
+			t.Fatal("expected non-zero exit when state file is missing")
+		}
+		if !strings.Contains(strings.ToLower(stderr.String()), "no running") {
+			t.Fatalf("expected clear 'no running' error on stderr, got %q", stderr.String())
+		}
+	})
+
+	t.Run("state_file_discovery_and_explicit_admin_attach_and_detach", func(t *testing.T) {
+		statePath := filepath.Join(t.TempDir(), "run", adminapi.ClientStateFile)
+		sigCh := make(chan os.Signal, 1)
+		daemonDone := make(chan int, 1)
+		var dOut, dErr bytes.Buffer
+
+		go func() {
+			daemonDone <- runClient([]string{
+				"-daemon",
+				"-server", "127.0.0.1:1",
+				"-socks", "127.0.0.1:0",
+				"-insecure",
+				"-psk", "attach-daemon-psk",
+				"-state-file", statePath,
+			}, &dOut, &dErr, sigCh)
+		}()
+
+		var st adminapi.RuntimeState
+		deadline := time.Now().Add(3 * time.Second)
+		for {
+			var err error
+			st, err = adminapi.ReadRuntimeState(statePath)
+			if err == nil {
+				break
+			}
+			if time.Now().After(deadline) {
+				sigCh <- os.Interrupt
+				<-daemonDone
+				t.Fatalf("timed out waiting for daemon state file: %v (stderr=%s)", err, dErr.String())
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+		defer func() {
+			sigCh <- os.Interrupt
+			<-daemonDone
+		}()
+
+		var attachCount int
+		deps := clientRunnerDeps{
+			runTUI: func(_ context.Context, c tui.Client, opts tui.Options) error {
+				attachCount++
+				if !c.AttachMode() {
+					t.Fatal("expected c.AttachMode()=true")
+				}
+				if opts.Version != version.Version {
+					t.Fatalf("Version = %q, want %q", opts.Version, version.Version)
+				}
+				snap := c.Snapshot()
+				if snap.SOCKSAddr != st.SOCKSAddr {
+					t.Fatalf("attached Snapshot SOCKSAddr = %q, want %q", snap.SOCKSAddr, st.SOCKSAddr)
+				}
+				return nil
+			},
+		}
+
+		// Attach via -state-file discovery.
+		var aOut, aErr bytes.Buffer
+		if code := runClientWithDeps([]string{"-attach", "-state-file", statePath}, &aOut, &aErr, nil, deps); code != 0 {
+			t.Fatalf("runClient(-attach -state-file) = %d, want 0; stderr=%s", code, aErr.String())
+		}
+
+		// Attach via explicit -admin and -admin-token override.
+		aOut.Reset()
+		aErr.Reset()
+		if code := runClientWithDeps([]string{"-attach", "-admin", st.AdminAddr, "-admin-token", st.Token}, &aOut, &aErr, nil, deps); code != 0 {
+			t.Fatalf("runClient(-attach -admin) = %d, want 0; stderr=%s", code, aErr.String())
+		}
+		if attachCount != 2 {
+			t.Fatalf("attachCount = %d, want 2", attachCount)
+		}
+
+		// Daemon must still be alive with state file intact after detaching twice.
+		if _, err := os.Stat(statePath); err != nil {
+			t.Fatalf("expected daemon state file to remain after detach: %v", err)
+		}
+	})
+
+	t.Run("initial_attach_error_redacts_token_and_sanitizes_terminal_escapes", func(t *testing.T) {
+		const secret = "attach-init-secret-tok"
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			http.Error(w, "denied \x1b[31m\x1b]52;c;evil\x07 tok="+secret, http.StatusUnauthorized)
+		}))
+		defer srv.Close()
+
+		var stdout, stderr bytes.Buffer
+		code := runClient([]string{
+			"-attach",
+			"-state-file=",
+			"-admin", strings.TrimPrefix(srv.URL, "http://"),
+			"-admin-token", secret,
+		}, &stdout, &stderr, nil)
+		if code == 0 {
+			t.Fatal("expected non-zero exit on initial attach 401")
+		}
+		errText := stderr.String()
+		if strings.Contains(errText, secret) {
+			t.Fatalf("initial attach error leaked admin token: %q", errText)
+		}
+		for _, esc := range []string{"\x1b[31m", "\x1b]52", "\x07"} {
+			if strings.Contains(errText, esc) {
+				t.Fatalf("initial attach error contained raw terminal escape %q: %q", esc, errText)
+			}
+		}
+	})
+}
+
+func TestClientCLINoUpdateCheckAndHeadlessZeroRequests(t *testing.T) {
+	origVer := version.Version
+	version.Version = "v1.0.0"
+	t.Cleanup(func() { version.Version = origVer })
+
+	t.Run("parses_no_update_check_foreground_and_attach", func(t *testing.T) {
+		fg, err := parseClientCLI([]string{"-insecure", "-psk", "no-update-psk", "-no-update-check"}, io.Discard)
+		if err != nil {
+			t.Fatalf("parseClientCLI foreground: %v", err)
+		}
+		if !fg.NoUpdateCheck {
+			t.Fatal("expected foreground NoUpdateCheck=true")
+		}
+
+		att, err := parseClientCLI([]string{"-attach", "-state-file", filepath.Join(t.TempDir(), "s.json"), "-no-update-check"}, io.Discard)
+		if err != nil {
+			t.Fatalf("parseClientCLI attach: %v", err)
+		}
+		if !att.NoUpdateCheck {
+			t.Fatal("expected attach NoUpdateCheck=true")
+		}
+	})
+
+	t.Run("passes_no_update_check_to_runTUI_foreground_and_attach", func(t *testing.T) {
+		var seen []bool
+		deps := clientRunnerDeps{
+			runTUI: func(_ context.Context, _ tui.Client, opts tui.Options) error {
+				seen = append(seen, opts.NoUpdateCheck)
+				return nil
+			},
+		}
+
+		var stdout, stderr bytes.Buffer
+		if code := runClientWithDeps([]string{
+			"-server", "127.0.0.1:1",
+			"-socks", "127.0.0.1:0",
+			"-insecure",
+			"-psk", "no-update-psk",
+			"-tui=on",
+			"-no-update-check",
+		}, &stdout, &stderr, nil, deps); code != 0 {
+			t.Fatalf("foreground runClient exit=%d stderr=%s", code, stderr.String())
+		}
+
+		// Start a daemon so -attach connects cleanly.
+		statePath := filepath.Join(t.TempDir(), "run", adminapi.ClientStateFile)
+		sigCh := make(chan os.Signal, 1)
+		daemonDone := make(chan int, 1)
+		var dOut, dErr bytes.Buffer
+		go func() {
+			daemonDone <- runClient([]string{
+				"-daemon",
+				"-server", "127.0.0.1:1",
+				"-socks", "127.0.0.1:0",
+				"-insecure",
+				"-psk", "attach-daemon-psk",
+				"-state-file", statePath,
+			}, &dOut, &dErr, sigCh)
+		}()
+		deadline := time.Now().Add(3 * time.Second)
+		for {
+			if _, err := adminapi.ReadRuntimeState(statePath); err == nil {
+				break
+			}
+			if time.Now().After(deadline) {
+				sigCh <- os.Interrupt
+				<-daemonDone
+				t.Fatalf("timed out waiting for daemon state file")
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+		defer func() {
+			sigCh <- os.Interrupt
+			<-daemonDone
+		}()
+
+		stdout.Reset()
+		stderr.Reset()
+		if code := runClientWithDeps([]string{
+			"-attach",
+			"-state-file", statePath,
+			"-no-update-check",
+		}, &stdout, &stderr, nil, deps); code != 0 {
+			t.Fatalf("attach runClient exit=%d stderr=%s", code, stderr.String())
+		}
+
+		if len(seen) != 2 || !seen[0] || !seen[1] {
+			t.Fatalf("expected NoUpdateCheck=true for foreground and attach, got %v", seen)
+		}
+	})
+
+	t.Run("headless_modes_make_zero_github_requests", func(t *testing.T) {
+		var proxyHits atomic.Int32
+		proxySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			proxyHits.Add(1)
+			http.Error(w, "unexpected outbound request", http.StatusForbidden)
+		}))
+		defer proxySrv.Close()
+		t.Setenv("HTTP_PROXY", proxySrv.URL)
+		t.Setenv("HTTPS_PROXY", proxySrv.URL)
+		t.Setenv("http_proxy", proxySrv.URL)
+		t.Setenv("https_proxy", proxySrv.URL)
+
+		deps := clientRunnerDeps{
+			runTUI: func(context.Context, tui.Client, tui.Options) error {
+				t.Fatal("runTUI must not be called in headless modes")
+				return nil
+			},
+			runUpdater: func(context.Context, updater.Options, io.Writer, string) error {
+				t.Fatal("runClientUpdater must not be called in headless modes")
+				return nil
+			},
+		}
+
+		// -tui=off
+		{
+			sigCh := make(chan os.Signal, 1)
+			go func() {
+				time.Sleep(80 * time.Millisecond)
+				sigCh <- os.Interrupt
+			}()
+			var stdout, stderr bytes.Buffer
+			if code := runClientWithDeps([]string{"-server", "127.0.0.1:1", "-socks", "127.0.0.1:0", "-insecure", "-psk", "headless-psk", "-tui=off"}, &stdout, &stderr, sigCh, deps); code != 0 {
+				t.Fatalf("-tui=off exit=%d stderr=%s", code, stderr.String())
+			}
+		}
+
+		// -daemon
+		{
+			sigCh := make(chan os.Signal, 1)
+			go func() {
+				time.Sleep(100 * time.Millisecond)
+				sigCh <- os.Interrupt
+			}()
+			var stdout, stderr bytes.Buffer
+			statePath := filepath.Join(t.TempDir(), "daemon.json")
+			if code := runClientWithDeps([]string{"-daemon", "-server", "127.0.0.1:1", "-socks", "127.0.0.1:0", "-insecure", "-psk", "headless-psk", "-state-file", statePath}, &stdout, &stderr, sigCh, deps); code != 0 {
+				t.Fatalf("-daemon exit=%d stderr=%s", code, stderr.String())
+			}
+		}
+
+		// -doctor
+		{
+			var stdout, stderr bytes.Buffer
+			_ = runClientWithDeps([]string{"-doctor", "-server", "127.0.0.1:1", "-insecure", "-psk", "headless-psk"}, &stdout, &stderr, nil, deps)
+		}
+
+		// -speedtest
+		{
+			var stdout, stderr bytes.Buffer
+			_ = runClientWithDeps([]string{"-speedtest", "-server", "127.0.0.1:1", "-socks", "127.0.0.1:0", "-insecure", "-psk", "headless-psk"}, &stdout, &stderr, nil, deps)
+		}
+
+		if proxyHits.Load() != 0 {
+			t.Fatalf("headless modes triggered %d unexpected proxy/GitHub requests", proxyHits.Load())
+		}
+	})
+}
+
+func TestClientDaemonShutdownRestartExitCodes(t *testing.T) {
+	t.Run("restart_true_exits_RestartExitCode_75", func(t *testing.T) {
+		statePath := filepath.Join(t.TempDir(), "run", adminapi.ClientStateFile)
+		daemonDone := make(chan int, 1)
+		var stdout, stderr bytes.Buffer
+		go func() {
+			daemonDone <- runClient([]string{
+				"-daemon",
+				"-server", "127.0.0.1:1",
+				"-socks", "127.0.0.1:0",
+				"-insecure",
+				"-psk", "restart-exit-psk",
+				"-state-file", statePath,
+			}, &stdout, &stderr, nil)
+		}()
+
+		var st adminapi.RuntimeState
+		deadline := time.Now().Add(3 * time.Second)
+		for {
+			var err error
+			st, err = adminapi.ReadRuntimeState(statePath)
+			if err == nil {
+				break
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("timed out waiting for daemon state file: %v (stderr=%s)", err, stderr.String())
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+		if st.ExecID == "" || st.ExecID != adminapi.CurrentExecID() {
+			t.Fatalf("RuntimeState.ExecID = %q, want %q", st.ExecID, adminapi.CurrentExecID())
+		}
+
+		apiClient, err := adminapi.NewClient(adminapi.ClientConfig{
+			AdminAddr: st.AdminAddr,
+			Token:     st.Token,
+			Timeout:   2 * time.Second,
+		})
+		if err != nil {
+			t.Fatalf("adminapi.NewClient: %v", err)
+		}
+		defer apiClient.Close()
+
+		if err := apiClient.DoJSON(context.Background(), http.MethodPost, "/api/v1/shutdown", map[string]bool{"restart": true}, nil); err != nil {
+			t.Fatalf("POST /api/v1/shutdown restart=true: %v", err)
+		}
+
+		select {
+		case code := <-daemonDone:
+			if code != client.RestartExitCode {
+				t.Fatalf("runClient(-daemon) after restart=true exited %d, want %d", code, client.RestartExitCode)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatal("daemon did not exit after restart=true shutdown")
+		}
+	})
+
+	t.Run("restart_false_exits_0", func(t *testing.T) {
+		statePath := filepath.Join(t.TempDir(), "run", adminapi.ClientStateFile)
+		daemonDone := make(chan int, 1)
+		var stdout, stderr bytes.Buffer
+		go func() {
+			daemonDone <- runClient([]string{
+				"-daemon",
+				"-server", "127.0.0.1:1",
+				"-socks", "127.0.0.1:0",
+				"-insecure",
+				"-psk", "stop-exit-psk",
+				"-state-file", statePath,
+			}, &stdout, &stderr, nil)
+		}()
+
+		var st adminapi.RuntimeState
+		deadline := time.Now().Add(3 * time.Second)
+		for {
+			var err error
+			st, err = adminapi.ReadRuntimeState(statePath)
+			if err == nil {
+				break
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("timed out waiting for daemon state file: %v (stderr=%s)", err, stderr.String())
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+
+		apiClient, err := adminapi.NewClient(adminapi.ClientConfig{
+			AdminAddr: st.AdminAddr,
+			Token:     st.Token,
+			Timeout:   2 * time.Second,
+		})
+		if err != nil {
+			t.Fatalf("adminapi.NewClient: %v", err)
+		}
+		defer apiClient.Close()
+
+		if err := apiClient.DoJSON(context.Background(), http.MethodPost, "/api/v1/shutdown", map[string]bool{"restart": false}, nil); err != nil {
+			t.Fatalf("POST /api/v1/shutdown restart=false: %v", err)
+		}
+
+		select {
+		case code := <-daemonDone:
+			if code != 0 {
+				t.Fatalf("runClient(-daemon) after restart=false exited %d, want 0", code)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatal("daemon did not exit after restart=false shutdown")
+		}
+	})
+}
+
+func TestClientCLINonLoopbackSOCKSRequiresOptIn(t *testing.T) {
+	for _, bad := range [][]string{
+		{"-server", "127.0.0.1:3389", "-socks", "", "-psk", "test-psk", "-insecure"},
+		{"-server", "127.0.0.1:3389", "-socks", "", "-socks-allow-non-loopback", "-psk", "test-psk", "-insecure"},
+		{"-server", "127.0.0.1:3389", "-socks", ":0", "-psk", "test-psk", "-insecure"},
+		{"-server", "127.0.0.1:3389", "-socks", "0.0.0.0:1080", "-psk", "test-psk", "-insecure"},
+	} {
+		if _, err := parseClientArgs(bad, io.Discard); err == nil {
+			t.Fatalf("expected parseClientArgs(%v) to fail closed", bad)
+		}
+	}
+
+	cfg, err := parseClientArgs([]string{
+		"-server", "127.0.0.1:3389",
+		"-socks", "0.0.0.0:1080",
+		"-socks-allow-non-loopback",
+		"-psk", "test-psk",
+		"-insecure",
+	}, io.Discard)
+	if err != nil {
+		t.Fatalf("parseClientArgs with -socks-allow-non-loopback: %v", err)
+	}
+	if !cfg.AllowNonLoopbackSOCKS {
+		t.Fatal("expected AllowNonLoopbackSOCKS=true")
 	}
 }

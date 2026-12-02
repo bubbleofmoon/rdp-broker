@@ -2,6 +2,7 @@ package proto
 
 import (
 	"bytes"
+	"context"
 	"crypto/rand"
 	"encoding/binary"
 	"errors"
@@ -9,6 +10,7 @@ import (
 	"io"
 	"net"
 	"strconv"
+	"sync"
 	"time"
 )
 
@@ -76,6 +78,10 @@ func acceptSOCKS5(conn net.Conn, timeout time.Duration) (rawAddr []byte, err err
 	if _, err := io.ReadFull(conn, methods); err != nil {
 		return nil, err
 	}
+	if hdr[1] == 0 || !bytes.Contains(methods, []byte{0x00}) {
+		_, _ = conn.Write([]byte{0x05, 0xff})
+		return nil, errors.New("SOCKS5 client did not offer no-auth method (0x00)")
+	}
 	// No authentication required.
 	if _, err := conn.Write([]byte{0x05, 0x00}); err != nil {
 		return nil, err
@@ -112,6 +118,10 @@ func acceptSOCKS5(conn net.Conn, timeout time.Duration) (rawAddr []byte, err err
 		if _, err := io.ReadFull(conn, rawAddr[2:]); err != nil {
 			return nil, err
 		}
+		if err := validateSOCKS5Domain(rawAddr[2 : 2+int(dlen[0])]); err != nil {
+			_ = SendSOCKS5Reply(conn, 0x01)
+			return nil, err
+		}
 	case 0x04: // IPv6
 		rawAddr = make([]byte, 1+16+2)
 		rawAddr[0] = req[3]
@@ -128,6 +138,127 @@ func acceptSOCKS5(conn net.Conn, timeout time.Duration) (rawAddr []byte, err err
 func SendSOCKS5Reply(conn net.Conn, rep byte) error {
 	_, err := conn.Write([]byte{0x05, rep, 0x00, 0x01, 0, 0, 0, 0, 0, 0})
 	return err
+}
+
+// DialSOCKS5Context dials socksAddr over TCP, performs a no-auth SOCKS5
+// CONNECT handshake for targetAddr with bounded setup timeout and context
+// cancellation, clears deadlines, and returns the connected stream.
+func DialSOCKS5Context(ctx context.Context, socksAddr, network, targetAddr string) (net.Conn, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if network != "tcp" && network != "tcp4" && network != "tcp6" {
+		return nil, fmt.Errorf("unsupported SOCKS5 network %q", network)
+	}
+	rawTarget, err := EncodeSOCKS5Addr(targetAddr)
+	if err != nil {
+		return nil, err
+	}
+	dialer := &net.Dialer{Timeout: 5 * time.Second}
+	conn, err := dialer.DialContext(ctx, "tcp", socksAddr)
+	if err != nil {
+		return nil, err
+	}
+
+	done := make(chan struct{})
+	var wg sync.WaitGroup
+	var stopOnce sync.Once
+	stopWatcher := func() {
+		stopOnce.Do(func() {
+			close(done)
+			wg.Wait()
+		})
+	}
+	wg.Add(1)
+	defer stopWatcher()
+	go func() {
+		defer wg.Done()
+		select {
+		case <-ctx.Done():
+			_ = conn.Close()
+		case <-done:
+		}
+	}()
+
+	deadline := time.Now().Add(defaultSOCKS5HandshakeTimeout)
+	if d, ok := ctx.Deadline(); ok && d.Before(deadline) {
+		deadline = d
+	}
+	_ = conn.SetDeadline(deadline)
+
+	if _, err := conn.Write([]byte{0x05, 0x01, 0x00}); err != nil {
+		_ = conn.Close()
+		return nil, err
+	}
+	var methodResp [2]byte
+	if _, err := io.ReadFull(conn, methodResp[:]); err != nil {
+		_ = conn.Close()
+		return nil, err
+	}
+	if methodResp[0] != 0x05 || methodResp[1] != 0x00 {
+		_ = conn.Close()
+		return nil, fmt.Errorf("SOCKS5 proxy rejected no-auth greeting (ver=%d method=%d)", methodResp[0], methodResp[1])
+	}
+
+	req := make([]byte, 3+len(rawTarget))
+	req[0] = 0x05
+	req[1] = 0x01 // CONNECT
+	req[2] = 0x00
+	copy(req[3:], rawTarget)
+	if _, err := conn.Write(req); err != nil {
+		_ = conn.Close()
+		return nil, err
+	}
+
+	var repHdr [4]byte
+	if _, err := io.ReadFull(conn, repHdr[:]); err != nil {
+		_ = conn.Close()
+		return nil, err
+	}
+	if repHdr[0] != 0x05 || repHdr[1] != 0x00 {
+		_ = conn.Close()
+		return nil, fmt.Errorf("SOCKS5 CONNECT failed with reply code 0x%02x", repHdr[1])
+	}
+
+	switch repHdr[3] {
+	case 0x01:
+		var buf [6]byte
+		if _, err := io.ReadFull(conn, buf[:]); err != nil {
+			_ = conn.Close()
+			return nil, err
+		}
+	case 0x04:
+		var buf [18]byte
+		if _, err := io.ReadFull(conn, buf[:]); err != nil {
+			_ = conn.Close()
+			return nil, err
+		}
+	case 0x03:
+		var dlen [1]byte
+		if _, err := io.ReadFull(conn, dlen[:]); err != nil {
+			_ = conn.Close()
+			return nil, err
+		}
+		tail := make([]byte, int(dlen[0])+2)
+		if _, err := io.ReadFull(conn, tail); err != nil {
+			_ = conn.Close()
+			return nil, err
+		}
+	default:
+		_ = conn.Close()
+		return nil, fmt.Errorf("SOCKS5 reply unsupported atyp 0x%02x", repHdr[3])
+	}
+
+	stopWatcher()
+	if err := ctx.Err(); err != nil {
+		_ = conn.Close()
+		return nil, err
+	}
+	_ = conn.SetDeadline(time.Time{})
+	return conn, nil
 }
 
 // EncodeSOCKS5Addr encodes a "host:port" destination into the raw SOCKS5 address
@@ -160,6 +291,9 @@ func EncodeSOCKS5Addr(target string) ([]byte, error) {
 	} else {
 		if len(host) > 255 {
 			return nil, fmt.Errorf("invalid target host %q: domain exceeds 255 bytes", host)
+		}
+		if err := validateSOCKS5Domain([]byte(host)); err != nil {
+			return nil, err
 		}
 		raw = make([]byte, 1+1+len(host)+2)
 		raw[0] = 0x03
@@ -257,6 +391,9 @@ func readSOCKS5Addr(r io.Reader) (string, error) {
 		if _, err := io.ReadFull(r, dom); err != nil {
 			return "", err
 		}
+		if err := validateSOCKS5Domain(dom); err != nil {
+			return "", err
+		}
 		host = string(dom)
 	case 0x04:
 		var ip [16]byte
@@ -274,4 +411,29 @@ func readSOCKS5Addr(r io.Reader) (string, error) {
 	}
 	port := binary.BigEndian.Uint16(portBuf[:])
 	return net.JoinHostPort(host, strconv.Itoa(int(port))), nil
+}
+
+func validateSOCKS5Domain(dom []byte) error {
+	if len(dom) == 0 {
+		return errors.New("empty domain name")
+	}
+	hasNonSpace := false
+	for _, b := range dom {
+		if b < 0x20 || b == 0x7f {
+			return errors.New("invalid control character in domain name")
+		}
+		if b == ' ' {
+			return errors.New("invalid whitespace in domain name")
+		}
+		hasNonSpace = true
+	}
+	if !hasNonSpace {
+		return errors.New("empty domain name")
+	}
+	for _, r := range string(dom) {
+		if r >= 0x80 && r <= 0x9f {
+			return errors.New("invalid control character in domain name")
+		}
+	}
+	return nil
 }

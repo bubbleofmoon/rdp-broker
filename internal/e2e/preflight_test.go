@@ -45,6 +45,7 @@ func TestE2EPreflightDoctor(t *testing.T) {
 
 		report := client.RunPreflight(context.Background(), client.Config{
 			ServerAddr: srv.Addr().String(),
+			SOCKSAddr:  "127.0.0.1:0",
 			PSK:        testPSK,
 			CertPins:   []proto.CertPin{pin},
 		}, client.PreflightOptions{})
@@ -73,6 +74,7 @@ func TestE2EPreflightDoctor(t *testing.T) {
 
 		report := client.RunPreflight(context.Background(), client.Config{
 			ServerAddr: srv.Addr().String(),
+			SOCKSAddr:  "127.0.0.1:0",
 			PSK:        testPSK,
 			CertPins:   []proto.CertPin{wrongPin},
 		}, client.PreflightOptions{})
@@ -119,6 +121,7 @@ func TestE2EPreflightDoctor(t *testing.T) {
 
 		report := client.RunPreflight(context.Background(), client.Config{
 			ServerAddr: srv.Addr().String(),
+			SOCKSAddr:  "127.0.0.1:0",
 			PSK:        []byte("wrong-client-psk"),
 			CertPins:   []proto.CertPin{pin},
 		}, client.PreflightOptions{Timeout: 2 * time.Second})
@@ -182,6 +185,7 @@ func TestE2EPreflightDoctor(t *testing.T) {
 		srv := startTestServer(t, logger, ln.Addr().String())
 		report := client.RunPreflight(context.Background(), client.Config{
 			ServerAddr: srv.Addr().String(),
+			SOCKSAddr:  "127.0.0.1:0",
 			PSK:        testPSK,
 			Insecure:   true,
 		}, client.PreflightOptions{Timeout: 2 * time.Second})
@@ -232,6 +236,7 @@ func TestE2EPreflightDoctor(t *testing.T) {
 		}
 		okReport := client.RunPreflight(context.Background(), client.Config{
 			ServerAddr: allowSrv.Addr().String(),
+			SOCKSAddr:  "127.0.0.1:0",
 			PSK:        testPSK,
 			CertPins:   []proto.CertPin{allowPin},
 		}, client.PreflightOptions{Target: targetAddr})
@@ -257,6 +262,7 @@ func TestE2EPreflightDoctor(t *testing.T) {
 		}
 		aclReport := client.RunPreflight(context.Background(), client.Config{
 			ServerAddr: denySrv.Addr().String(),
+			SOCKSAddr:  "127.0.0.1:0",
 			PSK:        testPSK,
 			CertPins:   []proto.CertPin{denyPin},
 		}, client.PreflightOptions{Target: targetAddr})

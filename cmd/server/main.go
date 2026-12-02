@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"flag"
 	"fmt"
@@ -10,11 +11,16 @@ import (
 	"os/signal"
 	"strings"
 	"syscall"
+	"time"
 
+	"github.com/bubbleofmoon/rdp-broker/internal/adminapi"
 	"github.com/bubbleofmoon/rdp-broker/internal/cli"
 	"github.com/bubbleofmoon/rdp-broker/internal/obs"
 	"github.com/bubbleofmoon/rdp-broker/internal/proto"
 	"github.com/bubbleofmoon/rdp-broker/internal/server"
+	"github.com/bubbleofmoon/rdp-broker/internal/tui"
+	"github.com/bubbleofmoon/rdp-broker/internal/updater"
+	"github.com/bubbleofmoon/rdp-broker/internal/version"
 )
 
 const (
@@ -23,15 +29,68 @@ const (
 	defaultReplayFile   = "./rdp-broker-replay.log"
 )
 
+type serverRunnerDeps struct {
+	runTUI     func(context.Context, tui.ServerBackend, tui.Options) error
+	runUpdater func(context.Context, updater.Options, io.Writer, string) error
+}
+
+func (d serverRunnerDeps) tuiRunner() func(context.Context, tui.ServerBackend, tui.Options) error {
+	if d.runTUI != nil {
+		return d.runTUI
+	}
+	return tui.RunServer
+}
+
+func (d serverRunnerDeps) updaterRunner() func(context.Context, updater.Options, io.Writer, string) error {
+	if d.runUpdater != nil {
+		return d.runUpdater
+	}
+	return cli.RunUpdate
+}
+
 type serverCLIOptions struct {
-	Config    server.Config
-	PrintLink string
+	Config              server.Config
+	Version             bool
+	Update              bool
+	NoUpdateCheck       bool
+	Attach              bool
+	AttachAdminExplicit bool
+	AttachCertPin       string
+	AttachToken         string
+	AttachTokenExplicit bool
+	AttachStatePath     string
+	AttachStateDisabled bool
+	PrintLink           string
+	TUIMode             tui.Mode
+	CheckStatePath      string
+	AlreadyRunning      *adminapi.RuntimeState
+}
+
+func liveRunningServerState(statePath string) (adminapi.RuntimeState, bool) {
+	if strings.TrimSpace(statePath) == "" {
+		return adminapi.RuntimeState{}, false
+	}
+	st, err := adminapi.ReadRuntimeState(statePath)
+	if err != nil {
+		return adminapi.RuntimeState{}, false
+	}
+	if st.PID <= 0 || st.PID == os.Getpid() || !adminapi.IsProcessAlive(st.PID) {
+		return adminapi.RuntimeState{}, false
+	}
+	return st, true
+}
+
+func formatAlreadyRunningHint(st adminapi.RuntimeState) string {
+	return fmt.Sprintf("server already running (pid=%d, admin_addr=%s); run `rdp-broker-server -attach` to attach to its TUI", st.PID, st.AdminAddr)
 }
 
 func parseServerArgs(args []string, errOut io.Writer) (server.Config, error) {
 	opts, err := parseServerCLI(args, errOut)
 	if err != nil {
 		return server.Config{}, err
+	}
+	if opts.AlreadyRunning != nil {
+		return server.Config{}, errors.New(formatAlreadyRunningHint(*opts.AlreadyRunning))
 	}
 	return opts.Config, nil
 }
@@ -42,30 +101,150 @@ func parseServerCLI(args []string, errOut io.Writer) (serverCLIOptions, error) {
 		fs.SetOutput(errOut)
 	}
 	listenAddr := fs.String("listen", ":3389", "TCP listen address")
+	publicHost := fs.String("public-host", "", "Optional public host[:port] advertised in status and rdpbroker:// share links")
 	fallbackAddr := fs.String("fallback", "127.0.0.1:33890", "Real xrdp decoy backend for active probes")
-	pskStr := fs.String("psk", cli.DefaultDevPSK, "Pre-shared key (prefer -psk-file or RDP_BROKER_PSK)")
+	pskStr := fs.String("psk", "", "Pre-shared key (prefer -psk-file or RDP_BROKER_PSK)")
 	pskFile := fs.String("psk-file", "", "Path to file containing pre-shared key (overrides -psk and RDP_BROKER_PSK)")
 	certFile := fs.String("cert", "", "Optional TLS cert PEM (with -key; auto-persists ./rdp-broker-cert.pem if both omitted)")
 	keyFile := fs.String("key", "", "Optional TLS key PEM (with -cert; auto-persists ./rdp-broker-key.pem if both omitted)")
 	allowPrivate := fs.Bool("allow-private", false, "Allow proxy egress to loopback/private/link-local targets (dev/test only)")
 	replayFile := fs.String("replay-file", defaultReplayFile, "Path to persistent knock replay log (empty disables disk persistence)")
 	logLevel := fs.String("log-level", "info", "Log verbosity: info or debug")
-	adminAddr := fs.String("admin", "", "Optional read-only HTTP admin listen address (e.g. 127.0.0.1:9090)")
-	adminToken := fs.String("admin-token", "", "Optional bearer token for -admin (required for non-loopback -admin binds)")
+	tuiFlag := fs.String("tui", string(tui.ModeAuto), "Interactive CLI TUI mode: auto, on, or off")
+	adminAddr := fs.String("admin", "", "Optional HTTP/HTTPS admin listen address (e.g. 127.0.0.1:9090)")
+	adminToken := fs.String("admin-token", "", "Optional bearer token for -admin / -attach (required for non-loopback -admin binds)")
+	adminTokenFile := fs.String("admin-token-file", "", "Path to file containing bearer token for -admin / -attach (overrides -admin-token and RDP_BROKER_ADMIN_TOKEN)")
+	adminCertPin := fs.String("admin-cert-pin", "", "Optional SHA-256 cert pin for -attach over HTTPS (sha256:<hex>)")
+	stateFile := fs.String("state-file", "", "Optional runtime state file path (defaults to user config dir when -admin is set; pass -state-file= to disable)")
 	pprofEnabled := fs.Bool("pprof", false, "Enable /debug/pprof/ on -admin (requires -admin)")
+	attach := fs.Bool("attach", false, "Attach interactive TUI to a running server via its Admin API without stopping it")
 	printLink := fs.String("print-link", "", "Print single-line rdpbroker:// share link for <host[:port]> to stdout and exit")
+	showVersion := fs.Bool("version", false, "Print build version metadata and exit")
+	doUpdate := fs.Bool("update", false, "Check GitHub Releases and self-update the binary, then exit")
+	noUpdateCheck := fs.Bool("no-update-check", false, "Disable automatic GitHub release check on interactive TUI startup")
 	if err := fs.Parse(args); err != nil {
 		return serverCLIOptions{}, err
 	}
+	if *showVersion {
+		return serverCLIOptions{Version: true}, nil
+	}
+	visited := make(map[string]bool)
+	fs.Visit(func(f *flag.Flag) {
+		visited[f.Name] = true
+	})
+
+	if *doUpdate {
+		if *attach {
+			return serverCLIOptions{}, errors.New("-update cannot be combined with -attach")
+		}
+		if strings.TrimSpace(*printLink) != "" {
+			return serverCLIOptions{}, errors.New("-update cannot be combined with -print-link")
+		}
+		return serverCLIOptions{Update: true}, nil
+	}
+
+	tuiMode, err := tui.ParseMode(*tuiFlag)
+	if err != nil {
+		return serverCLIOptions{}, err
+	}
+
+	resolvedAdminToken, tokenExplicit, err := cli.ResolveAdminTokenFromFlagSet(fs, *adminTokenFile, *adminToken)
+	if err != nil {
+		return serverCLIOptions{}, err
+	}
+
+	stateFileSet := visited["state-file"]
+	trimmedStateFile := strings.TrimSpace(*stateFile)
+
+	if *attach {
+		for _, incompatible := range []string{
+			"print-link", "listen", "public-host", "fallback",
+			"psk", "psk-file", "cert", "key",
+			"allow-private", "replay-file", "log-level", "pprof",
+		} {
+			if visited[incompatible] {
+				return serverCLIOptions{}, fmt.Errorf("-attach cannot be combined with -%s", incompatible)
+			}
+		}
+		if tuiMode == tui.ModeOff {
+			return serverCLIOptions{}, errors.New("-attach cannot be combined with -tui=off")
+		}
+		adminExplicit := visited["admin"]
+		trimmedAdmin := strings.TrimSpace(*adminAddr)
+		if adminExplicit && trimmedAdmin == "" {
+			return serverCLIOptions{}, errors.New("-admin cannot be empty with -attach")
+		}
+		stateDisabled := stateFileSet && trimmedStateFile == ""
+		if !adminExplicit && stateDisabled {
+			return serverCLIOptions{}, errors.New("-attach requires -admin or a non-empty -state-file")
+		}
+		attachStatePath := trimmedStateFile
+		if !stateDisabled && attachStatePath == "" {
+			defaultState, derr := adminapi.DefaultStatePath(adminapi.ServerStateFile)
+			if derr != nil && !adminExplicit {
+				return serverCLIOptions{}, derr
+			}
+			attachStatePath = defaultState
+		}
+		trimmedAdminCertPin := strings.TrimSpace(*adminCertPin)
+		if trimmedAdminCertPin != "" {
+			parsedPin, perr := proto.ParseCertPin(trimmedAdminCertPin)
+			if perr != nil {
+				return serverCLIOptions{}, fmt.Errorf("invalid -admin-cert-pin: %w", perr)
+			}
+			trimmedAdminCertPin = parsedPin.String()
+		}
+		return serverCLIOptions{
+			Config: server.Config{
+				AdminAddr: trimmedAdmin,
+			},
+			Attach:              true,
+			NoUpdateCheck:       *noUpdateCheck,
+			AttachAdminExplicit: adminExplicit,
+			AttachCertPin:       trimmedAdminCertPin,
+			AttachToken:         resolvedAdminToken,
+			AttachTokenExplicit: tokenExplicit,
+			AttachStatePath:     attachStatePath,
+			AttachStateDisabled: stateDisabled,
+			TUIMode:             tuiMode,
+		}, nil
+	}
+	if strings.TrimSpace(*adminCertPin) != "" {
+		return serverCLIOptions{}, errors.New("-admin-cert-pin can only be used with -attach")
+	}
+
 	if strings.TrimSpace(*logLevel) == "" {
 		return serverCLIOptions{}, errors.New("invalid -log-level: empty value")
 	}
+	resolvedStateFile := trimmedStateFile
+	if !stateFileSet && strings.TrimSpace(*adminAddr) != "" {
+		defaultState, derr := adminapi.DefaultStatePath(adminapi.ServerStateFile)
+		if derr != nil {
+			return serverCLIOptions{}, derr
+		}
+		resolvedStateFile = defaultState
+	}
+	checkStatePath := resolvedStateFile
+	if checkStatePath == "" && !stateFileSet {
+		if defaultState, derr := adminapi.DefaultStatePath(adminapi.ServerStateFile); derr == nil {
+			checkStatePath = defaultState
+		}
+	}
 	psk, err := cli.ResolvePSKFromFlagSet(fs, *pskFile, *pskStr)
 	if err != nil {
+		if len(visited) == 0 {
+			if st, live := liveRunningServerState(checkStatePath); live {
+				return serverCLIOptions{
+					AlreadyRunning: &st,
+					CheckStatePath: checkStatePath,
+				}, nil
+			}
+		}
 		return serverCLIOptions{}, err
 	}
 	cfg := server.Config{
 		ListenAddr:   *listenAddr,
+		PublicHost:   strings.TrimSpace(*publicHost),
 		FallbackAddr: *fallbackAddr,
 		PSK:          psk,
 		CertFile:     *certFile,
@@ -74,7 +253,8 @@ func parseServerCLI(args []string, errOut io.Writer) (serverCLIOptions, error) {
 		ReplayFile:   *replayFile,
 		LogLevel:     strings.ToLower(strings.TrimSpace(*logLevel)),
 		AdminAddr:    strings.TrimSpace(*adminAddr),
-		AdminToken:   *adminToken,
+		AdminToken:   resolvedAdminToken,
+		StateFile:    resolvedStateFile,
 		Pprof:        *pprofEnabled,
 	}
 	if cfg.CertFile == "" && cfg.KeyFile == "" {
@@ -85,8 +265,11 @@ func parseServerCLI(args []string, errOut io.Writer) (serverCLIOptions, error) {
 		return serverCLIOptions{}, err
 	}
 	return serverCLIOptions{
-		Config:    cfg,
-		PrintLink: strings.TrimSpace(*printLink),
+		Config:         cfg,
+		NoUpdateCheck:  *noUpdateCheck,
+		PrintLink:      strings.TrimSpace(*printLink),
+		TUIMode:        tuiMode,
+		CheckStatePath: checkStatePath,
 	}, nil
 }
 
@@ -102,10 +285,10 @@ func newServerWithConfig(cfg server.Config, logger *log.Logger) (*server.Server,
 	if logger != nil {
 		cfg.Logger = logger
 	} else {
-		store := obs.NewLogStore(obs.LogStoreOptions{
-			LevelString: cfg.LogLevel,
-			PlainWriter: os.Stderr,
-		})
+		store, err := cli.NewLogStore(cfg.LogLevel, os.Stderr)
+		if err != nil {
+			return nil, err
+		}
 		store.Redactor().RegisterSecret(cfg.PSK)
 		store.Redactor().RegisterSecretString(cfg.AdminToken)
 		cfg.LogStore = store
@@ -113,13 +296,45 @@ func newServerWithConfig(cfg server.Config, logger *log.Logger) (*server.Server,
 	return server.New(cfg)
 }
 
+func runServerUpdate(stdout, stderr io.Writer, sigCh <-chan os.Signal, deps serverRunnerDeps) int {
+	ctx, cancel := cli.SignalContext(sigCh)
+	defer cancel()
+	if err := deps.updaterRunner()(ctx, updater.Options{
+		Role:           updater.RoleServer,
+		CurrentVersion: version.Version,
+	}, stdout, "Restart the service manually when ready: sudo systemctl restart rdp-broker-server"); err != nil {
+		fmt.Fprintf(stderr, "update: %v\n", err)
+		return 1
+	}
+	return 0
+}
+
 func runServer(args []string, stdout, stderr io.Writer, sigCh <-chan os.Signal) int {
+	return runServerWithDeps(args, stdout, stderr, sigCh, serverRunnerDeps{})
+}
+
+func runServerWithDeps(args []string, stdout, stderr io.Writer, sigCh <-chan os.Signal, deps serverRunnerDeps) int {
+	updater.CleanupOldBinary("")
 	opts, err := parseServerCLI(args, stderr)
 	if err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return 0
 		}
 		fmt.Fprintf(stderr, "init: %v\n", err)
+		return 1
+	}
+	if opts.Version {
+		fmt.Fprintln(stdout, version.Format("rdp-broker-server"))
+		return 0
+	}
+	if opts.Update {
+		return runServerUpdate(stdout, stderr, sigCh, deps)
+	}
+	if opts.Attach {
+		return runServerAttach(opts, stdout, stderr, sigCh, deps)
+	}
+	if opts.AlreadyRunning != nil {
+		fmt.Fprintln(stderr, formatAlreadyRunningHint(*opts.AlreadyRunning))
 		return 1
 	}
 
@@ -147,7 +362,26 @@ func runServer(args []string, stdout, stderr io.Writer, sigCh <-chan os.Signal) 
 		return 0
 	}
 
-	srv, err := newServerWithConfig(opts.Config, nil)
+	if st, live := liveRunningServerState(opts.CheckStatePath); live {
+		fmt.Fprintln(stderr, formatAlreadyRunningHint(st))
+		return 1
+	}
+
+	useTUI := tui.ShouldEnableTUI(opts.TUIMode, stdout, stderr)
+	var plainOut io.Writer = stderr
+	if useTUI {
+		plainOut = nil
+	}
+	store, err := cli.NewLogStore(opts.Config.LogLevel, plainOut)
+	if err != nil {
+		fmt.Fprintf(stderr, "init: %v\n", err)
+		return 1
+	}
+	store.Redactor().RegisterSecret(opts.Config.PSK)
+	store.Redactor().RegisterSecretString(opts.Config.AdminToken)
+	opts.Config.LogStore = store
+
+	srv, err := server.New(opts.Config)
 	if err != nil {
 		fmt.Fprintf(stderr, "init: %v\n", err)
 		return 1
@@ -157,12 +391,132 @@ func runServer(args []string, stdout, stderr io.Writer, sigCh <-chan os.Signal) 
 		return 1
 	}
 
-	if sigCh != nil {
+	exitCode := 0
+	if useTUI {
+		ctx, cancel := cli.SignalContext(sigCh)
+		if err := deps.tuiRunner()(ctx, tui.NewLocalServerBackend(srv), tui.Options{
+			Output:        stdout,
+			Version:       version.Version,
+			NoUpdateCheck: opts.NoUpdateCheck,
+		}); err != nil && ctx.Err() == nil {
+			fmt.Fprintf(stderr, "tui: %v\n", err)
+			exitCode = 1
+		}
+		cancel()
+		store.SetPlainWriter(stderr)
+	} else if sigCh != nil {
 		<-sigCh
 	}
 	srv.LogStore().Logger("server").Info("[server] shutting down")
 	_ = srv.Close()
-	return 0
+	return exitCode
+}
+
+func sanitizeServerAttachErr(store *obs.LogStore, token string, err error) string {
+	msg := err.Error()
+	if store != nil {
+		msg = store.Redactor().StripSecrets(msg)
+	} else if token != "" {
+		r := obs.NewLogStore(obs.LogStoreOptions{}).Redactor()
+		r.RegisterSecretString(token)
+		msg = r.StripSecrets(msg)
+	}
+	return obs.SanitizeTerminal(msg)
+}
+
+func runServerAttach(opts serverCLIOptions, stdout, stderr io.Writer, sigCh <-chan os.Signal, deps serverRunnerDeps) int {
+	remoteCfg, err := resolveAttachRemoteConfig(opts)
+	if err != nil {
+		fmt.Fprintf(stderr, "attach: %s\n", sanitizeServerAttachErr(nil, opts.AttachToken, err))
+		return 1
+	}
+	remote, err := tui.NewRemoteServerBackend(remoteCfg)
+	if err != nil {
+		fmt.Fprintf(stderr, "attach: %s\n", sanitizeServerAttachErr(nil, remoteCfg.Token, err))
+		return 1
+	}
+	defer remote.Close()
+
+	ctx, cancel := cli.SignalContext(sigCh)
+	defer cancel()
+
+	initCtx, initCancel := context.WithTimeout(ctx, 2*time.Second)
+	pollErr := remote.Sync(initCtx)
+	initCancel()
+	if tui.IsRemoteAuthError(pollErr) {
+		fmt.Fprintf(stderr, "attach: %s\n", sanitizeServerAttachErr(remote.LogStore(), remoteCfg.Token, pollErr))
+		return 1
+	}
+
+	exitCode := 0
+	if err := deps.tuiRunner()(ctx, remote, tui.Options{
+		Output:        stdout,
+		Version:       version.Version,
+		NoUpdateCheck: opts.NoUpdateCheck,
+	}); err != nil && ctx.Err() == nil {
+		fmt.Fprintf(stderr, "attach tui: %s\n", sanitizeServerAttachErr(remote.LogStore(), remoteCfg.Token, err))
+		exitCode = 1
+	}
+	return exitCode
+}
+
+func resolveAttachRemoteConfig(opts serverCLIOptions) (adminapi.ClientConfig, error) {
+	if opts.AttachAdminExplicit {
+		cfg := adminapi.ClientConfig{
+			AdminAddr:       opts.Config.AdminAddr,
+			CertPin:         opts.AttachCertPin,
+			ExplicitCertPin: opts.AttachCertPin != "",
+			Token:           opts.AttachToken,
+			ExplicitToken:   opts.AttachTokenExplicit,
+		}
+		if !opts.AttachStateDisabled && opts.AttachStatePath != "" {
+			if st, err := adminapi.ReadRuntimeState(opts.AttachStatePath); err == nil &&
+				st.PID > 0 && adminapi.IsProcessAlive(st.PID) && adminapi.SameAdminAddr(st.AdminAddr, cfg.AdminAddr) {
+				if cfg.Token == "" && !cfg.ExplicitToken {
+					cfg.Token = st.Token
+				}
+				if cfg.CertPin == "" && !cfg.ExplicitCertPin && st.CertPin != "" {
+					cfg.CertPin = st.CertPin
+				}
+				if !strings.Contains(cfg.AdminAddr, "://") && st.AdminScheme != "" {
+					cfg.AdminScheme = st.AdminScheme
+				}
+				cfg.StateFile = opts.AttachStatePath
+			}
+		}
+		return cfg, nil
+	}
+
+	statePath := opts.AttachStatePath
+	if statePath == "" {
+		return adminapi.ClientConfig{}, errors.New("no running server state file path configured")
+	}
+	st, err := adminapi.ReadRuntimeState(statePath)
+	if err != nil {
+		return adminapi.ClientConfig{}, fmt.Errorf("no running server found at %q: %w (start server with -admin or pass -admin <addr>)", statePath, err)
+	}
+	if st.PID <= 0 || !adminapi.IsProcessAlive(st.PID) {
+		return adminapi.ClientConfig{}, fmt.Errorf("server recorded in %q (pid=%d, admin_addr=%s) is not running (stale runtime state file)", statePath, st.PID, st.AdminAddr)
+	}
+	token := st.Token
+	if opts.AttachTokenExplicit {
+		token = opts.AttachToken
+	}
+	certPin := st.CertPin
+	certPinExplicit := opts.AttachCertPin != ""
+	if certPinExplicit {
+		certPin = opts.AttachCertPin
+	}
+	return adminapi.ClientConfig{
+		AdminAddr:        st.AdminAddr,
+		AdminScheme:      st.AdminScheme,
+		CertPin:          certPin,
+		ExplicitCertPin:  certPinExplicit,
+		Token:            token,
+		ExplicitToken:    opts.AttachTokenExplicit,
+		StateFile:        statePath,
+		AllowStateReload: true,
+	}, nil
 }
 
 func main() {

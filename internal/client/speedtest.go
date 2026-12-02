@@ -14,6 +14,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/bubbleofmoon/rdp-broker/internal/obs"
 )
 
 const (
@@ -35,28 +37,46 @@ const (
 	// DefaultSpeedTestLatencyProbes is the number of warm HTTP requests after the cold probe.
 	DefaultSpeedTestLatencyProbes = 5
 
-	defaultSpeedTestTimeout = 90 * time.Second
+	// MaxSpeedTestMultiStreams caps parallel download streams in SpeedTestOptions.
+	MaxSpeedTestMultiStreams = 32
+	// MaxSpeedTestLatencyProbes caps warm HTTP latency probes in SpeedTestOptions.
+	MaxSpeedTestLatencyProbes = 50
+	// MaxSpeedTestTimeout caps total speedtest duration in SpeedTestOptions.
+	MaxSpeedTestTimeout = 60 * time.Second
+	// maxSpeedTestSmallRespBytes caps latency probe and upload response bodies.
+	maxSpeedTestSmallRespBytes int64 = 64 << 10
+	// MaxSpeedTestBytes caps per-phase byte counts in SpeedTestOptions (256 MiB).
+	MaxSpeedTestBytes int64 = 256 << 20
+
+	defaultSpeedTestTimeout = 60 * time.Second
 )
 
 // SpeedTestOptions configures built-in client latency and bandwidth measurements.
 type SpeedTestOptions struct {
-	LatencyURL       string
-	DownloadURL      string
-	UploadURL        string
-	DownloadBytes    int64
-	MultiStreams     int
-	MultiStreamBytes int64
-	UploadBytes      int64
-	LatencyProbes    int
-	SkipUpload       bool
-	Timeout          time.Duration
+	LatencyURL       string        `json:"latency_url,omitempty"`
+	DownloadURL      string        `json:"download_url,omitempty"`
+	UploadURL        string        `json:"upload_url,omitempty"`
+	DownloadBytes    int64         `json:"download_bytes,omitempty"`
+	MultiStreams     int           `json:"multi_streams,omitempty"`
+	MultiStreamBytes int64         `json:"multi_stream_bytes,omitempty"`
+	UploadBytes      int64         `json:"upload_bytes,omitempty"`
+	LatencyProbes    int           `json:"latency_probes,omitempty"`
+	SkipUpload       bool          `json:"skip_upload,omitempty"`
+	Timeout          time.Duration `json:"timeout,omitempty"`
 }
 
 // SpeedTestProgress describes incremental phase transitions during a speed test.
 type SpeedTestProgress struct {
-	Phase   int
-	Total   int
-	Message string
+	Phase   int    `json:"phase"`
+	Total   int    `json:"total"`
+	Message string `json:"message"`
+}
+
+// SpeedTestStreamEvent is one NDJSON line emitted by POST /api/v1/speedtest.
+type SpeedTestStreamEvent struct {
+	Type     string             `json:"type"`
+	Progress *SpeedTestProgress `json:"progress,omitempty"`
+	Report   *SpeedTestReport   `json:"report,omitempty"`
 }
 
 // LatencyResult summarizes cold and warm HTTP TTFB latency measurements.
@@ -89,11 +109,27 @@ type SpeedTestReport struct {
 	SingleUpload   ThroughputResult `json:"single_upload"`
 	MultiStreams   int              `json:"multi_streams"`
 	Cancelled      bool             `json:"cancelled,omitempty"`
+	Conflict       bool             `json:"conflict,omitempty"`
+}
+
+// Redacted returns a copy of r with secrets stripped and, when privacy is true,
+// ServerAddr and error text masked.
+func (r SpeedTestReport) Redacted(red *obs.Redactor, privacy bool) SpeedTestReport {
+	if red == nil {
+		red = &obs.Redactor{}
+	}
+	out := r
+	out.ServerAddr = red.MaskHostIf(out.ServerAddr, privacy)
+	out.Latency.Error = red.RedactText(out.Latency.Error, privacy)
+	out.SingleDownload.Error = red.RedactText(out.SingleDownload.Error, privacy)
+	out.MultiDownload.Error = red.RedactText(out.MultiDownload.Error, privacy)
+	out.SingleUpload.Error = red.RedactText(out.SingleUpload.Error, privacy)
+	return out
 }
 
 // Passed reports whether every enabled speed test phase succeeded without error.
 func (r SpeedTestReport) Passed() bool {
-	if r.Cancelled || r.Latency.Error != "" || r.SingleDownload.Error != "" || r.MultiDownload.Error != "" {
+	if r.Conflict || r.Cancelled || r.Latency.Error != "" || r.SingleDownload.Error != "" || r.MultiDownload.Error != "" {
 		return false
 	}
 	if !r.SingleUpload.Skipped && r.SingleUpload.Error != "" {
@@ -166,23 +202,23 @@ func (r SpeedTestReport) WriteReport(w io.Writer) error {
 // Validate checks that any explicitly provided SpeedTestOptions values are valid.
 // Zero values mean "use default" and are populated by normalizeSpeedTestOptions.
 func (o SpeedTestOptions) Validate() error {
-	if o.DownloadBytes < 0 {
-		return errors.New("speedtest DownloadBytes must not be negative")
+	if o.DownloadBytes < 0 || o.DownloadBytes > MaxSpeedTestBytes {
+		return fmt.Errorf("speedtest DownloadBytes must be between 0 and %d", MaxSpeedTestBytes)
 	}
-	if o.MultiStreams < 0 {
-		return errors.New("speedtest MultiStreams must not be negative")
+	if o.MultiStreams < 0 || o.MultiStreams > MaxSpeedTestMultiStreams {
+		return fmt.Errorf("speedtest MultiStreams must be between 0 and %d", MaxSpeedTestMultiStreams)
 	}
-	if o.MultiStreamBytes < 0 {
-		return errors.New("speedtest MultiStreamBytes must not be negative")
+	if o.MultiStreamBytes < 0 || o.MultiStreamBytes > MaxSpeedTestBytes {
+		return fmt.Errorf("speedtest MultiStreamBytes must be between 0 and %d", MaxSpeedTestBytes)
 	}
-	if o.UploadBytes < 0 {
-		return errors.New("speedtest UploadBytes must not be negative")
+	if o.UploadBytes < 0 || o.UploadBytes > MaxSpeedTestBytes {
+		return fmt.Errorf("speedtest UploadBytes must be between 0 and %d", MaxSpeedTestBytes)
 	}
-	if o.LatencyProbes < 0 {
-		return errors.New("speedtest LatencyProbes must not be negative")
+	if o.LatencyProbes < 0 || o.LatencyProbes > MaxSpeedTestLatencyProbes {
+		return fmt.Errorf("speedtest LatencyProbes must be between 0 and %d", MaxSpeedTestLatencyProbes)
 	}
-	if o.Timeout < 0 {
-		return errors.New("speedtest Timeout must not be negative")
+	if o.Timeout < 0 || o.Timeout > MaxSpeedTestTimeout {
+		return fmt.Errorf("speedtest Timeout must be between 0 and %s", MaxSpeedTestTimeout)
 	}
 	return nil
 }
@@ -225,7 +261,6 @@ func RunSpeedTest(ctx context.Context, cfg Config, opts SpeedTestOptions, onProg
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	opts = normalizeSpeedTestOptions(opts)
 	c := New(cfg)
 	defer func() { _ = c.Close() }()
 	return c.RunSpeedTest(ctx, opts, onProgress)
@@ -282,7 +317,7 @@ func (c *Client) RunSpeedTest(ctx context.Context, opts SpeedTestOptions, onProg
 	if runCtx.Err() == nil {
 		emit(2, fmt.Sprintf("Single-stream download (%s)...", formatSIBytes(opts.DownloadBytes)))
 		dlURL := formatBytesURL(opts.DownloadURL, opts.DownloadBytes)
-		report.SingleDownload = measureSingleDownload(runCtx, httpClient, dlURL)
+		report.SingleDownload = measureSingleDownload(runCtx, httpClient, dlURL, opts.DownloadBytes)
 	} else {
 		report.SingleDownload.Error = runCtx.Err().Error()
 	}
@@ -290,7 +325,7 @@ func (c *Client) RunSpeedTest(ctx context.Context, opts SpeedTestOptions, onProg
 	if runCtx.Err() == nil {
 		emit(3, fmt.Sprintf("%d-stream download (%d x %s)...", opts.MultiStreams, opts.MultiStreams, formatSIBytes(opts.MultiStreamBytes)))
 		multiURL := formatBytesURL(opts.DownloadURL, opts.MultiStreamBytes)
-		report.MultiDownload = measureMultiDownload(runCtx, httpClient, multiURL, opts.MultiStreams)
+		report.MultiDownload = measureMultiDownload(runCtx, httpClient, multiURL, opts.MultiStreams, opts.MultiStreamBytes)
 	} else {
 		report.MultiDownload.Error = runCtx.Err().Error()
 	}
@@ -369,15 +404,24 @@ func probeHTTPTTFB(ctx context.Context, hc *http.Client, targetURL string) (time
 	if err != nil {
 		return 0, err
 	}
-	_, _ = io.Copy(io.Discard, resp.Body)
+	_, drainErr := drainCapped(resp.Body, maxSpeedTestSmallRespBytes)
 	_ = resp.Body.Close()
 	if resp.StatusCode >= 400 {
 		return 0, fmt.Errorf("unexpected HTTP status %d", resp.StatusCode)
 	}
-	if firstByteAt.IsZero() {
-		return time.Since(reqStart), nil
+	if drainErr != nil {
+		return 0, drainErr
 	}
-	return firstByteAt.Sub(reqStart), nil
+	var d time.Duration
+	if firstByteAt.IsZero() {
+		d = time.Since(reqStart)
+	} else {
+		d = firstByteAt.Sub(reqStart)
+	}
+	if d <= 0 {
+		d = time.Microsecond
+	}
+	return d, nil
 }
 
 func durationStats(vals []time.Duration) (minD, medD, maxD time.Duration) {
@@ -398,16 +442,16 @@ func durationStats(vals []time.Duration) (minD, medD, maxD time.Duration) {
 	return minD, medD, maxD
 }
 
-func measureSingleDownload(ctx context.Context, hc *http.Client, targetURL string) ThroughputResult {
+func measureSingleDownload(ctx context.Context, hc *http.Client, targetURL string, maxBytes int64) ThroughputResult {
 	start := time.Now()
-	n, err := fetchAndDiscard(ctx, hc, targetURL)
+	n, err := fetchAndDiscard(ctx, hc, targetURL, maxBytes)
 	if err != nil {
 		return ThroughputResult{Error: err.Error()}
 	}
 	return buildThroughputResult(n, time.Since(start))
 }
 
-func measureMultiDownload(ctx context.Context, hc *http.Client, targetURL string, streams int) ThroughputResult {
+func measureMultiDownload(ctx context.Context, hc *http.Client, targetURL string, streams int, maxBytes int64) ThroughputResult {
 	var totalBytes atomic.Int64
 	var firstErr atomic.Value
 	var wg sync.WaitGroup
@@ -417,10 +461,13 @@ func measureMultiDownload(ctx context.Context, hc *http.Client, targetURL string
 
 	start := time.Now()
 	for i := 0; i < streams; i++ {
+		if multiCtx.Err() != nil {
+			break
+		}
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			n, err := fetchAndDiscard(multiCtx, hc, targetURL)
+			n, err := fetchAndDiscard(multiCtx, hc, targetURL, maxBytes)
 			if err != nil {
 				if firstErr.CompareAndSwap(nil, err.Error()) {
 					cancel()
@@ -435,10 +482,30 @@ func measureMultiDownload(ctx context.Context, hc *http.Client, targetURL string
 	if errAny := firstErr.Load(); errAny != nil {
 		return ThroughputResult{Error: errAny.(string)}
 	}
+	if err := multiCtx.Err(); err != nil {
+		return ThroughputResult{Error: err.Error()}
+	}
 	return buildThroughputResult(totalBytes.Load(), time.Since(start))
 }
 
-func fetchAndDiscard(ctx context.Context, hc *http.Client, targetURL string) (int64, error) {
+func drainCapped(r io.Reader, limit int64) (int64, error) {
+	if limit <= 0 || limit > MaxSpeedTestBytes {
+		limit = MaxSpeedTestBytes
+	}
+	n, err := io.Copy(io.Discard, io.LimitReader(r, limit+1))
+	if err != nil {
+		return n, err
+	}
+	if n > limit {
+		return n, fmt.Errorf("response body exceeded %d byte limit", limit)
+	}
+	return n, nil
+}
+
+func fetchAndDiscard(ctx context.Context, hc *http.Client, targetURL string, maxBytes int64) (int64, error) {
+	if maxBytes <= 0 || maxBytes > MaxSpeedTestBytes {
+		maxBytes = MaxSpeedTestBytes
+	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, targetURL, nil)
 	if err != nil {
 		return 0, err
@@ -447,7 +514,7 @@ func fetchAndDiscard(ctx context.Context, hc *http.Client, targetURL string) (in
 	if err != nil {
 		return 0, err
 	}
-	n, copyErr := io.Copy(io.Discard, resp.Body)
+	n, copyErr := drainCapped(resp.Body, maxBytes)
 	_ = resp.Body.Close()
 	if copyErr != nil {
 		return n, copyErr
@@ -461,15 +528,30 @@ func fetchAndDiscard(ctx context.Context, hc *http.Client, targetURL string) (in
 	return n, nil
 }
 
+type countingReader struct {
+	r io.Reader
+	n atomic.Int64
+}
+
+func (c *countingReader) Read(p []byte) (int, error) {
+	n, err := c.r.Read(p)
+	if n > 0 {
+		c.n.Add(int64(n))
+	}
+	return n, err
+}
+
 func measureSingleUpload(ctx context.Context, hc *http.Client, targetURL string, uploadBytes int64) ThroughputResult {
 	pattern := make([]byte, 64*1024)
 	if _, err := rand.Read(pattern); err != nil {
 		return ThroughputResult{Error: err.Error()}
 	}
-	body := &repeatReader{buf: pattern, remaining: uploadBytes}
+	counter := &countingReader{
+		r: &repeatReader{buf: pattern, remaining: uploadBytes},
+	}
 
 	start := time.Now()
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, targetURL, body)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, targetURL, counter)
 	if err != nil {
 		return ThroughputResult{Error: err.Error()}
 	}
@@ -480,12 +562,15 @@ func measureSingleUpload(ctx context.Context, hc *http.Client, targetURL string,
 	if err != nil {
 		return ThroughputResult{Error: err.Error()}
 	}
-	_, _ = io.Copy(io.Discard, resp.Body)
+	_, drainErr := drainCapped(resp.Body, maxSpeedTestSmallRespBytes)
 	_ = resp.Body.Close()
 	if resp.StatusCode >= 400 {
 		return ThroughputResult{Error: fmt.Sprintf("unexpected HTTP status %d", resp.StatusCode)}
 	}
-	return buildThroughputResult(uploadBytes, time.Since(start))
+	if drainErr != nil {
+		return ThroughputResult{Error: drainErr.Error()}
+	}
+	return buildThroughputResult(counter.n.Load(), time.Since(start))
 }
 
 type repeatReader struct {

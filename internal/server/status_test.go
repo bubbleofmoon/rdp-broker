@@ -3,6 +3,7 @@ package server
 import (
 	"bytes"
 	"encoding/binary"
+	"errors"
 	"io"
 	"log"
 	"net"
@@ -13,6 +14,7 @@ import (
 	"time"
 
 	"github.com/bubbleofmoon/rdp-broker/internal/proto"
+	"github.com/bubbleofmoon/rdp-broker/internal/version"
 	utls "github.com/refraction-networking/utls"
 )
 
@@ -154,6 +156,9 @@ func TestServerStatusSnapshotKnockAndDecoyAttribution(t *testing.T) {
 	defer srv.Close()
 
 	st0 := srv.Status()
+	if st0.Version != version.Version {
+		t.Fatalf("Version = %q, want %q", st0.Version, version.Version)
+	}
 	if st0.ListenAddr != srv.Addr().String() {
 		t.Fatalf("ListenAddr = %q, want %q", st0.ListenAddr, srv.Addr().String())
 	}
@@ -264,5 +269,164 @@ func TestServerStatusSnapshotKnockAndDecoyAttribution(t *testing.T) {
 	}
 	if !sawInvalidHMAC || !sawReplay || !sawSkew {
 		t.Fatalf("missing structured knock reasons in LogStore: hmac=%v replay=%v skew=%v", sawInvalidHMAC, sawReplay, sawSkew)
+	}
+}
+
+func TestServerPublicHostResolutionLogLevelAndBuildLink(t *testing.T) {
+	t.Parallel()
+
+	fakePublicAndPrivateAddrs := func() ([]net.Addr, error) {
+		return []net.Addr{
+			&net.IPNet{IP: net.ParseIP("127.0.0.1"), Mask: net.CIDRMask(8, 32)},
+			&net.IPNet{IP: net.ParseIP("192.168.1.50"), Mask: net.CIDRMask(24, 32)},
+			&net.IPNet{IP: net.ParseIP("100.64.0.5"), Mask: net.CIDRMask(10, 32)},
+			&net.IPNet{IP: net.ParseIP("2001:db8::10"), Mask: net.CIDRMask(64, 128)},
+			&net.IPNet{IP: net.ParseIP("203.0.113.42"), Mask: net.CIDRMask(24, 32)},
+		}, nil
+	}
+	fakePrivateOnlyAddrs := func() ([]net.Addr, error) {
+		return []net.Addr{
+			&net.IPNet{IP: net.ParseIP("127.0.0.1"), Mask: net.CIDRMask(8, 32)},
+			&net.IPNet{IP: net.ParseIP("10.0.0.5"), Mask: net.CIDRMask(8, 32)},
+			&net.IPNet{IP: net.ParseIP("fe80::1"), Mask: net.CIDRMask(64, 128)},
+		}, nil
+	}
+	fakeIPv6OnlyAddrs := func() ([]net.Addr, error) {
+		return []net.Addr{
+			&net.IPNet{IP: net.ParseIP("127.0.0.1"), Mask: net.CIDRMask(8, 32)},
+			&net.IPNet{IP: net.ParseIP("2001:db8::99"), Mask: net.CIDRMask(64, 128)},
+		}, nil
+	}
+
+	// 1. Precedence: -public-host > non-wildcard -listen > public IPv4 > public IPv6 > empty.
+	if got := resolvePublicHost("vpn.example.com:8443", "127.0.0.1:3389", fakePublicAndPrivateAddrs); got != "vpn.example.com:8443" {
+		t.Fatalf("resolvePublicHost(-public-host) = %q, want vpn.example.com:8443", got)
+	}
+	if got := resolvePublicHost("", "198.51.100.7:3389", fakePublicAndPrivateAddrs); got != "198.51.100.7" {
+		t.Fatalf("resolvePublicHost(non-wildcard listen) = %q, want 198.51.100.7", got)
+	}
+	if got := resolvePublicHost("", "[2001:db8::5]:4443", fakePublicAndPrivateAddrs); got != "2001:db8::5" {
+		t.Fatalf("resolvePublicHost(non-wildcard ipv6 listen) = %q, want 2001:db8::5", got)
+	}
+	for _, wildcard := range []string{":3389", "0.0.0.0:3389", "[::]:3389"} {
+		if got := resolvePublicHost("", wildcard, fakePublicAndPrivateAddrs); got != "203.0.113.42" {
+			t.Fatalf("resolvePublicHost(wildcard=%q, v4+v6 NICs) = %q, want 203.0.113.42", wildcard, got)
+		}
+		if got := resolvePublicHost("", wildcard, fakeIPv6OnlyAddrs); got != "2001:db8::99" {
+			t.Fatalf("resolvePublicHost(wildcard=%q, v6-only NIC) = %q, want 2001:db8::99", wildcard, got)
+		}
+		if got := resolvePublicHost("", wildcard, fakePrivateOnlyAddrs); got != "" {
+			t.Fatalf("resolvePublicHost(wildcard=%q, private-only) = %q, want empty", wildcard, got)
+		}
+	}
+	if got := resolvePublicHost("", ":3389", nil); got != "" {
+		t.Fatalf("resolvePublicHost(nil ifaceAddrs) = %q, want empty", got)
+	}
+	if got := resolvePublicHost("", ":3389", func() ([]net.Addr, error) { return nil, errors.New("boom") }); got != "" {
+		t.Fatalf("resolvePublicHost(error ifaceAddrs) = %q, want empty", got)
+	}
+
+	// 2. Server with resolved host via PublicHost, SetLogLevel, and BuildConnectionLink.
+	const secretPSK = "slice1-secret-psk-99"
+	srv, err := New(Config{
+		ListenAddr: "127.0.0.1:0",
+		PublicHost: "edge.example.org",
+		PSK:        []byte(secretPSK),
+		LogLevel:   "info",
+		Logger:     log.New(io.Discard, "", 0),
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	if err := srv.Start(); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer srv.Close()
+
+	st := srv.Status()
+	if st.LogLevel != "info" {
+		t.Fatalf("Status().LogLevel = %q, want info", st.LogLevel)
+	}
+	if st.PublicHost != "edge.example.org" {
+		t.Fatalf("Status().PublicHost = %q, want edge.example.org", st.PublicHost)
+	}
+	if !st.LinkAvailable {
+		t.Fatal("Status().LinkAvailable = false, want true")
+	}
+
+	if err := srv.SetLogLevel("debug"); err != nil {
+		t.Fatalf("SetLogLevel(debug): %v", err)
+	}
+	if got := srv.Status().LogLevel; got != "debug" {
+		t.Fatalf("after SetLogLevel(debug), Status().LogLevel = %q", got)
+	}
+	if err := srv.SetLogLevel("bogus"); err == nil {
+		t.Fatal("expected error for SetLogLevel(bogus)")
+	}
+
+	link, err := srv.BuildConnectionLink("")
+	if err != nil {
+		t.Fatalf("BuildConnectionLink(\"\"): %v", err)
+	}
+	parsed, err := proto.ParseConnectionLink(link)
+	if err != nil {
+		t.Fatalf("ParseConnectionLink(%q): %v", link, err)
+	}
+	_, wantPort, _ := net.SplitHostPort(srv.Addr().String())
+	if parsed.ServerAddr != "edge.example.org:"+wantPort || string(parsed.PSK) != secretPSK {
+		t.Fatalf("unexpected parsed link: %+v (want port %s)", parsed, wantPort)
+	}
+
+	// Generated link must be registered on LogStore().Redactor() so logging it never leaks.
+	srv.LogStore().Logger("server").Info("link leak test", "msg", link)
+	for _, e := range srv.LogStore().Entries() {
+		plain := e.FormatPlain()
+		if strings.Contains(plain, secretPSK) || strings.Contains(plain, "rdpbroker://") {
+			t.Fatalf("Redactor failed to strip generated link/PSK: %s", plain)
+		}
+	}
+
+	// Override host takes precedence over Config.PublicHost.
+	overrideLink, err := srv.BuildConnectionLink("custom.example.net:9443")
+	if err != nil {
+		t.Fatalf("BuildConnectionLink(override): %v", err)
+	}
+	parsedOverride, err := proto.ParseConnectionLink(overrideLink)
+	if err != nil {
+		t.Fatalf("ParseConnectionLink(override): %v", err)
+	}
+	if parsedOverride.ServerAddr != "custom.example.net:9443" {
+		t.Fatalf("override ServerAddr = %q, want custom.example.net:9443", parsedOverride.ServerAddr)
+	}
+
+	// 3. Server with unresolved host reports LinkAvailable=false and errors on BuildConnectionLink("").
+	if resolveLocalNonPrivateIP(net.InterfaceAddrs) == "" {
+		srvUnresolved, err := New(Config{
+			ListenAddr: ":3389",
+			PSK:        []byte(secretPSK),
+			Logger:     log.New(io.Discard, "", 0),
+		})
+		if err != nil {
+			t.Fatalf("New(unresolved): %v", err)
+		}
+		defer srvUnresolved.Close()
+		stUn := srvUnresolved.Status()
+		if stUn.PublicHost != "" || stUn.LinkAvailable {
+			t.Fatalf("unresolved status = %+v, want empty PublicHost and LinkAvailable=false", stUn)
+		}
+		if _, err := srvUnresolved.BuildConnectionLink(""); !errors.Is(err, ErrPublicHostUnresolved) {
+			t.Fatalf("BuildConnectionLink(\"\") err = %v, want ErrPublicHostUnresolved", err)
+		}
+		manualLink, err := srvUnresolved.BuildConnectionLink("203.0.113.88")
+		if err != nil {
+			t.Fatalf("BuildConnectionLink(manual): %v", err)
+		}
+		parsedManual, err := proto.ParseConnectionLink(manualLink)
+		if err != nil {
+			t.Fatalf("ParseConnectionLink(manual): %v", err)
+		}
+		if parsedManual.ServerAddr != "203.0.113.88:3389" {
+			t.Fatalf("manual ServerAddr = %q, want 203.0.113.88:3389", parsedManual.ServerAddr)
+		}
 	}
 }

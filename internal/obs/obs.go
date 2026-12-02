@@ -68,7 +68,7 @@ func (e LogEntry) FormatPlain() string {
 	}
 	b.WriteString(ts.UTC().Format("2006-01-02T15:04:05.000Z"))
 	b.WriteByte(' ')
-	b.WriteString(e.Level)
+	b.WriteString(SanitizeTerminal(e.Level))
 	b.WriteByte(' ')
 	b.WriteString(e.FormatBody())
 	return b.String()
@@ -80,18 +80,18 @@ func (e LogEntry) FormatBody() string {
 	var b strings.Builder
 	if e.Component != "" && !strings.HasPrefix(e.Message, "[") {
 		b.WriteByte('[')
-		b.WriteString(e.Component)
+		b.WriteString(SanitizeTerminal(e.Component))
 		b.WriteString("] ")
 	}
-	b.WriteString(e.Message)
+	b.WriteString(SanitizeTerminal(e.Message))
 	for _, a := range e.Attrs {
 		if a.Key == "" {
 			continue
 		}
 		b.WriteByte(' ')
-		b.WriteString(a.Key)
+		b.WriteString(SanitizeTerminal(a.Key))
 		b.WriteByte('=')
-		b.WriteString(formatAttrValue(a.Value))
+		b.WriteString(formatAttrValue(SanitizeTerminal(a.Value)))
 	}
 	return b.String()
 }
@@ -277,6 +277,14 @@ func (s *LogStore) Entries() []LogEntry {
 // Query returns retained entries matching minimum level (if non-empty) capped
 // to the most recent limit entries (when limit > 0).
 func (s *LogStore) Query(minLevel string, limit int) []LogEntry {
+	return s.QuerySince(minLevel, 0, limit)
+}
+
+// QuerySince returns retained entries with Seq > sinceSeq matching minimum
+// level (if non-empty). When limit > 0, sinceSeq == 0 returns the most recent
+// limit entries while sinceSeq > 0 returns the earliest limit entries after
+// sinceSeq so cursor polling never skips entries.
+func (s *LogStore) QuerySince(minLevel string, sinceSeq uint64, limit int) []LogEntry {
 	var minLvl slog.Level
 	filterLevel := strings.TrimSpace(minLevel) != ""
 	if filterLevel {
@@ -288,18 +296,26 @@ func (s *LogStore) Query(minLevel string, limit int) []LogEntry {
 		return nil
 	}
 	var filtered []LogEntry
-	if !filterLevel {
+	if !filterLevel && sinceSeq == 0 {
 		filtered = all
 	} else {
 		filtered = make([]LogEntry, 0, len(all))
 		for _, e := range all {
-			if parseLevelString(e.Level) >= minLvl {
-				filtered = append(filtered, e)
+			if e.Seq <= sinceSeq {
+				continue
 			}
+			if filterLevel && parseLevelString(e.Level) < minLvl {
+				continue
+			}
+			filtered = append(filtered, e)
 		}
 	}
 	if limit > 0 && len(filtered) > limit {
-		filtered = filtered[len(filtered)-limit:]
+		if sinceSeq > 0 {
+			filtered = filtered[:limit]
+		} else {
+			filtered = filtered[len(filtered)-limit:]
+		}
 	}
 	return filtered
 }
@@ -333,10 +349,32 @@ func (s *LogStore) Subscribe(buffer int) (<-chan LogEntry, func()) {
 	return sub.ch, cancel
 }
 
-func (s *LogStore) recordEntry(entry LogEntry) {
-	s.mu.Lock()
-	s.nextSeq++
-	entry.Seq = s.nextSeq
+// IngestRemote appends one or more pre-formed LogEntry values (typically polled
+// from a remote Admin API) into the ring buffer and notifies live subscribers
+// while preserving non-zero remote Seq values (or assigning monotonic Seq values
+// when Seq == 0), Time, Level, Component, Message, and Attrs. It runs secret
+// redaction and does not write to PlainWriter.
+func (s *LogStore) IngestRemote(entries ...LogEntry) {
+	for _, entry := range entries {
+		var clean LogEntry
+		if s.redactor != nil {
+			clean = s.redactor.RedactEntry(entry, false)
+		} else {
+			clean = entry.Clone()
+		}
+		s.mu.Lock()
+		if clean.Seq == 0 {
+			s.nextSeq++
+			clean.Seq = s.nextSeq
+		} else if clean.Seq > s.nextSeq {
+			s.nextSeq = clean.Seq
+		}
+		s.appendLocked(clean)
+		s.mu.Unlock()
+	}
+}
+
+func (s *LogStore) appendLocked(entry LogEntry) {
 	if s.count < s.cap {
 		idx := (s.head + s.count) % s.cap
 		s.buf[idx] = entry
@@ -353,6 +391,13 @@ func (s *LogStore) recordEntry(entry LogEntry) {
 			s.dropped.Add(1)
 		}
 	}
+}
+
+func (s *LogStore) recordEntry(entry LogEntry) {
+	s.mu.Lock()
+	s.nextSeq++
+	entry.Seq = s.nextSeq
+	s.appendLocked(entry)
 	pw := s.plainWriter
 	pl := s.plainLogger
 	s.mu.Unlock()

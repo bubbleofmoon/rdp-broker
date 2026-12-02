@@ -1,0 +1,586 @@
+package tui
+
+import (
+	"context"
+	"errors"
+	"strings"
+	"sync"
+	"testing"
+
+	tea "github.com/charmbracelet/bubbletea"
+
+	"github.com/bubbleofmoon/rdp-broker/internal/client"
+	"github.com/bubbleofmoon/rdp-broker/internal/server"
+	"github.com/bubbleofmoon/rdp-broker/internal/updater"
+)
+
+type checkCall struct {
+	socksAddr string
+	force     bool
+}
+
+type updateCall struct {
+	socksAddr       string
+	expectedVersion string
+}
+
+type fakeUpdateService struct {
+	mu          sync.Mutex
+	checkCalls  []checkCall
+	updateCalls []updateCall
+
+	checkRes  updater.CheckResult
+	checkErr  error
+	updateRes updater.UpdateResult
+	updateErr error
+
+	checkHook  func(call checkCall) (updater.CheckResult, error)
+	updateHook func(call updateCall) (updater.UpdateResult, error)
+}
+
+func (f *fakeUpdateService) Check(ctx context.Context, socksAddr string, force bool) (updater.CheckResult, error) {
+	call := checkCall{socksAddr: socksAddr, force: force}
+	f.mu.Lock()
+	f.checkCalls = append(f.checkCalls, call)
+	hook := f.checkHook
+	res := f.checkRes
+	err := f.checkErr
+	f.mu.Unlock()
+	if hook != nil {
+		return hook(call)
+	}
+	return res, err
+}
+
+func (f *fakeUpdateService) Update(ctx context.Context, socksAddr, expectedVersion string) (updater.UpdateResult, error) {
+	call := updateCall{socksAddr: socksAddr, expectedVersion: expectedVersion}
+	f.mu.Lock()
+	f.updateCalls = append(f.updateCalls, call)
+	hook := f.updateHook
+	res := f.updateRes
+	err := f.updateErr
+	f.mu.Unlock()
+	if hook != nil {
+		return hook(call)
+	}
+	return res, err
+}
+
+func (f *fakeUpdateService) checkCount() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return len(f.checkCalls)
+}
+
+func (f *fakeUpdateService) updateCount() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return len(f.updateCalls)
+}
+
+func runInitCmd(t *testing.T, model tea.Model, cmd tea.Cmd) tea.Model {
+	t.Helper()
+	if cmd == nil {
+		return model
+	}
+	var dispatch func(tea.Cmd)
+	dispatch = func(c tea.Cmd) {
+		if c == nil {
+			return
+		}
+		msg := c()
+		if msg == nil {
+			return
+		}
+		switch m := msg.(type) {
+		case tea.BatchMsg:
+			for _, sub := range m {
+				dispatch(sub)
+			}
+		case tickMsg:
+			// Do not loop ticks in unit test init driver.
+		default:
+			var nextCmd tea.Cmd
+			model, nextCmd = model.Update(m)
+			if nextCmd != nil {
+				dispatch(nextCmd)
+			}
+		}
+	}
+	dispatch(cmd)
+	return model
+}
+
+func TestStartupUpdateCheckClientAndServer(t *testing.T) {
+	t.Run("client_runs_at_most_once_routes_socks5_when_connected_and_shows_normalized_badge", func(t *testing.T) {
+		fu := &fakeUpdateService{
+			checkRes: updater.CheckResult{
+				CurrentVersion:  "v1.0.0",
+				LatestVersion:   "vv1.4.2",
+				UpdateAvailable: true,
+			},
+		}
+		fc := newFakeClient(client.ClientStatusSnapshot{
+			State:      client.StateConnected,
+			ServerAddr: "198.51.100.10:3389",
+			SOCKSAddr:  "127.0.0.1:1080",
+		})
+		m := NewModel(fc, Options{
+			Version: "v1.0.0",
+			Updater: fu,
+		})
+		// Call Init twice on copies + send tickMsg; Check must still execute at most once.
+		m = runInitCmd(t, m, m.Init()).(Model)
+		m = runInitCmd(t, m, m.Init()).(Model)
+		next, _ := m.Update(tickMsg{})
+		m = next.(Model)
+
+		if fu.checkCount() != 1 {
+			t.Fatalf("startup Check count = %d, want 1", fu.checkCount())
+		}
+		if fu.checkCalls[0].socksAddr != "127.0.0.1:1080" || fu.checkCalls[0].force {
+			t.Fatalf("unexpected startup check call: %+v", fu.checkCalls[0])
+		}
+		view := m.View()
+		if !strings.Contains(view, "update v1.4.2 [u]") {
+			t.Fatalf("expected header badge 'update v1.4.2 [u]', got:\n%s", view)
+		}
+		if strings.Contains(view, "vv1.4.2") {
+			t.Fatalf("header badge double-prefixed vv:\n%s", view)
+		}
+	})
+
+	t.Run("client_uses_direct_when_disconnected", func(t *testing.T) {
+		fu := &fakeUpdateService{
+			checkRes: updater.CheckResult{
+				CurrentVersion:  "v1.0.0",
+				LatestVersion:   "1.5.0",
+				UpdateAvailable: true,
+			},
+		}
+		fc := newFakeClient(client.ClientStatusSnapshot{
+			State:      client.StateConnecting,
+			ServerAddr: "198.51.100.10:3389",
+			SOCKSAddr:  "127.0.0.1:1080",
+		})
+		m := NewModel(fc, Options{
+			Version: "v1.0.0",
+			Updater: fu,
+		})
+		m = runInitCmd(t, m, m.Init()).(Model)
+
+		if fu.checkCount() != 1 {
+			t.Fatalf("startup Check count = %d, want 1", fu.checkCount())
+		}
+		if fu.checkCalls[0].socksAddr != "" {
+			t.Fatalf("expected direct check (empty SOCKSAddr) when disconnected, got %q", fu.checkCalls[0].socksAddr)
+		}
+		if !strings.Contains(m.View(), "update v1.5.0 [u]") {
+			t.Fatalf("expected normalized header badge 'update v1.5.0 [u]', got:\n%s", m.View())
+		}
+	})
+
+	t.Run("server_runs_direct_at_most_once_and_shows_badge", func(t *testing.T) {
+		fu := &fakeUpdateService{
+			checkRes: updater.CheckResult{
+				CurrentVersion:  "v1.0.0",
+				LatestVersion:   "v2.0.1",
+				UpdateAvailable: true,
+			},
+		}
+		fb := newFakeServerBackend(server.ServerStatusSnapshot{
+			ListenAddr: ":3389",
+			PublicHost: "vpn.example.test",
+			LogLevel:   "info",
+		}, "secret")
+		m := NewServerModel(fb, Options{
+			Version: "v1.0.0",
+			Updater: fu,
+		})
+		m = runInitCmd(t, m, m.Init()).(ServerModel)
+		m = runInitCmd(t, m, m.Init()).(ServerModel)
+		next, _ := m.Update(tickMsg{})
+		m = next.(ServerModel)
+
+		if fu.checkCount() != 1 {
+			t.Fatalf("server startup Check count = %d, want 1", fu.checkCount())
+		}
+		if fu.checkCalls[0].socksAddr != "" {
+			t.Fatalf("server check SOCKSAddr = %q, want empty", fu.checkCalls[0].socksAddr)
+		}
+		if !strings.Contains(m.View(), "update v2.0.1 [u]") {
+			t.Fatalf("expected server header badge 'update v2.0.1 [u]', got:\n%s", m.View())
+		}
+	})
+
+	t.Run("skipped_when_no_update_check_or_dev_version", func(t *testing.T) {
+		cases := []struct {
+			name string
+			opts Options
+		}{
+			{name: "no_update_check", opts: Options{Version: "v1.0.0", NoUpdateCheck: true}},
+			{name: "dev_version", opts: Options{Version: "dev"}},
+			{name: "empty_defaults_to_dev", opts: Options{Version: ""}},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				fu := &fakeUpdateService{
+					checkRes: updater.CheckResult{LatestVersion: "v9.9.9", UpdateAvailable: true},
+				}
+				opts := tc.opts
+				opts.Updater = fu
+
+				cm := NewModel(newFakeClient(client.ClientStatusSnapshot{State: client.StateConnected, SOCKSAddr: "127.0.0.1:1080"}), opts)
+				cm = runInitCmd(t, cm, cm.Init()).(Model)
+
+				sm := NewServerModel(newFakeServerBackend(server.ServerStatusSnapshot{ListenAddr: ":3389"}, "secret"), opts)
+				sm = runInitCmd(t, sm, sm.Init()).(ServerModel)
+
+				if fu.checkCount() != 0 {
+					t.Fatalf("%s: expected 0 startup checks, got %d", tc.name, fu.checkCount())
+				}
+				if strings.Contains(cm.View(), "update v") || strings.Contains(sm.View(), "update v") {
+					t.Fatalf("%s: unexpected update badge in view", tc.name)
+				}
+			})
+		}
+	})
+
+	t.Run("silent_on_startup_error", func(t *testing.T) {
+		fu := &fakeUpdateService{
+			checkErr: errors.New("network unreachable"),
+		}
+		cm := NewModel(newFakeClient(client.ClientStatusSnapshot{State: client.StateConnected, SOCKSAddr: "127.0.0.1:1080"}), Options{
+			Version: "v1.0.0",
+			Updater: fu,
+		})
+		cm = runInitCmd(t, cm, cm.Init()).(Model)
+		if cm.toast != "" || cm.toastIsErr {
+			t.Fatalf("client startup error should be silent, got toast=%q isErr=%v", cm.toast, cm.toastIsErr)
+		}
+
+		sm := NewServerModel(newFakeServerBackend(server.ServerStatusSnapshot{ListenAddr: ":3389"}, "secret"), Options{
+			Version: "v1.0.0",
+			Updater: fu,
+		})
+		sm = runInitCmd(t, sm, sm.Init()).(ServerModel)
+		if sm.toast != "" || sm.toastIsErr {
+			t.Fatalf("server startup error should be silent, got toast=%q isErr=%v", sm.toast, sm.toastIsErr)
+		}
+	})
+}
+
+func TestUpdateHotkeyConfirmationProgressAndPostUpdateUX(t *testing.T) {
+	t.Run("client_foreground_u_cancel_then_confirm_routes_socks5_and_prompts_restart", func(t *testing.T) {
+		releaseCh := make(chan struct{})
+		fu := &fakeUpdateService{
+			checkRes: updater.CheckResult{
+				CurrentVersion:  "v1.0.0",
+				LatestVersion:   "v1.3.0",
+				UpdateAvailable: true,
+			},
+			updateHook: func(call updateCall) (updater.UpdateResult, error) {
+				<-releaseCh
+				return updater.UpdateResult{
+					CurrentVersion: "v1.0.0",
+					LatestVersion:  "v1.3.0",
+					Updated:        true,
+					TargetPath:     "/tmp/rdp-broker-client",
+				}, nil
+			},
+		}
+		fc := newFakeClient(client.ClientStatusSnapshot{
+			State:      client.StateConnected,
+			ServerAddr: "198.51.100.10:3389",
+			SOCKSAddr:  "127.0.0.1:1080",
+		})
+		m := NewModel(fc, Options{
+			Version: "v1.0.0",
+			Updater: fu,
+		})
+		m = runInitCmd(t, m, m.Init()).(Model)
+
+		// Press 'u' -> prompts [y/N], does not start Update yet.
+		next, cmd := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'u'}})
+		m = next.(Model)
+		if cmd != nil {
+			t.Fatal("expected nil cmd on initial 'u' confirmation prompt")
+		}
+		if !strings.Contains(m.View(), "Update to v1.3.0? [y/N]") {
+			t.Fatalf("expected confirmation prompt, got:\n%s", m.View())
+		}
+
+		// Cancel with 'n' -> header badge remains.
+		next, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'n'}})
+		m = next.(Model)
+		if strings.Contains(m.View(), "Update to v1.3.0? [y/N]") {
+			t.Fatalf("expected confirmation prompt to close on 'n'")
+		}
+		if !strings.Contains(m.View(), "update v1.3.0 [u]") {
+			t.Fatalf("expected header badge to persist after cancel, got:\n%s", m.View())
+		}
+
+		// Press 'u' then 'y' -> enters installing state, ignores duplicate 'u' while in flight.
+		next, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'u'}})
+		m = next.(Model)
+		next, updCmd := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'y'}})
+		m = next.(Model)
+		if updCmd == nil {
+			t.Fatal("expected async update cmd on 'y'")
+		}
+		if !strings.Contains(m.View(), "Updating to v1.3.0") {
+			t.Fatalf("expected in-progress toast, got:\n%s", m.View())
+		}
+
+		// Duplicate 'u' while in flight is ignored.
+		next, dupCmd := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'u'}})
+		m = next.(Model)
+		if dupCmd != nil {
+			t.Fatal("duplicate 'u' while update in flight must be ignored")
+		}
+
+		close(releaseCh)
+		resMsg := updCmd()
+		next, postCmd := m.Update(resMsg)
+		m = next.(Model)
+		if postCmd != nil {
+			t.Fatal("foreground client update should not auto-quit")
+		}
+		if fu.updateCount() != 1 || fu.updateCalls[0].socksAddr != "127.0.0.1:1080" {
+			t.Fatalf("unexpected Update calls: %+v", fu.updateCalls)
+		}
+
+		view := m.View()
+		if !strings.Contains(view, "Updated to v1.3.0 — quit & restart rdp-broker-client to run new version") {
+			t.Fatalf("missing foreground post-update guidance:\n%s", view)
+		}
+		if strings.Contains(view, "update v1.3.0 [u]") {
+			t.Fatalf("stale header badge should clear after update:\n%s", view)
+		}
+	})
+
+	t.Run("client_attach_u_manual_check_and_R_stops_daemon", func(t *testing.T) {
+		fu := &fakeUpdateService{
+			checkRes: updater.CheckResult{
+				CurrentVersion:  "v1.0.0",
+				LatestVersion:   "v1.6.0",
+				UpdateAvailable: true,
+			},
+			updateRes: updater.UpdateResult{
+				CurrentVersion: "v1.0.0",
+				LatestVersion:  "v1.6.0",
+				Updated:        true,
+			},
+		}
+		fc := newFakeAttachClient(client.ClientStatusSnapshot{
+			State:      client.StateConnected,
+			ServerAddr: "203.0.113.10:3389",
+			SOCKSAddr:  "127.0.0.1:1089",
+		})
+		m := NewModel(fc, Options{
+			Version:       "v1.0.0",
+			NoUpdateCheck: true,
+			Updater:       fu,
+		})
+		m = runInitCmd(t, m, m.Init()).(Model)
+		if fu.checkCount() != 0 {
+			t.Fatalf("expected 0 startup checks with -no-update-check, got %d", fu.checkCount())
+		}
+
+		// Pressing 'R' before update succeeds does nothing.
+		next, rBeforeCmd := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'R'}})
+		m = next.(Model)
+		if rBeforeCmd != nil || fc.shutdownCalls != 0 {
+			t.Fatal("R must not stop daemon before an update completes")
+		}
+
+		// Manual 'u' runs forced check routed via daemon's live SOCKSAddr and prompts [y/N].
+		next, checkCmd := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'u'}})
+		m = next.(Model)
+		if checkCmd == nil {
+			t.Fatal("expected manual check cmd on 'u'")
+		}
+		next, _ = m.Update(checkCmd())
+		m = next.(Model)
+		if fu.checkCount() != 1 || !fu.checkCalls[0].force || fu.checkCalls[0].socksAddr != "127.0.0.1:1089" {
+			t.Fatalf("unexpected manual check call: %+v", fu.checkCalls)
+		}
+		if !strings.Contains(m.View(), "Update to v1.6.0? [y/N]") {
+			t.Fatalf("expected confirmation prompt after manual check, got:\n%s", m.View())
+		}
+
+		// Confirm with 'Y' -> downloads via SOCKS5 and shows [R] supervisor stop prompt.
+		next, updCmd := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'Y'}})
+		m = next.(Model)
+		next, _ = m.Update(updCmd())
+		m = next.(Model)
+		if fu.updateCount() != 1 || fu.updateCalls[0].socksAddr != "127.0.0.1:1089" || fu.updateCalls[0].expectedVersion != "v1.6.0" {
+			t.Fatalf("unexpected attach Update calls: %+v", fu.updateCalls)
+		}
+		if !strings.Contains(m.View(), "Updated to v1.6.0 — press [R] to stop daemon for supervisor restart") {
+			t.Fatalf("missing attach post-update [R] prompt:\n%s", m.View())
+		}
+		if fc.shutdownCalls != 0 {
+			t.Fatalf("daemon must not be silently stopped before user presses R (shutdownCalls=%d)", fc.shutdownCalls)
+		}
+
+		// Explicit 'R' calls Shutdown and exits TUI cleanly.
+		next, rCmd := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'R'}})
+		m = next.(Model)
+		if rCmd == nil {
+			t.Fatal("expected Shutdown cmd when pressing R after attach update")
+		}
+		next, quitCmd := m.Update(rCmd())
+		m = next.(Model)
+		if fc.shutdownCalls != 1 || len(fc.shutdownRestarts) != 1 || !fc.shutdownRestarts[0] {
+			t.Fatalf("shutdownCalls=%d restarts=%v, want 1/[true]", fc.shutdownCalls, fc.shutdownRestarts)
+		}
+		if quitCmd == nil {
+			t.Fatal("expected tea.Quit after daemon shutdown")
+		}
+		if _, ok := quitCmd().(tea.QuitMsg); !ok {
+			t.Fatal("expected tea.QuitMsg after daemon shutdown")
+		}
+
+		// When daemon binary differs (CanRestartDaemon=false), [R] must NOT be offered or stop daemon.
+		canRestart := false
+		fcDiff := newFakeAttachClient(client.ClientStatusSnapshot{
+			ServerAddr: "203.0.113.10:3389",
+			SOCKSAddr:  "127.0.0.1:1089",
+		})
+		fcDiff.canRestart = &canRestart
+		fuDiff := &fakeUpdateService{
+			checkRes: updater.CheckResult{
+				CurrentVersion:  "v1.5.0",
+				LatestVersion:   "v1.6.0",
+				UpdateAvailable: true,
+			},
+			updateRes: updater.UpdateResult{
+				CurrentVersion: "v1.5.0",
+				LatestVersion:  "v1.6.0",
+				Updated:        true,
+			},
+		}
+		mDiff := NewModel(fcDiff, Options{
+			Version:       "v1.5.0",
+			NoUpdateCheck: true,
+			Updater:       fuDiff,
+		})
+		next, _ = mDiff.Update(tea.WindowSizeMsg{Width: 120, Height: 34})
+		mDiff = next.(Model)
+		next, checkCmd = mDiff.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'u'}})
+		mDiff = next.(Model)
+		next, _ = mDiff.Update(checkCmd())
+		mDiff = next.(Model)
+		next, updCmd = mDiff.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'y'}})
+		mDiff = next.(Model)
+		next, _ = mDiff.Update(updCmd())
+		mDiff = next.(Model)
+		if strings.Contains(mDiff.View(), "press [R]") {
+			t.Fatalf("must not offer [R] when CanRestartDaemon=false:\n%s", mDiff.View())
+		}
+		next, rCmd = mDiff.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'R'}})
+		_ = next.(Model)
+		if rCmd != nil || fcDiff.shutdownCalls != 0 {
+			t.Fatalf("R must be ignored when CanRestartDaemon=false (cmd=%v, shutdowns=%d)", rCmd, fcDiff.shutdownCalls)
+		}
+	})
+
+	t.Run("server_foreground_and_attach_show_systemctl_restart_guidance_and_ignore_R", func(t *testing.T) {
+		for _, attach := range []bool{false, true} {
+			fu := &fakeUpdateService{
+				checkRes: updater.CheckResult{
+					CurrentVersion:  "v1.0.0",
+					LatestVersion:   "v2.1.0",
+					UpdateAvailable: true,
+				},
+				updateRes: updater.UpdateResult{
+					CurrentVersion: "v1.0.0",
+					LatestVersion:  "v2.1.0",
+					Updated:        true,
+				},
+			}
+			fb := newFakeServerBackend(server.ServerStatusSnapshot{
+				ListenAddr: ":3389",
+				PublicHost: "vpn.example.test",
+				LogLevel:   "info",
+			}, "secret")
+			fb.attachMode = attach
+			m := NewServerModel(fb, Options{
+				Version: "v1.0.0",
+				Updater: fu,
+			})
+			m = runInitCmd(t, m, m.Init()).(ServerModel)
+			if !strings.Contains(m.View(), "update v2.1.0 [u]") {
+				t.Fatalf("attach=%v: missing header badge:\n%s", attach, m.View())
+			}
+
+			next, _ := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'u'}})
+			m = next.(ServerModel)
+			if !strings.Contains(m.View(), "Update to v2.1.0? [y/N]") {
+				t.Fatalf("attach=%v: missing confirmation prompt:\n%s", attach, m.View())
+			}
+
+			next, updCmd := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'y'}})
+			m = next.(ServerModel)
+			next, _ = m.Update(updCmd())
+			m = next.(ServerModel)
+
+			if fu.updateCount() != 1 || fu.updateCalls[0].socksAddr != "" {
+				t.Fatalf("attach=%v: server update must use direct empty SOCKSAddr, got %+v", attach, fu.updateCalls)
+			}
+			view := m.View()
+			if !strings.Contains(view, "Updated to v2.1.0 — restart service: sudo systemctl restart rdp-broker-server") {
+				t.Fatalf("attach=%v: missing server restart guidance:\n%s", attach, view)
+			}
+
+			// Pressing 'R' on server must be a no-op (never escalates or quits).
+			next, rCmd := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'R'}})
+			m = next.(ServerModel)
+			if rCmd != nil || m.quitting {
+				t.Fatalf("attach=%v: server R must be no-op", attach)
+			}
+		}
+	})
+
+	t.Run("manual_u_handles_up_to_date_and_errors_cleanly", func(t *testing.T) {
+		fu := &fakeUpdateService{
+			checkRes: updater.CheckResult{
+				CurrentVersion:  "v1.0.0",
+				LatestVersion:   "v1.0.0",
+				UpdateAvailable: false,
+			},
+		}
+		cm := NewModel(newFakeClient(client.ClientStatusSnapshot{}), Options{
+			Version:       "v1.0.0",
+			NoUpdateCheck: true,
+			Updater:       fu,
+		})
+		next, cmd := cm.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'u'}})
+		cm = next.(Model)
+		next, _ = cm.Update(cmd())
+		cm = next.(Model)
+		if !strings.Contains(cm.View(), "Already up to date (v1.0.0)") {
+			t.Fatalf("expected up-to-date toast, got:\n%s", cm.View())
+		}
+
+		fuErr := &fakeUpdateService{
+			checkRes:  updater.CheckResult{LatestVersion: "v2.0.0", UpdateAvailable: true},
+			updateErr: errors.New("checksum mismatch"),
+		}
+		cm2 := NewModel(newFakeClient(client.ClientStatusSnapshot{State: client.StateConnected, SOCKSAddr: "127.0.0.1:1080"}), Options{
+			Version: "v1.0.0",
+			Updater: fuErr,
+		})
+		cm2 = runInitCmd(t, cm2, cm2.Init()).(Model)
+		next, _ = cm2.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'u'}})
+		cm2 = next.(Model)
+		next, updCmd := cm2.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'y'}})
+		cm2 = next.(Model)
+		next, _ = cm2.Update(updCmd())
+		cm2 = next.(Model)
+		if !cm2.toastIsErr || !strings.Contains(cm2.toast, "checksum mismatch") {
+			t.Fatalf("expected error toast with checksum mismatch, got toast=%q isErr=%v", cm2.toast, cm2.toastIsErr)
+		}
+	})
+}

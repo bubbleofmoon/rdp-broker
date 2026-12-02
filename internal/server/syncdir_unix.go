@@ -1,0 +1,37 @@
+//go:build !windows
+
+package server
+
+import (
+	"fmt"
+	"os"
+	"path/filepath"
+)
+
+func evalExistingPrefix(cur string) (string, error) {
+	return filepath.EvalSymlinks(cur)
+}
+
+func replaceFileDurable(tmpPath, dstPath string) error {
+	if err := os.Rename(tmpPath, dstPath); err != nil {
+		return err
+	}
+	dir := rawParentDir(dstPath)
+	if err := syncDir(dir); err != nil {
+		return fmt.Errorf("sync dir %q: %w", dir, err)
+	}
+	return nil
+}
+
+func syncDir(dir string) error {
+	d, err := os.Open(dir)
+	if err != nil {
+		return err
+	}
+	syncErr := d.Sync()
+	closeErr := d.Close()
+	if syncErr != nil {
+		return syncErr
+	}
+	return closeErr
+}

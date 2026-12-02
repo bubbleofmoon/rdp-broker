@@ -14,7 +14,7 @@ import (
 func TestClientCLIDoctorFlagsValidation(t *testing.T) {
 	t.Parallel()
 
-	opts, err := parseClientCLI([]string{"-doctor", "-insecure"}, io.Discard)
+	opts, err := parseClientCLI([]string{"-doctor", "-insecure", "-psk", "doc-psk"}, io.Discard)
 	if err != nil {
 		t.Fatalf("parseClientCLI(-doctor -insecure): %v", err)
 	}
@@ -22,7 +22,7 @@ func TestClientCLIDoctorFlagsValidation(t *testing.T) {
 		t.Fatalf("unexpected opts: %+v", opts)
 	}
 
-	opts, err = parseClientCLI([]string{"-doctor", "-doctor-target", "127.0.0.1:8080", "-insecure"}, io.Discard)
+	opts, err = parseClientCLI([]string{"-doctor", "-doctor-target", "127.0.0.1:8080", "-insecure", "-psk", "doc-psk"}, io.Discard)
 	if err != nil {
 		t.Fatalf("parseClientCLI(-doctor -doctor-target): %v", err)
 	}
@@ -30,15 +30,15 @@ func TestClientCLIDoctorFlagsValidation(t *testing.T) {
 		t.Fatalf("unexpected opts: %+v", opts)
 	}
 
-	if _, err := parseClientCLI([]string{"-doctor"}, io.Discard); err == nil {
+	if _, err := parseClientCLI([]string{"-doctor", "-psk", "doc-psk"}, io.Discard); err == nil {
 		t.Fatal("expected fail-closed error for -doctor without -pin or -insecure")
 	}
 
-	if _, err := parseClientCLI([]string{"-doctor-target", "127.0.0.1:8080", "-insecure"}, io.Discard); err == nil {
+	if _, err := parseClientCLI([]string{"-doctor-target", "127.0.0.1:8080", "-insecure", "-psk", "doc-psk"}, io.Discard); err == nil {
 		t.Fatal("expected error when -doctor-target is passed without -doctor")
 	}
 
-	if _, err := parseClientCLI([]string{"-doctor", "-doctor-target", "not-a-host-port", "-insecure"}, io.Discard); err == nil {
+	if _, err := parseClientCLI([]string{"-doctor", "-doctor-target", "not-a-host-port", "-insecure", "-psk", "doc-psk"}, io.Discard); err == nil {
 		t.Fatal("expected error for malformed -doctor-target")
 	}
 }
@@ -55,7 +55,7 @@ func TestRunClientDoctorExitCodesAndOutput(t *testing.T) {
 		_ = ln.Close()
 
 		var stdout, stderr bytes.Buffer
-		code := runClient([]string{"-doctor", "-server", deadAddr, "-insecure"}, &stdout, &stderr, nil)
+		code := runClient([]string{"-doctor", "-server", deadAddr, "-insecure", "-psk", "doc-psk"}, &stdout, &stderr, nil)
 		if code == 0 {
 			t.Fatalf("runClient(-doctor) against dead port exited 0, want non-zero\nstdout:\n%s", stdout.String())
 		}

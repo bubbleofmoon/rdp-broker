@@ -3,7 +3,9 @@ package proto
 import (
 	"crypto/sha256"
 	"crypto/subtle"
+	"crypto/x509"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"strings"
 )
@@ -78,4 +80,23 @@ func MatchCertPin(leafDER []byte, allowed []CertPin) bool {
 		matched |= subtle.ConstantTimeCompare(got[:], allowed[i][:])
 	}
 	return matched == 1
+}
+
+// VerifyPeerCertPin returns a tls.Config.VerifyPeerCertificate callback that
+// enforces a constant-time SHA-256 leaf certificate pin match against allowed.
+func VerifyPeerCertPin(allowed ...CertPin) func(rawCerts [][]byte, _ [][]*x509.Certificate) error {
+	pins := append([]CertPin(nil), allowed...)
+	return func(rawCerts [][]byte, _ [][]*x509.Certificate) error {
+		if len(rawCerts) == 0 {
+			return errors.New("server presented no TLS certificates")
+		}
+		presented := CertPinFromDER(rawCerts[0])
+		if !MatchCertPin(rawCerts[0], pins) {
+			return &CertPinMismatchError{
+				Presented:  presented,
+				Configured: pins,
+			}
+		}
+		return nil
+	}
 }

@@ -470,3 +470,168 @@ func (w *syncWriter) Write(p []byte) (int, error) {
 	defer w.mu.Unlock()
 	return w.buf.Write(p)
 }
+
+type stallAfterSecondWriteConn struct {
+	net.Conn
+	writes  atomic.Int32
+	onTwo   func()
+	release <-chan struct{}
+}
+
+func (c *stallAfterSecondWriteConn) Write(p []byte) (int, error) {
+	n := c.writes.Add(1)
+	if n == 2 && c.onTwo != nil {
+		res, err := c.Conn.Write(p)
+		c.onTwo()
+		return res, err
+	}
+	if n >= 3 {
+		<-c.release
+		return 0, net.ErrClosed
+	}
+	return c.Conn.Write(p)
+}
+
+func TestControlGateHoldsPendingSlotAndDeadlineThroughTLSHandshake(t *testing.T) {
+	psk := []byte("gate-tls-pending-psk")
+	cert, pin, err := resolveServerCert(Config{PSK: psk})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rg, err := newReplayGuard(psk, replayGuardOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rg.Close()
+
+	gate := newControlGate(controlGateOptions{
+		TLSConfig: &tls.Config{
+			Certificates: []tls.Certificate{cert},
+			MinVersion:   tls.VersionTLS12,
+		},
+		Replay:          rg,
+		MaxPendingConns: 1,
+		PreAuthTimeout:  120 * time.Millisecond,
+		Logger:          log.New(io.Discard, "", 0),
+	})
+
+	cliRaw, srvRaw := net.Pipe()
+	defer cliRaw.Close()
+
+	done := make(chan bool, 1)
+	if !gate.tryAcquirePending() {
+		t.Fatal("initial tryAcquirePending failed")
+	}
+	go func() {
+		defer srvRaw.Close()
+		_, ok := gate.accept(srvRaw)
+		done <- ok
+	}()
+
+	helloSent := make(chan struct{})
+	releaseWrite := make(chan struct{})
+	stalledConn := &stallAfterSecondWriteConn{
+		Conn:    cliRaw,
+		onTwo:   func() { close(helloSent) },
+		release: releaseWrite,
+	}
+
+	cliDone := make(chan struct{})
+	go func() {
+		defer close(cliDone)
+		_, _, _ = proto.ClientControlHandshake(context.Background(), stalledConn, proto.ControlClientOptions{
+			PSK:      psk,
+			CertPins: []proto.CertPin{pin},
+		})
+	}()
+
+	<-helloSent
+	// Give the server goroutine a moment to read ClientHello, verify knock, and enter tlsConn.Handshake().
+	time.Sleep(25 * time.Millisecond)
+
+	// While TLS handshake is still incomplete, pending slot MUST remain held.
+	if gate.tryAcquirePending() {
+		t.Fatal("pending slot was released before TLS handshake completed")
+	}
+
+	// PreAuthTimeout (120ms) must abort the stalled TLS handshake and release the pending slot.
+	select {
+	case ok := <-done:
+		if ok {
+			t.Fatal("gate.accept unexpectedly succeeded on stalled TLS handshake")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("stalled TLS handshake was not bounded by PreAuthTimeout")
+	}
+
+	if !gate.tryAcquirePending() {
+		t.Fatal("pending slot not released after TLS handshake failure")
+	}
+	// Release the test permit cleanly.
+	gate.pendingInUse.Add(-1)
+	<-gate.pendingSem
+	close(releaseWrite)
+	_ = cliRaw.Close()
+	<-cliDone
+}
+
+func TestControlGateNonTLSConfirmSplicesImmediatelyWithoutClientHelloWait(t *testing.T) {
+	psk := []byte("gate-nontls-immediate-psk")
+	protocolRDPCC := []byte{
+		0x03, 0x00, 0x00, 0x13,
+		0x0e, 0xd0, 0x00, 0x00, 0x12, 0x34, 0x00,
+		0x02, 0x01, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, // selectedProtocol=0x0 (PROTOCOL_RDP)
+	}
+
+	gate, _, _ := newTestControlGateWithLogger(t, psk, func(context.Context) (net.Conn, error) {
+		gSide, dSide := net.Pipe()
+		go func() {
+			defer dSide.Close()
+			if _, err := proto.ReadTPKT(dSide); err != nil {
+				return
+			}
+			if _, err := dSide.Write(protocolRDPCC); err != nil {
+				return
+			}
+			// Send banner immediately without waiting for client TLS ClientHello.
+			_, _ = dSide.Write([]byte("RDP-STD"))
+			_, _ = io.Copy(io.Discard, dSide)
+		}()
+		return gSide, nil
+	}, log.New(io.Discard, "", 0))
+
+	cliRaw, srvRaw := net.Pipe()
+	defer cliRaw.Close()
+	done := make(chan bool, 1)
+	if !gate.tryAcquirePending() {
+		t.Fatal("tryAcquirePending failed")
+	}
+	go func() {
+		defer srvRaw.Close()
+		_, ok := gate.accept(srvRaw)
+		done <- ok
+	}()
+
+	if _, err := cliRaw.Write(proto.X224ConnReq); err != nil {
+		t.Fatal(err)
+	}
+	cc, err := proto.ReadTPKT(cliRaw)
+	if err != nil || !bytes.Equal(cc, protocolRDPCC) {
+		t.Fatalf("cc = %x err=%v", cc, err)
+	}
+
+	// Decoy's immediate Standard RDP banner must arrive without client sending anything else.
+	_ = cliRaw.SetReadDeadline(time.Now().Add(time.Second))
+	banner := make([]byte, len("RDP-STD"))
+	if _, err := io.ReadFull(cliRaw, banner); err != nil || string(banner) != "RDP-STD" {
+		t.Fatalf("banner = %q err=%v, want RDP-STD immediately", banner, err)
+	}
+	_ = cliRaw.Close()
+	if <-done {
+		t.Fatal("expected gate.accept to return false")
+	}
+	stats := gate.decoyStats()
+	if stats.NonTLSX224 != 1 || stats.MalformedHello != 0 {
+		t.Fatalf("decoyStats = %+v, want NonTLSX224=1 MalformedHello=0", stats)
+	}
+}

@@ -1,0 +1,519 @@
+// Package updater implements GitHub Releases checking, ETag caching,
+// SHA-256 verification, pre-swap -version verification, and atomic binary swap.
+package updater
+
+import (
+	"context"
+	"crypto/tls"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"time"
+
+	"github.com/bubbleofmoon/rdp-broker/internal/adminapi"
+	"github.com/bubbleofmoon/rdp-broker/internal/version"
+)
+
+var (
+	ErrChecksumMismatch  = errors.New("downloaded binary SHA-256 mismatch")
+	ErrSanityCheckFailed = errors.New("downloaded binary -version sanity check failed")
+	ErrUpdateInProgress  = errors.New("update already in progress")
+)
+
+const (
+	DefaultRepoOwner = "bubbleofmoon"
+	DefaultRepoName  = "rdp-broker"
+	DefaultAPIBase   = "https://api.github.com"
+	DefaultWebBase   = "https://github.com"
+	CacheTTL         = time.Hour
+)
+
+// BinaryRole identifies which executable is being checked or updated.
+type BinaryRole string
+
+const (
+	RoleClient BinaryRole = "client"
+	RoleServer BinaryRole = "server"
+)
+
+var productionAllowedHosts = map[string]struct{}{
+	"api.github.com":                        {},
+	"github.com":                            {},
+	"objects.githubusercontent.com":         {},
+	"release-assets.githubusercontent.com":  {},
+	"github-releases.githubusercontent.com": {},
+}
+
+// Options configures an Updater instance.
+type Options struct {
+	Role                         BinaryRole
+	CurrentVersion               string
+	TargetPath                   string
+	CachePath                    string
+	SOCKSAddr                    string
+	AllowDirectFallback          bool
+	AllowUnknownInstalledVersion bool
+	RepoOwner                    string
+	RepoName                     string
+	GOOS                         string
+	GOARCH                       string
+	Now                          func() time.Time
+	TransportFunc                func(socksAddr string) http.RoundTripper
+
+	// Test-only unexported overrides so production callers cannot weaken HTTPS
+	// or GitHub host allowlisting.
+	apiBaseURL    string
+	webBaseURL    string
+	tlsConfig     *tls.Config
+	allowedHosts  []string
+	maxAssetBytes int64
+}
+
+// CheckResult summarizes the outcome of a release check.
+type CheckResult struct {
+	CurrentVersion  string
+	LatestVersion   string
+	ReleaseURL      string
+	UpdateAvailable bool
+	IsDev           bool
+	FromCache       bool
+	UsedFallback    bool
+
+	assetURLs map[string]string
+}
+
+// UpdateResult summarizes the outcome of an Update run.
+type UpdateResult struct {
+	CurrentVersion string
+	LatestVersion  string
+	Updated        bool
+	TargetPath     string
+	BackupPath     string
+	UsedFallback   bool
+}
+
+// Updater checks GitHub Releases and performs verified binary swaps.
+type Updater struct {
+	opts         Options
+	allowedHosts map[string]struct{}
+	now          func() time.Time
+}
+
+// New constructs an Updater with defaults applied.
+func New(opts Options) *Updater {
+	if strings.TrimSpace(opts.RepoOwner) == "" {
+		opts.RepoOwner = DefaultRepoOwner
+	}
+	if strings.TrimSpace(opts.RepoName) == "" {
+		opts.RepoName = DefaultRepoName
+	}
+	if strings.TrimSpace(opts.apiBaseURL) == "" {
+		opts.apiBaseURL = DefaultAPIBase
+	}
+	if strings.TrimSpace(opts.webBaseURL) == "" {
+		opts.webBaseURL = DefaultWebBase
+	}
+	if opts.maxAssetBytes <= 0 {
+		opts.maxAssetBytes = maxReleaseAssetBytes
+	}
+	nowFn := opts.Now
+	if nowFn == nil {
+		nowFn = time.Now
+	}
+
+	hosts := make(map[string]struct{}, len(productionAllowedHosts)+len(opts.allowedHosts))
+	for h := range productionAllowedHosts {
+		hosts[h] = struct{}{}
+	}
+	for _, h := range opts.allowedHosts {
+		if normalized := strings.ToLower(strings.TrimSpace(h)); normalized != "" {
+			hosts[normalized] = struct{}{}
+		}
+	}
+
+	return &Updater{
+		opts:         opts,
+		allowedHosts: hosts,
+		now:          nowFn,
+	}
+}
+
+type githubRelease struct {
+	TagName    string        `json:"tag_name"`
+	Draft      bool          `json:"draft"`
+	Prerelease bool          `json:"prerelease"`
+	HTMLURL    string        `json:"html_url"`
+	Assets     []githubAsset `json:"assets"`
+}
+
+type githubAsset struct {
+	Name               string `json:"name"`
+	BrowserDownloadURL string `json:"browser_download_url"`
+}
+
+// Check queries GitHub Releases (respecting the 1-hour ETag cache unless force is true).
+// When socksAddr is non-empty, it overrides Options.SOCKSAddr for this call.
+func (u *Updater) Check(ctx context.Context, socksAddr string, force bool) (CheckResult, error) {
+	current := strings.TrimSpace(u.opts.CurrentVersion)
+	isDev := version.IsDev(current)
+	res := CheckResult{
+		CurrentVersion: current,
+		IsDev:          isDev,
+	}
+
+	now := u.now()
+	cPath := u.cachePath()
+	cached, hasCache := readCache(cPath)
+	if hasCache {
+		if ver, ok := parseStableSemver(cached.LatestVersion); ok {
+			if !force && !cached.CheckedAt.IsZero() && now.Sub(cached.CheckedAt) < CacheTTL {
+				res.LatestVersion = ver.canonical()
+				res.ReleaseURL = cached.ReleaseURL
+				res.UpdateAvailable = isNewerStable(current, ver)
+				res.FromCache = true
+				return res, nil
+			}
+		} else {
+			hasCache = false
+		}
+	}
+
+	apiURL := strings.TrimRight(u.opts.apiBaseURL, "/") + fmt.Sprintf("/repos/%s/%s/releases/latest", u.opts.RepoOwner, u.opts.RepoName)
+	if err := u.validateURLString(apiURL); err != nil {
+		return res, err
+	}
+
+	client := u.newHTTPClient(socksAddr, nil)
+	defer client.CloseIdleConnections()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, apiURL, nil)
+	if err != nil {
+		return res, err
+	}
+	req.Header.Set("Accept", "application/vnd.github+json")
+	req.Header.Set("User-Agent", "rdp-broker-updater")
+	if hasCache && cached.ETag != "" {
+		req.Header.Set("If-None-Match", cached.ETag)
+	}
+
+	resp, err := client.Do(req)
+	if err != nil {
+		return res, err
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode == http.StatusNotModified && hasCache {
+		if ver, ok := parseStableSemver(cached.LatestVersion); ok {
+			cached.CheckedAt = now
+			writeCache(cPath, cached)
+			res.LatestVersion = ver.canonical()
+			res.ReleaseURL = cached.ReleaseURL
+			res.UpdateAvailable = isNewerStable(current, ver)
+			res.FromCache = true
+			return res, nil
+		}
+	}
+
+	if resp.StatusCode == http.StatusForbidden || resp.StatusCode == http.StatusTooManyRequests {
+		return u.checkViaWebRedirect(ctx, socksAddr, current, isDev, cPath, now)
+	}
+
+	if resp.StatusCode != http.StatusOK {
+		return res, fmt.Errorf("github release API returned HTTP %d", resp.StatusCode)
+	}
+
+	var rel githubRelease
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 2<<20)).Decode(&rel); err != nil {
+		return res, fmt.Errorf("decode release JSON: %w", err)
+	}
+	if rel.Draft || rel.Prerelease {
+		return res, nil
+	}
+	ver, ok := parseStableSemver(rel.TagName)
+	if !ok {
+		return res, nil
+	}
+
+	res.LatestVersion = ver.canonical()
+	res.ReleaseURL = rel.HTMLURL
+	res.UpdateAvailable = isNewerStable(current, ver)
+	if len(rel.Assets) > 0 {
+		res.assetURLs = make(map[string]string, len(rel.Assets))
+		for _, a := range rel.Assets {
+			if a.Name != "" && a.BrowserDownloadURL != "" {
+				res.assetURLs[a.Name] = a.BrowserDownloadURL
+			}
+		}
+	}
+	writeCache(cPath, cacheEntry{
+		ETag:          strings.TrimSpace(resp.Header.Get("ETag")),
+		LatestVersion: res.LatestVersion,
+		ReleaseURL:    res.ReleaseURL,
+		CheckedAt:     now,
+	})
+	return res, nil
+}
+
+func (u *Updater) checkViaWebRedirect(ctx context.Context, socksAddr, current string, isDev bool, cachePath string, now time.Time) (CheckResult, error) {
+	res := CheckResult{
+		CurrentVersion: current,
+		IsDev:          isDev,
+		UsedFallback:   true,
+	}
+	webURL := strings.TrimRight(u.opts.webBaseURL, "/") + fmt.Sprintf("/%s/%s/releases/latest", u.opts.RepoOwner, u.opts.RepoName)
+	if err := u.validateURLString(webURL); err != nil {
+		return res, err
+	}
+
+	client := u.newHTTPClient(socksAddr, func(req *http.Request, via []*http.Request) error {
+		return http.ErrUseLastResponse
+	})
+	defer client.CloseIdleConnections()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, webURL, nil)
+	if err != nil {
+		return res, err
+	}
+	req.Header.Set("User-Agent", "rdp-broker-updater")
+
+	resp, err := client.Do(req)
+	if err != nil {
+		return res, err
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode < 300 || resp.StatusCode >= 400 {
+		return res, fmt.Errorf("github release fallback returned HTTP %d", resp.StatusCode)
+	}
+	loc := strings.TrimSpace(resp.Header.Get("Location"))
+	if loc == "" {
+		return res, errors.New("github release fallback redirect missing Location header")
+	}
+	resolved, err := resp.Request.URL.Parse(loc)
+	if err != nil {
+		return res, fmt.Errorf("invalid fallback Location %q: %w", loc, err)
+	}
+	if err := u.validateURL(resolved); err != nil {
+		return res, fmt.Errorf("unsafe fallback redirect target: %w", err)
+	}
+
+	tag, ok := parseReleaseTagFromPath(resolved.Path)
+	if !ok {
+		return res, fmt.Errorf("unexpected fallback redirect path %q", resolved.Path)
+	}
+	ver, ok := parseStableSemver(tag)
+	if !ok {
+		return res, nil
+	}
+
+	res.LatestVersion = ver.canonical()
+	res.ReleaseURL = resolved.String()
+	res.UpdateAvailable = isNewerStable(current, ver)
+	writeCache(cachePath, cacheEntry{
+		LatestVersion: res.LatestVersion,
+		ReleaseURL:    res.ReleaseURL,
+		CheckedAt:     now,
+	})
+	return res, nil
+}
+
+func parseReleaseTagFromPath(p string) (string, bool) {
+	const marker = "/releases/tag/"
+	idx := strings.Index(p, marker)
+	if idx < 0 {
+		return "", false
+	}
+	tag := strings.Trim(p[idx+len(marker):], "/")
+	if tag == "" || strings.Contains(tag, "/") {
+		return "", false
+	}
+	return tag, true
+}
+
+// Update checks for the latest stable release, verifies SHA256SUMS.txt,
+// executes a pre-swap -version check on the staged temp binary, and swaps it
+// into place in the target binary's directory. When socksAddr is non-empty,
+// it overrides Options.SOCKSAddr for this call. When expectedVersion is
+// non-empty, Update refuses to install a different version than confirmed.
+func (u *Updater) Update(ctx context.Context, socksAddr, expectedVersion string) (UpdateResult, error) {
+	var wantVer semver
+	hasExpected := strings.TrimSpace(expectedVersion) != ""
+	if hasExpected {
+		var ok bool
+		wantVer, ok = parseStableSemver(expectedVersion)
+		if !ok {
+			return UpdateResult{}, fmt.Errorf("invalid expected update version %q", expectedVersion)
+		}
+	}
+
+	checkRes, err := u.Check(ctx, socksAddr, true)
+	if err != nil {
+		return UpdateResult{}, err
+	}
+	res := UpdateResult{
+		CurrentVersion: checkRes.CurrentVersion,
+		LatestVersion:  checkRes.LatestVersion,
+		UsedFallback:   checkRes.UsedFallback,
+	}
+	if hasExpected && checkRes.LatestVersion != wantVer.canonical() {
+		return res, fmt.Errorf("selected update version %s does not match latest release %s", wantVer.canonical(), checkRes.LatestVersion)
+	}
+	if !checkRes.UpdateAvailable {
+		return res, nil
+	}
+
+	targetPath, err := u.resolveTargetPath()
+	if err != nil {
+		return res, err
+	}
+	res.TargetPath = targetPath
+
+	targetDir := filepath.Dir(targetPath)
+	lock, err := adminapi.AcquireFileLock(targetPath + ".update.lock")
+	if err != nil {
+		if errors.Is(err, adminapi.ErrLockContention) {
+			return res, fmt.Errorf("%w for %s: %w", ErrUpdateInProgress, targetPath, err)
+		}
+		if errors.Is(err, os.ErrPermission) {
+			return res, fmt.Errorf("cannot acquire update lock in %s (permission denied; run with write permissions to %s): %w", targetDir, targetDir, err)
+		}
+		return res, err
+	}
+	defer func() { _ = lock.Release() }()
+
+	if latestVer, ok := parseStableSemver(checkRes.LatestVersion); ok {
+		installedVer, hasInstalled, err := u.probeTargetVersion(ctx, targetPath)
+		if err != nil {
+			if !u.opts.AllowUnknownInstalledVersion {
+				return res, err
+			}
+		} else if hasInstalled && !isNewerStable(installedVer, latestVer) {
+			res.CurrentVersion = installedVer
+			res.Updated = false
+			return res, nil
+		}
+	}
+
+	assetName, err := u.assetName()
+	if err != nil {
+		return res, err
+	}
+	sumsURL, assetURL, err := u.resolveDownloadURLs(checkRes, assetName)
+	if err != nil {
+		return res, err
+	}
+	tmpExt := ""
+	if runtime.GOOS == "windows" {
+		tmpExt = ".exe"
+	}
+	tmpFile, err := os.CreateTemp(targetDir, ".rdp-broker-update-*"+tmpExt)
+	if err != nil {
+		if errors.Is(err, os.ErrPermission) {
+			return res, fmt.Errorf("cannot write update temp file in %s (permission denied; run with write permissions to %s): %w", targetDir, targetDir, err)
+		}
+		return res, fmt.Errorf("create temp file in %s: %w", targetDir, err)
+	}
+	tmpPath := tmpFile.Name()
+	keepTmp := false
+	defer func() {
+		_ = tmpFile.Close()
+		if !keepTmp {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+
+	client := u.newHTTPClient(socksAddr, nil)
+	defer client.CloseIdleConnections()
+
+	expectedHash, err := u.fetchExpectedSHA256(ctx, client, sumsURL, assetName)
+	if err != nil {
+		return res, err
+	}
+
+	actualHash, err := u.downloadToTempFile(ctx, client, assetURL, tmpFile)
+	if err != nil {
+		return res, err
+	}
+	if err := tmpFile.Close(); err != nil {
+		return res, fmt.Errorf("close staged binary: %w", err)
+	}
+	if !strings.EqualFold(actualHash, expectedHash) {
+		return res, fmt.Errorf("%w: %s got %s, want %s", ErrChecksumMismatch, assetName, actualHash, expectedHash)
+	}
+
+	if err := u.verifyStagedBinary(ctx, tmpPath, checkRes.LatestVersion); err != nil {
+		return res, err
+	}
+
+	backupPath, err := swapBinary(tmpPath, targetPath, runtime.GOOS == "windows")
+	if err != nil {
+		return res, err
+	}
+	keepTmp = true
+	res.Updated = true
+	res.BackupPath = backupPath
+	return res, nil
+}
+
+func (u *Updater) resolveTargetPath() (string, error) {
+	if p := strings.TrimSpace(u.opts.TargetPath); p != "" {
+		return filepath.Abs(p)
+	}
+	exe, err := os.Executable()
+	if err != nil {
+		return "", fmt.Errorf("resolve executable path: %w", err)
+	}
+	if resolved, err := filepath.EvalSymlinks(exe); err == nil && resolved != "" {
+		return resolved, nil
+	}
+	return exe, nil
+}
+
+func (u *Updater) assetName() (string, error) {
+	role := u.opts.Role
+	if role != RoleClient && role != RoleServer {
+		return "", fmt.Errorf("unsupported binary role %q", role)
+	}
+	goos := strings.TrimSpace(u.opts.GOOS)
+	if goos == "" {
+		goos = runtime.GOOS
+	}
+	goarch := strings.TrimSpace(u.opts.GOARCH)
+	if goarch == "" {
+		goarch = runtime.GOARCH
+	}
+	ext := ""
+	if goos == "windows" {
+		ext = ".exe"
+	}
+	return fmt.Sprintf("rdp-broker-%s-%s-%s%s", role, goos, goarch, ext), nil
+}
+
+func (u *Updater) resolveDownloadURLs(checkRes CheckResult, assetName string) (sumsURL, assetURL string, err error) {
+	if len(checkRes.assetURLs) > 0 {
+		var ok bool
+		sumsURL, ok = checkRes.assetURLs["SHA256SUMS.txt"]
+		if !ok || sumsURL == "" {
+			return "", "", errors.New("release missing SHA256SUMS.txt asset")
+		}
+		assetURL, ok = checkRes.assetURLs[assetName]
+		if !ok || assetURL == "" {
+			return "", "", fmt.Errorf("release missing asset %s", assetName)
+		}
+	} else {
+		base := strings.TrimRight(u.opts.webBaseURL, "/") + fmt.Sprintf("/%s/%s/releases/download/%s", u.opts.RepoOwner, u.opts.RepoName, checkRes.LatestVersion)
+		sumsURL = base + "/SHA256SUMS.txt"
+		assetURL = base + "/" + assetName
+	}
+	if err := u.validateURLString(sumsURL); err != nil {
+		return "", "", fmt.Errorf("unsafe SHA256SUMS.txt URL: %w", err)
+	}
+	if err := u.validateURLString(assetURL); err != nil {
+		return "", "", fmt.Errorf("unsafe asset URL: %w", err)
+	}
+	return sumsURL, assetURL, nil
+}
