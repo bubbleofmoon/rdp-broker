@@ -1744,3 +1744,43 @@ func TestUpdateRejectsOversizedAsset(t *testing.T) {
 		})
 	}
 }
+
+func TestValidateURLRejectsNilWithoutPanic(t *testing.T) {
+	u := New(Options{Role: RoleClient, CurrentVersion: "v1.0.0"})
+	err := u.validateURL(nil)
+	if err == nil {
+		t.Fatal("validateURL(nil) = nil, want error")
+	}
+}
+
+func TestCleanupOldBinaryResolvesSymlink(t *testing.T) {
+	root := t.TempDir()
+	realDir := filepath.Join(root, "real")
+	linkDir := filepath.Join(root, "link")
+	if err := os.MkdirAll(realDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(linkDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	target := filepath.Join(realDir, "rdp-broker-client.exe")
+	oldBackup := target + ".old"
+	if err := os.WriteFile(target, []byte("current"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(oldBackup, []byte("old"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	symlinkPath := filepath.Join(linkDir, "rdp-broker-client.exe")
+	if err := os.Symlink(target, symlinkPath); err != nil {
+		if errors.Is(err, os.ErrPermission) || runtime.GOOS == "windows" {
+			t.Skipf("symlink creation unavailable: %v", err)
+		}
+		t.Fatalf("os.Symlink: %v", err)
+	}
+
+	CleanupOldBinary(symlinkPath)
+	if _, err := os.Stat(oldBackup); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected resolved backup %q to be removed, stat err = %v", oldBackup, err)
+	}
+}

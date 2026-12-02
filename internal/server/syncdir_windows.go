@@ -20,7 +20,7 @@ func stripWinExtendedPrefix(p string) string {
 	if len(p) >= 8 && strings.EqualFold(p[:8], `\\?\UNC\`) {
 		return `\\` + p[8:]
 	}
-	if strings.HasPrefix(p, `\\?\`) {
+	if len(p) >= 6 && strings.HasPrefix(p, `\\?\`) && ((p[4] >= 'A' && p[4] <= 'Z') || (p[4] >= 'a' && p[4] <= 'z')) && p[5] == ':' {
 		return p[4:]
 	}
 	return p

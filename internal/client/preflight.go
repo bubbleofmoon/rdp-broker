@@ -15,7 +15,11 @@ import (
 	"github.com/bubbleofmoon/rdp-broker/internal/transport"
 )
 
-const defaultPreflightStageTimeout = 5 * time.Second
+const (
+	defaultPreflightStageTimeout = 5 * time.Second
+	// MaxPreflightTimeout bounds the per-stage timeout accepted by RunPreflight and POST /api/v1/preflight.
+	MaxPreflightTimeout = 30 * time.Second
+)
 
 // PreflightStatus represents the outcome of a single preflight check stage.
 type PreflightStatus string
@@ -43,6 +47,22 @@ type PreflightOptions struct {
 	Target string `json:"target,omitempty"`
 	// Timeout bounds individual preflight network stages (0 defaults to 5s).
 	Timeout time.Duration `json:"timeout,omitempty"`
+}
+
+// Validate checks PreflightOptions bounds and optional Target syntax.
+func (opts PreflightOptions) Validate() error {
+	if opts.Timeout < 0 {
+		return errors.New("preflight timeout must not be negative")
+	}
+	if opts.Timeout > MaxPreflightTimeout {
+		return fmt.Errorf("preflight timeout must not exceed %s", MaxPreflightTimeout)
+	}
+	if opts.Target != "" {
+		if _, err := proto.EncodeSOCKS5Addr(opts.Target); err != nil {
+			return fmt.Errorf("invalid preflight target: %w", err)
+		}
+	}
+	return nil
 }
 
 // PreflightReport summarizes all 5 stages of an isolated client preflight check.
@@ -147,6 +167,8 @@ func RunPreflight(ctx context.Context, cfg Config, opts PreflightOptions) Prefli
 	stageTimeout := opts.Timeout
 	if stageTimeout <= 0 {
 		stageTimeout = defaultPreflightStageTimeout
+	} else if stageTimeout > MaxPreflightTimeout {
+		stageTimeout = MaxPreflightTimeout
 	}
 
 	report := PreflightReport{

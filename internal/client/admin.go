@@ -12,8 +12,9 @@ import (
 
 	"github.com/bubbleofmoon/rdp-broker/internal/adminapi"
 	"github.com/bubbleofmoon/rdp-broker/internal/obs"
-	"github.com/bubbleofmoon/rdp-broker/internal/proto"
 )
+
+const defaultClientAdminWriteTimeout = 35 * time.Second
 
 func (c *Client) newAdminHTTPServer() *http.Server {
 	mux := http.NewServeMux()
@@ -26,12 +27,17 @@ func (c *Client) newAdminHTTPServer() *http.Server {
 	mux.HandleFunc("/api/v1/diag-export", c.handleAdminDiagExport)
 	mux.HandleFunc("/api/v1/shutdown", c.handleAdminShutdown)
 
+	boundedMux := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(defaultClientAdminWriteTimeout))
+		mux.ServeHTTP(w, r)
+	})
+
 	handler := adminapi.Middleware(adminapi.MiddlewareOptions{
 		LoopbackOnly: c.adminLoopback,
 		Token:        c.adminToken,
 		// Require Bearer auth on every client Admin API route.
 		RequireTokenFunc: nil,
-	}, mux)
+	}, boundedMux)
 
 	return &http.Server{
 		Handler:           handler,
@@ -156,21 +162,25 @@ func (c *Client) handleAdminPreflight(w http.ResponseWriter, r *http.Request) {
 		adminapi.WriteError(w, http.StatusBadRequest, "invalid JSON body")
 		return
 	}
-	if opts.Timeout < 0 {
-		adminapi.WriteError(w, http.StatusBadRequest, "preflight timeout must not be negative")
+	if err := opts.Validate(); err != nil {
+		adminapi.WriteError(w, http.StatusBadRequest, err.Error())
 		return
-	}
-	if opts.Target != "" {
-		if _, err := proto.EncodeSOCKS5Addr(opts.Target); err != nil {
-			adminapi.WriteError(w, http.StatusBadRequest, "invalid preflight target: "+err.Error())
-			return
-		}
 	}
 	if !c.tryBeginActiveTest() {
 		adminapi.WriteError(w, http.StatusConflict, "preflight or speedtest already in progress")
 		return
 	}
 	defer c.endActiveTest()
+
+	stageTimeout := opts.Timeout
+	if stageTimeout <= 0 {
+		stageTimeout = defaultPreflightStageTimeout
+	}
+	preflightWriteBudget := 5*stageTimeout + 10*time.Second
+	if preflightWriteBudget < defaultClientAdminWriteTimeout {
+		preflightWriteBudget = defaultClientAdminWriteTimeout
+	}
+	_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(preflightWriteBudget))
 
 	ctx, cancel := c.deriveAdminContext(r)
 	defer cancel()

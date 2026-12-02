@@ -68,9 +68,10 @@ func (s *syncWriter) Write(p []byte) (int, error) {
 }
 
 type linkDrawerMsg struct {
-	link      string
-	err       error
-	needsHost bool
+	submittedHost string
+	link          string
+	err           error
+	needsHost     bool
 }
 
 type linkCopyMsg struct {
@@ -246,6 +247,20 @@ func (m ServerModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, nil
 
 	case linkDrawerMsg:
+		if msg.submittedHost != "" {
+			if msg.err != nil {
+				m.linkError = obs.SanitizeTerminal(msg.err.Error())
+				m.setToast(msg.err.Error(), true)
+				return m, nil
+			}
+			m.hostOverride = msg.submittedHost
+			m.hostEditing = false
+			m.generatedLink = msg.link
+			m.linkRevealed = false
+			m.linkError = ""
+			m.setToast("Connection link ready (masked; press m to reveal, c to copy)", false)
+			return m, nil
+		}
 		if msg.needsHost {
 			m.generatedLink = ""
 			m.linkError = ""
@@ -460,19 +475,15 @@ func (m ServerModel) handleHostEditKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 		b := m.backend
-		link, err := b.BuildConnectionLink(candidate)
-		if err != nil {
-			m.linkError = obs.SanitizeTerminal(err.Error())
-			m.setToast(err.Error(), true)
-			return m, nil
+		return m, func() tea.Msg {
+			link, err := b.BuildConnectionLink(candidate)
+			return linkDrawerMsg{
+				submittedHost: candidate,
+				link:          link,
+				err:           err,
+				needsHost:     errors.Is(err, server.ErrPublicHostUnresolved),
+			}
 		}
-		m.hostOverride = candidate
-		m.hostEditing = false
-		m.generatedLink = link
-		m.linkRevealed = false
-		m.linkError = ""
-		m.setToast("Connection link ready (masked; press m to reveal, c to copy)", false)
-		return m, nil
 	case tea.KeyBackspace, tea.KeyDelete:
 		r := []rune(m.hostInput)
 		if len(r) > 0 {

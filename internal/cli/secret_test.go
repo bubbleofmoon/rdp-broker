@@ -1,9 +1,11 @@
 package cli
 
 import (
+	"errors"
 	"flag"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -74,4 +76,19 @@ func TestResolveAdminTokenFromFlagSet(t *testing.T) {
 			t.Fatal("expected error for missing -admin-token-file")
 		}
 	})
+}
+
+func TestSanitizeError(t *testing.T) {
+	t.Parallel()
+
+	if got := SanitizeError(nil, "tok", nil); got != "" {
+		t.Fatalf("SanitizeError(nil) = %q, want empty", got)
+	}
+	got := SanitizeError(nil, "super-secret-token", errors.New("bad \x1b[31mmsg\x1b[0m Bearer super-secret-token"))
+	if strings.Contains(got, "super-secret-token") || strings.Contains(got, "\x1b") {
+		t.Fatalf("SanitizeError leaked secret or ANSI: %q", got)
+	}
+	if !strings.Contains(got, "msg") || !strings.Contains(got, "[REDACTED]") {
+		t.Fatalf("SanitizeError unexpected output: %q", got)
+	}
 }

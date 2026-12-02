@@ -8,6 +8,8 @@ import (
 	"os"
 	"strings"
 	"unicode"
+
+	"github.com/bubbleofmoon/rdp-broker/internal/obs"
 )
 
 // EnvAdminToken is the environment variable carrying an Admin API Bearer token.
@@ -105,4 +107,22 @@ func ResolveAdminTokenFromFlagSet(fs *flag.FlagSet, tokenFile, tokenFlag string)
 		return "", false, err
 	}
 	return string(raw), src != secretSourceNone, nil
+}
+
+// SanitizeError redacts secrets from err using store (or a temporary redactor
+// seeded with token when store is nil) and strips unsafe terminal control
+// sequences before CLI stderr output.
+func SanitizeError(store *obs.LogStore, token string, err error) string {
+	if err == nil {
+		return ""
+	}
+	msg := err.Error()
+	if store != nil {
+		msg = store.Redactor().StripSecrets(msg)
+	} else if token != "" {
+		r := obs.NewLogStore(obs.LogStoreOptions{}).Redactor()
+		r.RegisterSecretString(token)
+		msg = r.StripSecrets(msg)
+	}
+	return obs.SanitizeTerminal(msg)
 }

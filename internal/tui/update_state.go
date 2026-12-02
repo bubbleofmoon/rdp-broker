@@ -4,7 +4,7 @@ import (
 	"context"
 	"fmt"
 	"strings"
-	"sync"
+	"sync/atomic"
 	"time"
 
 	tea "github.com/charmbracelet/bubbletea"
@@ -51,7 +51,7 @@ type updateState struct {
 	canRestartDaemon bool
 	noUpdateCheck    bool
 	service          UpdateService
-	startupOnce      *sync.Once
+	startupAttempted *atomic.Bool
 
 	phase         updatePhase
 	latestVersion string
@@ -76,7 +76,7 @@ func newUpdateState(role updater.BinaryRole, attachMode, canRestartDaemon bool, 
 		canRestartDaemon: canRestartDaemon,
 		noUpdateCheck:    opts.NoUpdateCheck,
 		service:          svc,
-		startupOnce:      new(sync.Once),
+		startupAttempted: new(atomic.Bool),
 	}
 }
 
@@ -113,16 +113,11 @@ func (u updateState) startupCheckCmd(ctx context.Context, socksAddr string) tea.
 	if !u.shouldAutoCheck() || u.service == nil {
 		return nil
 	}
+	if u.startupAttempted != nil && !u.startupAttempted.CompareAndSwap(false, true) {
+		return nil
+	}
 	svc := u.service
-	once := u.startupOnce
 	return func() tea.Msg {
-		if once != nil {
-			ran := false
-			once.Do(func() { ran = true })
-			if !ran {
-				return nil
-			}
-		}
 		if ctx == nil {
 			ctx = context.Background()
 		}

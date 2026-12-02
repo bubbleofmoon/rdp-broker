@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -409,5 +410,105 @@ func TestRemoteServerBackendSharesSuppliedRedactor(t *testing.T) {
 	entries := b.LogStore().Entries()
 	if len(entries) != 1 || strings.Contains(entries[0].FormatPlain(), extraSecret) {
 		t.Fatalf("ingested server log leaked secret: %+v", entries)
+	}
+}
+
+func TestRemoteServerBackendReloadsTokenOnFastLoopbackRestart(t *testing.T) {
+	t.Parallel()
+
+	statePath := filepath.Join(t.TempDir(), adminapi.ServerStateFile)
+	snap1 := testServerSnapshot()
+	snap1.StartedAt = time.Now().Add(-time.Minute).UTC()
+	const token1 = "fast-restart-token-1"
+	mock1 := newMockAdminServer(snap1, token1)
+	// Legacy loopback GET without mandatory read token (200 even after token rotation).
+	mock1.requireRead = false
+
+	snap2 := testServerSnapshot()
+	snap2.StartedAt = time.Now().UTC()
+	const token2 = "fast-restart-token-2"
+	mock2 := newMockAdminServer(snap2, token2)
+	mock2.requireRead = false
+
+	var activeMock atomic.Pointer[mockAdminServer]
+	activeMock.Store(mock1)
+
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		activeMock.Load().handler().ServeHTTP(w, r)
+	}))
+	defer ts.Close()
+
+	addr := strings.TrimPrefix(ts.URL, "http://")
+	lease, err := adminapi.AcquireRuntimeState(statePath, adminapi.RuntimeState{
+		PID:       os.Getpid(),
+		AdminAddr: addr,
+		Token:     token1,
+		StartedAt: snap1.StartedAt,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = lease.Release() }()
+
+	b, err := NewRemoteServerBackend(adminapi.ClientConfig{
+		StateFile: statePath,
+		AdminAddr: addr,
+		Token:     token1,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer b.Close()
+
+	if err := b.Sync(context.Background()); err != nil {
+		t.Fatalf("initial Sync: %v", err)
+	}
+
+	// Simulate fast restart on same loopback port with new token2 while GET /status stays 200.
+	activeMock.Store(mock2)
+	_ = lease.Release()
+	lease2, err := adminapi.AcquireRuntimeState(statePath, adminapi.RuntimeState{
+		PID:       os.Getpid(),
+		AdminAddr: addr,
+		Token:     token2,
+		StartedAt: snap2.StartedAt,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = lease2.Release() }()
+
+	// Sync detects StartedAt change despite 200 GET /status and reloads token2.
+	if err := b.Sync(context.Background()); err != nil {
+		t.Fatalf("Sync after fast restart: %v", err)
+	}
+	if err := b.SetLogLevel("debug"); err != nil {
+		t.Fatalf("SetLogLevel after Sync reload: %v", err)
+	}
+	if _, err := b.BuildConnectionLink(""); err != nil {
+		t.Fatalf("BuildConnectionLink after Sync reload: %v", err)
+	}
+
+	// Also verify immediate POST recovery via 401 retry before next Sync tick.
+	const token3 = "fast-restart-token-3"
+	snap3 := testServerSnapshot()
+	snap3.StartedAt = time.Now().Add(time.Second).UTC()
+	mock3 := newMockAdminServer(snap3, token3)
+	mock3.requireRead = false
+	activeMock.Store(mock3)
+	_ = lease2.Release()
+	lease3, err := adminapi.AcquireRuntimeState(statePath, adminapi.RuntimeState{
+		PID:       os.Getpid(),
+		AdminAddr: addr,
+		Token:     token3,
+		StartedAt: snap3.StartedAt,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = lease3.Release() }()
+
+	if err := b.SetLogLevel("info"); err != nil {
+		t.Fatalf("SetLogLevel 401-retry reload: %v", err)
 	}
 }

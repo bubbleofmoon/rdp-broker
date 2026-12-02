@@ -1029,3 +1029,18 @@ func TestServerAdminLogLevelAndLinkEndpoints(t *testing.T) {
 		}
 	}
 }
+
+func TestConfigRejectsWhitespaceAdminToken(t *testing.T) {
+	cfg := Config{
+		ListenAddr: "127.0.0.1:0",
+		PSK:        []byte("whitespace-token-psk"),
+		AdminAddr:  "127.0.0.1:0",
+		AdminToken: "   \t\n ",
+	}
+	if err := cfg.Validate(); err == nil {
+		t.Fatal("Config.Validate() succeeded with whitespace-only AdminToken, want error")
+	}
+	if _, err := New(cfg); err == nil {
+		t.Fatal("New() succeeded with whitespace-only AdminToken, want error")
+	}
+}

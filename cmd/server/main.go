@@ -15,7 +15,6 @@ import (
 
 	"github.com/bubbleofmoon/rdp-broker/internal/adminapi"
 	"github.com/bubbleofmoon/rdp-broker/internal/cli"
-	"github.com/bubbleofmoon/rdp-broker/internal/obs"
 	"github.com/bubbleofmoon/rdp-broker/internal/proto"
 	"github.com/bubbleofmoon/rdp-broker/internal/server"
 	"github.com/bubbleofmoon/rdp-broker/internal/tui"
@@ -412,27 +411,15 @@ func runServerWithDeps(args []string, stdout, stderr io.Writer, sigCh <-chan os.
 	return exitCode
 }
 
-func sanitizeServerAttachErr(store *obs.LogStore, token string, err error) string {
-	msg := err.Error()
-	if store != nil {
-		msg = store.Redactor().StripSecrets(msg)
-	} else if token != "" {
-		r := obs.NewLogStore(obs.LogStoreOptions{}).Redactor()
-		r.RegisterSecretString(token)
-		msg = r.StripSecrets(msg)
-	}
-	return obs.SanitizeTerminal(msg)
-}
-
 func runServerAttach(opts serverCLIOptions, stdout, stderr io.Writer, sigCh <-chan os.Signal, deps serverRunnerDeps) int {
 	remoteCfg, err := resolveAttachRemoteConfig(opts)
 	if err != nil {
-		fmt.Fprintf(stderr, "attach: %s\n", sanitizeServerAttachErr(nil, opts.AttachToken, err))
+		fmt.Fprintf(stderr, "attach: %s\n", cli.SanitizeError(nil, opts.AttachToken, err))
 		return 1
 	}
 	remote, err := tui.NewRemoteServerBackend(remoteCfg)
 	if err != nil {
-		fmt.Fprintf(stderr, "attach: %s\n", sanitizeServerAttachErr(nil, remoteCfg.Token, err))
+		fmt.Fprintf(stderr, "attach: %s\n", cli.SanitizeError(nil, remoteCfg.Token, err))
 		return 1
 	}
 	defer remote.Close()
@@ -444,7 +431,7 @@ func runServerAttach(opts serverCLIOptions, stdout, stderr io.Writer, sigCh <-ch
 	pollErr := remote.Sync(initCtx)
 	initCancel()
 	if tui.IsRemoteAuthError(pollErr) {
-		fmt.Fprintf(stderr, "attach: %s\n", sanitizeServerAttachErr(remote.LogStore(), remoteCfg.Token, pollErr))
+		fmt.Fprintf(stderr, "attach: %s\n", cli.SanitizeError(remote.LogStore(), remoteCfg.Token, pollErr))
 		return 1
 	}
 
@@ -454,7 +441,7 @@ func runServerAttach(opts serverCLIOptions, stdout, stderr io.Writer, sigCh <-ch
 		Version:       version.Version,
 		NoUpdateCheck: opts.NoUpdateCheck,
 	}); err != nil && ctx.Err() == nil {
-		fmt.Fprintf(stderr, "attach tui: %s\n", sanitizeServerAttachErr(remote.LogStore(), remoteCfg.Token, err))
+		fmt.Fprintf(stderr, "attach tui: %s\n", cli.SanitizeError(remote.LogStore(), remoteCfg.Token, err))
 		exitCode = 1
 	}
 	return exitCode

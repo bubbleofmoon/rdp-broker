@@ -285,7 +285,16 @@ func TestServerTUILinkDrawerMaskedRevealAndInlineHostPrompt(t *testing.T) {
 			}
 			m = next.(ServerModel)
 		}
-		m = applyServerKey(t, m, tea.KeyMsg{Type: tea.KeyEnter})
+		callsBeforeEnter := len(fb.buildLinkCalls)
+		nextAfterEnter, enterCmd := m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+		if enterCmd == nil {
+			t.Fatal("expected KeyEnter in host edit mode to return an async tea.Cmd")
+		}
+		if len(fb.buildLinkCalls) != callsBeforeEnter {
+			t.Fatalf("expected BuildConnectionLink not to run synchronously inside Update(): calls=%d->%d", callsBeforeEnter, len(fb.buildLinkCalls))
+		}
+		nextResolved, _ := nextAfterEnter.(ServerModel).Update(enterCmd())
+		m = nextResolved.(ServerModel)
 		if len(fb.buildLinkCalls) == 0 || fb.buildLinkCalls[len(fb.buildLinkCalls)-1] != "q.vpn.example:8443" {
 			t.Fatalf("BuildConnectionLink calls = %v, want q.vpn.example:8443", fb.buildLinkCalls)
 		}

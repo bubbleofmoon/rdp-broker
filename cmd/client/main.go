@@ -166,7 +166,7 @@ func parseClientCLI(args []string, errOut io.Writer) (clientCLIOptions, error) {
 		return clientCLIOptions{}, errors.New("-speedtest-bytes must be positive")
 	}
 	if *doctorTarget != "" {
-		if _, err := proto.EncodeSOCKS5Addr(*doctorTarget); err != nil {
+		if err := (client.PreflightOptions{Target: *doctorTarget}).Validate(); err != nil {
 			return clientCLIOptions{}, fmt.Errorf("invalid -doctor-target: %w", err)
 		}
 	}
@@ -480,18 +480,6 @@ func readLiveClientStateFile(stateFile, actionName string, stderr io.Writer) (ad
 	return st, true
 }
 
-func sanitizeCLIError(store *obs.LogStore, token string, err error) string {
-	msg := err.Error()
-	if store != nil {
-		msg = store.Redactor().StripSecrets(msg)
-	} else if token != "" {
-		r := obs.NewLogStore(obs.LogStoreOptions{}).Redactor()
-		r.RegisterSecretString(token)
-		msg = r.StripSecrets(msg)
-	}
-	return obs.SanitizeTerminal(msg)
-}
-
 func runAttach(opts clientCLIOptions, stdout, stderr io.Writer, sigCh <-chan os.Signal, deps clientRunnerDeps) int {
 	if opts.Config.AdminAddr == "" {
 		if _, ok := readLiveClientStateFile(opts.Config.StateFile, "attach", stderr); !ok {
@@ -506,7 +494,7 @@ func runAttach(opts clientCLIOptions, stdout, stderr io.Writer, sigCh <-chan os.
 		ExplicitToken: opts.Config.AdminToken != "",
 	})
 	if err != nil {
-		fmt.Fprintf(stderr, "attach: %s\n", sanitizeCLIError(nil, opts.Config.AdminToken, err))
+		fmt.Fprintf(stderr, "attach: %s\n", cli.SanitizeError(nil, opts.Config.AdminToken, err))
 		return 1
 	}
 	defer rc.Close()
@@ -519,7 +507,7 @@ func runAttach(opts clientCLIOptions, stdout, stderr io.Writer, sigCh <-chan os.
 		if target == "" {
 			target = opts.Config.StateFile
 		}
-		fmt.Fprintf(stderr, "attach: failed to connect to client daemon (%s): %s\n", obs.SanitizeTerminal(target), sanitizeCLIError(rc.LogStore(), opts.Config.AdminToken, err))
+		fmt.Fprintf(stderr, "attach: failed to connect to client daemon (%s): %s\n", obs.SanitizeTerminal(target), cli.SanitizeError(rc.LogStore(), opts.Config.AdminToken, err))
 		return 1
 	}
 
@@ -532,7 +520,7 @@ func runAttach(opts clientCLIOptions, stdout, stderr io.Writer, sigCh <-chan os.
 		Version:       version.Version,
 		NoUpdateCheck: opts.NoUpdateCheck,
 	}); err != nil && ctx.Err() == nil {
-		fmt.Fprintf(stderr, "tui: %s\n", sanitizeCLIError(rc.LogStore(), opts.Config.AdminToken, err))
+		fmt.Fprintf(stderr, "tui: %s\n", cli.SanitizeError(rc.LogStore(), opts.Config.AdminToken, err))
 		exitCode = 1
 	}
 	return exitCode
@@ -556,13 +544,18 @@ func runStop(opts clientCLIOptions, stdout, stderr io.Writer) int {
 		pid = st.PID
 	}
 
+	stopStore := obs.NewLogStore(obs.LogStoreOptions{})
+	stopStore.Redactor().RegisterSecretString(token)
+	safeAddr := obs.SanitizeTerminal(adminAddr)
+
 	apiClient, err := adminapi.NewClient(adminapi.ClientConfig{
 		AdminAddr: adminAddr,
 		Token:     token,
 		Timeout:   5 * time.Second,
+		Redactor:  stopStore.Redactor(),
 	})
 	if err != nil {
-		fmt.Fprintf(stderr, "stop: build shutdown client: %v\n", err)
+		fmt.Fprintf(stderr, "stop: build shutdown client: %s\n", cli.SanitizeError(stopStore, token, err))
 		return 1
 	}
 	defer apiClient.Close()
@@ -570,10 +563,10 @@ func runStop(opts clientCLIOptions, stdout, stderr io.Writer) int {
 	if err := apiClient.DoJSON(context.Background(), http.MethodPost, "/api/v1/shutdown", struct{}{}, nil); err != nil {
 		var se *adminapi.StatusError
 		if errors.As(err, &se) {
-			fmt.Fprintf(stderr, "stop: shutdown returned HTTP %d: %s\n", se.StatusCode, se.Message)
+			fmt.Fprintf(stderr, "stop: shutdown returned HTTP %d: %s\n", se.StatusCode, obs.SanitizeTerminal(stopStore.Redactor().StripSecrets(se.Message)))
 			return 1
 		}
-		fmt.Fprintf(stderr, "stop: shutdown request to %s failed: %v\n", adminAddr, err)
+		fmt.Fprintf(stderr, "stop: shutdown request to %s failed: %s\n", safeAddr, cli.SanitizeError(stopStore, token, err))
 		return 1
 	}
 
@@ -600,7 +593,7 @@ func runStop(opts clientCLIOptions, stdout, stderr io.Writer) int {
 			break
 		}
 		if time.Now().After(deadline) {
-			fmt.Fprintf(stderr, "stop: timed out waiting for client daemon (pid=%d, admin=%s) to exit\n", pid, adminAddr)
+			fmt.Fprintf(stderr, "stop: timed out waiting for client daemon (pid=%d, admin=%s) to exit\n", pid, safeAddr)
 			return 1
 		}
 		time.Sleep(25 * time.Millisecond)
@@ -609,7 +602,7 @@ func runStop(opts clientCLIOptions, stdout, stderr io.Writer) int {
 	if pid > 0 {
 		fmt.Fprintf(stdout, "stopped rdp-broker-client daemon (pid=%d)\n", pid)
 	} else {
-		fmt.Fprintf(stdout, "stopped rdp-broker-client daemon (%s)\n", adminAddr)
+		fmt.Fprintf(stdout, "stopped rdp-broker-client daemon (%s)\n", safeAddr)
 	}
 	return 0
 }

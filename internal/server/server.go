@@ -159,6 +159,9 @@ func (cfg Config) parseAndValidate() (validatedConfig, error) {
 			return validatedConfig{}, err
 		}
 	}
+	if cfg.AdminToken != "" && strings.TrimSpace(cfg.AdminToken) == "" {
+		return validatedConfig{}, errors.New("admin token must not be whitespace-only")
+	}
 	adminLoopback, err := validateAdminConfig(cfg.AdminAddr, cfg.AdminToken, cfg.Pprof)
 	if err != nil {
 		return validatedConfig{}, err
@@ -195,8 +198,8 @@ func New(cfg Config) (*Server, error) {
 	}
 	store := obs.ResolveLogStore(cfg.LogStore, cfg.LogLevel, cfg.Logger)
 	store.Redactor().RegisterSecret(cfg.PSK)
-	adminToken := cfg.AdminToken
-	adminRequireTokenForReads := cfg.AdminToken != ""
+	adminToken := strings.TrimSpace(cfg.AdminToken)
+	adminRequireTokenForReads := adminToken != ""
 	if strings.TrimSpace(cfg.AdminAddr) != "" && adminToken == "" {
 		var gerr error
 		adminToken, gerr = adminapi.GenerateToken()

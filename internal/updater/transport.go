@@ -101,7 +101,10 @@ func (u *Updater) validateURLString(raw string) error {
 }
 
 func (u *Updater) validateURL(parsed *url.URL) error {
-	if parsed == nil || !strings.EqualFold(parsed.Scheme, "https") {
+	if parsed == nil {
+		return errors.New("untrusted URL (nil)")
+	}
+	if !strings.EqualFold(parsed.Scheme, "https") {
 		return fmt.Errorf("untrusted URL scheme %q (HTTPS required)", parsed.Scheme)
 	}
 	host := strings.ToLower(strings.TrimSpace(parsed.Hostname()))

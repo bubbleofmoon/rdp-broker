@@ -249,3 +249,20 @@ func TestPreflightReportRedacted(t *testing.T) {
 		t.Fatalf("Redacted(true) stage leaked host/secret: %+v", priv.Stages[0])
 	}
 }
+
+func TestPreflightOptionsValidate(t *testing.T) {
+	t.Parallel()
+
+	if err := (PreflightOptions{Timeout: -time.Millisecond}).Validate(); err == nil {
+		t.Fatal("Validate() succeeded with negative Timeout, want error")
+	}
+	if err := (PreflightOptions{Timeout: MaxPreflightTimeout + time.Millisecond}).Validate(); err == nil {
+		t.Fatal("Validate() succeeded with over-cap Timeout, want error")
+	}
+	if err := (PreflightOptions{Target: "not-a-host-port"}).Validate(); err == nil {
+		t.Fatal("Validate() succeeded with invalid Target, want error")
+	}
+	if err := (PreflightOptions{Timeout: MaxPreflightTimeout, Target: "example.com:443"}).Validate(); err != nil {
+		t.Fatalf("Validate(valid) returned error: %v", err)
+	}
+}

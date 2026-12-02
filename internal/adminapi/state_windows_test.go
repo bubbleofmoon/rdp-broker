@@ -842,3 +842,44 @@ func TestVerifySafeRootAncestorACL(t *testing.T) {
 		})
 	}
 }
+
+func TestCanonicalTempMatchingHandles83ShortAliases(t *testing.T) {
+	shortOf := func(p string) string {
+		ptr, err := windows.UTF16PtrFromString(p)
+		if err != nil {
+			t.Fatalf("UTF16PtrFromString(%q): %v", p, err)
+		}
+		n, err := windows.GetShortPathName(ptr, nil, 0)
+		if err != nil || n == 0 {
+			return p
+		}
+		buf := make([]uint16, n)
+		n2, err := windows.GetShortPathName(ptr, &buf[0], n)
+		if err != nil || n2 == 0 || n2 >= n {
+			return p
+		}
+		return windows.UTF16ToString(buf[:n2])
+	}
+
+	if progFiles := os.Getenv("ProgramFiles"); progFiles != "" {
+		shortPF := shortOf(progFiles)
+		if !isSameCleanPath(progFiles, shortPF) {
+			t.Fatalf("isSameCleanPath(%q, %q) = false, want true", progFiles, shortPF)
+		}
+	}
+
+	sub := filepath.Join(t.TempDir(), "longsubdir_acl_83")
+	if err := os.Mkdir(sub, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	shortSub := shortOf(sub)
+	if !isSubdirOfTemp(sub) {
+		t.Fatalf("isSubdirOfTemp(%q) = false, want true", sub)
+	}
+	if !isSubdirOfTemp(shortSub) {
+		t.Fatalf("isSubdirOfTemp(short %q) = false, want true", shortSub)
+	}
+	if !isWindowsTempRootAncestor(shortOf(os.TempDir())) {
+		t.Fatalf("isWindowsTempRootAncestor(short temp) = false, want true")
+	}
+}

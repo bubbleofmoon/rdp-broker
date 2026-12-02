@@ -631,3 +631,52 @@ func TestTunnelSupersededReconnectDoesNotPublishStaleSession(t *testing.T) {
 		}
 	})
 }
+
+func TestClientStartSetsConnectingSynchronously(t *testing.T) {
+	t.Parallel()
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+
+	var connsMu sync.Mutex
+	var held []net.Conn
+	defer func() {
+		connsMu.Lock()
+		for _, c := range held {
+			_ = c.Close()
+		}
+		connsMu.Unlock()
+	}()
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			connsMu.Lock()
+			held = append(held, c)
+			connsMu.Unlock()
+		}
+	}()
+
+	for i := 0; i < 10; i++ {
+		cl := New(Config{
+			ServerAddr: ln.Addr().String(),
+			SOCKSAddr:  "127.0.0.1:0",
+			PSK:        []byte("start-race-psk"),
+			Insecure:   true,
+			Logger:     log.New(io.Discard, "", 0),
+		})
+		if err := cl.Start(); err != nil {
+			t.Fatalf("iter %d Start: %v", i, err)
+		}
+		snap := cl.Snapshot()
+		_ = cl.Close()
+		if snap.State != StateConnecting {
+			t.Fatalf("iter %d immediate Snapshot().State after Start() = %q, want %q", i, snap.State, StateConnecting)
+		}
+	}
+}

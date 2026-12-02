@@ -97,6 +97,16 @@ func (b *RemoteServerBackend) Disconnected() (bool, string) {
 	return b.api.Disconnected(), b.api.LastError()
 }
 
+func (b *RemoteServerBackend) doJSONWithReload(ctx context.Context, method, path string, reqBody, dst any) error {
+	err := b.api.DoJSON(ctx, method, path, reqBody, dst)
+	if err != nil && errors.Is(err, adminapi.ErrUnauthorized) && b.stateFile != "" {
+		if changed, rerr := b.api.ReloadState(); rerr == nil && changed {
+			err = b.api.DoJSON(ctx, method, path, reqBody, dst)
+		}
+	}
+	return err
+}
+
 // SetLogLevel updates the remote server's log level via POST /api/v1/log-level.
 func (b *RemoteServerBackend) SetLogLevel(level string) error {
 	ctx, cancel := context.WithTimeout(context.Background(), b.timeout)
@@ -105,7 +115,7 @@ func (b *RemoteServerBackend) SetLogLevel(level string) error {
 	var resp struct {
 		Level string `json:"level"`
 	}
-	err := b.api.DoJSON(ctx, http.MethodPost, "/api/v1/log-level", map[string]string{
+	err := b.doJSONWithReload(ctx, http.MethodPost, "/api/v1/log-level", map[string]string{
 		"level": level,
 	}, &resp)
 	if err != nil {
@@ -132,7 +142,7 @@ func (b *RemoteServerBackend) BuildConnectionLink(hostOverride string) (string, 
 		Link       string `json:"link"`
 		PublicHost string `json:"public_host"`
 	}
-	err := b.api.DoJSON(ctx, http.MethodPost, "/api/v1/link", map[string]string{
+	err := b.doJSONWithReload(ctx, http.MethodPost, "/api/v1/link", map[string]string{
 		"host": strings.TrimSpace(hostOverride),
 	}, &resp)
 	if err != nil {
@@ -168,6 +178,9 @@ func (b *RemoteServerBackend) Sync(ctx context.Context) error {
 		onStatus: func(s server.ServerStatusSnapshot) {
 			if hasAttached && !s.StartedAt.IsZero() && !prevStartedAt.IsZero() && !s.StartedAt.Equal(prevStartedAt) {
 				b.api.ResetLogCursor()
+				if b.stateFile != "" {
+					_, _ = b.api.ReloadState()
+				}
 			}
 		},
 	})

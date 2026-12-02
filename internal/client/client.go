@@ -89,6 +89,9 @@ func (c Config) Validate() error {
 			return err
 		}
 	}
+	if c.AdminToken != "" && strings.TrimSpace(c.AdminToken) == "" {
+		return errors.New("admin token must not be whitespace-only")
+	}
 	if strings.TrimSpace(c.AdminAddr) != "" {
 		if err := adminapi.ValidateLoopbackAdminConfig(c.AdminAddr); err != nil {
 			return err
@@ -193,6 +196,30 @@ func (t *tunnel) beginReconnect() error {
 	return nil
 }
 
+func (t *tunnel) startDialLocked() *dialAttempt {
+	if t.inFlight != nil {
+		return t.inFlight
+	}
+	attemptCtx, attemptCancel := context.WithCancel(t.ctx)
+	attempt := &dialAttempt{done: make(chan struct{}), ctx: attemptCtx}
+	t.inFlight = attempt
+	t.attemptCancel = attemptCancel
+	t.connecting = true
+	cfg := t.cfg
+	t.wg.Add(1)
+	go t.runDialAttempt(attempt, attemptCtx, attemptCancel, cfg)
+	return attempt
+}
+
+func (t *tunnel) startInitialDial() *dialAttempt {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.closed || (t.sess != nil && !t.sess.IsClosed()) {
+		return nil
+	}
+	return t.startDialLocked()
+}
+
 func (t *tunnel) ensureSession(ctx context.Context) (*transport.ClientSession, error) {
 	if ctx == nil {
 		ctx = context.Background()
@@ -216,17 +243,7 @@ func (t *tunnel) ensureSession(ctx context.Context) (*transport.ClientSession, e
 		stale = t.sess
 		t.sess = nil
 	}
-	attempt := t.inFlight
-	if attempt == nil {
-		attemptCtx, attemptCancel := context.WithCancel(t.ctx)
-		attempt = &dialAttempt{done: make(chan struct{}), ctx: attemptCtx}
-		t.inFlight = attempt
-		t.attemptCancel = attemptCancel
-		t.connecting = true
-		cfg := t.cfg
-		t.wg.Add(1)
-		go t.runDialAttempt(attempt, attemptCtx, attemptCancel, cfg)
-	}
+	attempt := t.startDialLocked()
 	t.mu.Unlock()
 
 	t.retireSession(stale)
@@ -416,7 +433,7 @@ func New(cfg Config) *Client {
 	store := obs.ResolveLogStore(cfg.LogStore, cfg.LogLevel, cfg.Logger)
 	store.Redactor().RegisterSecret(cfg.PSK)
 	adminLoopback := true
-	adminToken := cfg.AdminToken
+	adminToken := strings.TrimSpace(cfg.AdminToken)
 	var adminTokenErr error
 	if strings.TrimSpace(cfg.AdminAddr) != "" && adminToken == "" {
 		adminToken, adminTokenErr = adminapi.GenerateToken()
@@ -585,14 +602,21 @@ func (c *Client) Start() error {
 		c.acceptLoop()
 	}()
 
-	// Eagerly establish the tunnel; a failure is retried on first traffic.
-	c.wg.Add(1)
-	go func() {
-		defer c.wg.Done()
-		if _, err := c.tunnel.ensureSession(c.tunnel.ctx); err != nil && !errors.Is(err, net.ErrClosed) {
-			c.slog.Warn(fmt.Sprintf("[client] initial connect failed (will retry on traffic): %v", err))
-		}
-	}()
+	// Eagerly establish the tunnel; mark connecting synchronously before Start
+	// returns so immediate Snapshot()/TUI Init() callers see StateConnecting.
+	if attempt := c.tunnel.startInitialDial(); attempt != nil {
+		c.wg.Add(1)
+		go func() {
+			defer c.wg.Done()
+			select {
+			case <-c.tunnel.ctx.Done():
+			case <-attempt.done:
+				if attempt.err != nil && !errors.Is(attempt.err, net.ErrClosed) && !errors.Is(attempt.err, context.Canceled) {
+					c.slog.Warn(fmt.Sprintf("[client] initial connect failed (will retry on traffic): %v", attempt.err))
+				}
+			}
+		}()
+	}
 	return nil
 }
 

@@ -25,6 +25,9 @@ func CleanupOldBinary(execPath string) {
 		}
 		execPath = exe
 	}
+	if resolved, err := filepath.EvalSymlinks(execPath); err == nil && strings.TrimSpace(resolved) != "" {
+		execPath = resolved
+	}
 	dir := filepath.Dir(execPath)
 	base := filepath.Base(execPath)
 	entries, err := os.ReadDir(dir)

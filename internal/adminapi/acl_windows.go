@@ -393,18 +393,28 @@ func isBroadWellKnownUntrustedSID(sid *windows.SID) bool {
 		sid.IsWellKnown(windows.WinNetworkSid)
 }
 
-func isSubdirOfTemp(path string) bool {
-	cleanPath := filepath.Clean(stripWinExtendedPrefix(path))
-	cleanTemp := filepath.Clean(stripWinExtendedPrefix(os.TempDir()))
-	rel, err := filepath.Rel(cleanTemp, cleanPath)
+func canonicalWinPath(p string) string {
+	clean := filepath.Clean(stripWinExtendedPrefix(p))
+	if resolved, err := filepath.EvalSymlinks(clean); err == nil && strings.TrimSpace(resolved) != "" {
+		return filepath.Clean(stripWinExtendedPrefix(resolved))
+	}
+	return clean
+}
+
+func isCanonicalSubdir(parent, child string) bool {
+	rel, err := filepath.Rel(strings.ToLower(parent), strings.ToLower(child))
 	if err != nil {
 		return false
 	}
 	return rel != "." && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
 }
 
+func isSubdirOfTemp(path string) bool {
+	return isCanonicalSubdir(canonicalWinPath(os.TempDir()), canonicalWinPath(path))
+}
+
 func isSameCleanPath(a, b string) bool {
-	return strings.EqualFold(filepath.Clean(stripWinExtendedPrefix(a)), filepath.Clean(stripWinExtendedPrefix(b)))
+	return strings.EqualFold(canonicalWinPath(a), canonicalWinPath(b))
 }
 
 func isWindowsTempRootAncestor(path string) bool {
@@ -438,10 +448,13 @@ func expandFileGenericMask(mask windows.ACCESS_MASK) windows.ACCESS_MASK {
 	return out
 }
 
-func loadTempDirAllowedMasks() map[string][]windows.ACCESS_MASK {
-	tempPath, err := toWinLongPath(os.TempDir())
+func loadTempDirAllowedMasks(canonTemp string) map[string][]windows.ACCESS_MASK {
+	if canonTemp == "" {
+		canonTemp = canonicalWinPath(os.TempDir())
+	}
+	tempPath, err := toWinLongPath(canonTemp)
 	if err != nil {
-		tempPath = os.TempDir()
+		tempPath = canonTemp
 	}
 	sd, err := windows.GetNamedSecurityInfo(
 		tempPath,
@@ -530,10 +543,14 @@ func verifySafeExistingDirACL(path string, isLeaf bool) error {
 		return fmt.Errorf("runtime state dir %q has empty DACL", path)
 	}
 	plainPath := stripWinExtendedPrefix(path)
-	isTempRootAncestor := !isLeaf && isWindowsTempRootAncestor(plainPath)
-	inTemp := isSubdirOfTemp(plainPath)
-	var tempMasks map[string][]windows.ACCESS_MASK
-	var loadedTempMasks bool
+	var (
+		checkedTemp        bool
+		canonTemp          string
+		isTempRootAncestor bool
+		inTemp             bool
+		tempMasks          map[string][]windows.ACCESS_MASK
+		loadedTempMasks    bool
+	)
 	for i := uint32(0); i < uint32(dacl.AceCount); i++ {
 		var ace *windows.ACCESS_ALLOWED_ACE
 		if err := windows.GetAce(dacl, i, &ace); err != nil {
@@ -556,12 +573,26 @@ func verifySafeExistingDirACL(path string, isLeaf bool) error {
 		if dirMask&dirAlwaysForbiddenMask != 0 {
 			return fmt.Errorf("runtime state dir %q grants write/modify access (%#x) to untrusted SID %s", path, ace.Mask, aceSID.String())
 		}
+		if !checkedTemp {
+			checkedTemp = true
+			canonPath := canonicalWinPath(plainPath)
+			canonTemp = canonicalWinPath(os.TempDir())
+			if !isLeaf {
+				isTempRootAncestor = strings.EqualFold(canonPath, canonTemp)
+				if !isTempRootAncestor {
+					if localAppData := strings.TrimSpace(os.Getenv("LOCALAPPDATA")); localAppData != "" {
+						isTempRootAncestor = strings.EqualFold(canonPath, canonicalWinPath(filepath.Join(localAppData, "Temp")))
+					}
+				}
+			}
+			inTemp = isCanonicalSubdir(canonTemp, canonPath)
+		}
 		if isTempRootAncestor {
 			continue
 		}
 		if inTemp && ace.Header.AceFlags&windows.INHERITED_ACE != 0 {
 			if !loadedTempMasks {
-				tempMasks = loadTempDirAllowedMasks()
+				tempMasks = loadTempDirAllowedMasks(canonTemp)
 				loadedTempMasks = true
 			}
 			if matchesTempAllowedMask(tempMasks[aceSID.String()], dirMask) {

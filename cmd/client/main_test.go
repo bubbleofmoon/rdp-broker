@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -1432,5 +1433,25 @@ func TestClientCLINonLoopbackSOCKSRequiresOptIn(t *testing.T) {
 	}
 	if !cfg.AllowNonLoopbackSOCKS {
 		t.Fatal("expected AllowNonLoopbackSOCKS=true")
+	}
+}
+
+func TestClientRunStopRedactsAndSanitizesErrors(t *testing.T) {
+	const secret = "stop-secret-token-xyz"
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusInternalServerError)
+		_, _ = fmt.Fprintf(w, `{"error":"boom \x1b[31mansi\x1b[0m tok=%s"}`, secret)
+	}))
+	defer srv.Close()
+
+	addr := strings.TrimPrefix(srv.URL, "http://")
+	var stdout, stderr bytes.Buffer
+	code := runClient([]string{"-stop", "-admin", addr, "-admin-token", secret}, &stdout, &stderr, nil)
+	if code != 1 {
+		t.Fatalf("runClient(-stop) exit = %d, want 1", code)
+	}
+	got := stderr.String()
+	if strings.Contains(got, secret) || strings.Contains(got, "\x1b") {
+		t.Fatalf("runStop leaked token or ANSI escape sequence: %q", got)
 	}
 }

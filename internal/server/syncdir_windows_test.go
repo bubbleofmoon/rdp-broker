@@ -58,3 +58,16 @@ func TestToWinLongPath(t *testing.T) {
 		}
 	})
 }
+
+func TestStripWinExtendedPrefixPreservesVolumeGUID(t *testing.T) {
+	vol := `\\?\Volume{01234567-89ab-cdef-0123-456789abcdef}\dir\file.pem`
+	if got := stripWinExtendedPrefix(vol); got != vol {
+		t.Fatalf("stripWinExtendedPrefix(%q) = %q, want preserved volume GUID path", vol, got)
+	}
+	if got := stripWinExtendedPrefix(`\\?\C:\dir\file.pem`); got != `C:\dir\file.pem` {
+		t.Fatalf("stripWinExtendedPrefix(drive) = %q, want C:\\dir\\file.pem", got)
+	}
+	if got := stripWinExtendedPrefix(`\\?\UNC\server\share\file.pem`); got != `\\server\share\file.pem` {
+		t.Fatalf("stripWinExtendedPrefix(UNC) = %q, want \\\\server\\share\\file.pem", got)
+	}
+}

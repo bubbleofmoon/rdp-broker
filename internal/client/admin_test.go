@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log"
 	"net"
@@ -836,5 +837,57 @@ func TestHandleAdminShutdownRestartQueryAndBody(t *testing.T) {
 				t.Fatalf("RestartRequested() = %v, want %v", cl.RestartRequested(), tc.wantRestart)
 			}
 		})
+	}
+}
+
+func TestClientConfigRejectsWhitespaceAdminTokenAndNewTrims(t *testing.T) {
+	cfg := Config{
+		ServerAddr: "127.0.0.1:1",
+		SOCKSAddr:  "127.0.0.1:0",
+		PSK:        []byte("whitespace-client-psk"),
+		Insecure:   true,
+		AdminAddr:  "127.0.0.1:0",
+		AdminToken: "   \t\n ",
+	}
+	if err := cfg.Validate(); err == nil {
+		t.Fatal("Config.Validate() succeeded with whitespace-only AdminToken, want error")
+	}
+	cl := New(cfg)
+	if cl.adminToken == "" || strings.TrimSpace(cl.adminToken) == "" {
+		t.Fatalf("New() failed to generate token for whitespace-only AdminToken: %q", cl.adminToken)
+	}
+	cfgPadded := cfg
+	cfgPadded.AdminToken = "  padded-token \n"
+	if err := cfgPadded.Validate(); err != nil {
+		t.Fatalf("Config.Validate(padded): %v", err)
+	}
+	clPadded := New(cfgPadded)
+	if clPadded.adminToken != "padded-token" {
+		t.Fatalf("New() trimmed adminToken = %q, want %q", clPadded.adminToken, "padded-token")
+	}
+}
+
+func TestClientAdminPreflightRejectsOverCapTimeout(t *testing.T) {
+	cl := New(Config{
+		ServerAddr: "127.0.0.1:1",
+		SOCKSAddr:  "127.0.0.1:0",
+		PSK:        []byte("preflight-cap-psk"),
+		Insecure:   true,
+		AdminAddr:  "127.0.0.1:0",
+		AdminToken: "preflight-cap-token",
+		Logger:     log.New(io.Discard, "", 0),
+	})
+	if err := cl.Start(); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer cl.Close()
+
+	base := "http://" + cl.AdminAddr().String()
+	overCap := (MaxPreflightTimeout + time.Second).String()
+	// time.Duration JSON unmarshals nanoseconds.
+	body := fmt.Sprintf(`{"timeout":%d}`, MaxPreflightTimeout+time.Second)
+	resp, raw := doClientAdminReq(t, http.MethodPost, base+"/api/v1/preflight", "", "Bearer preflight-cap-token", "application/json", body)
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("POST /api/v1/preflight (%s) status = %d, want 400; body=%s", overCap, resp.StatusCode, raw)
 	}
 }

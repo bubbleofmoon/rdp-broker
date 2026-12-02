@@ -17,7 +17,10 @@ import (
 	"github.com/bubbleofmoon/rdp-broker/internal/version"
 )
 
-const defaultTickInterval = 500 * time.Millisecond
+const (
+	defaultTickInterval       = 500 * time.Millisecond
+	startupUpdateConnectGrace = 5 * time.Second
+)
 
 // Client defines the client backend surface consumed by the interactive TUI.
 type Client interface {
@@ -130,7 +133,8 @@ type Model struct {
 	daemonSyncErr      string
 	syncInFlight       bool
 
-	update updateState
+	startedAt time.Time
+	update    updateState
 }
 
 // NewModel constructs an initialized TUI state machine bound to c.
@@ -153,6 +157,7 @@ func NewModel(c Client, opts Options) Model {
 		tputHist:           newSparkHistory(32),
 		rttHist:            newSparkHistory(32),
 		daemonDisconnected: c.Disconnected(),
+		startedAt:          time.Now(),
 		update:             newUpdateState(updater.RoleClient, c.AttachMode(), c.CanRestartDaemon(), opts),
 	}
 	m.recordSample(snap)
@@ -239,9 +244,29 @@ func (m Model) updateSOCKSAddr() string {
 	return strings.TrimSpace(m.snap.SOCKSAddr)
 }
 
+func (m Model) shouldDeferStartupUpdateCheck(now time.Time) bool {
+	if m.daemonDisconnected || m.snap.State != client.StateConnecting || strings.TrimSpace(m.snap.SOCKSAddr) == "" {
+		return false
+	}
+	if now.IsZero() {
+		now = time.Now()
+	}
+	if m.startedAt.IsZero() {
+		return false
+	}
+	return now.Sub(m.startedAt) < startupUpdateConnectGrace
+}
+
+func (m Model) maybeStartupUpdateCmd(now time.Time) tea.Cmd {
+	if m.shouldDeferStartupUpdateCheck(now) {
+		return nil
+	}
+	return m.update.startupCheckCmd(m.ctx, m.updateSOCKSAddr())
+}
+
 func (m Model) Init() tea.Cmd {
 	tick := m.tickCmd()
-	if startup := m.update.startupCheckCmd(m.ctx, m.updateSOCKSAddr()); startup != nil {
+	if startup := m.maybeStartupUpdateCmd(m.startedAt); startup != nil {
 		return tea.Batch(tick, startup)
 	}
 	return tick
@@ -296,6 +321,10 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if m.quitting {
 			return m, nil
 		}
+		tickNow := time.Time(msg)
+		if tickNow.IsZero() {
+			tickNow = time.Now()
+		}
 		if m.client.AttachMode() {
 			if m.syncInFlight {
 				return m, m.tickCmd()
@@ -304,6 +333,9 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, tea.Batch(m.tickCmd(), syncRemoteCmd(m.ctx, m.client))
 		}
 		m.refreshAll()
+		if startup := m.maybeStartupUpdateCmd(tickNow); startup != nil {
+			return m, tea.Batch(m.tickCmd(), startup)
+		}
 		return m, m.tickCmd()
 
 	case remoteSyncMsg:
@@ -314,6 +346,9 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		} else {
 			m.daemonSyncErr = ""
 			m.refreshAll()
+		}
+		if startup := m.maybeStartupUpdateCmd(time.Now()); startup != nil {
+			return m, startup
 		}
 		return m, nil
 

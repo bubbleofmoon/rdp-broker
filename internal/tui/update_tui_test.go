@@ -6,6 +6,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	tea "github.com/charmbracelet/bubbletea"
 
@@ -159,7 +160,7 @@ func TestStartupUpdateCheckClientAndServer(t *testing.T) {
 			},
 		}
 		fc := newFakeClient(client.ClientStatusSnapshot{
-			State:      client.StateConnecting,
+			State:      client.StateDisconnected,
 			ServerAddr: "198.51.100.10:3389",
 			SOCKSAddr:  "127.0.0.1:1080",
 		})
@@ -177,6 +178,79 @@ func TestStartupUpdateCheckClientAndServer(t *testing.T) {
 		}
 		if !strings.Contains(m.View(), "update v1.5.0 [u]") {
 			t.Fatalf("expected normalized header badge 'update v1.5.0 [u]', got:\n%s", m.View())
+		}
+	})
+
+	t.Run("client_waits_for_initial_connect_then_routes_socks5", func(t *testing.T) {
+		fu := &fakeUpdateService{
+			checkRes: updater.CheckResult{
+				CurrentVersion:  "v1.0.0",
+				LatestVersion:   "v1.6.0",
+				UpdateAvailable: true,
+			},
+		}
+		fc := newFakeClient(client.ClientStatusSnapshot{
+			State:      client.StateConnecting,
+			ServerAddr: "198.51.100.10:3389",
+			SOCKSAddr:  "127.0.0.1:1080",
+		})
+		m := NewModel(fc, Options{
+			Version: "v1.0.0",
+			Updater: fu,
+		})
+		m = runInitCmd(t, m, m.Init()).(Model)
+		if fu.checkCount() != 0 {
+			t.Fatalf("expected startup Check to defer while StateConnecting, got %d calls", fu.checkCount())
+		}
+
+		// Transition client to connected and trigger tick: check now routes through SOCKS5.
+		fc.mu.Lock()
+		fc.snap.State = client.StateConnected
+		fc.mu.Unlock()
+		next, tickCmd := m.Update(tickMsg(time.Now()))
+		m = runInitCmd(t, next.(Model), tickCmd).(Model)
+
+		if fu.checkCount() != 1 {
+			t.Fatalf("startup Check count = %d, want 1", fu.checkCount())
+		}
+		if fu.checkCalls[0].socksAddr != "127.0.0.1:1080" {
+			t.Fatalf("expected SOCKS5 startup check after connect, got %q", fu.checkCalls[0].socksAddr)
+		}
+		if !strings.Contains(m.View(), "update v1.6.0 [u]") {
+			t.Fatalf("expected header badge 'update v1.6.0 [u]', got:\n%s", m.View())
+		}
+	})
+
+	t.Run("client_falls_back_direct_after_connect_grace", func(t *testing.T) {
+		fu := &fakeUpdateService{
+			checkRes: updater.CheckResult{
+				CurrentVersion:  "v1.0.0",
+				LatestVersion:   "v1.7.0",
+				UpdateAvailable: true,
+			},
+		}
+		fc := newFakeClient(client.ClientStatusSnapshot{
+			State:      client.StateConnecting,
+			ServerAddr: "198.51.100.10:3389",
+			SOCKSAddr:  "127.0.0.1:1080",
+		})
+		m := NewModel(fc, Options{
+			Version: "v1.0.0",
+			Updater: fu,
+		})
+		m = runInitCmd(t, m, m.Init()).(Model)
+		if fu.checkCount() != 0 {
+			t.Fatalf("expected initial startup Check deferral while connecting, got %d", fu.checkCount())
+		}
+
+		// Tick past connect grace window falls back to direct update check.
+		next, tickCmd := m.Update(tickMsg(time.Now().Add(startupUpdateConnectGrace + time.Second)))
+		m = runInitCmd(t, next.(Model), tickCmd).(Model)
+		if fu.checkCount() != 1 {
+			t.Fatalf("startup Check count after grace = %d, want 1", fu.checkCount())
+		}
+		if fu.checkCalls[0].socksAddr != "" {
+			t.Fatalf("expected direct check after connect grace, got %q", fu.checkCalls[0].socksAddr)
 		}
 	})
 
