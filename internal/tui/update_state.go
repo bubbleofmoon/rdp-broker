@@ -42,8 +42,6 @@ type updateInstallResultMsg struct {
 	err error
 }
 
-var badgeUpdateStyle = lipgloss.NewStyle().Foreground(colorYellow)
-
 type updateState struct {
 	role             updater.BinaryRole
 	currentVersion   string
@@ -53,8 +51,9 @@ type updateState struct {
 	service          UpdateService
 	startupAttempted *atomic.Bool
 
-	phase         updatePhase
-	latestVersion string
+	phase          updatePhase
+	phaseStartedAt time.Time
+	latestVersion  string
 }
 
 func newUpdateState(role updater.BinaryRole, attachMode, canRestartDaemon bool, opts Options) updateState {
@@ -162,43 +161,59 @@ func (u updateState) postUpdateMessage() string {
 	return fmt.Sprintf("Updated to %s — quit & restart rdp-broker-client to run new version", u.latestVersion)
 }
 
-func (u updateState) renderBanner(innerW int) string {
-	if u.phase != updateSucceeded {
-		return ""
+func renderStatusBanner(badgeText, body string, color lipgloss.TerminalColor, innerW int) string {
+	badge := lipgloss.NewStyle().Bold(true).Foreground(color).Render(badgeText)
+	if len([]rune(badgeText))+2+len([]rune(body)) <= innerW {
+		return boxStyle.BorderForeground(color).Width(innerW + 2).Render(badge + "  " + body)
 	}
-	msg := obs.SanitizeTerminal(u.postUpdateMessage())
-	if msg == "" {
-		return ""
-	}
-	badge := lipgloss.NewStyle().Bold(true).Foreground(colorGreen).Render("✓ UPDATE COMPLETE")
-	if len([]rune("✓ UPDATE COMPLETE"))+2+len([]rune(msg)) <= innerW {
-		return boxStyle.BorderForeground(colorGreen).Width(innerW + 2).Render(badge + "  " + msg)
-	}
-	content := badge + "\n" + truncateRunes(msg, innerW)
-	return boxStyle.BorderForeground(colorGreen).Width(innerW + 2).Render(content)
+	lines := append([]string{badge}, wrapLines("", body, innerW, 4)...)
+	return boxStyle.BorderForeground(color).Width(innerW + 2).Render(strings.Join(lines, "\n"))
 }
 
-func (u *updateState) trigger(ctx context.Context, socksAddr string) (toast string, toastIsErr bool, cmd tea.Cmd) {
+func (u updateState) renderBanner(innerW, spinFrame int, now time.Time) string {
+	switch u.phase {
+	case updateInstalling:
+		badgeText := spinnerGlyph(spinFrame) + " UPDATING"
+		elapsed := formatWaitElapsed(u.phaseStartedAt, now)
+		body := fmt.Sprintf("Updating (downloading & verifying)...%s", elapsed)
+		if u.latestVersion != "" {
+			body = fmt.Sprintf("Updating to %s (downloading & verifying)...%s", obs.SanitizeTerminal(u.latestVersion), elapsed)
+		}
+		return renderStatusBanner(badgeText, body, colorBrand, innerW)
+
+	case updateSucceeded:
+		msg := obs.SanitizeTerminal(u.postUpdateMessage())
+		if msg == "" {
+			return ""
+		}
+		return renderStatusBanner("✓ UPDATE COMPLETE", msg, colorSuccess, innerW)
+
+	default:
+		return ""
+	}
+}
+
+func (u *updateState) trigger(ctx context.Context, socksAddr string) (toastUpdate, tea.Cmd) {
 	switch u.phase {
 	case updateChecking, updateInstalling:
-		return "", false, nil
+		return toastUpdate{}, nil
 	case updateSucceeded:
-		return u.postUpdateMessage(), false, nil
+		return toastUpdate{set: true, kind: toastInfo, msg: u.postUpdateMessage()}, nil
 	case updateConfirming:
-		return "", false, nil
+		return toastUpdate{}, nil
 	}
 
 	if u.latestVersion != "" {
 		u.phase = updateConfirming
-		return "", false, nil
+		return toastUpdate{}, nil
 	}
 
 	if u.service == nil {
-		return "Updater unavailable", true, nil
+		return toastUpdate{set: true, kind: toastError, msg: "Updater unavailable"}, nil
 	}
 	u.phase = updateChecking
 	svc := u.service
-	return "Checking for updates...", false, func() tea.Msg {
+	return toastUpdate{set: true, kind: toastProgress, msg: "Checking for updates..."}, func() tea.Msg {
 		if ctx == nil {
 			ctx = context.Background()
 		}
@@ -213,27 +228,24 @@ func (u *updateState) trigger(ctx context.Context, socksAddr string) (toast stri
 	}
 }
 
-func (u *updateState) handleConfirmKey(msg tea.KeyMsg, ctx context.Context, socksAddr string) (handled bool, toast string, toastIsErr bool, cmd tea.Cmd) {
+func (u *updateState) handleConfirmKey(msg tea.KeyMsg, ctx context.Context, socksAddr string, now time.Time) (bool, toastUpdate, tea.Cmd) {
 	if u.phase != updateConfirming {
-		return false, "", false, nil
+		return false, toastUpdate{}, nil
 	}
 	switch {
 	case msg.Type == tea.KeyEsc || strings.EqualFold(msg.String(), "n"):
 		u.phase = updateIdle
-		return true, "Update cancelled", false, nil
+		return true, toastUpdate{set: true, kind: toastInfo, msg: "Update cancelled"}, nil
 	case strings.EqualFold(msg.String(), "y"):
 		if u.service == nil {
 			u.phase = updateIdle
-			return true, "Updater unavailable", true, nil
+			return true, toastUpdate{set: true, kind: toastError, msg: "Updater unavailable"}, nil
 		}
 		u.phase = updateInstalling
+		u.phaseStartedAt = now
 		targetVer := u.latestVersion
 		svc := u.service
-		statusMsg := "Updating (downloading & verifying)..."
-		if targetVer != "" {
-			statusMsg = fmt.Sprintf("Updating to %s (downloading & verifying)...", targetVer)
-		}
-		return true, statusMsg, false, func() tea.Msg {
+		return true, toastUpdate{set: true, kind: toastNone}, func() tea.Msg {
 			if ctx == nil {
 				ctx = context.Background()
 			}
@@ -243,11 +255,11 @@ func (u *updateState) handleConfirmKey(msg tea.KeyMsg, ctx context.Context, sock
 			return updateInstallResultMsg{res: res, err: err}
 		}
 	default:
-		return true, "", false, nil
+		return true, toastUpdate{}, nil
 	}
 }
 
-func (u *updateState) handleMsg(msg tea.Msg) (handled bool, setToast bool, toast string, toastIsErr bool) {
+func (u *updateState) handleMsg(msg tea.Msg) (bool, toastUpdate) {
 	switch m := msg.(type) {
 	case updateCheckResultMsg:
 		if m.manual {
@@ -255,16 +267,16 @@ func (u *updateState) handleMsg(msg tea.Msg) (handled bool, setToast bool, toast
 				u.phase = updateIdle
 			}
 			if m.err != nil {
-				return true, true, fmt.Sprintf("Update check failed: %v", m.err), true
+				return true, toastUpdate{set: true, kind: toastError, msg: fmt.Sprintf("Update check failed: %v", m.err)}
 			}
 			norm := normalizeVersionTag(m.res.LatestVersion)
 			if !m.res.UpdateAvailable || norm == "" {
 				u.latestVersion = ""
-				return true, true, fmt.Sprintf("Already up to date (%s)", u.displayVersion()), false
+				return true, toastUpdate{set: true, kind: toastInfo, msg: fmt.Sprintf("Already up to date (%s)", u.displayVersion())}
 			}
 			u.latestVersion = norm
 			u.phase = updateConfirming
-			return true, true, "", false
+			return true, toastUpdate{set: true, kind: toastNone}
 		}
 		// Background startup check: silent on error, subtle header badge on newer release.
 		if m.err == nil && m.res.UpdateAvailable {
@@ -272,26 +284,26 @@ func (u *updateState) handleMsg(msg tea.Msg) (handled bool, setToast bool, toast
 				u.latestVersion = norm
 			}
 		}
-		return true, false, "", false
+		return true, toastUpdate{}
 
 	case updateInstallResultMsg:
 		if u.phase != updateInstalling {
-			return true, false, "", false
+			return true, toastUpdate{}
 		}
 		if m.err != nil {
 			u.phase = updateIdle
-			return true, true, fmt.Sprintf("Update failed: %v", m.err), true
+			return true, toastUpdate{set: true, kind: toastError, msg: fmt.Sprintf("Update failed: %v", m.err)}
 		}
 		if !m.res.Updated {
 			u.phase = updateIdle
 			u.latestVersion = ""
-			return true, true, fmt.Sprintf("Already up to date (%s)", u.displayVersion()), false
+			return true, toastUpdate{set: true, kind: toastInfo, msg: fmt.Sprintf("Already up to date (%s)", u.displayVersion())}
 		}
 		if norm := normalizeVersionTag(m.res.LatestVersion); norm != "" {
 			u.latestVersion = norm
 		}
 		u.phase = updateSucceeded
-		return true, true, u.postUpdateMessage(), false
+		return true, toastUpdate{set: true, kind: toastNone}
 	}
-	return false, false, "", false
+	return false, toastUpdate{}
 }

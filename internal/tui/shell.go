@@ -3,6 +3,7 @@ package tui
 import (
 	"fmt"
 	"strings"
+	"time"
 
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
@@ -10,23 +11,22 @@ import (
 	"github.com/bubbleofmoon/rdp-broker/internal/obs"
 )
 
-var (
-	colorGreen  = lipgloss.Color("42")
-	colorYellow = lipgloss.Color("214")
-	colorCyan   = lipgloss.Color("45")
-	colorRed    = lipgloss.Color("196")
-	colorMuted  = lipgloss.Color("244")
-	colorText   = lipgloss.Color("252")
-	colorBorder = lipgloss.Color("239")
+const toastAutoDismissTTL = 6 * time.Second
 
-	titleStyle = lipgloss.NewStyle().Bold(true).Foreground(colorCyan)
-	mutedStyle = lipgloss.NewStyle().Foreground(colorMuted)
-	boxStyle   = lipgloss.NewStyle().Border(lipgloss.RoundedBorder()).BorderForeground(colorBorder).Padding(0, 1)
+type toastKind int
 
-	badgePrivacyStyle = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("0")).Background(colorYellow).Padding(0, 1)
-	toastOKStyle      = lipgloss.NewStyle().Foreground(colorGreen)
-	toastErrStyle     = lipgloss.NewStyle().Foreground(colorRed).Bold(true)
+const (
+	toastNone toastKind = iota
+	toastInfo
+	toastProgress
+	toastError
 )
+
+type toastUpdate struct {
+	set  bool
+	kind toastKind
+	msg  string
+}
 
 // dashboardShell encapsulates the shared terminal layout, log filtering/scrolling,
 // privacy toggle, help overlay toggle, and footer/toast rendering used by both
@@ -46,6 +46,10 @@ type dashboardShell struct {
 	showHelp   bool
 	toast      string
 	toastIsErr bool
+	toastKind  toastKind
+	toastSetAt time.Time
+	lastTick   time.Time
+	spinFrame  int
 	quitting   bool
 }
 
@@ -86,9 +90,79 @@ func (s *dashboardShell) refreshLogs(store *obs.LogStore) {
 	s.logs = store.Entries()
 }
 
+func (s dashboardShell) clockNow() time.Time {
+	if !s.lastTick.IsZero() {
+		return s.lastTick
+	}
+	return time.Now()
+}
+
+func (s *dashboardShell) onTick(now time.Time) {
+	if now.IsZero() {
+		now = s.clockNow()
+	}
+	s.lastTick = now
+	s.spinFrame++
+	if s.toast != "" && s.toastKind == toastInfo && !s.toastSetAt.IsZero() && now.Sub(s.toastSetAt) >= toastAutoDismissTTL {
+		s.clearToast()
+	}
+}
+
+func (s *dashboardShell) clearToast() {
+	s.toast = ""
+	s.toastIsErr = false
+	s.toastKind = toastNone
+	s.toastSetAt = time.Time{}
+}
+
 func (s *dashboardShell) setToast(msg string, isErr bool) {
+	if strings.TrimSpace(msg) == "" {
+		s.clearToast()
+		return
+	}
 	s.toast = obs.SanitizeTerminal(msg)
 	s.toastIsErr = isErr
+	if isErr {
+		s.toastKind = toastError
+	} else {
+		s.toastKind = toastInfo
+	}
+	s.toastSetAt = s.clockNow()
+}
+
+func (s *dashboardShell) setProgressToast(msg string) {
+	if strings.TrimSpace(msg) == "" {
+		s.clearToast()
+		return
+	}
+	s.toast = obs.SanitizeTerminal(msg)
+	s.toastIsErr = false
+	s.toastKind = toastProgress
+	s.toastSetAt = s.clockNow()
+}
+
+func (s *dashboardShell) dismissErrorToast() bool {
+	if s.toast == "" || !s.toastIsErr {
+		return false
+	}
+	s.clearToast()
+	return true
+}
+
+func (s *dashboardShell) applyToast(u toastUpdate) {
+	if !u.set {
+		return
+	}
+	switch u.kind {
+	case toastNone:
+		s.clearToast()
+	case toastProgress:
+		s.setProgressToast(u.msg)
+	case toastError:
+		s.setToast(u.msg, true)
+	default:
+		s.setToast(u.msg, false)
+	}
 }
 
 func (s *dashboardShell) clearFilter() {
@@ -191,7 +265,7 @@ func (s dashboardShell) renderLogPanel(redactor *obs.Redactor, innerW, boxLines 
 
 	header := titleStyle.Render("Logs")
 	if s.logsPaused {
-		header += " " + lipgloss.NewStyle().Bold(true).Foreground(colorYellow).Render("[PAUSED]")
+		header += " " + lipgloss.NewStyle().Bold(true).Foreground(colorWarning).Render("[PAUSED]")
 	}
 	if s.filterEditing {
 		header += fmt.Sprintf("  filter: /%s_", obs.SanitizeTerminal(s.filterQuery))
@@ -201,7 +275,7 @@ func (s dashboardShell) renderLogPanel(redactor *obs.Redactor, innerW, boxLines 
 		header += mutedStyle.Render(fmt.Sprintf("  (%d entries)", len(filtered)))
 	}
 
-	visibleRows := max(2, boxLines-3)
+	visibleRows := max(1, boxLines-3)
 	end := len(filtered)
 	if s.logsPaused && s.logScrollBack > 0 {
 		end = max(0, end-s.logScrollBack)
@@ -241,9 +315,9 @@ func formatLogLine(e obs.LogEntry, innerW int) string {
 	var lvlRendered string
 	switch e.Level {
 	case "ERROR":
-		lvlRendered = lipgloss.NewStyle().Foreground(colorRed).Bold(true).Render(lvl)
+		lvlRendered = lipgloss.NewStyle().Foreground(colorDanger).Bold(true).Render(lvl)
 	case "WARN":
-		lvlRendered = lipgloss.NewStyle().Foreground(colorYellow).Render(lvl)
+		lvlRendered = lipgloss.NewStyle().Foreground(colorWarning).Render(lvl)
 	case "DEBUG":
 		lvlRendered = mutedStyle.Render(lvl)
 	default:
@@ -257,13 +331,13 @@ func (s dashboardShell) renderHelpBox(innerW int, lines []string) string {
 	for i := range lines {
 		lines[i] = truncateRunes(lines[i], innerW)
 	}
-	return boxStyle.BorderForeground(colorCyan).Width(innerW + 2).Render(strings.Join(lines, "\n"))
+	return boxStyle.BorderForeground(colorBrand).Width(innerW + 2).Render(strings.Join(lines, "\n"))
 }
 
 func (s dashboardShell) renderFooterBar(keys, confirmPrompt string, redactor *obs.Redactor, innerW int) string {
 	footer := mutedStyle.Render(truncateRunes(obs.SanitizeTerminal(keys), innerW+2))
 	if confirmPrompt != "" {
-		prompt := lipgloss.NewStyle().Bold(true).Foreground(colorYellow).Render(obs.SanitizeTerminal(confirmPrompt))
+		prompt := lipgloss.NewStyle().Bold(true).Foreground(colorWarning).Render(obs.SanitizeTerminal(confirmPrompt))
 		return footer + "\n" + prompt
 	}
 	if s.toast == "" {
@@ -277,11 +351,21 @@ func (s dashboardShell) renderFooterBar(keys, confirmPrompt string, redactor *ob
 		}
 	}
 	toast = obs.SanitizeTerminal(toast)
-	style := toastOKStyle
-	if s.toastIsErr {
+	var prefix, suffix string
+	var style lipgloss.Style
+	switch {
+	case s.toastIsErr || s.toastKind == toastError:
+		prefix = "✖ "
 		style = toastErrStyle
+	case s.toastKind == toastProgress:
+		prefix = spinnerGlyph(s.spinFrame) + " "
+		suffix = formatWaitElapsed(s.toastSetAt, s.clockNow())
+		style = toastProgressStyle
+	default:
+		prefix = "✓ "
+		style = toastOKStyle
 	}
-	return footer + "\n" + style.Render(truncateRunes(toast, innerW+2))
+	return footer + "\n" + style.Render(truncateRunes(prefix+toast+suffix, innerW+2))
 }
 
 func emptyDash(s string) string {

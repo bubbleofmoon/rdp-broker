@@ -9,6 +9,7 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/aymanbagabas/go-osc52/v2"
 	tea "github.com/charmbracelet/bubbletea"
@@ -208,6 +209,7 @@ func (m ServerModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if m.quitting {
 			return m, nil
 		}
+		m.onTick(time.Time(msg))
 		if m.backend.AttachMode() {
 			if m.pollInFlight {
 				return m, tickCmdWithInterval(m.opts.TickInterval)
@@ -241,8 +243,8 @@ func (m ServerModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, nil
 
 	case updateCheckResultMsg, updateInstallResultMsg:
-		if _, setToast, toast, isErr := m.update.handleMsg(msg); setToast {
-			m.setToast(toast, isErr)
+		if _, upd := m.update.handleMsg(msg); upd.set {
+			m.applyToast(upd)
 		}
 		return m, nil
 
@@ -316,10 +318,8 @@ func (m ServerModel) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		m.handleFilterEditKey(msg)
 		return m, nil
 	}
-	if handled, toast, isErr, cmd := m.update.handleConfirmKey(msg, m.ctx, ""); handled {
-		if toast != "" || isErr {
-			m.setToast(toast, isErr)
-		}
+	if handled, upd, cmd := m.update.handleConfirmKey(msg, m.ctx, "", m.clockNow()); handled {
+		m.applyToast(upd)
 		return m, cmd
 	}
 	if m.handleLogScrollKey(msg) {
@@ -339,7 +339,9 @@ func (m ServerModel) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		}
 		if m.filterQuery != "" {
 			m.clearFilter()
+			return m, nil
 		}
+		m.dismissErrorToast()
 		return m, nil
 	}
 
@@ -428,8 +430,7 @@ func (m ServerModel) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		if m.showLinkDrawer && m.generatedLink != "" {
 			if m.privacy {
 				m.linkRevealed = false
-				m.toast = "Privacy mode ON — press x before revealing link"
-				m.toastIsErr = true
+				m.setToast("Privacy mode ON — press x before revealing link", true)
 				return m, nil
 			}
 			m.linkRevealed = !m.linkRevealed
@@ -447,11 +448,9 @@ func (m ServerModel) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		return m, nil
 
 	case "u":
-		toast, isErr, cmd := m.update.trigger(m.ctx, "")
+		upd, cmd := m.update.trigger(m.ctx, "")
 		m.showHelp = false
-		if toast != "" || isErr {
-			m.setToast(toast, isErr)
-		}
+		m.applyToast(upd)
 		return m, cmd
 	}
 

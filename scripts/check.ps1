@@ -5,6 +5,7 @@ param(
     [switch]$Race,
     [switch]$Linux,
     [switch]$LintOnly,
+    [switch]$Fmt,
     [string]$E2E = "",
     [string[]]$Pkg = @(),
     [string]$Run = "",
@@ -14,7 +15,10 @@ param(
 $ErrorActionPreference = "Stop"
 
 function Invoke-GoTestWithTimingWarn {
-    param([string[]]$TestArgs)
+    param(
+        [string[]]$TestArgs,
+        [switch]$RequireTests
+    )
     $lines = New-Object System.Collections.Generic.List[string]
     & go @TestArgs | ForEach-Object {
         Write-Host $_
@@ -24,7 +28,11 @@ function Invoke-GoTestWithTimingWarn {
     if ($rc -ne 0) {
         throw "go test failed with exit $rc"
     }
+    $noTestsMatched = $false
     foreach ($line in $lines) {
+        if ($line -match '\[no tests to run\]') {
+            $noTestsMatched = $true
+        }
         if ($line -match '^ok\s+(\S+)\s+([0-9]+(?:\.[0-9]+)?)s\b') {
             $pkgName = $Matches[1]
             $sec = [double]$Matches[2]
@@ -33,6 +41,9 @@ function Invoke-GoTestWithTimingWarn {
                 Write-Warning "[check][warn] slow test package $pkgName took ${sec}s (threshold ${threshold}s)"
             }
         }
+    }
+    if ($RequireTests -and $noTestsMatched) {
+        throw "go test matched no tests ([no tests to run])"
     }
 }
 
@@ -207,6 +218,12 @@ foreach ($psFile in Get-ChildItem -Path $PSScriptRoot -Filter "*.ps1") {
 
 Push-Location $modDir
 try {
+    if ($Fmt) {
+        Write-Host "[check] gofmt -w ."
+        & gofmt -w .
+        if ($LASTEXITCODE -ne 0) { throw "gofmt -w failed with exit $LASTEXITCODE" }
+    }
+
     Write-Host "[check] gofmt -l ."
     $unformatted = & gofmt -l .
     if ($LASTEXITCODE -ne 0) { throw "gofmt failed with exit $LASTEXITCODE" }
@@ -340,6 +357,19 @@ try {
         }
     }
 
+    $tuiDir = Join-Path $modDir "internal\tui"
+    if (Test-Path $tuiDir) {
+        Write-Host "[check] TUI direct toast assignment check"
+        $toastHits = Get-ChildItem -Path $tuiDir -Filter "*.go" |
+            Where-Object { $_.Name -ne "shell.go" -and $_.Name -notlike "*_test.go" } |
+            Select-String -Pattern '\.toast\s*=' |
+            Where-Object { $_.Line -notmatch '//\s*check:allow-toast-assign' }
+        if ($toastHits) {
+            $toastHits | ForEach-Object { Write-Host "$($_.Path):$($_.LineNumber): $($_.Line.Trim())" }
+            throw "direct .toast assignment found outside shell.go (use setToast/setProgressToast/applyToast or annotate // check:allow-toast-assign)"
+        }
+    }
+
     $unitPkgs = @(& go list ./... | Where-Object { $_ -notmatch '/internal/e2e($|/)' })
     if ($LASTEXITCODE -ne 0 -or $unitPkgs.Count -eq 0) {
         throw "go list ./... failed to resolve unit packages"
@@ -386,22 +416,20 @@ try {
     } elseif (-not [string]::IsNullOrWhiteSpace($E2E)) {
         if ($Fast) {
             Write-Host "[check] go test -count=1 (unit packages)"
-            & go test -count=1 @unitPkgs
-            if ($LASTEXITCODE -ne 0) { throw "go test failed with exit $LASTEXITCODE" }
+            Invoke-GoTestWithTimingWarn -TestArgs (@("test", "-count=1") + $unitPkgs)
         }
         Write-Host "[check] go test -count=1 ./internal/e2e -run $E2E"
-        & go test -count=1 ./internal/e2e -run $E2E
-        if ($LASTEXITCODE -ne 0) { throw "e2e test run '$E2E' failed with exit $LASTEXITCODE" }
+        Invoke-GoTestWithTimingWarn -TestArgs @("test", "-count=1", "./internal/e2e", "-run", $E2E) -RequireTests
     } elseif (($Pkg.Count -gt 0 -or -not [string]::IsNullOrWhiteSpace($Run)) -and [string]::IsNullOrWhiteSpace($E2E)) {
         $targetPkgs = if ($Pkg.Count -gt 0) { $Pkg } else { @("./...") }
         $targetedArgs = @("test", "-count=1")
-        if (-not [string]::IsNullOrWhiteSpace($Run)) {
+        $hasRun = -not [string]::IsNullOrWhiteSpace($Run)
+        if ($hasRun) {
             $targetedArgs += @("-v", "-run", $Run)
         }
         $targetedArgs += $targetPkgs
         Write-Host "[check] go $($targetedArgs -join ' ')"
-        & go @targetedArgs
-        if ($LASTEXITCODE -ne 0) { throw "targeted go test failed with exit $LASTEXITCODE" }
+        Invoke-GoTestWithTimingWarn -TestArgs $targetedArgs -RequireTests:$hasRun
     } elseif ($Fast -and -not $Linux) {
         Write-Host "[check] go test -count=1 (unit packages)"
         Invoke-GoTestWithTimingWarn -TestArgs (@("test", "-count=1") + $unitPkgs)

@@ -118,15 +118,17 @@ type Model struct {
 	showPreflight bool
 	showSpeedTest bool
 
-	preflightRunning bool
-	preflightReport  *client.PreflightReport
+	preflightRunning   bool
+	preflightStartedAt time.Time
+	preflightReport    *client.PreflightReport
 
-	speedRunning  bool
-	speedRunID    uint64
-	speedCancel   context.CancelFunc
-	speedEventCh  chan tea.Msg
-	speedProgress client.SpeedTestProgress
-	speedReport   *client.SpeedTestReport
+	speedRunning   bool
+	speedStartedAt time.Time
+	speedRunID     uint64
+	speedCancel    context.CancelFunc
+	speedEventCh   chan tea.Msg
+	speedProgress  client.SpeedTestProgress
+	speedReport    *client.SpeedTestReport
 
 	confirmStopDaemon  bool
 	daemonDisconnected bool
@@ -321,10 +323,8 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if m.quitting {
 			return m, nil
 		}
-		tickNow := time.Time(msg)
-		if tickNow.IsZero() {
-			tickNow = time.Now()
-		}
+		m.onTick(time.Time(msg))
+		tickNow := m.clockNow()
 		if m.client.AttachMode() {
 			if m.syncInFlight {
 				return m, m.tickCmd()
@@ -372,18 +372,16 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	case shutdownResultMsg:
 		if msg.err != nil {
-			m.toast = fmt.Sprintf("Daemon stop failed: %v", msg.err)
-			m.toastIsErr = true
+			m.setToast(fmt.Sprintf("Daemon stop failed: %v", msg.err), true)
 			return m, nil
 		}
-		m.toast = "Stopping client daemon..."
-		m.toastIsErr = false
+		m.setToast("Stopping client daemon...", false)
 		m.quitting = true
 		return m, tea.Quit
 
 	case updateCheckResultMsg, updateInstallResultMsg:
-		if _, setToast, toast, isErr := m.update.handleMsg(msg); setToast {
-			m.setToast(toast, isErr)
+		if _, upd := m.update.handleMsg(msg); upd.set {
+			m.applyToast(upd)
 		}
 		return m, nil
 
@@ -412,7 +410,9 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case speedTestProgressMsg:
 		if msg.runID == m.speedRunID && m.speedRunning {
 			m.speedProgress = msg.progress
-			m.setToast(fmt.Sprintf("Speed test [%d/%d]: %s", msg.progress.Phase, msg.progress.Total, msg.progress.Message), false)
+			if !m.showSpeedTest {
+				m.setProgressToast(fmt.Sprintf("Speed test [%d/%d]: %s", msg.progress.Phase, msg.progress.Total, msg.progress.Message))
+			}
 			if m.speedEventCh != nil {
 				return m, waitSpeedEventCmd(m.speedEventCh)
 			}
@@ -490,8 +490,7 @@ func (m Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		switch {
 		case msg.Type == tea.KeyEsc || strings.EqualFold(msg.String(), "n"):
 			m.confirmStopDaemon = false
-			m.toast = "Daemon stop cancelled"
-			m.toastIsErr = false
+			m.setToast("Daemon stop cancelled", false)
 			return m, nil
 		case strings.EqualFold(msg.String(), "y"):
 			m.confirmStopDaemon = false
@@ -513,10 +512,8 @@ func (m Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		}
 	}
 
-	if handled, toast, isErr, cmd := m.update.handleConfirmKey(msg, m.ctx, m.updateSOCKSAddr()); handled {
-		if toast != "" || isErr {
-			m.setToast(toast, isErr)
-		}
+	if handled, upd, cmd := m.update.handleConfirmKey(msg, m.ctx, m.updateSOCKSAddr(), m.clockNow()); handled {
+		m.applyToast(upd)
 		return m, cmd
 	}
 
@@ -550,7 +547,9 @@ func (m Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		}
 		if m.filterQuery != "" {
 			m.clearFilter()
+			return m, nil
 		}
+		m.dismissErrorToast()
 		return m, nil
 	}
 
@@ -623,8 +622,10 @@ func (m Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 		m.preflightRunning = true
-		m.toast = "Running 5-stage preflight check..."
-		m.toastIsErr = false
+		m.preflightStartedAt = m.clockNow()
+		if !m.toastIsErr {
+			m.clearToast()
+		}
 		c := m.client
 		ctx := m.ctx
 		if ctx == nil {
@@ -651,11 +652,13 @@ func (m Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		m.speedRunID++
 		runID := m.speedRunID
 		m.speedRunning = true
+		m.speedStartedAt = m.clockNow()
 		m.speedCancel = cancel
 		m.speedEventCh = eventCh
 		m.speedProgress = client.SpeedTestProgress{Phase: 0, Total: 4, Message: "Starting tunnel speed test..."}
-		m.toast = "Running built-in speed & latency test..."
-		m.toastIsErr = false
+		if !m.toastIsErr {
+			m.clearToast()
+		}
 		c := m.client
 		go func() {
 			defer close(eventCh)
@@ -687,12 +690,9 @@ func (m Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		}
 
 	case "u":
-		toast, isErr, cmd := m.update.trigger(m.ctx, m.updateSOCKSAddr())
+		upd, cmd := m.update.trigger(m.ctx, m.updateSOCKSAddr())
 		m.showHelp = false
-		if toast != "" || isErr {
-			m.toast = toast
-			m.toastIsErr = isErr
-		}
+		m.applyToast(upd)
 		return m, cmd
 
 	case "R":

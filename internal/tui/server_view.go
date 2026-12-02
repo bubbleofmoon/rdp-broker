@@ -24,7 +24,7 @@ func (m ServerModel) View() string {
 	if m.disconnected {
 		sections = append(sections, m.renderDisconnectedBanner(redactor, innerW))
 	}
-	if updBanner := m.update.renderBanner(innerW); updBanner != "" {
+	if updBanner := m.update.renderBanner(innerW, m.spinFrame, m.clockNow()); updBanner != "" {
 		sections = append(sections, updBanner)
 	}
 	sections = append(sections, m.renderTelemetry(snap, innerW))
@@ -40,7 +40,7 @@ func (m ServerModel) View() string {
 		usedLines += strings.Count(s, "\n") + 1
 	}
 	// Reserve 2 lines for footer + toast.
-	logBoxLines := max(6, m.effectiveHeight()-usedLines-2)
+	logBoxLines := max(4, m.effectiveHeight()-usedLines-2)
 	sections = append(sections, m.renderLogPanel(redactor, innerW, logBoxLines))
 	sections = append(sections, m.renderFooter(redactor, innerW))
 
@@ -71,7 +71,7 @@ func (m ServerModel) renderHeader(snap server.ServerStatusSnapshot, innerW int) 
 
 	top := titleStyle.Render(fmt.Sprintf("rdp-broker-server (%s)", obs.SanitizeTerminal(ver)))
 	if attach {
-		top += " " + lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("0")).Background(colorCyan).Padding(0, 1).Render("ATTACH")
+		top += " " + badgeAttachStyle.Render("ATTACH")
 	}
 	if m.privacy {
 		top += " " + badgePrivacyStyle.Render("PRIVACY ON")
@@ -92,7 +92,7 @@ func (m ServerModel) renderHeader(snap server.ServerStatusSnapshot, innerW int) 
 }
 
 func (m ServerModel) renderDisconnectedBanner(redactor *obs.Redactor, innerW int) string {
-	title := lipgloss.NewStyle().Bold(true).Foreground(colorRed).Render("✖ SERVER DISCONNECTED (retrying...)")
+	title := lipgloss.NewStyle().Bold(true).Foreground(colorDanger).Render("✖ SERVER DISCONNECTED (retrying...)")
 	lines := []string{title}
 	if msg := strings.TrimSpace(m.disconnectErr); msg != "" {
 		if redactor != nil {
@@ -101,20 +101,20 @@ func (m ServerModel) renderDisconnectedBanner(redactor *obs.Redactor, innerW int
 				msg = redactor.PrivacyText(msg)
 			}
 		}
-		lines = append(lines, "Last error: "+truncateRunes(obs.SanitizeTerminal(msg), max(20, innerW-12)))
+		lines = append(lines, wrapLines("Last error: ", obs.SanitizeTerminal(msg), innerW, 4)...)
 	}
-	return boxStyle.BorderForeground(colorRed).Width(innerW + 2).Render(strings.Join(lines, "\n"))
+	return boxStyle.BorderForeground(colorDanger).Width(innerW + 2).Render(strings.Join(lines, "\n"))
 }
 
 func (m ServerModel) renderTelemetry(snap server.ServerStatusSnapshot, innerW int) string {
 	sparkW := min(20, max(8, innerW/5))
 	sessSpark := m.sessionHist.render(sparkW)
 
-	borderColor := colorGreen
-	badge := lipgloss.NewStyle().Bold(true).Foreground(colorGreen).Render("● LISTENING")
+	borderColor := colorSuccess
+	badge := lipgloss.NewStyle().Bold(true).Foreground(colorSuccess).Render("● LISTENING")
 	if m.disconnected {
-		borderColor = colorRed
-		badge = lipgloss.NewStyle().Bold(true).Foreground(colorRed).Render("○ DISCONNECTED")
+		borderColor = colorDanger
+		badge = lipgloss.NewStyle().Bold(true).Foreground(colorDanger).Render("○ DISCONNECTED")
 	}
 	line1 := fmt.Sprintf("%s   active_sessions=%d %s   pending=%d/%d   fallback=%d/%d   egress_blocked=%d",
 		badge,
@@ -156,30 +156,30 @@ func (m ServerModel) renderLinkDrawer(redactor *obs.Redactor, innerW int) string
 	if m.hostEditing {
 		lines = append(lines, fmt.Sprintf("Public host[:port]: %s_", obs.SanitizeTerminal(m.hostInput)))
 		if m.linkError != "" {
-			lines = append(lines, lipgloss.NewStyle().Foreground(colorRed).Render("Error: "+truncateRunes(obs.SanitizeTerminal(m.linkError), max(20, innerW-8))))
+			lines = append(lines, wrapStyledLines("Error: ", obs.SanitizeTerminal(m.linkError), innerW, 4, lipgloss.NewStyle().Foreground(colorDanger))...)
 		}
-		return boxStyle.BorderForeground(colorCyan).Width(innerW + 2).Render(strings.Join(lines, "\n"))
+		return boxStyle.BorderForeground(colorBrand).Width(innerW + 2).Render(strings.Join(lines, "\n"))
 	}
 
 	if m.linkError != "" {
-		lines = append(lines, lipgloss.NewStyle().Foreground(colorRed).Render("Error: "+truncateRunes(obs.SanitizeTerminal(m.linkError), max(20, innerW-8))))
-		return boxStyle.BorderForeground(colorRed).Width(innerW + 2).Render(strings.Join(lines, "\n"))
+		lines = append(lines, wrapStyledLines("Error: ", obs.SanitizeTerminal(m.linkError), innerW, 4, lipgloss.NewStyle().Foreground(colorDanger))...)
+		return boxStyle.BorderForeground(colorDanger).Width(innerW + 2).Render(strings.Join(lines, "\n"))
 	}
 
 	if m.generatedLink == "" {
 		lines = append(lines, mutedStyle.Render("Generating connection link..."))
-		return boxStyle.BorderForeground(colorCyan).Width(innerW + 2).Render(strings.Join(lines, "\n"))
+		return boxStyle.BorderForeground(colorBrand).Width(innerW + 2).Render(strings.Join(lines, "\n"))
 	}
 
 	if m.linkRevealed && !m.privacy {
-		lines = append(lines, lipgloss.NewStyle().Foreground(colorYellow).Render("UNMASKED (press m or Esc to mask):"))
+		lines = append(lines, lipgloss.NewStyle().Foreground(colorWarning).Render("UNMASKED (press m or Esc to mask):"))
 		lines = append(lines, obs.SanitizeTerminal(m.generatedLink))
 	} else {
 		lines = append(lines, mutedStyle.Render("MASKED (press m to reveal, c to copy via OSC 52):"))
 		lines = append(lines, obs.SanitizeTerminal(maskConnectionLink(m.generatedLink, redactor, m.privacy)))
 	}
 
-	return boxStyle.BorderForeground(colorCyan).Width(innerW + 2).Render(strings.Join(lines, "\n"))
+	return boxStyle.BorderForeground(colorBrand).Width(innerW + 2).Render(strings.Join(lines, "\n"))
 }
 
 func maskConnectionLink(raw string, redactor *obs.Redactor, privacy bool) string {

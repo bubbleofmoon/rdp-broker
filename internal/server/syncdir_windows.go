@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"golang.org/x/sys/windows"
 )
@@ -119,5 +120,23 @@ func replaceFileDurable(tmpPath, dstPath string) error {
 	if err != nil {
 		return err
 	}
-	return windows.MoveFileEx(fromPtr, toPtr, windows.MOVEFILE_REPLACE_EXISTING|windows.MOVEFILE_WRITE_THROUGH)
+	var retryDelays = []time.Duration{
+		5 * time.Millisecond,
+		10 * time.Millisecond,
+		20 * time.Millisecond,
+		40 * time.Millisecond,
+		80 * time.Millisecond,
+	}
+	for attempt := 0; ; attempt++ {
+		err = windows.MoveFileEx(fromPtr, toPtr, windows.MOVEFILE_REPLACE_EXISTING|windows.MOVEFILE_WRITE_THROUGH)
+		if err == nil || attempt >= len(retryDelays) {
+			return err
+		}
+		// Windows Defender / indexer handles on newly written temp files can trigger
+		// brief transient sharing/access errors right before MoveFileEx completes.
+		if !errors.Is(err, windows.ERROR_ACCESS_DENIED) && !errors.Is(err, windows.ERROR_SHARING_VIOLATION) {
+			return err
+		}
+		time.Sleep(retryDelays[attempt])
+	}
 }

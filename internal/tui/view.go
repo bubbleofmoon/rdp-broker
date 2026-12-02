@@ -22,7 +22,7 @@ func (m Model) View() string {
 	var sections []string
 	sections = append(sections, m.renderHeader(snap, innerW))
 	sections = append(sections, m.renderBanner(snap, redactor, innerW))
-	if updBanner := m.update.renderBanner(innerW); updBanner != "" {
+	if updBanner := m.update.renderBanner(innerW, m.spinFrame, m.clockNow()); updBanner != "" {
 		sections = append(sections, updBanner)
 	}
 	sections = append(sections, m.renderTelemetry(snap, innerW))
@@ -44,7 +44,7 @@ func (m Model) View() string {
 		usedLines += strings.Count(s, "\n") + 1
 	}
 	// Reserve 2 lines for footer + toast.
-	logBoxLines := max(6, m.effectiveHeight()-usedLines-2)
+	logBoxLines := max(4, m.effectiveHeight()-usedLines-2)
 	sections = append(sections, m.renderLogPanel(redactor, innerW, logBoxLines))
 	sections = append(sections, m.renderFooter(innerW))
 
@@ -91,7 +91,7 @@ func (m Model) renderHeader(snap client.ClientStatusSnapshot, innerW int) string
 
 func (m Model) renderBanner(snap client.ClientStatusSnapshot, redactor *obs.Redactor, innerW int) string {
 	var icon, label, reason, remediation string
-	var accent lipgloss.Color
+	var accent lipgloss.TerminalColor
 
 	if m.daemonDisconnected {
 		icon = "✖"
@@ -107,19 +107,19 @@ func (m Model) renderBanner(snap client.ClientStatusSnapshot, redactor *obs.Reda
 			reason = "lost connection to client daemon Admin API"
 		}
 		remediation = "Waiting for daemon to restart or press q to detach."
-		accent = colorRed
+		accent = colorDanger
 	} else {
 		switch snap.State {
 		case client.StateConnected:
 			icon = "●"
 			label = "CONNECTED (TCP)"
 			reason = snap.StateReason
-			accent = colorGreen
+			accent = colorSuccess
 		case client.StateConnecting:
 			icon = "◐"
 			label = "CONNECTING"
 			reason = snap.StateReason
-			accent = colorCyan
+			accent = colorBrand
 		case client.StateError:
 			icon = "✖"
 			label = "ERROR / BLOCKED"
@@ -128,7 +128,7 @@ func (m Model) renderBanner(snap client.ClientStatusSnapshot, redactor *obs.Reda
 				reason = snap.LastError
 			}
 			remediation = proto.Remediation(snap.LastErrorCategory)
-			accent = colorRed
+			accent = colorDanger
 		default:
 			icon = "○"
 			label = "DISCONNECTED"
@@ -146,10 +146,10 @@ func (m Model) renderBanner(snap client.ClientStatusSnapshot, redactor *obs.Reda
 	var lines []string
 	lines = append(lines, line1)
 	if reason != "" {
-		lines = append(lines, "Reason: "+truncateRunes(obs.SanitizeTerminal(reason), max(20, innerW-10)))
+		lines = append(lines, wrapLines("Reason: ", obs.SanitizeTerminal(reason), innerW, 4)...)
 	}
 	if remediation != "" {
-		lines = append(lines, lipgloss.NewStyle().Foreground(colorYellow).Render("Hint: "+truncateRunes(obs.SanitizeTerminal(remediation), max(20, innerW-8))))
+		lines = append(lines, wrapStyledLines("Hint: ", obs.SanitizeTerminal(remediation), innerW, 4, lipgloss.NewStyle().Foreground(colorWarning))...)
 	}
 	return boxStyle.BorderForeground(accent).Width(innerW + 2).Render(strings.Join(lines, "\n"))
 }
@@ -216,8 +216,12 @@ func (m Model) renderPreflightDrawer(redactor *obs.Redactor, innerW int) string 
 	var lines []string
 	lines = append(lines, titleStyle.Render("Preflight Check Drawer")+"  "+mutedStyle.Render("[Esc close | d re-run]"))
 	if m.preflightRunning {
-		lines = append(lines, lipgloss.NewStyle().Foreground(colorCyan).Render("Running 5-stage preflight check..."))
-		return boxStyle.BorderForeground(colorCyan).Width(innerW + 2).Render(strings.Join(lines, "\n"))
+		msg := fmt.Sprintf("%s Running 5-stage preflight check...%s",
+			spinnerGlyph(m.spinFrame),
+			formatWaitElapsed(m.preflightStartedAt, m.clockNow()),
+		)
+		lines = append(lines, lipgloss.NewStyle().Foreground(colorBrand).Render(msg))
+		return boxStyle.BorderForeground(colorBrand).Width(innerW + 2).Render(strings.Join(lines, "\n"))
 	}
 	if m.preflightReport == nil {
 		lines = append(lines, mutedStyle.Render("No preflight results yet."))
@@ -234,25 +238,29 @@ func (m Model) renderPreflightDrawer(redactor *obs.Redactor, innerW int) string 
 
 	for _, st := range rep.Stages {
 		tag := obs.SanitizeTerminal(strings.ToUpper(string(st.Status)))
-		var stColor lipgloss.Color
+		var stColor lipgloss.TerminalColor
 		switch st.Status {
 		case client.PreflightPass:
-			stColor = colorGreen
+			stColor = colorSuccess
 		case client.PreflightFail:
-			stColor = colorRed
+			stColor = colorDanger
 		default:
 			stColor = colorMuted
 		}
 		badge := lipgloss.NewStyle().Bold(true).Foreground(stColor).Render("[" + tag + "]")
-		row := fmt.Sprintf("%s %d. %s (%s): %s", badge, st.Number, obs.SanitizeTerminal(st.Name), formatRTT(st.Duration), obs.SanitizeTerminal(st.Detail))
-		lines = append(lines, truncateRunes(row, innerW+8))
+		plainPrefix := fmt.Sprintf("[%s] %d. %s (%s): ", tag, st.Number, obs.SanitizeTerminal(st.Name), formatRTT(st.Duration))
+		wrapped := wrapLines(plainPrefix, obs.SanitizeTerminal(st.Detail), innerW, 4)
+		if len(wrapped) > 0 && strings.HasPrefix(wrapped[0], "["+tag+"]") {
+			wrapped[0] = badge + wrapped[0][len("["+tag+"]"):]
+		}
+		lines = append(lines, wrapped...)
 		if st.Remediation != "" {
-			lines = append(lines, lipgloss.NewStyle().Foreground(colorYellow).Render("   fix: "+truncateRunes(obs.SanitizeTerminal(st.Remediation), max(20, innerW-8))))
+			lines = append(lines, wrapStyledLines("   fix: ", obs.SanitizeTerminal(st.Remediation), innerW, 4, lipgloss.NewStyle().Foreground(colorWarning))...)
 		}
 	}
-	accent := colorGreen
+	accent := colorSuccess
 	if !rep.Passed() {
-		accent = colorRed
+		accent = colorDanger
 	}
 	return boxStyle.BorderForeground(accent).Width(innerW + 2).Render(strings.Join(lines, "\n"))
 }
@@ -265,14 +273,20 @@ func (m Model) renderSpeedTestDrawer(redactor *obs.Redactor, innerW int) string 
 	}
 	lines = append(lines, titleStyle.Render("Speed & Latency Test")+"  "+mutedStyle.Render(hint))
 	if m.speedRunning {
+		total := max(1, m.speedProgress.Total)
+		barW := min(20, max(8, innerW/5))
+		bar := renderProgressBar(m.speedProgress.Phase, total, barW)
 		msg := m.speedProgress.Message
 		if msg == "" {
 			msg = "Running built-in speed & latency test..."
 		}
-		lines = append(lines, lipgloss.NewStyle().Foreground(colorCyan).Render(
-			fmt.Sprintf("Phase %d/%d: %s", m.speedProgress.Phase, max(1, m.speedProgress.Total), truncateRunes(obs.SanitizeTerminal(msg), max(20, innerW-14))),
-		))
-		return boxStyle.BorderForeground(colorCyan).Width(innerW + 2).Render(strings.Join(lines, "\n"))
+		elapsed := formatWaitElapsed(m.speedStartedAt, m.clockNow())
+		line := fmt.Sprintf("%s %s  Phase %d/%d: %s%s",
+			spinnerGlyph(m.spinFrame), bar, m.speedProgress.Phase, total,
+			obs.SanitizeTerminal(msg), elapsed,
+		)
+		lines = append(lines, wrapStyledLines("", line, innerW, 4, lipgloss.NewStyle().Foreground(colorBrand))...)
+		return boxStyle.BorderForeground(colorBrand).Width(innerW + 2).Render(strings.Join(lines, "\n"))
 	}
 	if m.speedReport == nil {
 		lines = append(lines, mutedStyle.Render("No speed test results yet."))
@@ -284,7 +298,7 @@ func (m Model) renderSpeedTestDrawer(redactor *obs.Redactor, innerW int) string 
 	lines = append(lines, truncateRunes(summary, innerW))
 
 	if rep.Latency.Error != "" {
-		lines = append(lines, lipgloss.NewStyle().Foreground(colorRed).Render("  1. Latency     : [FAIL] "+truncateRunes(obs.SanitizeTerminal(rep.Latency.Error), max(20, innerW-24))))
+		lines = append(lines, wrapStyledLines("  1. Latency     : [FAIL] ", obs.SanitizeTerminal(rep.Latency.Error), innerW, 4, lipgloss.NewStyle().Foreground(colorDanger))...)
 	} else {
 		lines = append(lines, truncateRunes(fmt.Sprintf(
 			"  1. Latency     : cold=%s  warm min=%s  med=%s  max=%s (n=%d)",
@@ -296,12 +310,12 @@ func (m Model) renderSpeedTestDrawer(redactor *obs.Redactor, innerW int) string 
 	lines = append(lines, formatThroughputDrawerLine(fmt.Sprintf("3. %d-Stream DL", max(1, rep.MultiStreams)), rep.MultiDownload, innerW))
 	lines = append(lines, formatThroughputDrawerLine("4. Single UL", rep.SingleUpload, innerW))
 
-	accent := colorGreen
+	accent := colorSuccess
 	if rep.Cancelled {
-		accent = colorYellow
-		lines = append(lines, lipgloss.NewStyle().Foreground(colorYellow).Render("  Cancelled before completion."))
+		accent = colorWarning
+		lines = append(lines, lipgloss.NewStyle().Foreground(colorWarning).Render("  Cancelled before completion."))
 	} else if !rep.Passed() {
-		accent = colorRed
+		accent = colorDanger
 	}
 	return boxStyle.BorderForeground(accent).Width(innerW + 2).Render(strings.Join(lines, "\n"))
 }
@@ -311,9 +325,7 @@ func formatThroughputDrawerLine(label string, res client.ThroughputResult, inner
 	case res.Skipped:
 		return fmt.Sprintf("  %-13s: [SKIP]", label)
 	case res.Error != "":
-		return lipgloss.NewStyle().Foreground(colorRed).Render(
-			fmt.Sprintf("  %-13s: [FAIL] %s", label, truncateRunes(obs.SanitizeTerminal(res.Error), max(20, innerW-24))),
-		)
+		return strings.Join(wrapStyledLines(fmt.Sprintf("  %-13s: [FAIL] ", label), obs.SanitizeTerminal(res.Error), innerW, 4, lipgloss.NewStyle().Foreground(colorDanger)), "\n")
 	default:
 		return truncateRunes(fmt.Sprintf("  %-13s: %.2f MB/s (%.2f Mbps) in %s",
 			label, res.MBps, res.Mbps, res.Duration.Round(time.Millisecond)), innerW)
