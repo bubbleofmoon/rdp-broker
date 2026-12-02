@@ -210,6 +210,11 @@ func TestValidateCertPairPathsWindowsRestrictedDirDACL(t *testing.T) {
 	if err := os.Mkdir(restrictedDir, 0o700); err != nil {
 		t.Fatalf("Mkdir(%q): %v", restrictedDir, err)
 	}
+	wantResolved, err := filepath.EvalSymlinks(restrictedDir)
+	if err != nil {
+		t.Fatalf("filepath.EvalSymlinks(%q): %v", restrictedDir, err)
+	}
+	shortRestrictedDir := testShortPathName(t, restrictedDir)
 	t.Cleanup(func() {
 		setDirOwnerProtectedDACL(t, restrictedDir, ownerSID, windows.GENERIC_ALL)
 	})
@@ -236,8 +241,15 @@ func TestValidateCertPairPathsWindowsRestrictedDirDACL(t *testing.T) {
 	if err != nil {
 		t.Fatalf("evalExistingPrefix(%q) under traverse-only DACL: %v", restrictedDir, err)
 	}
-	if !strings.EqualFold(filepath.Clean(resolved), filepath.Clean(restrictedDir)) {
-		t.Fatalf("evalExistingPrefix(%q) = %q, want %q", restrictedDir, resolved, restrictedDir)
+	if !strings.EqualFold(filepath.Clean(resolved), filepath.Clean(wantResolved)) {
+		t.Fatalf("evalExistingPrefix(%q) = %q, want %q", restrictedDir, resolved, wantResolved)
+	}
+	resolvedShort, err := evalExistingPrefix(shortRestrictedDir)
+	if err != nil {
+		t.Fatalf("evalExistingPrefix(short %q) under traverse-only DACL: %v", shortRestrictedDir, err)
+	}
+	if !strings.EqualFold(filepath.Clean(resolvedShort), filepath.Clean(wantResolved)) {
+		t.Fatalf("evalExistingPrefix(short %q) = %q, want %q", shortRestrictedDir, resolvedShort, wantResolved)
 	}
 
 	certPath := filepath.Join(restrictedDir, "cert.pem")
