@@ -1,6 +1,6 @@
 //go:build !windows
 
-package adminapi
+package securefile
 
 import (
 	"errors"
@@ -9,6 +9,7 @@ import (
 	"strings"
 	"syscall"
 	"testing"
+	"time"
 )
 
 func allowUnixTestSymlinks(paths ...string) func(string, os.FileInfo) bool {
@@ -114,8 +115,6 @@ func TestValidateExistingUnixDirIntermediateSymlinks(t *testing.T) {
 		if err := os.MkdirAll(realSibling, 0o700); err != nil {
 			t.Fatal(err)
 		}
-		// Logical parent trap: if relative "../sibling" were resolved against logical parent
-		// (base/parent-link) instead of real parent (base/deep/real-base), it would hit this 0777 trap.
 		trapSibling := filepath.Join(base, "sibling")
 		if err := os.Mkdir(trapSibling, 0o777); err != nil {
 			t.Fatal(err)
@@ -157,7 +156,7 @@ func TestValidateExistingUnixDirIntermediateSymlinks(t *testing.T) {
 	})
 }
 
-func TestEnsureUnixStateDirOSOrderTraversal(t *testing.T) {
+func TestEnsureUnixPrivateDirOSOrderTraversal(t *testing.T) {
 	t.Parallel()
 
 	base := t.TempDir()
@@ -171,9 +170,6 @@ func TestEnsureUnixStateDirOSOrderTraversal(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Logical parent has safe "unsafeDir" (0700) and unsafe "safeDir" (0777).
-	// Symlink target's parent has the opposite: unsafe "unsafeDir" (0777) and safe "safeDir" (0700).
-	// Blindly calling filepath.Clean(".../allowedSym/../<dir>") checks the wrong tree!
 	logicalSafeTrap := filepath.Join(logicalParent, "unsafeDir")
 	if err := os.Mkdir(logicalSafeTrap, 0o700); err != nil {
 		t.Fatal(err)
@@ -216,8 +212,8 @@ func TestEnsureUnixStateDirOSOrderTraversal(t *testing.T) {
 		if err := validateExistingUnixDirWithPolicy(rawUnsafe, true, 0, policy); err == nil {
 			t.Fatalf("expected error for %q resolving to 0777 targetParent/unsafeDir", rawUnsafe)
 		}
-		if _, err := ensureUnixStateDirWithPolicy(rawUnsafe+"/child", policy); err == nil {
-			t.Fatalf("expected ensureUnixStateDirWithPolicy to reject unsafe target parent dir")
+		if _, err := ensureUnixPrivateDirWithPolicy(rawUnsafe+"/child", policy); err == nil {
+			t.Fatalf("expected ensureUnixPrivateDirWithPolicy to reject unsafe target parent dir")
 		}
 		if _, statErr := os.Lstat(filepath.Join(targetUnsafeDir, "child")); !os.IsNotExist(statErr) {
 			t.Fatalf("unsafe target parent allowed creating child dir (err=%v)", statErr)
@@ -232,9 +228,9 @@ func TestEnsureUnixStateDirOSOrderTraversal(t *testing.T) {
 		if err := validateExistingUnixDirWithPolicy(rawSafe, true, 0, policy); err != nil {
 			t.Fatalf("expected %q resolving to 0700 targetParent/safeDir to succeed, got %v", rawSafe, err)
 		}
-		resolved, err := ensureUnixStateDirWithPolicy(rawSafe, policy)
+		resolved, err := ensureUnixPrivateDirWithPolicy(rawSafe, policy)
 		if err != nil {
-			t.Fatalf("ensureUnixStateDirWithPolicy(%q): %v", rawSafe, err)
+			t.Fatalf("ensureUnixPrivateDirWithPolicy(%q): %v", rawSafe, err)
 		}
 		wantReal, err := filepath.EvalSymlinks(targetSafeDir)
 		if err != nil {
@@ -247,9 +243,9 @@ func TestEnsureUnixStateDirOSOrderTraversal(t *testing.T) {
 
 	t.Run("creates_missing_leaf_under_resolved_target_parent_and_rejects_remaining_dotdot", func(t *testing.T) {
 		rawNewLeaf := allowedSym + "/../new-leaf/sub"
-		resolved, err := ensureUnixStateDirWithPolicy(rawNewLeaf, policy)
+		resolved, err := ensureUnixPrivateDirWithPolicy(rawNewLeaf, policy)
 		if err != nil {
-			t.Fatalf("ensureUnixStateDirWithPolicy(%q): %v", rawNewLeaf, err)
+			t.Fatalf("ensureUnixPrivateDirWithPolicy(%q): %v", rawNewLeaf, err)
 		}
 		wantReal, err := filepath.EvalSymlinks(filepath.Join(targetParent, "new-leaf", "sub"))
 		if err != nil {
@@ -266,7 +262,7 @@ func TestEnsureUnixStateDirOSOrderTraversal(t *testing.T) {
 		}
 
 		for _, badSuffix := range []string{"/../missing/../bad", "/../missing/.", "/../missing/.."} {
-			if _, err := ensureUnixStateDirWithPolicy(allowedSym+badSuffix, policy); err == nil {
+			if _, err := ensureUnixPrivateDirWithPolicy(allowedSym+badSuffix, policy); err == nil {
 				t.Fatalf("expected error for remaining dot/dotdot segment in %q", badSuffix)
 			}
 		}
@@ -275,18 +271,18 @@ func TestEnsureUnixStateDirOSOrderTraversal(t *testing.T) {
 		}
 	})
 
-	t.Run("splitRawStatePath_preserves_raw_dotdot_segments", func(t *testing.T) {
-		rawDir, base, err := splitRawStatePath(allowedSym + "/../safeDir/" + ServerStateFile)
+	t.Run("splitRawPath_preserves_raw_dotdot_segments", func(t *testing.T) {
+		rawDir, base, err := splitRawPath(allowedSym + "/../safeDir/state.json")
 		if err != nil {
-			t.Fatalf("splitRawStatePath: %v", err)
+			t.Fatalf("splitRawPath: %v", err)
 		}
-		if rawDir != allowedSym+"/../safeDir" || base != ServerStateFile {
-			t.Fatalf("splitRawStatePath = (%q, %q), want (%q, %q)", rawDir, base, allowedSym+"/../safeDir", ServerStateFile)
+		if rawDir != allowedSym+"/../safeDir" || base != "state.json" {
+			t.Fatalf("splitRawPath = (%q, %q), want (%q, %q)", rawDir, base, allowedSym+"/../safeDir", "state.json")
 		}
 	})
 }
 
-func TestEnsureUnixStateDirRelativeOSOrder(t *testing.T) {
+func TestEnsureUnixPrivateDirRelativeOSOrder(t *testing.T) {
 	base := t.TempDir()
 	logicalParent := filepath.Join(base, "logical")
 	targetParent := filepath.Join(base, "target-parent")
@@ -328,8 +324,8 @@ func TestEnsureUnixStateDirRelativeOSOrder(t *testing.T) {
 	if err := validateExistingUnixDirWithPolicy("allowedSym/../unsafeDir", true, 0, policy); err == nil {
 		t.Fatal("expected relative allowedSym/../unsafeDir to fail on targetParent/unsafeDir")
 	}
-	if _, err := ensureUnixStateDirWithPolicy("allowedSym/../rel-leaf", policy); err != nil {
-		t.Fatalf("ensureUnixStateDirWithPolicy(relative): %v", err)
+	if _, err := ensureUnixPrivateDirWithPolicy("allowedSym/../rel-leaf", policy); err != nil {
+		t.Fatalf("ensureUnixPrivateDirWithPolicy(relative): %v", err)
 	}
 	if _, err := os.Stat(filepath.Join(targetParent, "rel-leaf")); err != nil {
 		t.Fatalf("expected rel-leaf under targetParent: %v", err)
@@ -356,23 +352,145 @@ func TestResolveUnixDirPrefixRejectsNonSearchableTraversal(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Concatenate raw segments instead of filepath.Join, which would Clean away "..".
 	rawDotDot := noexec + "/../safe"
-	if _, _, err := resolveUnixDirPrefixWithPolicy(rawDotDot, "", true, false, 0, isAllowedOSSystemSymlink); !errors.Is(err, syscall.EACCES) {
-		t.Fatalf("resolveUnixDirPrefixWithPolicy(%q) err = %v, want EACCES", rawDotDot, err)
+	if _, err := EnsurePrivateDir(rawDotDot); !errors.Is(err, syscall.EACCES) {
+		t.Fatalf("EnsurePrivateDir(%q) err = %v, want EACCES", rawDotDot, err)
 	}
-	if _, err := AcquireRuntimeState(rawDotDot+"/"+ServerStateFile, RuntimeState{AdminAddr: "127.0.0.1:9090"}); !errors.Is(err, syscall.EACCES) {
-		t.Fatalf("AcquireRuntimeState(%q) err = %v, want EACCES", rawDotDot+"/"+ServerStateFile, err)
+	if _, err := EnsurePrivateDirForFile(rawDotDot + "/state.json"); !errors.Is(err, syscall.EACCES) {
+		t.Fatalf("EnsurePrivateDirForFile(%q) err = %v, want EACCES", rawDotDot+"/state.json", err)
 	}
-	if _, statErr := os.Lstat(filepath.Join(safe, ServerStateFile)); !os.IsNotExist(statErr) {
-		t.Fatalf("state file created through non-searchable dir: err=%v", statErr)
+	if _, err := EnsurePrivateDir(noexec + "/."); !errors.Is(err, syscall.EACCES) {
+		t.Fatalf("EnsurePrivateDir(%q) err = %v, want EACCES", noexec+"/.", err)
+	}
+	if _, err := EnsurePrivateDir(noexec); !errors.Is(err, syscall.EACCES) {
+		t.Fatalf("EnsurePrivateDir(%q) err = %v, want EACCES", noexec, err)
+	}
+}
+
+type fakeLockFileInfo struct {
+	mode os.FileMode
+	sys  any
+}
+
+func (f fakeLockFileInfo) Name() string       { return "test.lock" }
+func (f fakeLockFileInfo) Size() int64        { return 0 }
+func (f fakeLockFileInfo) Mode() os.FileMode  { return f.mode }
+func (f fakeLockFileInfo) ModTime() time.Time { return time.Time{} }
+func (f fakeLockFileInfo) IsDir() bool        { return f.mode.IsDir() }
+func (f fakeLockFileInfo) Sys() any           { return f.sys }
+
+func TestValidateUnixDirInfoStickyLeafVsAncestor(t *testing.T) {
+	t.Parallel()
+
+	base := t.TempDir()
+	sticky := filepath.Join(base, "sticky")
+	if err := os.Mkdir(sticky, 0o777); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(sticky, 0o777|os.ModeSticky); err != nil {
+		t.Fatal(err)
+	}
+	info, err := os.Lstat(sticky)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Mode()&os.ModeSticky == 0 || info.Mode().Perm() != 0o777 {
+		t.Skipf("umask/fs prevented setting sticky 0777 (got %v)", info.Mode())
 	}
 
-	rawDot := noexec + "/."
-	if _, _, err := resolveUnixDirPrefixWithPolicy(rawDot, "", true, false, 0, isAllowedOSSystemSymlink); !errors.Is(err, syscall.EACCES) {
-		t.Fatalf("resolveUnixDirPrefixWithPolicy(%q) err = %v, want EACCES", rawDot, err)
+	if err := validateUnixDirInfo(sticky, info, false); err != nil {
+		t.Fatalf("validateUnixDirInfo(sticky, isLeaf=false) = %v, want nil", err)
 	}
-	if _, _, err := resolveUnixDirPrefixWithPolicy(noexec, "", true, false, 0, isAllowedOSSystemSymlink); !errors.Is(err, syscall.EACCES) {
-		t.Fatalf("resolveUnixDirPrefixWithPolicy(%q) err = %v, want EACCES", noexec, err)
+	if err := validateUnixDirInfo(sticky, info, true); err == nil {
+		t.Fatal("validateUnixDirInfo(sticky, isLeaf=true) = nil, want error")
+	}
+
+	// EnsurePrivateDirForFile directly inside sticky dir must reject sticky leaf,
+	// whereas a nested private subdir under sticky ancestor succeeds.
+	if _, err := EnsurePrivateDirForFile(filepath.Join(sticky, "state.json")); err == nil {
+		t.Fatal("EnsurePrivateDirForFile directly in sticky dir succeeded, want failure")
+	}
+	subChild := filepath.Join(sticky, "sub")
+	if err := os.Mkdir(subChild, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := EnsurePrivateDir(subChild + "/.."); err == nil {
+		t.Fatal("EnsurePrivateDir resolving via .. to sticky dir as leaf succeeded, want failure")
+	}
+	resolved, err := EnsurePrivateDirForFile(filepath.Join(sticky, "private", "state.json"))
+	if err != nil {
+		t.Fatalf("EnsurePrivateDirForFile under sticky ancestor: %v", err)
+	}
+	if filepath.Base(resolved) != "state.json" {
+		t.Fatalf("resolved path = %q, want basename state.json", resolved)
+	}
+}
+
+func TestAcquireFileLockUnixOwnership(t *testing.T) {
+	t.Parallel()
+
+	uid := os.Getuid()
+	foreignUID := uint32(uid + 1)
+
+	if err := validateLockFileOwner("own.lock", fakeLockFileInfo{
+		mode: 0o600,
+		sys:  &syscall.Stat_t{Uid: uint32(uid)},
+	}, uid); err != nil {
+		t.Fatalf("validateLockFileOwner(same uid) = %v, want nil", err)
+	}
+
+	if err := validateLockFileOwner("foreign.lock", fakeLockFileInfo{
+		mode: 0o600,
+		sys:  &syscall.Stat_t{Uid: foreignUID},
+	}, uid); !errors.Is(err, ErrInsecurePermissions) {
+		t.Fatalf("validateLockFileOwner(foreign uid) = %v, want ErrInsecurePermissions", err)
+	}
+
+	if uid != 0 {
+		if err := validateLockFileOwner("root.lock", fakeLockFileInfo{
+			mode: 0o600,
+			sys:  &syscall.Stat_t{Uid: 0},
+		}, uid); !errors.Is(err, ErrInsecurePermissions) {
+			t.Fatalf("validateLockFileOwner(uid 0 when non-root) = %v, want ErrInsecurePermissions", err)
+		}
+	}
+
+	if err := validateLockFileOwner("nosys.lock", fakeLockFileInfo{
+		mode: 0o600,
+		sys:  "unsupported",
+	}, uid); err == nil {
+		t.Fatal("validateLockFileOwner(unsupported sys) = nil, want error")
+	}
+
+	base := t.TempDir()
+	target := filepath.Join(base, "real.lock")
+	if err := os.WriteFile(target, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	sym := filepath.Join(base, "sym.lock")
+	if err := os.Symlink(target, sym); err == nil {
+		if _, err := AcquireFileLock(sym); !errors.Is(err, ErrSymlink) {
+			t.Fatalf("AcquireFileLock(symlink) = %v, want ErrSymlink", err)
+		}
+	}
+	dirLock := filepath.Join(base, "dir.lock")
+	if err := os.Mkdir(dirLock, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := AcquireFileLock(dirLock); err == nil {
+		t.Fatal("AcquireFileLock(directory) succeeded, want error")
+	}
+
+	if os.Geteuid() == 0 {
+		chownedLock := filepath.Join(base, "foreign-real.lock")
+		if err := os.WriteFile(chownedLock, nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chown(chownedLock, 65534, 65534); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := AcquireFileLock(chownedLock); !errors.Is(err, ErrInsecurePermissions) {
+			t.Fatalf("AcquireFileLock(foreign uid file) = %v, want ErrInsecurePermissions", err)
+		}
 	}
 }

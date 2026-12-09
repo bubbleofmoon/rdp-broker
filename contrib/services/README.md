@@ -1,5 +1,9 @@
 # OS Service Templates (`rdp-broker`)
 
+> **Automated setup & TUI toggle:** For normal setup, use `rdp-broker-client -autostart=on` (or press `b` inside the interactive client TUI) or the installer scripts under [`contrib/install/`](../install/).
+>
+> **Generated client templates:** `rdp-broker-client.service`, `com.bubbleofmoon.rdp-broker-client.plist`, and `rdp-broker-client-task.xml` are generated directly from the `internal/autostart` adapters and verified against drift in tests (`rdp-broker-server.service` stays hand-written). Regenerate them with `cd rdp-broker && go generate ./internal/autostart`.
+
 `rdp-broker-client -daemon` runs non-forking and headlessly with an ephemeral loopback **admin API** (`127.0.0.1:0` unless `-admin` is specified), a per-boot 256-bit Bearer token, and a `0600` **runtime state file** (`client-daemon.json` under the OS user config directory, or `-state-file`). Neither `PSK` nor **connection links** are ever written to the **runtime state file**.
 
 To stop a running daemon from any shell:
@@ -8,7 +12,7 @@ To stop a running daemon from any shell:
 rdp-broker-client -stop
 ```
 
-> **Keep secrets out of process arguments:** Store your **connection link** in a `0600` `-link-file` or `EnvironmentFile` (`RDP_BROKER_LINK` / `RDP_BROKER_PSK`) rather than passing `-link` or `-psk` directly in service `ExecStart` / `Arguments`.
+> **Keep secrets out of process arguments:** Store your **connection link** in a `0600` `-link-file` (or `EnvironmentFile` on servers when needed) rather than passing `-link` or `-psk` directly in service `ExecStart` / `Arguments`.
 
 ---
 
@@ -22,9 +26,10 @@ cp bin/rdp-broker-client ~/.local/bin/rdp-broker-client
 chmod 0755 ~/.local/bin/rdp-broker-client
 
 umask 077
-printf 'RDP_BROKER_LINK=%s\n' 'rdpbroker://<psk>@<host>:3389?pin=<hex>' > ~/.config/rdp-broker/client.env
+printf '%s\n' 'rdpbroker://<psk>@<host>:3389?pin=<hex>' > ~/.config/rdp-broker/client.link
 
-cp contrib/services/rdp-broker-client.service ~/.config/systemd/user/
+sed "s/REPLACE_WITH_USERNAME/$USER/g" contrib/services/rdp-broker-client.service \
+  > ~/.config/systemd/user/rdp-broker-client.service
 systemctl --user daemon-reload
 systemctl --user enable --now rdp-broker-client.service
 systemctl --user status rdp-broker-client.service
@@ -68,8 +73,6 @@ To open an interactive **attach session** against the running `systemd` server:
 
 ```bash
 sudo -u rdp-broker rdp-broker-server -attach -state-file /var/lib/rdp-broker/server-daemon.json
-# or as root:
-sudo rdp-broker-server -attach -state-file /var/lib/rdp-broker/server-daemon.json
 ```
 
 ---
@@ -82,7 +85,7 @@ Template: [`com.bubbleofmoon.rdp-broker-client.plist`](com.bubbleofmoon.rdp-brok
 
    ```bash
    sudo install -m 0755 bin/rdp-broker-client /usr/local/bin/rdp-broker-client
-   mkdir -p ~/.config/rdp-broker ~/Library/LaunchAgents
+   mkdir -p ~/.config/rdp-broker ~/Library/LaunchAgents ~/Library/Logs
    umask 077
    printf '%s\n' 'rdpbroker://<psk>@<host>:3389?pin=<hex>' > ~/.config/rdp-broker/client.link
    ```
@@ -110,12 +113,15 @@ Template: [`rdp-broker-client-task.xml`](rdp-broker-client-task.xml)
 
 ### Option A: Task Scheduler (runs hidden at logon)
 
-1. Place `rdp-broker-client.exe` in `%LOCALAPPDATA%\rdp-broker\rdp-broker-client.exe` and write your **connection link** to `%APPDATA%\rdp-broker\client.link` (restrict NTFS ACLs to your user account):
+1. Place `rdp-broker-client.exe` in `%LOCALAPPDATA%\rdp-broker\rdp-broker-client.exe` and write your **connection link** to `%APPDATA%\rdp-broker\client.link` with a protected owner-only NTFS DACL (for example via `RDP_BROKER_LINK` + `rdp-broker-client.exe -autostart=on`, or manually without placing the PSK in shell history):
 
    ```powershell
    New-Item -ItemType Directory -Force -Path "$env:LOCALAPPDATA\rdp-broker", "$env:APPDATA\rdp-broker" | Out-Null
    Copy-Item bin\rdp-broker-client.exe "$env:LOCALAPPDATA\rdp-broker\rdp-broker-client.exe"
-   Set-Content -Path "$env:APPDATA\rdp-broker\client.link" -Value "rdpbroker://<psk>@<host>:3389?pin=<hex>" -Encoding ASCII
+   $secLink = Read-Host -AsSecureString -Prompt "rdpbroker:// link"
+   $env:RDP_BROKER_LINK = (New-Object System.Net.NetworkCredential("", $secLink)).Password
+   & "$env:LOCALAPPDATA\rdp-broker\rdp-broker-client.exe" -autostart=on
+   Remove-Item Env:RDP_BROKER_LINK
    ```
 
 2. Import and start the scheduled task:

@@ -12,8 +12,6 @@ import (
 	"log"
 	"log/slog"
 	"net"
-	"net/http"
-	"os"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -98,13 +96,19 @@ type Server struct {
 	adminLoopback             bool
 	adminToken                string
 	adminRequireTokenForReads bool
-	stateLease                *adminapi.StateLease
+	lifecycleMu               sync.RWMutex
+	started                   bool
 	tcpLn                     net.Listener
-	adminLn                   net.Listener
-	adminSrv                  *http.Server
+	adminHost                 *adminapi.Host
 	startedAt                 atomic.Pointer[time.Time]
 	activeSessions            atomic.Int64
-	egressBlocked             atomic.Uint64
+	egress                    *egressDialer
+	ifaceAddrs                func() ([]net.Addr, error)
+	now                       func() time.Time
+	publicHostMu              sync.Mutex
+	cachedPublicHost          string
+	cachedPublicHostAt        time.Time
+	cachedPublicHostOK        bool
 	connMu                    sync.Mutex
 	conns                     map[net.Conn]struct{}
 	ctx                       context.Context
@@ -227,6 +231,10 @@ func New(cfg Config) (*Server, error) {
 	if err != nil {
 		return nil, err
 	}
+	nowFn := cfg.Now
+	if nowFn == nil {
+		nowFn = time.Now
+	}
 	ctx, cancel := context.WithCancel(context.Background())
 	s := &Server{
 		cfg:                       cfg,
@@ -236,6 +244,9 @@ func New(cfg Config) (*Server, error) {
 		certPin:                   certPin,
 		certNotAfter:              certNotAfter,
 		replay:                    replay,
+		egress:                    newEgressDialer(egressDialerOptions{AllowPrivate: cfg.AllowPrivate, Now: cfg.Now}),
+		ifaceAddrs:                net.InterfaceAddrs,
+		now:                       nowFn,
 		sessionSem:                make(chan struct{}, vc.maxActiveSessions),
 		adminLoopback:             vc.adminLoopback,
 		adminToken:                adminToken,
@@ -282,7 +293,6 @@ func New(cfg Config) (*Server, error) {
 		FallbackIdleTimeout: vc.fallbackIdleTimeout,
 		TrackConn:           s.trackConn,
 		UntrackConn:         s.untrackConn,
-		Logger:              stdLogger,
 		Slog:                slogger,
 	})
 	return s, nil
@@ -300,62 +310,50 @@ func (s *Server) CertPin() string {
 
 // Start binds TCP and begins serving.
 func (s *Server) Start() error {
+	s.lifecycleMu.Lock()
+	defer s.lifecycleMu.Unlock()
+	select {
+	case <-s.closed:
+		return net.ErrClosed
+	default:
+	}
+	if s.started {
+		return errors.New("server already started")
+	}
+
 	tcpLn, err := net.Listen("tcp", s.cfg.ListenAddr)
 	if err != nil {
 		return err
 	}
-	s.tcpLn = tcpLn
 	now := time.Now().UTC()
-	s.startedAt.Store(&now)
 
-	if s.cfg.AdminAddr != "" {
-		adminLn, aerr := net.Listen("tcp", s.cfg.AdminAddr)
+	var adminHost *adminapi.Host
+	if strings.TrimSpace(s.cfg.AdminAddr) != "" {
+		var aerr error
+		adminHost, aerr = s.newAdminHost(s.adminLoopback, now)
 		if aerr != nil {
 			_ = tcpLn.Close()
-			s.tcpLn = nil
 			return aerr
 		}
-		adminLn = s.wrapAdminListener(adminLn)
-		adminSrv := s.newAdminHTTPServer(s.adminLoopback)
-		if statePath := strings.TrimSpace(s.cfg.StateFile); statePath != "" {
-			adminScheme := "http"
-			certPin := ""
-			if !s.adminLoopback {
-				adminScheme = "https"
-				certPin = s.CertPin()
-			}
-			lease, werr := adminapi.AcquireRuntimeState(statePath, adminapi.RuntimeState{
-				PID:         os.Getpid(),
-				AdminAddr:   adminLn.Addr().String(),
-				AdminScheme: adminScheme,
-				CertPin:     certPin,
-				Token:       s.adminToken,
-				StartedAt:   now,
-			})
-			if werr != nil {
-				_ = adminLn.Close()
-				_ = tcpLn.Close()
-				s.tcpLn = nil
-				return werr
-			}
-			s.stateLease = lease
+		if aerr := adminHost.Start(); aerr != nil {
+			_ = tcpLn.Close()
+			return aerr
 		}
-		s.adminLn = adminLn
-		s.adminSrv = adminSrv
+	}
+
+	s.tcpLn = tcpLn
+	s.adminHost = adminHost
+	s.started = true
+	s.startedAt.Store(&now)
+
+	if adminHost != nil {
 		s.slog.Info("[server] admin endpoint listening",
-			"admin_addr", adminLn.Addr().String(),
+			"admin_addr", adminHost.Addr().String(),
 			"loopback_only", s.adminLoopback,
 			"tls", !s.adminLoopback,
 			"token_auth", s.adminRequireTokenForReads,
 			"pprof", s.cfg.Pprof,
 		)
-		s.wg.Add(1)
-		go func() {
-			defer s.wg.Done()
-			if serr := s.adminSrv.Serve(adminLn); serr != nil && !errors.Is(serr, http.ErrServerClosed) {
-				s.slog.Warn("[server] admin HTTP server exited", "err", serr.Error())
-			}
-		}()
 	}
 
 	s.slog.Info(fmt.Sprintf("[server] listening on TCP %s (fallback=%q, cert_pin=%s, allow_private=%v)",
@@ -369,25 +367,31 @@ func (s *Server) Start() error {
 	s.wg.Add(1)
 	go func() {
 		defer s.wg.Done()
-		s.acceptLoop()
+		s.acceptLoop(tcpLn)
 	}()
 	return nil
 }
 
 // Addr is the bound TCP address (useful when ListenAddr used port 0).
 func (s *Server) Addr() net.Addr {
-	if s.tcpLn == nil {
+	s.lifecycleMu.RLock()
+	ln := s.tcpLn
+	s.lifecycleMu.RUnlock()
+	if ln == nil {
 		return nil
 	}
-	return s.tcpLn.Addr()
+	return ln.Addr()
 }
 
 // AdminAddr returns the bound HTTP admin listen address, or nil if disabled.
 func (s *Server) AdminAddr() net.Addr {
-	if s.adminLn == nil {
+	s.lifecycleMu.RLock()
+	ah := s.adminHost
+	s.lifecycleMu.RUnlock()
+	if ah == nil {
 		return nil
 	}
-	return s.adminLn.Addr()
+	return ah.Addr()
 }
 
 func (s *Server) Close() error {
@@ -397,19 +401,16 @@ func (s *Server) Close() error {
 		if s.cancel != nil {
 			s.cancel()
 		}
-		if s.adminSrv != nil {
-			shutCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-			if serr := s.adminSrv.Shutdown(shutCtx); serr != nil {
-				_ = s.adminSrv.Close()
-			}
-			cancel()
+		s.lifecycleMu.Lock()
+		ah := s.adminHost
+		s.adminHost = nil
+		ln := s.tcpLn
+		s.lifecycleMu.Unlock()
+		if ah != nil {
+			_ = ah.Close()
 		}
-		if s.stateLease != nil {
-			_ = s.stateLease.Release()
-			s.stateLease = nil
-		}
-		if s.tcpLn != nil {
-			err = s.tcpLn.Close()
+		if ln != nil {
+			err = ln.Close()
 		}
 		s.replay.Close()
 
@@ -441,9 +442,9 @@ func (s *Server) untrackConn(c net.Conn) {
 	s.connMu.Unlock()
 }
 
-func (s *Server) acceptLoop() {
+func (s *Server) acceptLoop(tcpLn net.Listener) {
 	for {
-		conn, err := s.tcpLn.Accept()
+		conn, err := tcpLn.Accept()
 		if err != nil {
 			select {
 			case <-s.closed:
@@ -469,16 +470,6 @@ func (s *Server) acceptLoop() {
 	}
 }
 
-func (s *Server) wrapAdminListener(ln net.Listener) net.Listener {
-	if s.adminLoopback {
-		return ln
-	}
-	adminTLS := s.gate.tlsCfg.Clone()
-	adminTLS.MinVersion = tls.VersionTLS12
-	adminTLS.NextProtos = []string{"http/1.1"}
-	return tls.NewListener(ln, adminTLS)
-}
-
 func (s *Server) handleTCP(raw net.Conn) {
 	defer raw.Close()
 
@@ -492,7 +483,7 @@ func (s *Server) handleTCP(raw net.Conn) {
 	select {
 	case s.sessionSem <- struct{}{}:
 	default:
-		s.slog.Warn("[server] active session cap reached, rejecting", "cap", cap(s.sessionSem), "remote", raw.RemoteAddr().String())
+		s.slog.Warn("[server] active session cap reached, rejecting", "cap", cap(s.sessionSem), "remote", remoteAddrString(raw))
 		return
 	}
 	defer func() { <-s.sessionSem }()
@@ -501,7 +492,7 @@ func (s *Server) handleTCP(raw net.Conn) {
 	if err != nil {
 		return
 	}
-	sess, err := transport.OpenServerSession(tlsConn, grant, s.logger)
+	sess, err := transport.OpenServerSession(tlsConn, grant, s.slog)
 	if err != nil {
 		return
 	}
@@ -526,12 +517,9 @@ func (s *Server) handleProxyStream(stream net.Conn, target string) {
 	defer stream.Close()
 
 	dialCtx, cancel := context.WithTimeout(s.ctx, 10*time.Second)
-	dst, err := dialProxyTarget(dialCtx, target, s.cfg.AllowPrivate)
+	dst, err := s.egress.DialContext(dialCtx, target)
 	cancel()
 	if err != nil {
-		if errors.Is(err, ErrEgressBlocked) {
-			s.egressBlocked.Add(1)
-		}
 		s.slog.Warn(fmt.Sprintf("[server] proxy dial %q rejected/failed: %v", target, err))
 		_ = proto.WriteProxyDialStatus(stream, false)
 		return

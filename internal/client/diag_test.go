@@ -11,19 +11,22 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"io"
 	"log"
+	"log/slog"
 	"math/big"
 	"net"
 	"os"
 	"path/filepath"
 	"regexp"
-	"runtime"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/bubbleofmoon/rdp-broker/internal/proto"
+	"github.com/bubbleofmoon/rdp-broker/internal/securefile"
 	"github.com/bubbleofmoon/rdp-broker/internal/transport"
 	"github.com/bubbleofmoon/rdp-broker/internal/version"
 )
@@ -57,13 +60,7 @@ func TestClientDiagnosticBundleDefaultPathAndPermissions(t *testing.T) {
 		t.Fatalf("default filename = %q, want rdp-broker-diag-<UTC>.json", base)
 	}
 
-	info, err := os.Stat(outPath)
-	if err != nil {
-		t.Fatalf("Stat(%s): %v", outPath, err)
-	}
-	if runtime.GOOS != "windows" && info.Mode().Perm() != 0o600 {
-		t.Fatalf("file mode = %#o, want 0600", info.Mode().Perm())
-	}
+	assertOwnerOnlyDiagFile(t, outPath)
 
 	raw, err := os.ReadFile(outPath)
 	if err != nil {
@@ -238,15 +235,23 @@ func startInProcessEchoTunnelServer(t *testing.T, psk []byte) (addr string, pin 
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = ln.Close() })
+	var wg sync.WaitGroup
+	t.Cleanup(func() {
+		_ = ln.Close()
+		wg.Wait()
+	})
 
+	wg.Add(1)
 	go func() {
+		defer wg.Done()
 		for {
 			raw, err := ln.Accept()
 			if err != nil {
 				return
 			}
+			wg.Add(1)
 			go func(c net.Conn) {
+				defer wg.Done()
 				defer c.Close()
 				if _, err := proto.ReadTPKT(c); err != nil {
 					return
@@ -273,7 +278,7 @@ func startInProcessEchoTunnelServer(t *testing.T, psk []byte) (addr string, pin 
 					Version:   proto.GrantVersion,
 					SessionID: 0x10203040,
 				}
-				sess, err := transport.OpenServerSession(tc, grant, log.New(io.Discard, "", 0))
+				sess, err := transport.OpenServerSession(tc, grant, slog.New(slog.DiscardHandler))
 				if err != nil {
 					return
 				}
@@ -417,6 +422,18 @@ func TestClientDiagnosticBundleRealSOCKS5StreamAndRecentStreams(t *testing.T) {
 
 	// Open >16 streams to verify RecentStreams retention is bounded and newest-first.
 	for i := 0; i < 18; i++ {
+		if i == 17 {
+			waitZeroDeadline := time.Now().Add(3 * time.Second)
+			for {
+				if snap := cl.Snapshot(); snap.ActiveStreams == 0 && len(snap.RecentStreams) >= 16 {
+					break
+				}
+				if time.Now().After(waitZeroDeadline) {
+					t.Fatalf("timed out waiting for earlier streams to settle before final stream: %+v", cl.Snapshot())
+				}
+				time.Sleep(15 * time.Millisecond)
+			}
+		}
 		c := dialLocalSOCKS5Domain(t, cl.Addr().String(), "internal.corp.example", uint16(1000+i))
 		_ = c.Close()
 	}
@@ -453,5 +470,107 @@ func TestClientDiagnosticBundleUsesSharedVersion(t *testing.T) {
 
 	if got := cl.BuildDiagnosticBundle(DiagnosticBundleOptions{}).Build.Version; got != "v2.4.0" {
 		t.Fatalf("injected Build.Version = %q, want %q", got, "v2.4.0")
+	}
+}
+
+func TestWriteDiagnosticBundleFilePersistenceAndSymlinkRejection(t *testing.T) {
+	t.Parallel()
+
+	psk := []byte("diag-atomic-replace-secret-psk")
+	cl := New(Config{
+		ServerAddr: "203.0.113.20:3389",
+		SOCKSAddr:  "127.0.0.1:1080",
+		PSK:        psk,
+		Insecure:   true,
+		Logger:     log.New(io.Discard, "", 0),
+	})
+	defer cl.Close()
+
+	dir := t.TempDir()
+	outPath := filepath.Join(dir, "bundle.json")
+
+	// First export: redacts PSK and applies owner-only permissions.
+	written, err := cl.ExportDiagnosticBundle(outPath, DiagnosticBundleOptions{Version: "v1.0.0"})
+	if err != nil {
+		t.Fatalf("ExportDiagnosticBundle(first): %v", err)
+	}
+	if written != outPath {
+		t.Fatalf("written path = %q, want %q", written, outPath)
+	}
+	assertOwnerOnlyDiagFile(t, outPath)
+
+	raw1, err := os.ReadFile(outPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, secret := range []string{
+		string(psk),
+		hex.EncodeToString(psk),
+		base64.StdEncoding.EncodeToString(psk),
+	} {
+		if strings.Contains(string(raw1), secret) {
+			t.Fatalf("first bundle leaked secret %q", secret)
+		}
+	}
+	var b1 DiagnosticBundle
+	if err := json.Unmarshal(raw1, &b1); err != nil {
+		t.Fatalf("Unmarshal first bundle: %v", err)
+	}
+	if b1.Build.Version != "v1.0.0" {
+		t.Fatalf("first Build.Version = %q, want v1.0.0", b1.Build.Version)
+	}
+
+	// Second export to same path: atomically replaces existing file, preserves owner-only permissions, leaves no temp files.
+	if _, err := cl.ExportDiagnosticBundle(outPath, DiagnosticBundleOptions{Version: "v2.0.0"}); err != nil {
+		t.Fatalf("ExportDiagnosticBundle(second): %v", err)
+	}
+	assertOwnerOnlyDiagFile(t, outPath)
+
+	raw2, err := os.ReadFile(outPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var b2 DiagnosticBundle
+	if err := json.Unmarshal(raw2, &b2); err != nil {
+		t.Fatalf("Unmarshal second bundle: %v", err)
+	}
+	if b2.Build.Version != "v2.0.0" {
+		t.Fatalf("second Build.Version = %q, want v2.0.0", b2.Build.Version)
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 1 || entries[0].Name() != "bundle.json" {
+		t.Fatalf("unexpected files left in dir after replacement: %v", entries)
+	}
+
+	// Symlink target rejection (live and dangling).
+	victim := filepath.Join(dir, "victim.json")
+	if err := os.WriteFile(victim, []byte("keep-victim"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	liveSym := filepath.Join(dir, "live-sym.json")
+	if err := os.Symlink(victim, liveSym); err == nil {
+		if _, err := cl.ExportDiagnosticBundle(liveSym, DiagnosticBundleOptions{Version: "v3.0.0"}); !errors.Is(err, securefile.ErrSymlink) {
+			t.Fatalf("ExportDiagnosticBundle(live symlink) err = %v, want ErrSymlink", err)
+		}
+		gotVictim, err := os.ReadFile(victim)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if string(gotVictim) != "keep-victim" {
+			t.Fatalf("victim modified through symlink: %q", gotVictim)
+		}
+	}
+	danglingTarget := filepath.Join(dir, "dangling-target.json")
+	danglingSym := filepath.Join(dir, "dangling-sym.json")
+	if err := os.Symlink(danglingTarget, danglingSym); err == nil {
+		if _, err := cl.ExportDiagnosticBundle(danglingSym, DiagnosticBundleOptions{Version: "v3.0.0"}); !errors.Is(err, securefile.ErrSymlink) {
+			t.Fatalf("ExportDiagnosticBundle(dangling symlink) err = %v, want ErrSymlink", err)
+		}
+		if _, err := os.Lstat(danglingTarget); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("dangling symlink target unexpectedly created: err=%v", err)
+		}
 	}
 }

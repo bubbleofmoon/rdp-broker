@@ -15,18 +15,21 @@ import (
 	"time"
 
 	"github.com/bubbleofmoon/rdp-broker/internal/adminapi"
+	"github.com/bubbleofmoon/rdp-broker/internal/autostart"
 	"github.com/bubbleofmoon/rdp-broker/internal/cli"
 	"github.com/bubbleofmoon/rdp-broker/internal/client"
 	"github.com/bubbleofmoon/rdp-broker/internal/obs"
 	"github.com/bubbleofmoon/rdp-broker/internal/proto"
+	"github.com/bubbleofmoon/rdp-broker/internal/transport"
 	"github.com/bubbleofmoon/rdp-broker/internal/tui"
 	"github.com/bubbleofmoon/rdp-broker/internal/updater"
 	"github.com/bubbleofmoon/rdp-broker/internal/version"
 )
 
 type clientRunnerDeps struct {
-	runTUI     func(context.Context, tui.Client, tui.Options) error
-	runUpdater func(context.Context, updater.Options, io.Writer, string) error
+	runTUI       func(context.Context, tui.Client, tui.Options) error
+	runUpdater   func(context.Context, updater.Options, io.Writer, string) error
+	newAutostart func() *autostart.Manager
 }
 
 func (d clientRunnerDeps) tuiRunner() func(context.Context, tui.Client, tui.Options) error {
@@ -43,23 +46,50 @@ func (d clientRunnerDeps) updaterRunner() func(context.Context, updater.Options,
 	return cli.RunUpdate
 }
 
+func (d clientRunnerDeps) autostartManager() *autostart.Manager {
+	if d.newAutostart != nil {
+		return d.newAutostart()
+	}
+	return autostart.New(autostart.Options{})
+}
+
 type clientCLIOptions struct {
-	Config          client.Config
-	Version         bool
-	Daemon          bool
-	Stop            bool
-	Attach          bool
-	Update          bool
-	NoUpdateCheck   bool
-	UpdateSOCKSAddr string
-	Doctor          bool
-	DoctorTarget    string
-	SpeedTest       bool
-	SpeedTestOpts   client.SpeedTestOptions
-	DiagOut         string
-	TUIMode         tui.Mode
-	RawLink         string
-	LinkFromCLIFlag bool
+	Config             client.Config
+	Version            bool
+	Daemon             bool
+	Stop               bool
+	Attach             bool
+	Update             bool
+	NoUpdateCheck      bool
+	AdminTokenExplicit bool
+	UpdateSOCKSAddr    string
+	AutostartConfig    autostart.Config
+	Doctor             bool
+	DoctorTarget       string
+	SpeedTest          bool
+	SpeedTestOpts      client.SpeedTestOptions
+	DiagOut            string
+	TUIMode            tui.Mode
+	RawLink            string
+	LinkFilePath       string
+	CanonicalLink      string
+	LinkFromCLIFlag    bool
+}
+
+func validatedAutostartConfig(mode autostart.Mode, socksAddr string, allowNonLoopback, insecure bool, canonicalLink, linkFilePath string) (autostart.Config, error) {
+	cfg := autostart.Config{
+		Mode:                  mode,
+		SOCKSAddr:             socksAddr,
+		AllowNonLoopbackSOCKS: allowNonLoopback,
+		Insecure:              insecure,
+		CanonicalLink:         canonicalLink,
+		LinkFilePath:          linkFilePath,
+		AllowSave:             mode == autostart.ModeOn,
+	}
+	if err := cfg.Validate(); err != nil {
+		return autostart.Config{}, err
+	}
+	return cfg, nil
 }
 
 func parseClientArgs(args []string, errOut io.Writer) (client.Config, error) {
@@ -85,6 +115,7 @@ func parseClientCLI(args []string, errOut io.Writer) (clientCLIOptions, error) {
 	sni := fs.String("sni", "", "Optional TLS SNI hostname (omitted by default)")
 	pinCSV := fs.String("pin", "", "Comma-separated server leaf cert SHA-256 pin(s) (sha256:<hex>)")
 	insecure := fs.Bool("insecure", false, "Bypass TLS certificate pin verification (dev/test only)")
+	poolSize := fs.Int("pool", transport.DefaultPoolSize, "Control-channel TCP connection pool size (1..8)")
 	doctor := fs.Bool("doctor", false, "Run isolated 5-stage preflight check and exit")
 	doctorTarget := fs.String("doctor-target", "", "Optional host:port target for Stage 5 proxy stream dial during -doctor")
 	speedTest := fs.Bool("speedtest", false, "Run built-in latency and download/upload speed test over the tunnel and exit")
@@ -106,6 +137,7 @@ func parseClientCLI(args []string, errOut io.Writer) (clientCLIOptions, error) {
 	showVersion := fs.Bool("version", false, "Print build version metadata and exit")
 	doUpdate := fs.Bool("update", false, "Check GitHub Releases and self-update the binary, then exit")
 	noUpdateCheck := fs.Bool("no-update-check", false, "Disable automatic GitHub release check on interactive TUI startup")
+	autostartFlag := fs.String("autostart", "", "Manage OS start-on-boot client daemon: on, off, or status")
 	if err := fs.Parse(args); err != nil {
 		return clientCLIOptions{}, err
 	}
@@ -117,18 +149,63 @@ func parseClientCLI(args []string, errOut io.Writer) (clientCLIOptions, error) {
 		visited[f.Name] = true
 	})
 
+	autostartMode, err := autostart.ParseMode(*autostartFlag)
+	if err != nil {
+		return clientCLIOptions{}, err
+	}
+
 	if *doUpdate {
-		if *doctor || *speedTest || *daemon || *stop || *attach {
-			return clientCLIOptions{}, errors.New("-update cannot be combined with -doctor, -speedtest, -daemon, -stop, or -attach")
+		if *doctor || *speedTest || *daemon || *stop || *attach || autostartMode != autostart.ModeUnset {
+			return clientCLIOptions{}, errors.New("-update cannot be combined with -doctor, -speedtest, -daemon, -stop, -attach, or -autostart")
+		}
+		for _, conflict := range []string{
+			"link", "link-file", "psk", "psk-file", "server", "pin", "sni", "insecure",
+			"socks-allow-non-loopback", "pool", "diag-out", "admin", "admin-token", "admin-token-file",
+			"state-file", "tui", "log-level", "doctor-target", "speedtest-bytes", "speedtest-dl-url",
+			"speedtest-ul-url", "speedtest-latency-url", "speedtest-no-upload", "no-update-check",
+		} {
+			if visited[conflict] {
+				return clientCLIOptions{}, fmt.Errorf("-update cannot be combined with -%s", conflict)
+			}
 		}
 		var updateSOCKS string
 		if visited["socks"] {
 			updateSOCKS = strings.TrimSpace(*socksAddr)
+			if _, err := client.ValidateSOCKSAddr(updateSOCKS, false); err != nil {
+				return clientCLIOptions{}, fmt.Errorf("invalid -socks for -update: %w", err)
+			}
 		}
 		return clientCLIOptions{
 			Update:          true,
 			UpdateSOCKSAddr: updateSOCKS,
 		}, nil
+	}
+
+	if autostartMode != autostart.ModeUnset {
+		if *doctor || *speedTest || *daemon || *stop || *attach {
+			return clientCLIOptions{}, errors.New("-autostart cannot be combined with -doctor, -speedtest, -daemon, -stop, or -attach")
+		}
+		for _, conflict := range []string{
+			"pool", "diag-out", "admin", "admin-token", "admin-token-file", "state-file",
+			"tui", "log-level", "doctor-target", "speedtest-bytes", "speedtest-dl-url",
+			"speedtest-ul-url", "speedtest-latency-url", "speedtest-no-upload", "no-update-check",
+		} {
+			if visited[conflict] {
+				return clientCLIOptions{}, fmt.Errorf("-autostart=%s cannot be combined with -%s", autostartMode, conflict)
+			}
+		}
+		if autostartMode == autostart.ModeStatus || autostartMode == autostart.ModeOff {
+			for _, conflict := range []string{"link", "link-file", "psk", "psk-file", "server", "pin", "sni", "insecure", "socks", "socks-allow-non-loopback"} {
+				if visited[conflict] {
+					return clientCLIOptions{}, fmt.Errorf("-autostart=%s cannot be combined with -%s", autostartMode, conflict)
+				}
+			}
+			asCfg, err := validatedAutostartConfig(autostartMode, "", false, false, "", "")
+			if err != nil {
+				return clientCLIOptions{}, err
+			}
+			return clientCLIOptions{AutostartConfig: asCfg}, nil
+		}
 	}
 
 	if *daemon && *stop {
@@ -152,6 +229,20 @@ func parseClientCLI(args []string, errOut io.Writer) (clientCLIOptions, error) {
 	if *attach && (visited["link"] || visited["link-file"] || visited["psk"] || visited["psk-file"]) {
 		return clientCLIOptions{}, errors.New("-attach cannot be combined with -link, -link-file, -psk, or -psk-file")
 	}
+	if *stop && (visited["link"] || visited["link-file"] || visited["psk"] || visited["psk-file"]) {
+		return clientCLIOptions{}, errors.New("-stop cannot be combined with -link, -link-file, -psk, or -psk-file")
+	}
+	if *stop || *attach {
+		modeName := "-stop"
+		if *attach {
+			modeName = "-attach"
+		}
+		for _, incompatible := range []string{"server", "pin", "sni", "insecure", "socks", "socks-allow-non-loopback", "pool", "diag-out"} {
+			if visited[incompatible] {
+				return clientCLIOptions{}, fmt.Errorf("%s cannot be combined with -%s", modeName, incompatible)
+			}
+		}
+	}
 	if *doctorTarget != "" && !*doctor {
 		return clientCLIOptions{}, errors.New("-doctor-target requires -doctor")
 	}
@@ -173,6 +264,12 @@ func parseClientCLI(args []string, errOut io.Writer) (clientCLIOptions, error) {
 	if strings.TrimSpace(*logLevel) == "" {
 		return clientCLIOptions{}, errors.New("invalid -log-level: empty value")
 	}
+	if _, err := obs.ParseLogLevel(*logLevel); err != nil {
+		return clientCLIOptions{}, fmt.Errorf("invalid -log-level: %w", err)
+	}
+	if *poolSize < transport.MinPoolSize || *poolSize > transport.MaxPoolSize {
+		return clientCLIOptions{}, fmt.Errorf("-pool must be between %d and %d (got %d)", transport.MinPoolSize, transport.MaxPoolSize, *poolSize)
+	}
 	tuiMode, err := tui.ParseMode(*tuiFlag)
 	if err != nil {
 		return clientCLIOptions{}, err
@@ -187,19 +284,19 @@ func parseClientCLI(args []string, errOut io.Writer) (clientCLIOptions, error) {
 		return clientCLIOptions{}, errors.New("-attach cannot be combined with -tui=off")
 	}
 
-	resolvedToken, _, err := cli.ResolveAdminTokenFromFlagSet(fs, *adminTokenFile, *adminToken)
+	resolvedToken, tokenExplicit, err := cli.ResolveAdminTokenFromFlagSet(fs, *adminTokenFile, *adminToken)
 	if err != nil {
 		return clientCLIOptions{}, err
 	}
+	resolvedAdminAddr := strings.TrimSpace(*adminAddr)
 	resolvedStateFile := strings.TrimSpace(*stateFile)
-	if (*daemon || *stop || *attach) && !visited["state-file"] {
+	if (*daemon || *stop || *attach) && !visited["state-file"] && (*daemon || resolvedAdminAddr == "") {
 		defaultState, derr := adminapi.DefaultStatePath(adminapi.ClientStateFile)
 		if derr != nil {
 			return clientCLIOptions{}, derr
 		}
 		resolvedStateFile = defaultState
 	}
-	resolvedAdminAddr := strings.TrimSpace(*adminAddr)
 	if *stop || *attach {
 		modeName := "-stop"
 		if *attach {
@@ -217,9 +314,10 @@ func parseClientCLI(args []string, errOut io.Writer) (clientCLIOptions, error) {
 			}
 		}
 		return clientCLIOptions{
-			Stop:          *stop,
-			Attach:        *attach,
-			NoUpdateCheck: *noUpdateCheck,
+			Stop:               *stop,
+			Attach:             *attach,
+			NoUpdateCheck:      *noUpdateCheck,
+			AdminTokenExplicit: tokenExplicit,
 			Config: client.Config{
 				AdminAddr:  resolvedAdminAddr,
 				AdminToken: resolvedToken,
@@ -243,7 +341,11 @@ func parseClientCLI(args []string, errOut io.Writer) (clientCLIOptions, error) {
 		return clientCLIOptions{}, err
 	}
 
-	var cfg client.Config
+	var (
+		cfg           client.Config
+		linkFilePath  string
+		canonicalLink string
+	)
 	if rawLink != "" {
 		for _, conflict := range []string{"server", "pin", "sni", "psk", "psk-file", "insecure"} {
 			if visited[conflict] {
@@ -252,7 +354,10 @@ func parseClientCLI(args []string, errOut io.Writer) (clientCLIOptions, error) {
 		}
 		parsed, err := proto.ParseConnectionLink(rawLink)
 		if err != nil {
-			return clientCLIOptions{}, err
+			var r obs.Redactor
+			r.RegisterLink(rawLink, nil)
+			r.RegisterSecretString(rawLink)
+			return clientCLIOptions{}, errors.New(r.SanitizeError(err))
 		}
 		cfg = client.Config{
 			ServerAddr:            parsed.ServerAddr,
@@ -261,14 +366,33 @@ func parseClientCLI(args []string, errOut io.Writer) (clientCLIOptions, error) {
 			PSK:                   parsed.PSK,
 			SNI:                   parsed.SNI,
 			CertPins:              parsed.CertPins,
+			PoolSize:              *poolSize,
 			LogLevel:              strings.ToLower(strings.TrimSpace(*logLevel)),
 			AdminAddr:             resolvedAdminAddr,
 			AdminToken:            resolvedToken,
 			StateFile:             resolvedStateFile,
 		}
+		canonicalLink = strings.TrimSpace(rawLink)
+		if linkSource == cli.LinkSourceFile {
+			linkFilePath = strings.TrimSpace(*linkFile)
+		}
 	} else {
+		if autostartMode == autostart.ModeOn && !visited["server"] && !visited["pin"] && !visited["sni"] && !visited["psk"] && !visited["psk-file"] {
+			asCfg, verr := validatedAutostartConfig(autostart.ModeOn, *socksAddr, *allowNonLoopbackSOCKS, *insecure, "", "")
+			if verr != nil {
+				return clientCLIOptions{}, verr
+			}
+			return clientCLIOptions{AutostartConfig: asCfg}, nil
+		}
 		psk, err := cli.ResolvePSKFromFlagSet(fs, *pskFile, *pskStr)
 		if err != nil {
+			if autostartMode == autostart.ModeOn && errors.Is(err, cli.ErrMissingPSK) && !visited["server"] && !visited["pin"] && !visited["sni"] {
+				asCfg, verr := validatedAutostartConfig(autostart.ModeOn, *socksAddr, *allowNonLoopbackSOCKS, *insecure, "", "")
+				if verr != nil {
+					return clientCLIOptions{}, verr
+				}
+				return clientCLIOptions{AutostartConfig: asCfg}, nil
+			}
 			return clientCLIOptions{}, err
 		}
 		pins, err := proto.ParseCertPins(*pinCSV)
@@ -283,14 +407,37 @@ func parseClientCLI(args []string, errOut io.Writer) (clientCLIOptions, error) {
 			SNI:                   *sni,
 			CertPins:              pins,
 			Insecure:              *insecure,
+			PoolSize:              *poolSize,
 			LogLevel:              strings.ToLower(strings.TrimSpace(*logLevel)),
 			AdminAddr:             resolvedAdminAddr,
 			AdminToken:            resolvedToken,
 			StateFile:             resolvedStateFile,
 		}
+		if !cfg.Insecure && len(cfg.CertPins) > 0 && len(cfg.PSK) > 0 {
+			formatted, ferr := proto.FormatConnectionLink(proto.ConnectionLink{
+				ServerAddr: cfg.ServerAddr,
+				PSK:        cfg.PSK,
+				CertPins:   cfg.CertPins,
+				SNI:        cfg.SNI,
+			})
+			if ferr != nil {
+				if autostartMode == autostart.ModeOn {
+					return clientCLIOptions{}, ferr
+				}
+			} else {
+				canonicalLink = formatted
+			}
+		}
 	}
 	if err := cfg.Validate(); err != nil {
 		return clientCLIOptions{}, err
+	}
+	var autostartCfg autostart.Config
+	if autostartMode == autostart.ModeOn {
+		autostartCfg, err = validatedAutostartConfig(autostart.ModeOn, cfg.SOCKSAddr, cfg.AllowNonLoopbackSOCKS, cfg.Insecure, canonicalLink, linkFilePath)
+		if err != nil {
+			return clientCLIOptions{}, err
+		}
 	}
 	speedOpts := client.SpeedTestOptions{
 		LatencyURL:    *speedLatencyURL,
@@ -306,6 +453,7 @@ func parseClientCLI(args []string, errOut io.Writer) (clientCLIOptions, error) {
 		Config:          cfg,
 		Daemon:          *daemon,
 		NoUpdateCheck:   *noUpdateCheck,
+		AutostartConfig: autostartCfg,
 		Doctor:          *doctor,
 		DoctorTarget:    *doctorTarget,
 		SpeedTest:       *speedTest,
@@ -313,15 +461,26 @@ func parseClientCLI(args []string, errOut io.Writer) (clientCLIOptions, error) {
 		DiagOut:         strings.TrimSpace(*diagOut),
 		TUIMode:         tuiMode,
 		RawLink:         rawLink,
+		LinkFilePath:    linkFilePath,
+		CanonicalLink:   canonicalLink,
 		LinkFromCLIFlag: linkSource == cli.LinkSourceFlag,
 	}, nil
+}
+
+func newClientCLIErrorRedactor(opts clientCLIOptions) *obs.Redactor {
+	r := &obs.Redactor{}
+	r.RegisterLink(opts.RawLink, opts.Config.PSK)
+	r.RegisterLink(opts.CanonicalLink, opts.Config.PSK)
+	r.RegisterSecretString(opts.Config.AdminToken)
+	return r
 }
 
 func runDoctor(ctx context.Context, opts clientCLIOptions, out io.Writer) int {
 	report := client.RunPreflight(ctx, opts.Config, client.PreflightOptions{
 		Target: opts.DoctorTarget,
 	})
-	_ = report.WriteReport(out)
+	redactor := newClientCLIErrorRedactor(opts)
+	_, _ = io.WriteString(out, redactor.StripSecrets(report.Format()))
 	if !report.Passed() {
 		return 1
 	}
@@ -329,10 +488,11 @@ func runDoctor(ctx context.Context, opts clientCLIOptions, out io.Writer) int {
 }
 
 func runSpeedTest(ctx context.Context, opts clientCLIOptions, out io.Writer) int {
+	redactor := newClientCLIErrorRedactor(opts)
 	report := client.RunSpeedTest(ctx, opts.Config, opts.SpeedTestOpts, func(p client.SpeedTestProgress) {
-		fmt.Fprintf(out, "[speedtest %d/%d] %s\n", p.Phase, p.Total, p.Message)
+		fmt.Fprintf(out, "[speedtest %d/%d] %s\n", p.Phase, p.Total, obs.SanitizeTerminal(redactor.StripSecrets(p.Message)))
 	})
-	_ = report.WriteReport(out)
+	_, _ = io.WriteString(out, redactor.StripSecrets(report.Format()))
 	if !report.Passed() {
 		return 1
 	}
@@ -349,7 +509,7 @@ func runClientUpdate(opts clientCLIOptions, stdout, stderr io.Writer, sigCh <-ch
 		CurrentVersion: version.Version,
 		SOCKSAddr:      opts.UpdateSOCKSAddr,
 	}, stdout, ""); err != nil {
-		fmt.Fprintf(stderr, "update: %v\n", err)
+		fmt.Fprintf(stderr, "update: %s\n", cli.SanitizeError(nil, "", err))
 		return 1
 	}
 	return 0
@@ -366,7 +526,7 @@ func runClientWithDeps(args []string, stdout, stderr io.Writer, sigCh <-chan os.
 		if errors.Is(err, flag.ErrHelp) {
 			return 0
 		}
-		fmt.Fprintf(stderr, "init: %v\n", err)
+		fmt.Fprintf(stderr, "init: %s\n", cli.SanitizeError(nil, "", err))
 		return 1
 	}
 	if opts.Version {
@@ -381,6 +541,9 @@ func runClientWithDeps(args []string, stdout, stderr io.Writer, sigCh <-chan os.
 	}
 	if opts.Update {
 		return runClientUpdate(opts, stdout, stderr, sigCh, deps)
+	}
+	if opts.AutostartConfig.Mode != autostart.ModeUnset {
+		return runAutostart(opts, stdout, stderr, deps)
 	}
 
 	if opts.Doctor || opts.SpeedTest {
@@ -402,10 +565,11 @@ func runClientWithDeps(args []string, stdout, stderr io.Writer, sigCh <-chan os.
 	}
 	store, err := cli.NewLogStore(opts.Config.LogLevel, plainOut)
 	if err != nil {
-		fmt.Fprintf(stderr, "init: %v\n", err)
+		fmt.Fprintf(stderr, "init: %s\n", newClientCLIErrorRedactor(opts).SanitizeError(err))
 		return 1
 	}
 	store.Redactor().RegisterLink(opts.RawLink, opts.Config.PSK)
+	store.Redactor().RegisterLink(opts.CanonicalLink, opts.Config.PSK)
 	store.Redactor().RegisterSecretString(opts.Config.AdminToken)
 	opts.Config.LogStore = store
 
@@ -417,10 +581,11 @@ func runClientWithDeps(args []string, stdout, stderr io.Writer, sigCh <-chan os.
 	if err := c.Start(); err != nil {
 		if opts.DiagOut != "" {
 			if _, derr := c.ExportDiagnosticBundle(opts.DiagOut, client.DiagnosticBundleOptions{}); derr != nil {
-				fmt.Fprintf(stderr, "diag-out: %v\n", derr)
+				fmt.Fprintf(stderr, "diag-out: %s\n", cli.SanitizeError(store, opts.Config.AdminToken, derr))
 			}
 		}
-		fmt.Fprintf(stderr, "start: %v\n", err)
+		fmt.Fprintf(stderr, "start: %s\n", cli.SanitizeError(store, opts.Config.AdminToken, err))
+		_ = c.Close()
 		return 1
 	}
 
@@ -431,8 +596,21 @@ func runClientWithDeps(args []string, stdout, stderr io.Writer, sigCh <-chan os.
 			Output:        stdout,
 			Version:       version.Version,
 			NoUpdateCheck: opts.NoUpdateCheck,
+			Autostart: newClientAutostartAdapter(clientAutostartAdapterOptions{
+				Manager:       deps.autostartManager(),
+				LinkFilePath:  opts.LinkFilePath,
+				CanonicalLink: opts.CanonicalLink,
+				Insecure:      opts.Config.Insecure,
+				SOCKSAddrFn: func() string {
+					if addr := strings.TrimSpace(c.Snapshot().SOCKSAddr); addr != "" {
+						return addr
+					}
+					return opts.Config.SOCKSAddr
+				},
+				AllowNonLoopbackSOCKS: opts.Config.AllowNonLoopbackSOCKS,
+			}),
 		}); err != nil && ctx.Err() == nil {
-			fmt.Fprintf(stderr, "tui: %v\n", err)
+			fmt.Fprintf(stderr, "tui: %s\n", cli.SanitizeError(store, opts.Config.AdminToken, err))
 			exitCode = 1
 		}
 		cancel()
@@ -463,18 +641,17 @@ func runClientWithDeps(args []string, stdout, stderr io.Writer, sigCh <-chan os.
 }
 
 func readLiveClientStateFile(stateFile, actionName string, stderr io.Writer) (adminapi.RuntimeState, bool) {
-	st, err := adminapi.ReadRuntimeState(stateFile)
+	st, err := adminapi.LookupLiveRuntimeState(stateFile)
 	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			fmt.Fprintf(stderr, "%s: no running client daemon (state file %q not found)\n", actionName, stateFile)
-			return adminapi.RuntimeState{}, false
+		safePath := obs.SanitizeTerminal(stateFile)
+		switch {
+		case errors.Is(err, adminapi.ErrNoRuntimeState):
+			fmt.Fprintf(stderr, "%s: no running client daemon (state file %q not found)\n", actionName, safePath)
+		case errors.Is(err, adminapi.ErrStaleRuntimeState):
+			fmt.Fprintf(stderr, "%s: no running daemon / removed stale runtime state file %q\n", actionName, safePath)
+		default:
+			fmt.Fprintf(stderr, "%s: check daemon state file %q: %s\n", actionName, safePath, cli.SanitizeError(nil, "", err))
 		}
-		fmt.Fprintf(stderr, "%s: invalid daemon state file %q: %v\n", actionName, stateFile, err)
-		return adminapi.RuntimeState{}, false
-	}
-	if !adminapi.IsProcessAlive(st.PID) {
-		_ = adminapi.RemoveRuntimeState(stateFile, st.PID, st.Token)
-		fmt.Fprintf(stderr, "%s: no running client daemon (removed stale state file %q for pid %d)\n", actionName, stateFile, st.PID)
 		return adminapi.RuntimeState{}, false
 	}
 	return st, true
@@ -491,7 +668,7 @@ func runAttach(opts clientCLIOptions, stdout, stderr io.Writer, sigCh <-chan os.
 		StateFile:     opts.Config.StateFile,
 		AdminAddr:     opts.Config.AdminAddr,
 		Token:         opts.Config.AdminToken,
-		ExplicitToken: opts.Config.AdminToken != "",
+		ExplicitToken: opts.AdminTokenExplicit,
 	})
 	if err != nil {
 		fmt.Fprintf(stderr, "attach: %s\n", cli.SanitizeError(nil, opts.Config.AdminToken, err))
@@ -519,6 +696,12 @@ func runAttach(opts clientCLIOptions, stdout, stderr io.Writer, sigCh <-chan os.
 		Output:        stdout,
 		Version:       version.Version,
 		NoUpdateCheck: opts.NoUpdateCheck,
+		Autostart: newClientAutostartAdapter(clientAutostartAdapterOptions{
+			Manager:     deps.autostartManager(),
+			Insecure:    rc.Snapshot().Insecure,
+			AttachMode:  true,
+			SOCKSAddrFn: func() string { return rc.Snapshot().SOCKSAddr },
+		}),
 	}); err != nil && ctx.Err() == nil {
 		fmt.Fprintf(stderr, "tui: %s\n", cli.SanitizeError(rc.LogStore(), opts.Config.AdminToken, err))
 		exitCode = 1
@@ -538,24 +721,24 @@ func runStop(opts clientCLIOptions, stdout, stderr io.Writer) int {
 			return 1
 		}
 		adminAddr = st.AdminAddr
-		if token == "" {
+		if (!opts.AdminTokenExplicit && st.Token != "") || token == "" {
 			token = st.Token
 		}
 		pid = st.PID
 	}
 
-	stopStore := obs.NewLogStore(obs.LogStoreOptions{})
-	stopStore.Redactor().RegisterSecretString(token)
+	stopRedactor := &obs.Redactor{}
+	stopRedactor.RegisterSecretString(token)
 	safeAddr := obs.SanitizeTerminal(adminAddr)
 
 	apiClient, err := adminapi.NewClient(adminapi.ClientConfig{
 		AdminAddr: adminAddr,
 		Token:     token,
 		Timeout:   5 * time.Second,
-		Redactor:  stopStore.Redactor(),
+		Redactor:  stopRedactor,
 	})
 	if err != nil {
-		fmt.Fprintf(stderr, "stop: build shutdown client: %s\n", cli.SanitizeError(stopStore, token, err))
+		fmt.Fprintf(stderr, "stop: build shutdown client: %s\n", stopRedactor.SanitizeError(err))
 		return 1
 	}
 	defer apiClient.Close()
@@ -563,10 +746,10 @@ func runStop(opts clientCLIOptions, stdout, stderr io.Writer) int {
 	if err := apiClient.DoJSON(context.Background(), http.MethodPost, "/api/v1/shutdown", struct{}{}, nil); err != nil {
 		var se *adminapi.StatusError
 		if errors.As(err, &se) {
-			fmt.Fprintf(stderr, "stop: shutdown returned HTTP %d: %s\n", se.StatusCode, obs.SanitizeTerminal(stopStore.Redactor().StripSecrets(se.Message)))
+			fmt.Fprintf(stderr, "stop: shutdown returned HTTP %d: %s\n", se.StatusCode, obs.SanitizeTerminal(stopRedactor.StripSecrets(se.Message)))
 			return 1
 		}
-		fmt.Fprintf(stderr, "stop: shutdown request to %s failed: %s\n", safeAddr, cli.SanitizeError(stopStore, token, err))
+		fmt.Fprintf(stderr, "stop: shutdown request to %s failed: %s\n", safeAddr, stopRedactor.SanitizeError(err))
 		return 1
 	}
 
@@ -581,7 +764,7 @@ func runStop(opts clientCLIOptions, stdout, stderr io.Writer) int {
 		}
 		procGone := true
 		if pid > 0 && pid != os.Getpid() {
-			procGone = !adminapi.IsProcessAlive(pid)
+			procGone = !isProcessAlive(pid)
 		} else if !usingStateFile {
 			conn, derr := net.DialTimeout("tcp", dialAddr, 100*time.Millisecond)
 			if derr == nil {
@@ -605,6 +788,136 @@ func runStop(opts clientCLIOptions, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stdout, "stopped rdp-broker-client daemon (%s)\n", safeAddr)
 	}
 	return 0
+}
+
+func runAutostart(opts clientCLIOptions, stdout, stderr io.Writer, deps clientRunnerDeps) int {
+	mgr := deps.autostartManager()
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	sanitize := func(err error) string {
+		var r obs.Redactor
+		r.RegisterLink(opts.CanonicalLink, opts.Config.PSK)
+		return r.SanitizeError(err)
+	}
+
+	st, err := mgr.Apply(ctx, opts.AutostartConfig)
+	if err != nil {
+		fmt.Fprintf(stderr, "autostart %s: %s\n", opts.AutostartConfig.Mode, sanitize(err))
+		return 1
+	}
+
+	switch opts.AutostartConfig.Mode {
+	case autostart.ModeStatus:
+		if !st.Supported {
+			fmt.Fprintln(stdout, "autostart: unsupported on this platform")
+			return 0
+		}
+		stateText := "disabled"
+		if st.Enabled {
+			stateText = "enabled"
+		}
+		fmt.Fprintf(stdout, "autostart: %s (backend=%s, config=%s)\n", stateText, st.Backend, obs.SanitizeTerminal(st.ConfigPath))
+		return 0
+
+	case autostart.ModeOff:
+		fmt.Fprintf(stdout, "autostart disabled (backend=%s, config=%s)\n", st.Backend, obs.SanitizeTerminal(st.ConfigPath))
+		return 0
+
+	case autostart.ModeOn:
+		fmt.Fprintf(stdout, "autostart enabled (backend=%s, config=%s, link_file=%s)\n", st.Backend, obs.SanitizeTerminal(st.ConfigPath), obs.SanitizeTerminal(st.LinkFile))
+		return 0
+	}
+	return 0
+}
+
+type clientAutostartAdapterOptions struct {
+	Manager               *autostart.Manager
+	LinkFilePath          string
+	CanonicalLink         string
+	Insecure              bool
+	AttachMode            bool
+	SOCKSAddrFn           func() string
+	AllowNonLoopbackSOCKS bool
+}
+
+type clientAutostartAdapter struct {
+	mgr              *autostart.Manager
+	linkFilePath     string
+	canonicalLink    string
+	insecure         bool
+	attachMode       bool
+	socksAddrFn      func() string
+	allowNonLoopback bool
+}
+
+func newClientAutostartAdapter(opts clientAutostartAdapterOptions) *clientAutostartAdapter {
+	return &clientAutostartAdapter{
+		mgr:              opts.Manager,
+		linkFilePath:     strings.TrimSpace(opts.LinkFilePath),
+		canonicalLink:    strings.TrimSpace(opts.CanonicalLink),
+		insecure:         opts.Insecure,
+		attachMode:       opts.AttachMode,
+		socksAddrFn:      opts.SOCKSAddrFn,
+		allowNonLoopback: opts.AllowNonLoopbackSOCKS,
+	}
+}
+
+func (a *clientAutostartAdapter) config(mode autostart.Mode, allowSave bool) autostart.Config {
+	socksAddr := ""
+	if a.socksAddrFn != nil {
+		socksAddr = strings.TrimSpace(a.socksAddrFn())
+	}
+	if socksAddr == "" {
+		socksAddr = autostart.DefaultSOCKSAddr
+	}
+	allowNonLoopback := a.allowNonLoopback
+	if a.attachMode && !allowNonLoopback {
+		if host, _, err := net.SplitHostPort(socksAddr); err == nil && !adminapi.IsLoopbackHost(host) {
+			allowNonLoopback = true
+		}
+	}
+	return autostart.Config{
+		Mode:                  mode,
+		SOCKSAddr:             socksAddr,
+		AllowNonLoopbackSOCKS: allowNonLoopback,
+		Insecure:              a.insecure,
+		CanonicalLink:         a.canonicalLink,
+		LinkFilePath:          a.linkFilePath,
+		AllowSave:             allowSave,
+	}
+}
+
+func toTUIAutostartInfo(st autostart.Status) tui.AutostartInfo {
+	return tui.AutostartInfo{
+		Enabled:       st.Enabled,
+		Supported:     st.Supported,
+		Backend:       st.Backend,
+		ConfigPath:    st.ConfigPath,
+		NeedsSaveLink: st.NeedsSaveLink,
+		SaveLinkPath:  st.SaveLinkPath,
+		BlockedReason: st.BlockedReason,
+	}
+}
+
+func (a *clientAutostartAdapter) apply(ctx context.Context, mode autostart.Mode, allowSave bool) (tui.AutostartInfo, error) {
+	st, err := a.mgr.Apply(ctx, a.config(mode, allowSave))
+	if err != nil {
+		return tui.AutostartInfo{}, err
+	}
+	return toTUIAutostartInfo(st), nil
+}
+
+func (a *clientAutostartAdapter) Status(ctx context.Context) (tui.AutostartInfo, error) {
+	return a.apply(ctx, autostart.ModeStatus, false)
+}
+
+func (a *clientAutostartAdapter) Enable(ctx context.Context, saveLink bool) (tui.AutostartInfo, error) {
+	return a.apply(ctx, autostart.ModeOn, saveLink)
+}
+
+func (a *clientAutostartAdapter) Disable(ctx context.Context) (tui.AutostartInfo, error) {
+	return a.apply(ctx, autostart.ModeOff, false)
 }
 
 func main() {

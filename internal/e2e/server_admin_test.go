@@ -421,9 +421,18 @@ func TestE2EServerAdminLogLevelLinkAndLeak(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		lvlBody, _ := io.ReadAll(respLvl.Body)
 		_ = respLvl.Body.Close()
 		if respLvl.StatusCode != http.StatusOK {
 			t.Fatalf("POST /api/v1/log-level = %d, want 200", respLvl.StatusCode)
+		}
+		var lvlOut struct {
+			OK       bool   `json:"ok"`
+			Level    string `json:"level"`
+			LogLevel string `json:"log_level"`
+		}
+		if err := json.Unmarshal(lvlBody, &lvlOut); err != nil || !lvlOut.OK || lvlOut.Level != "debug" || lvlOut.LogLevel != "debug" {
+			t.Fatalf("unexpected POST /api/v1/log-level response: %q err=%v", string(lvlBody), err)
 		}
 
 		_, statusBody := adminGet(t, base+"/api/v1/status", "")
@@ -576,15 +585,21 @@ func TestE2EServerAttachPollRestartAndLeak(t *testing.T) {
 			}
 		}
 
-		// Verify live SetLogLevel and BuildConnectionLink over Admin API.
-		if err := remote.SetLogLevel("debug"); err != nil {
-			t.Fatalf("remote.SetLogLevel(debug): %v", err)
+		// Verify live SetLogLevel (normalized by daemon) and BuildConnectionLink (both auto-resolved and explicit host override) over Admin API.
+		if err := remote.SetLogLevel("DEBUG"); err != nil {
+			t.Fatalf("remote.SetLogLevel(DEBUG): %v", err)
+		}
+		if got := remote.Snapshot().LogLevel; got != "debug" {
+			t.Fatalf("remote.Snapshot().LogLevel = %q, want debug", got)
 		}
 		if srv1.Status().LogLevel != "debug" {
 			t.Fatalf("srv1 LogLevel = %q, want debug", srv1.Status().LogLevel)
 		}
-		if err := remote.SetLogLevel("info"); err != nil {
-			t.Fatalf("remote.SetLogLevel(info): %v", err)
+		if err := remote.SetLogLevel("INFO"); err != nil {
+			t.Fatalf("remote.SetLogLevel(INFO): %v", err)
+		}
+		if srv1.Status().LogLevel != "info" {
+			t.Fatalf("srv1 LogLevel = %q, want info", srv1.Status().LogLevel)
 		}
 		link, err := remote.BuildConnectionLink("")
 		if err != nil {
@@ -597,6 +612,17 @@ func TestE2EServerAttachPollRestartAndLeak(t *testing.T) {
 		_, port1, _ := net.SplitHostPort(srv1.Addr().String())
 		if parsed.ServerAddr != "e2e-attach.example.test:"+port1 || string(parsed.PSK) != string(testPSK) {
 			t.Fatalf("unexpected link: %+v", parsed)
+		}
+		overrideLink, err := remote.BuildConnectionLink("override.example.test:8443")
+		if err != nil {
+			t.Fatalf("remote.BuildConnectionLink(override): %v", err)
+		}
+		parsedOverride, err := proto.ParseConnectionLink(overrideLink)
+		if err != nil {
+			t.Fatalf("ParseConnectionLink(override): %v", err)
+		}
+		if parsedOverride.ServerAddr != "override.example.test:8443" || string(parsedOverride.PSK) != string(testPSK) || len(parsedOverride.CertPins) != 1 || parsedOverride.CertPins[0].String() != srv1.CertPin() {
+			t.Fatalf("unexpected override link: %+v (want host=override.example.test:8443, pin=%s)", parsedOverride, srv1.CertPin())
 		}
 
 		// Launch RunServer in AttachMode, verify [q] detach footer, and detach cleanly without stopping srv1.

@@ -12,6 +12,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/bubbleofmoon/rdp-broker/internal/securefile"
 )
 
 const (
@@ -19,11 +21,21 @@ const (
 	ClientStateFile = "client-daemon.json"
 	// ServerStateFile is the default filename for the server runtime state file.
 	ServerStateFile = "server-daemon.json"
+
+	maxRuntimeStateBytes = 64 << 10
 )
 
-// ErrAlreadyRunning is returned by AcquireRuntimeState when another live
-// process already holds the OS-backed runtime state lock.
-var ErrAlreadyRunning = errors.New("runtime state file already owned by a running process")
+var (
+	// ErrAlreadyRunning is returned by AcquireRuntimeState when another live
+	// process already holds the OS-backed runtime state lock.
+	ErrAlreadyRunning = errors.New("runtime state file already owned by a running process")
+	// ErrNoRuntimeState is returned by LookupLiveRuntimeState when no runtime
+	// state file exists at the requested path.
+	ErrNoRuntimeState = errors.New("no running daemon (runtime state file not found)")
+	// ErrStaleRuntimeState is returned by LookupLiveRuntimeState when a
+	// runtime state file had no live lock owner and was removed under lock.
+	ErrStaleRuntimeState = errors.New("no running daemon / removed stale runtime state file")
+)
 
 // RuntimeState stores zero-secret discovery metadata for a running Admin API
 // daemon or server so -attach can connect without flags. It never stores PSK
@@ -62,7 +74,7 @@ func CurrentExecID() string {
 type StateLease struct {
 	mu       sync.Mutex
 	path     string
-	lock     *FileLock
+	lock     *securefile.FileLock
 	released bool
 }
 
@@ -75,14 +87,68 @@ func DefaultStatePath(filename string) (string, error) {
 	return filepath.Join(cfgDir, "rdp-broker", filename), nil
 }
 
-// IsProcessAlive reports whether pid refers to a currently live OS process.
-func IsProcessAlive(pid int) bool {
-	return isProcessAlive(pid)
+// LookupLiveRuntimeState reports who owns the runtime state file at path right
+// now, deciding liveness solely by whether the OS file lock (<path>.lock) is held.
+// If the state file is missing, it returns ErrNoRuntimeState without touching
+// <path>.lock (and also returns ErrNoRuntimeState if the file disappears during
+// concurrent AcquireRuntimeState/Release). If a live owner holds the lock, it
+// returns the live RuntimeState. If no owner holds the lock, it removes the
+// stale, empty, or corrupt state file under the lock, leaves no stray .lock
+// file, and returns ErrStaleRuntimeState.
+func LookupLiveRuntimeState(path string) (RuntimeState, error) {
+	trimmed := strings.TrimSpace(path)
+	if trimmed == "" {
+		return RuntimeState{}, ErrNoRuntimeState
+	}
+	cleanPath := filepath.Clean(trimmed)
+	linfo, err := os.Lstat(cleanPath)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return RuntimeState{}, ErrNoRuntimeState
+		}
+		return RuntimeState{}, err
+	}
+	if linfo.Mode()&(os.ModeSymlink|os.ModeIrregular) != 0 {
+		return RuntimeState{}, fmt.Errorf("refuse runtime state symlink %q: %w", cleanPath, securefile.ErrSymlink)
+	}
+	lock, err := securefile.AcquireFileLock(cleanPath + ".lock")
+	if err != nil {
+		if errors.Is(err, securefile.ErrLockContention) {
+			st, rerr := ReadRuntimeState(cleanPath)
+			if rerr != nil {
+				if errors.Is(rerr, os.ErrNotExist) {
+					return RuntimeState{}, ErrNoRuntimeState
+				}
+				return RuntimeState{}, rerr
+			}
+			return st, nil
+		}
+		return RuntimeState{}, err
+	}
+	defer func() { _ = lock.Release() }()
+	linfo, err = os.Lstat(cleanPath)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return RuntimeState{}, ErrNoRuntimeState
+		}
+		return RuntimeState{}, err
+	}
+	if linfo.Mode()&(os.ModeSymlink|os.ModeIrregular) != 0 {
+		return RuntimeState{}, fmt.Errorf("refuse runtime state symlink %q: %w", cleanPath, securefile.ErrSymlink)
+	}
+	if err := os.Remove(cleanPath); err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return RuntimeState{}, ErrNoRuntimeState
+		}
+		return RuntimeState{}, err
+	}
+	return RuntimeState{}, ErrStaleRuntimeState
 }
 
-// ReadRuntimeState reads and validates a RuntimeState JSON file at path.
+// ReadRuntimeState reads and validates a RuntimeState JSON file at path using
+// bounded no-follow owner-only verification.
 func ReadRuntimeState(path string) (RuntimeState, error) {
-	data, err := os.ReadFile(path)
+	data, err := securefile.ReadOwnerOnlyFile(path, maxRuntimeStateBytes)
 	if err != nil {
 		return RuntimeState{}, err
 	}
@@ -115,20 +181,15 @@ func AcquireRuntimeState(path string, state RuntimeState) (*StateLease, error) {
 		state.StartedAt = time.Now().UTC()
 	}
 
-	rawDir, base, err := splitRawStatePath(rawPath)
+	resolvedPath, err := securefile.EnsurePrivateDirForFile(rawPath)
 	if err != nil {
 		return nil, err
 	}
-	resolvedDir, err := ensureStateDir(rawDir)
-	if err != nil {
-		return nil, err
-	}
-	resolvedPath := filepath.Join(resolvedDir, base)
 
 	lockPath := resolvedPath + ".lock"
-	fileLock, err := AcquireFileLock(lockPath)
+	fileLock, err := securefile.AcquireFileLock(lockPath)
 	if err != nil {
-		if errors.Is(err, ErrLockContention) {
+		if errors.Is(err, securefile.ErrLockContention) {
 			if existing, rerr := ReadRuntimeState(resolvedPath); rerr == nil && existing.PID > 0 {
 				return nil, fmt.Errorf("%w (pid=%d, admin_addr=%s)", ErrAlreadyRunning, existing.PID, existing.AdminAddr)
 			}
@@ -141,65 +202,25 @@ func AcquireRuntimeState(path string, state RuntimeState) (*StateLease, error) {
 		path: resolvedPath,
 		lock: fileLock,
 	}
-	if err := restrictOwnerOnlyFile(lockPath); err != nil {
+	if err := securefile.EnsureOwnerOnlyFile(lockPath); err != nil {
 		_ = fileLock.Release()
 		return nil, fmt.Errorf("restrict runtime lock file %q: %w", lockPath, err)
 	}
-	if err := writeRuntimeStateAtomically(resolvedDir, resolvedPath, state); err != nil {
+	if err := writeRuntimeStateAtomically(resolvedPath, state); err != nil {
 		_ = fileLock.Release()
 		return nil, err
 	}
 	return lease, nil
 }
 
-func ensureStateDir(dir string) (string, error) {
-	return ensureStateDirOS(dir)
-}
-
-func writeRuntimeStateAtomically(dir, cleanPath string, state RuntimeState) error {
+func writeRuntimeStateAtomically(cleanPath string, state RuntimeState) error {
 	payload, err := json.MarshalIndent(state, "", "  ")
 	if err != nil {
 		return fmt.Errorf("marshal runtime state: %w", err)
 	}
 	payload = append(payload, '\n')
-
-	tmp, err := os.CreateTemp(dir, ".rdp-broker-state-*.tmp")
-	if err != nil {
-		return fmt.Errorf("create temp runtime state file: %w", err)
-	}
-	tmpPath := tmp.Name()
-	cleanupTmp := true
-	defer func() {
-		if cleanupTmp {
-			_ = os.Remove(tmpPath)
-		}
-	}()
-
-	if err := tmp.Chmod(0o600); err != nil {
-		_ = tmp.Close()
-		return fmt.Errorf("chmod temp runtime state file: %w", err)
-	}
-	if err := restrictOwnerOnlyFile(tmpPath); err != nil {
-		_ = tmp.Close()
-		return fmt.Errorf("restrict temp runtime state file: %w", err)
-	}
-	if _, err := tmp.Write(payload); err != nil {
-		_ = tmp.Close()
-		return fmt.Errorf("write temp runtime state file: %w", err)
-	}
-	if err := tmp.Sync(); err != nil {
-		_ = tmp.Close()
-		return fmt.Errorf("sync temp runtime state file: %w", err)
-	}
-	if err := tmp.Close(); err != nil {
-		return fmt.Errorf("close temp runtime state file: %w", err)
-	}
-	if err := os.Rename(tmpPath, cleanPath); err != nil {
-		return fmt.Errorf("rename runtime state file: %w", err)
-	}
-	cleanupTmp = false
-	if err := restrictOwnerOnlyFile(cleanPath); err != nil {
-		return fmt.Errorf("restrict runtime state file %q: %w", cleanPath, err)
+	if err := securefile.WriteOwnerOnlyFile(cleanPath, payload); err != nil {
+		return fmt.Errorf("write runtime state file: %w", err)
 	}
 	return nil
 }
@@ -229,44 +250,4 @@ func (l *StateLease) Release() error {
 	}
 	l.lock = nil
 	return firstErr
-}
-
-// RemoveRuntimeState removes a stale state file at path only after acquiring
-// `<path>.lock` (returning nil without touching path if a live daemon holds
-// the lock) and only if the state file is corrupt or matches pid (and token,
-// when non-empty).
-func RemoveRuntimeState(path string, pid int, token string) error {
-	cleanPath := strings.TrimSpace(path)
-	if cleanPath == "" {
-		return nil
-	}
-	if _, err := os.Stat(cleanPath); errors.Is(err, os.ErrNotExist) {
-		return nil
-	}
-	lock, err := AcquireFileLock(cleanPath + ".lock")
-	if err != nil {
-		if errors.Is(err, ErrLockContention) || errors.Is(err, os.ErrNotExist) {
-			return nil
-		}
-		return err
-	}
-	defer func() { _ = lock.Release() }()
-
-	cur, err := ReadRuntimeState(cleanPath)
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return nil
-		}
-	} else {
-		if cur.PID != pid {
-			return nil
-		}
-		if token != "" && cur.Token != token {
-			return nil
-		}
-	}
-	if err := os.Remove(cleanPath); err != nil && !errors.Is(err, os.ErrNotExist) {
-		return err
-	}
-	return nil
 }

@@ -2,6 +2,7 @@ package updater
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -13,11 +14,17 @@ import (
 	"strings"
 )
 
-const maxReleaseAssetBytes = int64(128 << 20)
+const (
+	maxReleaseAssetBytes = int64(128 << 20)
+	maxChecksumFileBytes = int64(1 << 20)
+)
 
 var errAssetTooLarge = errors.New("release asset exceeds size limit")
 
 func (u *Updater) fetchExpectedSHA256(ctx context.Context, client *http.Client, sumsURL, assetName string) (string, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, sumsURL, nil)
 	if err != nil {
 		return "", err
@@ -31,7 +38,14 @@ func (u *Updater) fetchExpectedSHA256(ctx context.Context, client *http.Client, 
 	if resp.StatusCode != http.StatusOK {
 		return "", fmt.Errorf("download SHA256SUMS.txt returned HTTP %d", resp.StatusCode)
 	}
-	sums, err := parseSHA256SUMS(io.LimitReader(resp.Body, 1<<20))
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxChecksumFileBytes+1))
+	if err != nil {
+		return "", fmt.Errorf("read SHA256SUMS.txt: %w", err)
+	}
+	if int64(len(raw)) > maxChecksumFileBytes {
+		return "", fmt.Errorf("SHA256SUMS.txt exceeds size limit (%d bytes)", maxChecksumFileBytes)
+	}
+	sums, err := parseSHA256SUMS(bytes.NewReader(raw))
 	if err != nil {
 		return "", err
 	}
@@ -51,7 +65,7 @@ func parseSHA256SUMS(r io.Reader) (map[string]string, error) {
 			continue
 		}
 		fields := strings.Fields(line)
-		if len(fields) < 2 {
+		if len(fields) != 2 {
 			continue
 		}
 		digest := strings.ToLower(strings.TrimSpace(fields[0]))
@@ -61,7 +75,7 @@ func parseSHA256SUMS(r io.Reader) (map[string]string, error) {
 		if _, err := hex.DecodeString(digest); err != nil {
 			continue
 		}
-		name := strings.TrimPrefix(fields[len(fields)-1], "*")
+		name := strings.TrimPrefix(fields[1], "*")
 		name = strings.TrimPrefix(name, "./")
 		if name != "" {
 			sums[name] = digest
@@ -77,6 +91,9 @@ func parseSHA256SUMS(r io.Reader) (map[string]string, error) {
 }
 
 func (u *Updater) downloadToTempFile(ctx context.Context, client *http.Client, assetURL string, dst *os.File) (string, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, assetURL, nil)
 	if err != nil {
 		return "", err

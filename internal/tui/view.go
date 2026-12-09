@@ -22,7 +22,7 @@ func (m Model) View() string {
 	var sections []string
 	sections = append(sections, m.renderHeader(snap, innerW))
 	sections = append(sections, m.renderBanner(snap, redactor, innerW))
-	if updBanner := m.update.renderBanner(innerW, m.spinFrame, m.clockNow()); updBanner != "" {
+	if updBanner := m.renderUpdateBanner(innerW); updBanner != "" {
 		sections = append(sections, updBanner)
 	}
 	sections = append(sections, m.renderTelemetry(snap, innerW))
@@ -39,13 +39,7 @@ func (m Model) View() string {
 		sections = append(sections, m.renderHelpOverlay(innerW))
 	}
 
-	usedLines := 0
-	for _, s := range sections {
-		usedLines += strings.Count(s, "\n") + 1
-	}
-	// Reserve 2 lines for footer + toast.
-	logBoxLines := max(4, m.effectiveHeight()-usedLines-2)
-	sections = append(sections, m.renderLogPanel(redactor, innerW, logBoxLines))
+	sections = append(sections, m.renderLogPanel(redactor, innerW, m.logBoxLines(sections)))
 	sections = append(sections, m.renderFooter(innerW))
 
 	return strings.Join(sections, "\n")
@@ -69,13 +63,26 @@ func (m Model) renderHeader(snap client.ClientStatusSnapshot, innerW int) string
 	if sid == "" {
 		sid = "-"
 	}
+	attach := m.client.AttachMode()
 	ver := strings.TrimSpace(m.opts.Version)
+	if attach && strings.TrimSpace(snap.Version) != "" {
+		ver = strings.TrimSpace(snap.Version)
+	}
+	if ver == "" {
+		ver = strings.TrimSpace(snap.Version)
+	}
 	if ver == "" {
 		ver = version.Version
 	}
 	top := titleStyle.Render(fmt.Sprintf("rdp-broker-client (%s)", obs.SanitizeTerminal(ver)))
+	if attach {
+		top += " " + badgeAttachStyle.Render("ATTACH")
+	}
 	if m.privacy {
 		top += " " + badgePrivacyStyle.Render("PRIVACY ON")
+	}
+	if badge := m.autostart.headerBadge(); badge != "" {
+		top += " " + badge
 	}
 	if badge := m.update.headerBadge(); badge != "" {
 		top += " " + badge
@@ -83,10 +90,10 @@ func (m Model) renderHeader(snap client.ClientStatusSnapshot, innerW int) string
 	top += fmt.Sprintf("  server=%s  socks=%s  sid=%s  log=%s",
 		obs.SanitizeTerminal(snap.ServerAddr), obs.SanitizeTerminal(snap.SOCKSAddr), obs.SanitizeTerminal(sid), obs.SanitizeTerminal(lvl))
 	sub := fmt.Sprintf("  pin=%s", obs.SanitizeTerminal(pins))
-	if len([]rune(top))+len([]rune(sub)) <= innerW+2 {
+	if visibleRuneLen(top)+visibleRuneLen(sub) <= innerW+2 {
 		return top + sub
 	}
-	return truncateRunes(top, innerW+2) + "\n" + truncateRunes(strings.TrimLeft(sub, " "), innerW+2)
+	return truncateANSI(top, innerW+2) + "\n" + truncateANSI(strings.TrimLeft(sub, " "), innerW+2)
 }
 
 func (m Model) renderBanner(snap client.ClientStatusSnapshot, redactor *obs.Redactor, innerW int) string {
@@ -146,10 +153,10 @@ func (m Model) renderBanner(snap client.ClientStatusSnapshot, redactor *obs.Reda
 	var lines []string
 	lines = append(lines, line1)
 	if reason != "" {
-		lines = append(lines, wrapLines("Reason: ", obs.SanitizeTerminal(reason), innerW, 4)...)
+		lines = append(lines, wrapLines("Reason: ", obs.SanitizeTerminal(reason), innerW, maxWrapLines)...)
 	}
 	if remediation != "" {
-		lines = append(lines, wrapStyledLines("Hint: ", obs.SanitizeTerminal(remediation), innerW, 4, lipgloss.NewStyle().Foreground(colorWarning))...)
+		lines = append(lines, wrapStyledLines("Hint: ", obs.SanitizeTerminal(remediation), innerW, maxWrapLines, lipgloss.NewStyle().Foreground(colorWarning))...)
 	}
 	return boxStyle.BorderForeground(accent).Width(innerW + 2).Render(strings.Join(lines, "\n"))
 }
@@ -247,15 +254,14 @@ func (m Model) renderPreflightDrawer(redactor *obs.Redactor, innerW int) string 
 		default:
 			stColor = colorMuted
 		}
-		badge := lipgloss.NewStyle().Bold(true).Foreground(stColor).Render("[" + tag + "]")
-		plainPrefix := fmt.Sprintf("[%s] %d. %s (%s): ", tag, st.Number, obs.SanitizeTerminal(st.Name), formatRTT(st.Duration))
-		wrapped := wrapLines(plainPrefix, obs.SanitizeTerminal(st.Detail), innerW, 4)
-		if len(wrapped) > 0 && strings.HasPrefix(wrapped[0], "["+tag+"]") {
-			wrapped[0] = badge + wrapped[0][len("["+tag+"]"):]
+		badgeStyle := lipgloss.NewStyle().Bold(true).Foreground(stColor)
+		stageBody := fmt.Sprintf("%d. %s (%s):", st.Number, obs.SanitizeTerminal(st.Name), formatRTT(st.Duration))
+		if detail := obs.SanitizeTerminal(st.Detail); detail != "" {
+			stageBody += " " + detail
 		}
-		lines = append(lines, wrapped...)
+		lines = append(lines, wrapBadgeLines("["+tag+"]", badgeStyle, stageBody, innerW, maxWrapLines)...)
 		if st.Remediation != "" {
-			lines = append(lines, wrapStyledLines("   fix: ", obs.SanitizeTerminal(st.Remediation), innerW, 4, lipgloss.NewStyle().Foreground(colorWarning))...)
+			lines = append(lines, wrapStyledLines("   fix: ", obs.SanitizeTerminal(st.Remediation), innerW, maxWrapLines, lipgloss.NewStyle().Foreground(colorWarning))...)
 		}
 	}
 	accent := colorSuccess
@@ -285,7 +291,7 @@ func (m Model) renderSpeedTestDrawer(redactor *obs.Redactor, innerW int) string 
 			spinnerGlyph(m.spinFrame), bar, m.speedProgress.Phase, total,
 			obs.SanitizeTerminal(msg), elapsed,
 		)
-		lines = append(lines, wrapStyledLines("", line, innerW, 4, lipgloss.NewStyle().Foreground(colorBrand))...)
+		lines = append(lines, wrapStyledLines("", line, innerW, maxWrapLines, lipgloss.NewStyle().Foreground(colorBrand))...)
 		return boxStyle.BorderForeground(colorBrand).Width(innerW + 2).Render(strings.Join(lines, "\n"))
 	}
 	if m.speedReport == nil {
@@ -298,7 +304,7 @@ func (m Model) renderSpeedTestDrawer(redactor *obs.Redactor, innerW int) string 
 	lines = append(lines, truncateRunes(summary, innerW))
 
 	if rep.Latency.Error != "" {
-		lines = append(lines, wrapStyledLines("  1. Latency     : [FAIL] ", obs.SanitizeTerminal(rep.Latency.Error), innerW, 4, lipgloss.NewStyle().Foreground(colorDanger))...)
+		lines = append(lines, wrapStyledLines("  1. Latency     : [FAIL] ", obs.SanitizeTerminal(rep.Latency.Error), innerW, maxWrapLines, lipgloss.NewStyle().Foreground(colorDanger))...)
 	} else {
 		lines = append(lines, truncateRunes(fmt.Sprintf(
 			"  1. Latency     : cold=%s  warm min=%s  med=%s  max=%s (n=%d)",
@@ -325,7 +331,7 @@ func formatThroughputDrawerLine(label string, res client.ThroughputResult, inner
 	case res.Skipped:
 		return fmt.Sprintf("  %-13s: [SKIP]", label)
 	case res.Error != "":
-		return strings.Join(wrapStyledLines(fmt.Sprintf("  %-13s: [FAIL] ", label), obs.SanitizeTerminal(res.Error), innerW, 4, lipgloss.NewStyle().Foreground(colorDanger)), "\n")
+		return strings.Join(wrapStyledLines(fmt.Sprintf("  %-13s: [FAIL] ", label), obs.SanitizeTerminal(res.Error), innerW, maxWrapLines, lipgloss.NewStyle().Foreground(colorDanger)), "\n")
 	default:
 		return truncateRunes(fmt.Sprintf("  %-13s: %.2f MB/s (%.2f Mbps) in %s",
 			label, res.MBps, res.Mbps, res.Duration.Round(time.Millisecond)), innerW)
@@ -340,6 +346,7 @@ func (m Model) renderHelpOverlay(innerW int) string {
 		"  d       Run isolated 5-stage preflight check & open drawer",
 		"  s       Run built-in latency & download/upload speed test",
 		"  e       Export redacted diagnostic bundle JSON (0600)",
+		"  b       Toggle start on boot (OS login service)",
 		"  u       Check for updates / install newer GitHub release",
 		"  /       Filter live logs (Enter apply, Esc clear)",
 		"  p       Pause / resume log scroll (Up/Down/PgUp/PgDn while paused)",
@@ -358,17 +365,19 @@ func (m Model) renderHelpOverlay(innerW int) string {
 }
 
 func (m Model) renderFooter(innerW int) string {
-	keys := "[r] reconn [l] log [d] preflight [s] speed [e] export [u] update [/] filter [p] pause [x] privacy [?] help [q] quit"
+	keys := "[r] reconn [l] log [d] preflight [s] speed [e] export [b] boot [u] update [/] filter [p] pause [x] privacy [?] help [q] quit"
 	if m.client.AttachMode() {
-		keys = "[r] reconn [l] log [d] preflight [s] speed [e] export [u] update [/] filter [p] pause [x] privacy [?] help [q] detach [Q] stop daemon"
+		keys = "[r] reconn [l] log [d] preflight [s] speed [e] export [b] boot [u] update [/] filter [p] pause [x] privacy [?] help [q] detach [Q] stop daemon"
 		if len([]rune(keys)) > innerW+2 {
-			keys = "[q] detach [Q] stop daemon [r] reconn [l] log [d] preflight [s] speed [e] export [u] update [/] filter [p] pause [x] privacy [?] help"
+			keys = "[q] detach [Q] stop daemon [r] reconn [l] log [d] preflight [s] speed [e] export [b] boot [u] update [/] filter [p] pause [x] privacy [?] help"
 		}
 	}
 	confirmPrompt := ""
 	if m.confirmStopDaemon {
 		confirmPrompt = "Stop background daemon? [y/N]"
 	} else if p := m.update.confirmPrompt(); p != "" {
+		confirmPrompt = p
+	} else if p := m.autostart.confirmPrompt(); p != "" {
 		confirmPrompt = p
 	}
 	return m.renderFooterBar(keys, confirmPrompt, m.redactor(), innerW)

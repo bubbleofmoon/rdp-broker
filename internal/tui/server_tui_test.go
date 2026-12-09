@@ -35,6 +35,7 @@ type fakeServerBackend struct {
 	setLogLevelCalls []string
 	buildLinkCalls   []string
 	setLogLevelErr   error
+	buildLinkErr     error
 }
 
 func newFakeServerBackend(snap server.ServerStatusSnapshot, psk string) *fakeServerBackend {
@@ -79,6 +80,9 @@ func (f *fakeServerBackend) BuildConnectionLink(hostOverride string) (string, er
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.buildLinkCalls = append(f.buildLinkCalls, hostOverride)
+	if f.buildLinkErr != nil {
+		return "", f.buildLinkErr
+	}
 	host := strings.TrimSpace(hostOverride)
 	if host == "" {
 		host = strings.TrimSpace(f.snap.PublicHost)
@@ -114,12 +118,17 @@ func applyServerKey(t *testing.T, m ServerModel, msg tea.KeyMsg) ServerModel {
 	t.Helper()
 	next, cmd := m.Update(msg)
 	model := next.(ServerModel)
-	if cmd != nil {
+	for i := 0; i < 8 && cmd != nil; i++ {
 		res := cmd()
-		if res != nil {
-			next2, _ := model.Update(res)
-			model = next2.(ServerModel)
+		if res == nil {
+			break
 		}
+		if _, isTick := res.(tickMsg); isTick {
+			break
+		}
+		var nextModel tea.Model
+		nextModel, cmd = model.Update(res)
+		model = nextModel.(ServerModel)
 	}
 	return model
 }
@@ -198,6 +207,14 @@ func TestServerTUIDashboardMetricsAndTelemetry(t *testing.T) {
 	}
 }
 
+type failingWriter struct {
+	err error
+}
+
+func (f failingWriter) Write([]byte) (int, error) {
+	return 0, f.err
+}
+
 func TestServerTUICopyLinkEmitsOSC52(t *testing.T) {
 	t.Parallel()
 
@@ -205,11 +222,37 @@ func TestServerTUICopyLinkEmitsOSC52(t *testing.T) {
 	fb := newFakeServerBackend(testServerSnapshot(), psk)
 	var out bytes.Buffer
 	m := NewServerModel(fb, Options{Output: &out})
+	next, _ := m.Update(tea.WindowSizeMsg{Width: 120, Height: 38})
+	m = next.(ServerModel)
 
-	m = applyServerKey(t, m, tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'c'}})
+	next, cmdLink := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'c'}})
+	m = next.(ServerModel)
+	if cmdLink == nil {
+		t.Fatal("expected async BuildConnectionLink command on 'c'")
+	}
+	if len(fb.buildLinkCalls) != 0 || out.Len() != 0 {
+		t.Fatalf("expected no sync link build or OSC 52 write on 'c'; calls=%d out=%q", len(fb.buildLinkCalls), out.String())
+	}
+
+	next, cmdWrite := m.Update(cmdLink())
+	m = next.(ServerModel)
 	if len(fb.buildLinkCalls) != 1 {
 		t.Fatalf("BuildConnectionLink calls = %d, want 1", len(fb.buildLinkCalls))
 	}
+	if cmdWrite == nil {
+		t.Fatal("expected async OSC 52 write command after linkCopyMsg")
+	}
+	if out.Len() != 0 {
+		t.Fatalf("expected OSC 52 write to be offloaded off Update(), got sync output %q", out.String())
+	}
+
+	writtenMsg := cmdWrite()
+	if _, ok := writtenMsg.(linkCopyWrittenMsg); !ok {
+		t.Fatalf("expected linkCopyWrittenMsg, got %T", writtenMsg)
+	}
+	next, _ = m.Update(writtenMsg)
+	m = next.(ServerModel)
+
 	wantLink, err := fb.BuildConnectionLink("")
 	if err != nil {
 		t.Fatal(err)
@@ -218,10 +261,169 @@ func TestServerTUICopyLinkEmitsOSC52(t *testing.T) {
 	if !strings.Contains(out.String(), wantSeq) {
 		t.Fatalf("output %q missing expected OSC 52 sequence %q", out.String(), wantSeq)
 	}
+	if m.toastKind != toastInfo || !strings.Contains(m.View(), "Copied connection link to clipboard (OSC 52)") {
+		t.Fatalf("expected info toast after linkCopyWrittenMsg, got kind=%v view:\n%s", m.toastKind, m.View())
+	}
 	view := m.View()
 	if strings.Contains(view, psk) || strings.Contains(view, "rdpbroker://") {
 		t.Fatalf("copy toast/view leaked secret or link:\n%s", view)
 	}
+}
+
+func TestServerTUICopyLinkWriteFailureSetsRedactedErrorToast(t *testing.T) {
+	t.Parallel()
+
+	const psk = "osc52-write-fail-secret-psk"
+	fb := newFakeServerBackend(testServerSnapshot(), psk)
+	m := NewServerModel(fb, Options{
+		Output:        failingWriter{err: fmt.Errorf("broken pipe %s \x1b]52;c;evil\x07", psk)},
+		NoUpdateCheck: true,
+	})
+	next, _ := m.Update(tea.WindowSizeMsg{Width: 160, Height: 38})
+	m = next.(ServerModel)
+
+	m = applyServerKey(t, m, tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'c'}})
+	if m.toastKind != toastError {
+		t.Fatalf("expected toastError on failing oscOut, got %v", m.toastKind)
+	}
+	if strings.Contains(m.toast, "Copied connection link") {
+		t.Fatalf("failing oscOut must not claim success, got toast %q", m.toast)
+	}
+	if !strings.Contains(m.toast, "Copy connection link failed:") {
+		t.Fatalf("expected failure prefix in toast, got %q", m.toast)
+	}
+	if strings.Contains(m.toast, psk) || strings.Contains(m.toast, "\x1b") || strings.Contains(m.toast, "\x07") {
+		t.Fatalf("error toast leaked secret or raw control bytes: %q", m.toast)
+	}
+	if !strings.Contains(m.toast, `\x1b`) {
+		t.Fatalf("expected escaped control byte in error toast: %q", m.toast)
+	}
+
+	// Nil backend fallback must also sanitize without panicking.
+	mNilBackend := m
+	mNilBackend.backend = nil
+	next, _ = mNilBackend.Update(linkCopyWrittenMsg{
+		seq: mNilBackend.linkCopySeq,
+		err: errors.New("write failed for rdpbroker://nil-backend-secret@203.0.113.10:3389"),
+	})
+	mNilBackend = next.(ServerModel)
+	if mNilBackend.toastKind != toastError || strings.Contains(mNilBackend.toast, "nil-backend-secret") {
+		t.Fatalf("nil-backend SanitizeError failed: kind=%v toast=%q", mNilBackend.toastKind, mNilBackend.toast)
+	}
+}
+
+func TestServerTUICopyLinkRespectsPrivacyAndSequenceGuards(t *testing.T) {
+	t.Parallel()
+
+	const psk = "privacy-osc52-secret-psk"
+
+	t.Run("privacy_on_blocks_copy_and_sets_error_toast", func(t *testing.T) {
+		fb := newFakeServerBackend(testServerSnapshot(), psk)
+		var out bytes.Buffer
+		m := NewServerModel(fb, Options{Output: &out, NoUpdateCheck: true})
+		next, _ := m.Update(tea.WindowSizeMsg{Width: 120, Height: 38})
+		m = next.(ServerModel)
+
+		m = applyServerKey(t, m, tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'x'}})
+		m = applyServerKey(t, m, tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'c'}})
+
+		if out.Len() != 0 {
+			t.Fatalf("expected no OSC 52 output while privacy mode is ON, got %q", out.String())
+		}
+		if len(fb.buildLinkCalls) != 0 {
+			t.Fatalf("expected no BuildConnectionLink call while privacy mode is ON, got %d", len(fb.buildLinkCalls))
+		}
+		if m.toastKind != toastError {
+			t.Fatalf("expected toastKind = toastError, got %v", m.toastKind)
+		}
+		if !strings.Contains(m.View(), "Privacy mode ON — press x before copying link") {
+			t.Fatalf("expected privacy error toast in view:\n%s", m.View())
+		}
+	})
+
+	t.Run("stale_sequence_suppresses_osc52", func(t *testing.T) {
+		fb := newFakeServerBackend(testServerSnapshot(), psk)
+		var out bytes.Buffer
+		m := NewServerModel(fb, Options{Output: &out, NoUpdateCheck: true})
+		next, _ := m.Update(tea.WindowSizeMsg{Width: 120, Height: 38})
+		m = next.(ServerModel)
+
+		next, cmdCopy := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'c'}})
+		m = next.(ServerModel)
+		if cmdCopy == nil {
+			t.Fatal("expected async command on 'c'")
+		}
+		if out.Len() != 0 {
+			t.Fatalf("expected no OSC 52 output before linkCopyMsg is processed, got %q", out.String())
+		}
+
+		// Opening the link drawer advances linkCopySeq, making cmdCopy stale.
+		m = applyServerKey(t, m, tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'v'}})
+		next, _ = m.Update(cmdCopy())
+		m = next.(ServerModel)
+
+		if out.Len() != 0 {
+			t.Fatalf("expected stale linkCopyMsg to write no OSC 52 output, got %q", out.String())
+		}
+		if strings.Contains(m.View(), "Copied connection link") {
+			t.Fatalf("stale linkCopyMsg unexpectedly set copied toast:\n%s", m.View())
+		}
+	})
+
+	t.Run("toggling_privacy_on_before_async_completion_suppresses_osc52", func(t *testing.T) {
+		fb := newFakeServerBackend(testServerSnapshot(), psk)
+		var out bytes.Buffer
+		m := NewServerModel(fb, Options{Output: &out, NoUpdateCheck: true})
+		next, _ := m.Update(tea.WindowSizeMsg{Width: 120, Height: 38})
+		m = next.(ServerModel)
+
+		next, cmdCopy := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'c'}})
+		m = next.(ServerModel)
+		if cmdCopy == nil {
+			t.Fatal("expected async command on 'c'")
+		}
+
+		// Toggle Privacy Mode ON before the in-flight copy command finishes.
+		m = applyServerKey(t, m, tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'x'}})
+		next, _ = m.Update(cmdCopy())
+		m = next.(ServerModel)
+
+		if out.Len() != 0 {
+			t.Fatalf("expected no OSC 52 output after privacy mode toggled ON, got %q", out.String())
+		}
+		if strings.Contains(m.View(), "Copied connection link") {
+			t.Fatalf("in-flight linkCopyMsg unexpectedly set copied toast while privacy ON:\n%s", m.View())
+		}
+	})
+
+	t.Run("stale_written_msg_ignored", func(t *testing.T) {
+		fb := newFakeServerBackend(testServerSnapshot(), psk)
+		var out bytes.Buffer
+		m := NewServerModel(fb, Options{Output: &out, NoUpdateCheck: true})
+		next, _ := m.Update(tea.WindowSizeMsg{Width: 120, Height: 38})
+		m = next.(ServerModel)
+
+		next, cmdLink := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'c'}})
+		m = next.(ServerModel)
+		next, cmdWrite := m.Update(cmdLink())
+		m = next.(ServerModel)
+		if cmdWrite == nil {
+			t.Fatal("expected linkCopyWrittenMsg command")
+		}
+
+		// Toggling privacy ON advances linkCopySeq and invalidates pending copyGuard before cmdWrite executes.
+		m = applyServerKey(t, m, tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'x'}})
+		prevToast := m.toast
+		next, _ = m.Update(cmdWrite())
+		m = next.(ServerModel)
+
+		if out.Len() != 0 {
+			t.Fatalf("expected no OSC 52 bytes written after privacy toggled ON, got %q", out.String())
+		}
+		if m.toast != prevToast || strings.Contains(m.View(), "Copied connection link") {
+			t.Fatalf("stale linkCopyWrittenMsg unexpectedly overwrote toast: %q -> %q", prevToast, m.toast)
+		}
+	})
 }
 
 func TestServerTUILinkDrawerMaskedRevealAndInlineHostPrompt(t *testing.T) {
@@ -634,14 +836,11 @@ func TestServerTUILinkDrawerSanitizesControlSequences(t *testing.T) {
 	t.Parallel()
 
 	fb := newFakeServerBackend(testServerSnapshot(), "secret-psk")
+	fb.buildLinkErr = errors.New("link err \x1b]52;c;evil\x07 and \x1b[31;99m and \x1b[2J")
 	m := NewServerModel(fb, Options{NoUpdateCheck: true})
 	next, _ := m.Update(tea.WindowSizeMsg{Width: 120, Height: 36})
 	m = next.(ServerModel)
-	m.showLinkDrawer = true
-
-	evilErr := errors.New("link err \x1b]52;c;evil\x07 and \x1b[31;99m and \x1b[2J")
-	next, _ = m.Update(linkDrawerMsg{err: evilErr})
-	m = next.(ServerModel)
+	m = applyServerKey(t, m, tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'v'}})
 
 	view := m.View()
 	for _, seq := range []string{"\x1b]52", "\x1b[31;99m", "\x1b[2J", "\x07"} {
@@ -651,5 +850,143 @@ func TestServerTUILinkDrawerSanitizesControlSequences(t *testing.T) {
 	}
 	if !strings.Contains(view, `\x1b`) {
 		t.Fatalf("expected escaped \\x1b in server link drawer View():\n%s", view)
+	}
+}
+
+func TestServerTUILinkDrawerIgnoresStaleAndOverlappingPrompts(t *testing.T) {
+	t.Parallel()
+
+	// 1. Closing the drawer before an unresolved 'v' command completes must not leave
+	// invisible hostEditing active and trap subsequent keys.
+	snapUnresolved := testServerSnapshot()
+	snapUnresolved.PublicHost = ""
+	fb1 := newFakeServerBackend(snapUnresolved, "secret-psk")
+	m1 := NewServerModel(fb1, Options{NoUpdateCheck: true})
+	next, _ := m1.Update(tea.WindowSizeMsg{Width: 120, Height: 36})
+	m1 = next.(ServerModel)
+
+	next, cmdV := m1.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'v'}})
+	m1 = next.(ServerModel)
+	if cmdV == nil {
+		t.Fatal("expected BuildConnectionLink cmd on 'v'")
+	}
+	// Close drawer before cmdV completes.
+	m1 = applyServerKey(t, m1, tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'v'}})
+	staleMsg := cmdV()
+	next, _ = m1.Update(staleMsg)
+	m1 = next.(ServerModel)
+	m1 = applyServerKey(t, m1, tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'?'}})
+	if !strings.Contains(m1.View(), "Keybindings") {
+		t.Fatalf("stale linkDrawerMsg trapped keyboard input instead of allowing '?':\n%s", m1.View())
+	}
+
+	// 2. Out-of-order 'v' result arriving after a newer 'h' host submission must not
+	// overwrite the newer generated link.
+	fb2 := newFakeServerBackend(testServerSnapshot(), "secret-psk")
+	m2 := NewServerModel(fb2, Options{NoUpdateCheck: true})
+	next, _ = m2.Update(tea.WindowSizeMsg{Width: 120, Height: 36})
+	m2 = next.(ServerModel)
+
+	next, cmdOpenV := m2.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'v'}})
+	m2 = next.(ServerModel)
+	staleOpenMsg := cmdOpenV() // old host ("vpn.example.com:3389")
+
+	m2 = applyServerKey(t, m2, tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'h'}})
+	for _, r := range "new.example:4443" {
+		m2 = applyServerKey(t, m2, tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{r}})
+	}
+	m2 = applyServerKey(t, m2, tea.KeyMsg{Type: tea.KeyEnter})
+	// Deliver stale open message out of order; reveal with 'm' and verify new host remains.
+	next, _ = m2.Update(staleOpenMsg)
+	m2 = next.(ServerModel)
+	m2 = applyServerKey(t, m2, tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'m'}})
+	if !strings.Contains(m2.View(), "new.example:4443") {
+		t.Fatalf("stale linkDrawerMsg overwrote newer host override link:\n%s", m2.View())
+	}
+
+	// 3. Unresolved 'c' result arriving while filterEditing is active must not steal
+	// focus into hostEditing.
+	fb3 := newFakeServerBackend(snapUnresolved, "secret-psk")
+	m3 := NewServerModel(fb3, Options{NoUpdateCheck: true})
+	next, _ = m3.Update(tea.WindowSizeMsg{Width: 120, Height: 36})
+	m3 = next.(ServerModel)
+
+	next, cmdCopy := m3.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'c'}})
+	m3 = next.(ServerModel)
+	m3 = applyServerKey(t, m3, tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'/'}})
+	copyMsg := cmdCopy()
+	next, _ = m3.Update(copyMsg)
+	m3 = next.(ServerModel)
+	m3 = applyServerKey(t, m3, tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'z'}})
+	if !strings.Contains(m3.View(), "filter: /z") {
+		t.Fatalf("linkCopyMsg{needsHost} stole keystrokes from active filter prompt:\n%s", m3.View())
+	}
+
+	// 4. Stale 'v' result arriving after pressing 'h' must not wipe typed hostInput
+	// or close hostEditing.
+	fb4 := newFakeServerBackend(snapUnresolved, "secret-psk")
+	m4 := NewServerModel(fb4, Options{NoUpdateCheck: true})
+	next, _ = m4.Update(tea.WindowSizeMsg{Width: 120, Height: 36})
+	m4 = next.(ServerModel)
+
+	next, cmdSlowV := m4.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'v'}})
+	m4 = next.(ServerModel)
+	m4 = applyServerKey(t, m4, tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'h'}})
+	for _, r := range "typed.example" {
+		m4 = applyServerKey(t, m4, tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{r}})
+	}
+	next, _ = m4.Update(cmdSlowV())
+	m4 = next.(ServerModel)
+	if !strings.Contains(m4.View(), "Public host[:port]: typed.example_") {
+		t.Fatalf("stale 'v' result clobbered active hostInput:\n%s", m4.View())
+	}
+
+	// 5. Stale pre-override 'c' result arriving during 'h' edit or after 'h -> Enter'
+	// submit must not overwrite typed input or newer override link.
+	fb5 := newFakeServerBackend(snapUnresolved, "secret-psk")
+	m5 := NewServerModel(fb5, Options{NoUpdateCheck: true})
+	next, _ = m5.Update(tea.WindowSizeMsg{Width: 120, Height: 36})
+	m5 = next.(ServerModel)
+
+	next, cmdSlowCopy := m5.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'c'}})
+	m5 = next.(ServerModel)
+	m5 = applyServerKey(t, m5, tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'v'}})
+	for _, r := range "sub.example:3389" {
+		m5 = applyServerKey(t, m5, tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{r}})
+	}
+	staleCopyMsg := cmdSlowCopy()
+	next, _ = m5.Update(staleCopyMsg)
+	m5 = next.(ServerModel)
+	if !strings.Contains(m5.View(), "Public host[:port]: sub.example:3389_") {
+		t.Fatalf("stale 'c' result clobbered active hostInput:\n%s", m5.View())
+	}
+	m5 = applyServerKey(t, m5, tea.KeyMsg{Type: tea.KeyEnter})
+	next, _ = m5.Update(staleCopyMsg)
+	m5 = next.(ServerModel)
+	m5 = applyServerKey(t, m5, tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'m'}})
+	if !strings.Contains(m5.View(), "sub.example:3389") {
+		t.Fatalf("stale 'c' result overwrote submitted override link:\n%s", m5.View())
+	}
+}
+
+func TestServerTUIEscHostEditRestoresExistingLink(t *testing.T) {
+	t.Parallel()
+
+	fb := newFakeServerBackend(testServerSnapshot(), "secret-psk")
+	m := NewServerModel(fb, Options{NoUpdateCheck: true})
+	next, _ := m.Update(tea.WindowSizeMsg{Width: 120, Height: 36})
+	m = next.(ServerModel)
+
+	m = applyServerKey(t, m, tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'v'}})
+	m = applyServerKey(t, m, tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'h'}})
+	// Submit empty host to trigger linkError, then press Esc to restore generated link cleanly.
+	m = applyServerKey(t, m, tea.KeyMsg{Type: tea.KeyEnter})
+	if !strings.Contains(m.View(), "enter a non-empty host") {
+		t.Fatalf("expected empty-host error in drawer:\n%s", m.View())
+	}
+	m = applyServerKey(t, m, tea.KeyMsg{Type: tea.KeyEsc})
+	view := m.View()
+	if strings.Contains(view, "enter a non-empty host") || !strings.Contains(view, "rdpbroker://") {
+		t.Fatalf("expected Esc to clear linkError and restore masked link:\n%s", view)
 	}
 }

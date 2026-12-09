@@ -1,12 +1,14 @@
 package proto
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"errors"
 	"io"
 	"net"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -81,6 +83,58 @@ func TestUnknownStreamType(t *testing.T) {
 	}
 }
 
+type readCountReader struct {
+	r     io.Reader
+	reads atomic.Int32
+}
+
+func (rc *readCountReader) Read(p []byte) (int, error) {
+	rc.reads.Add(1)
+	return rc.r.Read(p)
+}
+
+func TestReadStreamHeaderBufferedAndPaddingDiscard(t *testing.T) {
+	var pkt bytes.Buffer
+	raw := append([]byte{0x03, 11}, []byte("example.com")...)
+	raw = append(raw, 0x01, 0xbb)
+	if err := WriteProxyHeader(&pkt, raw); err != nil {
+		t.Fatal(err)
+	}
+	const pipelined = "GET / HTTP/1.1\r\n"
+	pkt.WriteString(pipelined)
+
+	spy := &readCountReader{r: bytes.NewReader(pkt.Bytes())}
+	br := bufio.NewReaderSize(spy, 512)
+	st, target, err := ReadStreamHeader(br)
+	if err != nil {
+		t.Fatalf("ReadStreamHeader(bufio): %v", err)
+	}
+	if st != StreamTypeProxy || target != "example.com:443" {
+		t.Fatalf("got (%d, %q), want (%d, example.com:443)", st, target, StreamTypeProxy)
+	}
+	if reads := spy.reads.Load(); reads != 1 {
+		t.Fatalf("underlying Read calls = %d, want 1", reads)
+	}
+	rem, err := io.ReadAll(br)
+	if err != nil {
+		t.Fatalf("ReadAll(br): %v", err)
+	}
+	if string(rem) != pipelined {
+		t.Fatalf("remaining buffered payload = %q, want %q", rem, pipelined)
+	}
+
+	// Unbuffered reader also discards padding cleanly without losing trailing bytes.
+	plain := bytes.NewReader(pkt.Bytes())
+	st2, target2, err := ReadStreamHeader(plain)
+	if err != nil || st2 != StreamTypeProxy || target2 != "example.com:443" {
+		t.Fatalf("ReadStreamHeader(plain) = (%d, %q, %v)", st2, target2, err)
+	}
+	rem2, err := io.ReadAll(plain)
+	if err != nil || string(rem2) != pipelined {
+		t.Fatalf("remaining plain payload = (%q, %v), want %q", rem2, err, pipelined)
+	}
+}
+
 func TestAcceptSOCKS5(t *testing.T) {
 	t.Run("ipv4", func(t *testing.T) {
 		c, s := net.Pipe()
@@ -90,7 +144,7 @@ func TestAcceptSOCKS5(t *testing.T) {
 		done := make(chan []byte, 1)
 		errCh := make(chan error, 1)
 		go func() {
-			raw, err := AcceptSOCKS5(s)
+			raw, _, err := AcceptSOCKS5(s)
 			if err != nil {
 				errCh <- err
 				return
@@ -123,7 +177,7 @@ func TestAcceptSOCKS5(t *testing.T) {
 
 		done := make(chan []byte, 1)
 		go func() {
-			raw, err := AcceptSOCKS5(s)
+			raw, _, err := AcceptSOCKS5(s)
 			if err == nil {
 				done <- raw
 			}
@@ -151,7 +205,7 @@ func TestAcceptSOCKS5(t *testing.T) {
 
 		done := make(chan []byte, 1)
 		go func() {
-			raw, err := AcceptSOCKS5(s)
+			raw, _, err := AcceptSOCKS5(s)
 			if err == nil {
 				done <- raw
 			}
@@ -178,7 +232,7 @@ func TestAcceptSOCKS5(t *testing.T) {
 		defer c.Close()
 		defer s.Close()
 		go func() { _, _ = c.Write([]byte{0x04, 0x01}) }()
-		if _, err := AcceptSOCKS5(s); err == nil {
+		if _, _, err := AcceptSOCKS5(s); err == nil {
 			t.Fatal("accepted SOCKS4 version")
 		}
 	})
@@ -189,7 +243,7 @@ func TestAcceptSOCKS5(t *testing.T) {
 		defer s.Close()
 		errCh := make(chan error, 1)
 		go func() {
-			_, err := AcceptSOCKS5(s)
+			_, _, err := AcceptSOCKS5(s)
 			errCh <- err
 		}()
 		_, _ = c.Write([]byte{0x05, 0x01, 0x02}) // only username/password auth (0x02)
@@ -211,7 +265,7 @@ func TestAcceptSOCKS5(t *testing.T) {
 		defer s.Close()
 		errCh := make(chan error, 1)
 		go func() {
-			_, err := AcceptSOCKS5(s)
+			_, _, err := AcceptSOCKS5(s)
 			errCh <- err
 		}()
 		_, _ = c.Write([]byte{0x05, 0x01, 0x00})
@@ -236,7 +290,7 @@ func TestAcceptSOCKS5(t *testing.T) {
 		defer s.Close()
 		errCh := make(chan error, 1)
 		go func() {
-			_, err := AcceptSOCKS5(s)
+			_, _, err := AcceptSOCKS5(s)
 			errCh <- err
 		}()
 		_, _ = c.Write([]byte{0x05, 0x01, 0x00})
@@ -271,7 +325,7 @@ func TestAcceptSOCKS5(t *testing.T) {
 
 				errCh := make(chan error, 1)
 				go func() {
-					_, err := acceptSOCKS5(s, 30*time.Millisecond)
+					_, _, err := acceptSOCKS5(s, 30*time.Millisecond)
 					errCh <- err
 				}()
 
@@ -310,7 +364,7 @@ func TestAcceptSOCKS5(t *testing.T) {
 		spy := &deadlineSpyConn{Conn: s}
 		done := make(chan error, 1)
 		go func() {
-			_, err := AcceptSOCKS5(spy)
+			_, _, err := AcceptSOCKS5(spy)
 			done <- err
 		}()
 
@@ -438,7 +492,7 @@ func TestDialSOCKS5Context(t *testing.T) {
 				return
 			}
 			defer s.Close()
-			raw, err := AcceptSOCKS5(s)
+			raw, _, err := AcceptSOCKS5(s)
 			if err != nil {
 				srvErr <- err
 				return
@@ -498,7 +552,7 @@ func TestDialSOCKS5Context(t *testing.T) {
 				return
 			}
 			defer s.Close()
-			_, _ = AcceptSOCKS5(s)
+			_, _, _ = AcceptSOCKS5(s)
 			_ = SendSOCKS5Reply(s, 0x05)
 		}()
 		if _, err := DialSOCKS5Context(context.Background(), ln.Addr().String(), "tcp", "example.com:443"); err == nil {
@@ -568,7 +622,7 @@ func TestSOCKS5RejectsControlCharsAndWhitespaceDomains(t *testing.T) {
 		c, s := net.Pipe()
 		errCh := make(chan error, 1)
 		go func() {
-			_, aerr := AcceptSOCKS5(s)
+			_, _, aerr := AcceptSOCKS5(s)
 			errCh <- aerr
 			_ = s.Close()
 		}()
@@ -584,4 +638,131 @@ func TestSOCKS5RejectsControlCharsAndWhitespaceDomains(t *testing.T) {
 			t.Fatalf("AcceptSOCKS5(%q) succeeded, want error", dom)
 		}
 	}
+}
+
+type readCountConn struct {
+	net.Conn
+	reads atomic.Int32
+}
+
+func (r *readCountConn) Read(p []byte) (int, error) {
+	r.reads.Add(1)
+	return r.Conn.Read(p)
+}
+
+func TestAcceptSOCKS5BufferedReadsAndPipelinedBytes(t *testing.T) {
+	t.Parallel()
+
+	t.Run("reduces_read_calls_and_returns_conn_directly_when_empty", func(t *testing.T) {
+		c, s := net.Pipe()
+		defer c.Close()
+		defer s.Close()
+
+		spy := &readCountConn{Conn: s}
+		type result struct {
+			raw  []byte
+			peer net.Conn
+			err  error
+		}
+		resCh := make(chan result, 1)
+		go func() {
+			raw, peer, err := AcceptSOCKS5(spy)
+			resCh <- result{raw: raw, peer: peer, err: err}
+		}()
+
+		// Greeting in 1 write, domain CONNECT request in 1 write.
+		if _, err := c.Write([]byte{0x05, 0x01, 0x00}); err != nil {
+			t.Fatal(err)
+		}
+		var method [2]byte
+		if _, err := io.ReadFull(c, method[:]); err != nil {
+			t.Fatal(err)
+		}
+		req := append([]byte{0x05, 0x01, 0x00, 0x03, 11}, []byte("example.com")...)
+		req = append(req, 0x01, 0xbb)
+		if _, err := c.Write(req); err != nil {
+			t.Fatal(err)
+		}
+
+		res := <-resCh
+		if res.err != nil {
+			t.Fatalf("AcceptSOCKS5: %v", res.err)
+		}
+		if res.peer != net.Conn(spy) {
+			t.Fatalf("peer = %T, want original conn directly when no bytes buffered", res.peer)
+		}
+		// Unbuffered handshake made 5 separate Read calls (hdr, methods, req, dlen, domain+port).
+		// With 512B bufio.Reader, greeting + CONNECT request take <= 2 underlying Read calls.
+		if reads := spy.reads.Load(); reads > 2 {
+			t.Fatalf("underlying Read calls = %d, want <= 2", reads)
+		}
+		target, err := FormatSOCKS5Addr(res.raw)
+		if err != nil || target != "example.com:443" {
+			t.Fatalf("target = (%q, %v), want example.com:443", target, err)
+		}
+	})
+
+	t.Run("preserves_pipelined_payload_bytes_via_PrefixConn", func(t *testing.T) {
+		c, s := tcpPair(t)
+		defer c.Close()
+		defer s.Close()
+
+		spy := &readCountConn{Conn: s}
+		type result struct {
+			raw  []byte
+			peer net.Conn
+			err  error
+		}
+		resCh := make(chan result, 1)
+		go func() {
+			raw, peer, err := AcceptSOCKS5(spy)
+			resCh <- result{raw: raw, peer: peer, err: err}
+		}()
+
+		if _, err := c.Write([]byte{0x05, 0x01, 0x00}); err != nil {
+			t.Fatal(err)
+		}
+		var method [2]byte
+		if _, err := io.ReadFull(c, method[:]); err != nil {
+			t.Fatal(err)
+		}
+
+		// Pipeline SOCKS5 CONNECT request + initial application payload in a single Write.
+		const pipelined = "GET /pipelined HTTP/1.1\r\n"
+		pkt := append([]byte{0x05, 0x01, 0x00, 0x01, 10, 0, 0, 1, 0x00, 0x50}, []byte(pipelined)...)
+		if _, err := c.Write(pkt); err != nil {
+			t.Fatal(err)
+		}
+
+		res := <-resCh
+		if res.err != nil {
+			t.Fatalf("AcceptSOCKS5: %v", res.err)
+		}
+		if _, ok := res.peer.(*PrefixConn); !ok {
+			t.Fatalf("peer = %T, want *PrefixConn when pipelined bytes are buffered", res.peer)
+		}
+		if err := SendSOCKS5Reply(res.peer, 0x00); err != nil {
+			t.Fatalf("SendSOCKS5Reply: %v", err)
+		}
+		var rep [10]byte
+		if _, err := io.ReadFull(c, rep[:]); err != nil || rep[1] != 0x00 {
+			t.Fatalf("client reply = (%x, %v)", rep, err)
+		}
+
+		const tail = "Host: example.com\r\n\r\n"
+		if _, err := c.Write([]byte(tail)); err != nil {
+			t.Fatal(err)
+		}
+		if tc, ok := c.(*net.TCPConn); ok {
+			_ = tc.CloseWrite()
+		}
+
+		got, err := io.ReadAll(res.peer)
+		if err != nil {
+			t.Fatalf("ReadAll(peer): %v", err)
+		}
+		if string(got) != pipelined+tail {
+			t.Fatalf("peer payload = %q, want %q", got, pipelined+tail)
+		}
+	})
 }

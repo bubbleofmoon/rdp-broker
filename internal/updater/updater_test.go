@@ -24,8 +24,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/bubbleofmoon/rdp-broker/internal/adminapi"
 	"github.com/bubbleofmoon/rdp-broker/internal/proto"
+	"github.com/bubbleofmoon/rdp-broker/internal/securefile"
 )
 
 func newMockTLSServer(t *testing.T, handler http.Handler) (*httptest.Server, *tls.Config) {
@@ -206,6 +206,7 @@ func TestCheckETagCacheAnd304(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ReadFile cache: %v", err)
 	}
+	assertOwnerOnlyCacheFile(t, cachePath)
 	var cached cacheEntry
 	if err := json.Unmarshal(raw, &cached); err != nil {
 		t.Fatalf("Unmarshal cache: %v", err)
@@ -412,13 +413,13 @@ func startLoopbackSOCKS5Proxy(t *testing.T, onConnect func(target string)) strin
 			go func(clientConn net.Conn) {
 				defer wg.Done()
 				defer clientConn.Close()
-				rawAddr, err := proto.AcceptSOCKS5(clientConn)
+				rawAddr, peer, err := proto.AcceptSOCKS5(clientConn)
 				if err != nil {
 					return
 				}
 				target, err := proto.FormatSOCKS5Addr(rawAddr)
 				if err != nil {
-					_ = proto.SendSOCKS5Reply(clientConn, 0x01)
+					_ = proto.SendSOCKS5Reply(peer, 0x01)
 					return
 				}
 				if onConnect != nil {
@@ -426,16 +427,16 @@ func startLoopbackSOCKS5Proxy(t *testing.T, onConnect func(target string)) strin
 				}
 				upstream, err := net.DialTimeout("tcp", target, 5*time.Second)
 				if err != nil {
-					_ = proto.SendSOCKS5Reply(clientConn, 0x05)
+					_ = proto.SendSOCKS5Reply(peer, 0x05)
 					return
 				}
 				defer upstream.Close()
-				if err := proto.SendSOCKS5Reply(clientConn, 0x00); err != nil {
+				if err := proto.SendSOCKS5Reply(peer, 0x00); err != nil {
 					return
 				}
 				done := make(chan struct{}, 2)
-				go func() { _, _ = io.Copy(upstream, clientConn); done <- struct{}{} }()
-				go func() { _, _ = io.Copy(clientConn, upstream); done <- struct{}{} }()
+				go func() { _, _ = io.Copy(upstream, peer); done <- struct{}{} }()
+				go func() { _, _ = io.Copy(peer, upstream); done <- struct{}{} }()
 				<-done
 			}(c)
 		}
@@ -1180,7 +1181,7 @@ func TestUpdatePerTargetLockAndWindowsSwapRecovery(t *testing.T) {
 		if err := os.WriteFile(targetPath, []byte("original"), 0o755); err != nil {
 			t.Fatal(err)
 		}
-		lock, err := adminapi.AcquireFileLock(targetPath + ".update.lock")
+		lock, err := securefile.AcquireFileLock(targetPath + ".update.lock")
 		if err != nil {
 			t.Fatalf("AcquireFileLock: %v", err)
 		}
@@ -1204,8 +1205,8 @@ func TestUpdatePerTargetLockAndWindowsSwapRecovery(t *testing.T) {
 			allowedHosts:   []string{"127.0.0.1"},
 		})
 		_, err = u.Update(context.Background(), "", "")
-		if !errors.Is(err, ErrUpdateInProgress) || !errors.Is(err, adminapi.ErrLockContention) {
-			t.Fatalf("Update err = %v, want ErrUpdateInProgress + adminapi.ErrLockContention", err)
+		if !errors.Is(err, ErrUpdateInProgress) || !errors.Is(err, securefile.ErrLockContention) {
+			t.Fatalf("Update err = %v, want ErrUpdateInProgress + securefile.ErrLockContention", err)
 		}
 		got, _ := os.ReadFile(targetPath)
 		if string(got) != "original" {
@@ -1782,5 +1783,269 @@ func TestCleanupOldBinaryResolvesSymlink(t *testing.T) {
 	CleanupOldBinary(symlinkPath)
 	if _, err := os.Stat(oldBackup); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("expected resolved backup %q to be removed, stat err = %v", oldBackup, err)
+	}
+}
+
+func TestCleanupOldBinarySkipsWhenUpdateLockHeld(t *testing.T) {
+	dir := t.TempDir()
+	target := filepath.Join(dir, "rdp-broker-client.exe")
+	oldLegacy := target + ".old"
+	oldPID := target + ".123.old"
+	if err := os.WriteFile(target, []byte("current"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range []string{oldLegacy, oldPID} {
+		if err := os.WriteFile(p, []byte("old"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	lock, err := securefile.AcquireFileLock(target + ".update.lock")
+	if err != nil {
+		t.Fatalf("AcquireFileLock: %v", err)
+	}
+	released := false
+	defer func() {
+		if !released {
+			_ = lock.Release()
+		}
+	}()
+
+	CleanupOldBinary(target)
+	for _, p := range []string{oldLegacy, oldPID} {
+		if _, err := os.Stat(p); err != nil {
+			t.Fatalf("expected %q to remain intact while update lock held: %v", p, err)
+		}
+	}
+
+	if err := lock.Release(); err != nil {
+		t.Fatalf("lock.Release: %v", err)
+	}
+	released = true
+
+	CleanupOldBinary(target)
+	for _, p := range []string{oldLegacy, oldPID} {
+		if _, err := os.Stat(p); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("expected %q to be removed after lock release, stat err = %v", p, err)
+		}
+	}
+}
+
+func TestUpdaterCachePersistenceAndSymlinkRejection(t *testing.T) {
+	var versionTag atomic.Value
+	versionTag.Store("v1.5.0")
+
+	ts, tlsCfg := newMockTLSServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		tag := versionTag.Load().(string)
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("ETag", fmt.Sprintf(`"etag-%s"`, tag))
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"tag_name":   tag,
+			"draft":      false,
+			"prerelease": false,
+			"html_url":   "https://github.com/bubbleofmoon/rdp-broker/releases/tag/" + tag,
+		})
+	}))
+
+	cacheDir := filepath.Join(t.TempDir(), "cache-root", "rdp-broker")
+	cachePath := filepath.Join(cacheDir, "update-check.json")
+	u := New(Options{
+		Role:           RoleClient,
+		CurrentVersion: "v1.0.0",
+		CachePath:      cachePath,
+		apiBaseURL:     ts.URL,
+		webBaseURL:     ts.URL,
+		tlsConfig:      tlsCfg,
+		allowedHosts:   []string{"127.0.0.1"},
+	})
+
+	res1, err := u.Check(context.Background(), "", false)
+	if err != nil {
+		t.Fatalf("first Check: %v", err)
+	}
+	if res1.LatestVersion != "v1.5.0" {
+		t.Fatalf("first LatestVersion = %q, want v1.5.0", res1.LatestVersion)
+	}
+	assertOwnerOnlyCacheFile(t, cachePath)
+	if runtime.GOOS != "windows" {
+		dirInfo, err := os.Stat(cacheDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if dirInfo.Mode().Perm() != 0o700 {
+			t.Fatalf("cache dir mode = %#o, want 0700", dirInfo.Mode().Perm())
+		}
+	}
+
+	// Force a second write to overwrite existing cache file atomically.
+	versionTag.Store("v1.6.0")
+	res2, err := u.Check(context.Background(), "", true)
+	if err != nil {
+		t.Fatalf("second Check: %v", err)
+	}
+	if res2.LatestVersion != "v1.6.0" {
+		t.Fatalf("second LatestVersion = %q, want v1.6.0", res2.LatestVersion)
+	}
+	assertOwnerOnlyCacheFile(t, cachePath)
+
+	raw, err := os.ReadFile(cachePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var entry cacheEntry
+	if err := json.Unmarshal(raw, &entry); err != nil {
+		t.Fatal(err)
+	}
+	if entry.LatestVersion != "v1.6.0" {
+		t.Fatalf("replaced cache LatestVersion = %q, want v1.6.0", entry.LatestVersion)
+	}
+	entries, err := os.ReadDir(cacheDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 1 || entries[0].Name() != "update-check.json" {
+		t.Fatalf("unexpected files in cacheDir after replacement: %v", entries)
+	}
+
+	// Symlink target at CachePath must not be followed or overwrite victim.
+	symDir := t.TempDir()
+	victim := filepath.Join(symDir, "victim.json")
+	if err := os.WriteFile(victim, []byte("keep-victim"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	symCache := filepath.Join(symDir, "sym-cache.json")
+	if err := os.Symlink(victim, symCache); err == nil {
+		uSym := New(Options{
+			Role:           RoleClient,
+			CurrentVersion: "v1.0.0",
+			CachePath:      symCache,
+			apiBaseURL:     ts.URL,
+			webBaseURL:     ts.URL,
+			tlsConfig:      tlsCfg,
+			allowedHosts:   []string{"127.0.0.1"},
+		})
+		if _, err := uSym.Check(context.Background(), "", true); err != nil {
+			t.Fatalf("Check with symlink CachePath: %v", err)
+		}
+		gotVictim, err := os.ReadFile(victim)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if string(gotVictim) != "keep-victim" {
+			t.Fatalf("victim modified through cache symlink: %q", gotVictim)
+		}
+	}
+	danglingTarget := filepath.Join(symDir, "dangling-target.json")
+	danglingSym := filepath.Join(symDir, "dangling-cache.json")
+	if err := os.Symlink(danglingTarget, danglingSym); err == nil {
+		uDangling := New(Options{
+			Role:           RoleClient,
+			CurrentVersion: "v1.0.0",
+			CachePath:      danglingSym,
+			apiBaseURL:     ts.URL,
+			webBaseURL:     ts.URL,
+			tlsConfig:      tlsCfg,
+			allowedHosts:   []string{"127.0.0.1"},
+		})
+		if _, err := uDangling.Check(context.Background(), "", true); err != nil {
+			t.Fatalf("Check with dangling symlink CachePath: %v", err)
+		}
+		if _, err := os.Lstat(danglingTarget); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("dangling cache symlink target unexpectedly created: err=%v", err)
+		}
+	}
+}
+
+func TestUpdaterReadCacheRejectsSymlinkOversizedAndInsecureFile(t *testing.T) {
+	dir := t.TempDir()
+
+	// 1. Oversized cache file (> 64 KiB) must be rejected by readCache without parsing.
+	oversizedPath := filepath.Join(dir, "oversized.json")
+	padding := strings.Repeat("a", maxUpdateCacheBytes+1024)
+	payload, err := json.Marshal(cacheEntry{
+		ETag:          `"` + padding + `"`,
+		LatestVersion: "v9.9.9",
+		CheckedAt:     time.Now().UTC(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := securefile.WriteOwnerOnlyFile(oversizedPath, payload); err != nil {
+		t.Fatalf("WriteOwnerOnlyFile(oversized): %v", err)
+	}
+	if _, ok := readCache(oversizedPath); ok {
+		t.Fatalf("readCache(oversized %d bytes) = ok, want false", len(payload))
+	}
+
+	// 2. Valid owner-only cache file succeeds, whereas a symlink pointing to it is rejected.
+	validPath := filepath.Join(dir, "valid.json")
+	wantEntry := cacheEntry{
+		ETag:          `"etag-v1.5.0"`,
+		LatestVersion: "v1.5.0",
+		CheckedAt:     time.Now().UTC().Truncate(time.Second),
+	}
+	writeCache(validPath, wantEntry)
+	gotEntry, ok := readCache(validPath)
+	if !ok || gotEntry.LatestVersion != "v1.5.0" {
+		t.Fatalf("readCache(valid) = (%+v, %v), want v1.5.0, true", gotEntry, ok)
+	}
+
+	symPath := filepath.Join(dir, "sym-cache.json")
+	if err := os.Symlink(validPath, symPath); err == nil {
+		if _, ok := readCache(symPath); ok {
+			t.Fatal("readCache(symlink) = ok, want false")
+		}
+	}
+
+	// 3. Plain world-readable / inherited-ACL file must be rejected.
+	insecurePath := filepath.Join(dir, "insecure.json")
+	validBytes, err := json.Marshal(wantEntry)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(insecurePath, validBytes, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := readCache(insecurePath); ok {
+		t.Fatal("readCache(insecure file) = ok, want false")
+	}
+}
+
+func TestUpdaterRejectsFutureCacheAndMalformedChecksumLines(t *testing.T) {
+	t.Parallel()
+
+	ts, tlsCfg := newMockTLSServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"tag_name":"v1.2.3","html_url":"https://github.com/bubbleofmoon/rdp-broker/releases/tag/v1.2.3"}`)
+	}))
+	defer ts.Close()
+
+	dir := t.TempDir()
+	cachePath := filepath.Join(dir, "future-cache.json")
+	writeCache(cachePath, cacheEntry{
+		LatestVersion: "v9.9.9",
+		CheckedAt:     time.Now().Add(2 * time.Hour).UTC(),
+	})
+	u := New(Options{
+		Role:           RoleClient,
+		CurrentVersion: "v1.0.0",
+		CachePath:      cachePath,
+		apiBaseURL:     ts.URL,
+		webBaseURL:     ts.URL,
+		tlsConfig:      tlsCfg,
+		allowedHosts:   []string{"127.0.0.1"},
+	})
+	res, err := u.Check(context.Background(), "", false)
+	if err != nil {
+		t.Fatalf("Check with future cache: %v", err)
+	}
+	if res.FromCache || res.LatestVersion != "v1.2.3" {
+		t.Fatalf("Check did not reject future cache: got %+v, want FromCache=false LatestVersion=v1.2.3", res)
+	}
+	if got := u.sanitizeReleaseURL("javascript:alert(1)"); got != "" {
+		t.Fatalf("sanitizeReleaseURL(javascript) = %q, want empty", got)
+	}
+	if _, err := parseSHA256SUMS(strings.NewReader(strings.Repeat("a", 64) + "  bin extra\n")); err == nil {
+		t.Fatal("parseSHA256SUMS accepted line with >2 fields, want error")
 	}
 }

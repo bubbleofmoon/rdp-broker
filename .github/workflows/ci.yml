@@ -34,6 +34,19 @@ jobs:
         run: |
           go run ./scripts/check_dead_internal.go -self-test
           go run ./scripts/check_dead_internal.go .
+      - name: Shell script syntax & fail-closed chmod lint
+        run: |
+          for f in contrib/install/*.sh; do
+            [ -f "$f" ] || continue
+            sh -n "$f"
+            if grep -En '\bchmod\b[^\r\n]*\|\|[[:space:]]*true' "$f" | grep -qvE '#[[:space:]]*check:allow-chmod-ignore'; then
+              echo "fail-open chmod (... || true) found in $f"
+              exit 1
+            fi
+          done
+      - name: Installer HTTP redirect & release matrix checks
+        run: |
+          go run ./scripts/check_installers.go -self-test -install-dir contrib/install -release-workflow .github/workflows/release.yml
       - name: Test with race detector
         run: go test -race -count=1 ./...
       - name: Short wire-parser fuzz bursts

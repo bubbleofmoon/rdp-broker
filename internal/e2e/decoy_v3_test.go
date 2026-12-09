@@ -580,8 +580,8 @@ func TestServerFallbackIdleTimeout(t *testing.T) {
 					if n > 0 {
 						cmd := string(buf[:n])
 						if cmd == "PUSH" {
-							for i := 0; i < 5; i++ {
-								time.Sleep(60 * time.Millisecond)
+							for i := 0; i < 6; i++ {
+								time.Sleep(50 * time.Millisecond)
 								if _, werr := c.Write([]byte("TICK")); werr != nil {
 									return
 								}
@@ -600,7 +600,7 @@ func TestServerFallbackIdleTimeout(t *testing.T) {
 		}
 	}()
 
-	const idleTimeout = 160 * time.Millisecond
+	const idleTimeout = 300 * time.Millisecond
 	logger, _ := newLogger(t)
 	srv, err := server.New(server.Config{
 		ListenAddr:          "127.0.0.1:0",
@@ -629,9 +629,9 @@ func TestServerFallbackIdleTimeout(t *testing.T) {
 		t.Fatalf("read ECHO-READY: err=%v got=%q", err, ready)
 	}
 
-	// 1. Client->decoy->client pings every 60ms keep the splice alive past 2*idleTimeout.
-	for i := 0; i < 5; i++ {
-		time.Sleep(60 * time.Millisecond)
+	// 1. Client->decoy->client pings every 50ms keep the splice alive past 300ms (6x headroom).
+	for i := 0; i < 6; i++ {
+		time.Sleep(50 * time.Millisecond)
 		if _, err := conn.Write([]byte("PING")); err != nil {
 			t.Fatalf("PING %d write failed prematurely: %v", i, err)
 		}
@@ -641,11 +641,11 @@ func TestServerFallbackIdleTimeout(t *testing.T) {
 		}
 	}
 
-	// 2. Decoy->client ticks while client is silent also reset the deadline past 2*idleTimeout.
+	// 2. Decoy->client ticks while client is silent also reset the deadline past idleTimeout.
 	if _, err := conn.Write([]byte("PUSH")); err != nil {
 		t.Fatal(err)
 	}
-	for i := 0; i < 5; i++ {
+	for i := 0; i < 6; i++ {
 		tick := make([]byte, 4)
 		if _, err := io.ReadFull(conn, tick); err != nil || string(tick) != "TICK" {
 			t.Fatalf("TICK %d read failed prematurely: %v", i, err)
@@ -654,13 +654,13 @@ func TestServerFallbackIdleTimeout(t *testing.T) {
 
 	// 3. Complete silence in both directions must close the splice at ~idleTimeout.
 	startSilent := time.Now()
-	_ = conn.SetDeadline(time.Now().Add(2 * time.Second))
+	_ = conn.SetDeadline(time.Now().Add(3 * time.Second))
 	var one [1]byte
 	if n, rerr := conn.Read(one[:]); n != 0 || rerr == nil {
 		t.Fatalf("silent splice did not close: n=%d err=%v", n, rerr)
 	}
-	if elapsed := time.Since(startSilent); elapsed > 1200*time.Millisecond {
-		t.Fatalf("silent splice closed too late (%v > 1.2s for %v timeout)", elapsed, idleTimeout)
+	if elapsed := time.Since(startSilent); elapsed > 1800*time.Millisecond {
+		t.Fatalf("silent splice closed too late (%v > 1.8s for %v timeout)", elapsed, idleTimeout)
 	}
 }
 

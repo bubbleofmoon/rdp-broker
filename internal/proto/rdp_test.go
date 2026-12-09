@@ -379,6 +379,53 @@ func TestPrefixConnReplays(t *testing.T) {
 	}
 }
 
+func TestPrefixConnCloseWrite(t *testing.T) {
+	t.Run("forwards_when_supported", func(t *testing.T) {
+		a, b := tcpPair(t)
+		defer a.Close()
+		defer b.Close()
+
+		pc := NewPrefixConn(a, []byte("pre"))
+		cw, ok := any(pc).(interface{ CloseWrite() error })
+		if !ok {
+			t.Fatal("PrefixConn does not implement CloseWrite() error")
+		}
+		if err := cw.CloseWrite(); err != nil {
+			t.Fatalf("PrefixConn.CloseWrite: %v", err)
+		}
+		// Peer b must see EOF while pc can still read its buffered prefix.
+		_ = b.SetReadDeadline(time.Now().Add(time.Second))
+		var eof [1]byte
+		if n, err := b.Read(eof[:]); n != 0 || !errors.Is(err, io.EOF) {
+			t.Fatalf("peer Read after CloseWrite = (%d, %v), want (0, io.EOF)", n, err)
+		}
+		got := make([]byte, 3)
+		if _, err := io.ReadFull(pc, got); err != nil || string(got) != "pre" {
+			t.Fatalf("pc.Read after CloseWrite = (%q, %v), want (\"pre\", nil)", got, err)
+		}
+	})
+
+	t.Run("returns_ErrUnsupported_when_underlying_lacks_CloseWrite", func(t *testing.T) {
+		c1, c2 := net.Pipe()
+		defer c1.Close()
+		defer c2.Close()
+
+		pc := NewPrefixConn(c1, []byte("pre"))
+		cw, ok := any(pc).(interface{ CloseWrite() error })
+		if !ok {
+			t.Fatal("PrefixConn does not implement CloseWrite() error")
+		}
+		if err := cw.CloseWrite(); !errors.Is(err, errors.ErrUnsupported) {
+			t.Fatalf("PrefixConn.CloseWrite on net.Pipe = %v, want errors.ErrUnsupported", err)
+		}
+		// Underlying connection remains readable for prefix and stream data.
+		got := make([]byte, 3)
+		if _, err := io.ReadFull(pc, got); err != nil || string(got) != "pre" {
+			t.Fatalf("pc.Read = (%q, %v), want (\"pre\", nil)", got, err)
+		}
+	})
+}
+
 func TestX224TemplatesMatchWin11Baseline(t *testing.T) {
 	wantCR := []byte{
 		0x03, 0x00, 0x00, 0x13,

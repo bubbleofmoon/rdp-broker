@@ -6,6 +6,7 @@ import (
 	"io"
 	"net"
 	"runtime"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -136,13 +137,13 @@ func TestRelayOptionsIdleTimeout(t *testing.T) {
 	go func() {
 		defer close(done)
 		RelayOptions{
-			IdleTimeout: 200 * time.Millisecond,
+			IdleTimeout: 500 * time.Millisecond,
 			OnAToB:      func(n int64) { aToB.Add(n) },
 		}.Relay(a, b)
 	}()
 
-	// Active writes every 40ms for ~200ms keep the relay alive past the 200ms idle timeout with headroom over Windows' 15.6ms timer tick.
-	for i := 0; i < 5; i++ {
+	// Active writes every 50ms (~550ms total) keep the relay alive past the 500ms idle timeout with >=5x margin over Windows 15.6ms ticks and IdleTimeout/4 bump throttling.
+	for i := 0; i < 11; i++ {
 		if _, err := aPeer.Write([]byte("ping")); err != nil {
 			t.Fatalf("active write %d: %v", i, err)
 		}
@@ -150,16 +151,16 @@ func TestRelayOptionsIdleTimeout(t *testing.T) {
 		if _, err := io.ReadFull(bPeer, buf[:]); err != nil {
 			t.Fatalf("active read %d: %v", i, err)
 		}
-		time.Sleep(40 * time.Millisecond)
+		time.Sleep(50 * time.Millisecond)
 	}
-	if got := aToB.Load(); got != 20 {
-		t.Fatalf("OnAToB = %d, want 20", got)
+	if got := aToB.Load(); got != 44 {
+		t.Fatalf("OnAToB = %d, want 44", got)
 	}
 
-	// Now go silent; relay must close after ~200ms idle timeout.
+	// Now go silent; relay must close after ~500ms idle timeout.
 	select {
 	case <-done:
-	case <-time.After(time.Second):
+	case <-time.After(2 * time.Second):
 		t.Fatal("Relay with IdleTimeout hung on silent peers")
 	}
 }
@@ -268,5 +269,140 @@ func TestRelayClosesBothSidesOnHardErrorWithoutIdleTimeout(t *testing.T) {
 	}
 	if got := runtime.NumGoroutine(); got > baseline {
 		t.Fatalf("goroutine leak after Relay hard error: got %d, baseline %d", got, baseline)
+	}
+}
+
+type deadlineCountingConn struct {
+	net.Conn
+	calls atomic.Int64
+}
+
+func (d *deadlineCountingConn) SetDeadline(t time.Time) error {
+	d.calls.Add(1)
+	return d.Conn.SetDeadline(t)
+}
+
+func TestRelayThrottlesIdleDeadlineRefreshes(t *testing.T) {
+	t.Parallel()
+
+	aPeer, aRaw := tcpRelayPair(t)
+	bRaw, bPeer := tcpRelayPair(t)
+	a := &deadlineCountingConn{Conn: aRaw}
+	b := &deadlineCountingConn{Conn: bRaw}
+
+	const idleTimeout = 300 * time.Millisecond // refreshInterval = 75ms
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		RelayOptions{IdleTimeout: idleTimeout}.Relay(a, b)
+	}()
+
+	// Send 64 separate chunks rapidly (well within a single 75ms refresh window).
+	const chunks = 64
+	chunk := bytes.Repeat([]byte("R"), 64)
+	readErr := make(chan error, 1)
+	go func() {
+		got := make([]byte, chunks*len(chunk))
+		_, err := io.ReadFull(bPeer, got)
+		readErr <- err
+	}()
+	for i := 0; i < chunks; i++ {
+		if _, err := aPeer.Write(chunk); err != nil {
+			t.Fatalf("write chunk %d: %v", i, err)
+		}
+	}
+	if err := <-readErr; err != nil {
+		t.Fatalf("ReadFull(bPeer): %v", err)
+	}
+
+	// Unthrottled relay would invoke SetDeadline >= 2*chunks (128+) times; throttled should be <= 4.
+	if got := a.calls.Load(); got < 1 || got > 4 {
+		t.Fatalf("SetDeadline calls on a = %d, want in [1, 4] for throttled burst", got)
+	}
+	if got := b.calls.Load(); got < 1 || got > 4 {
+		t.Fatalf("SetDeadline calls on b = %d, want in [1, 4] for throttled burst", got)
+	}
+
+	// Silence must still expire via the preserved IdleTimeout.
+	select {
+	case <-done:
+	case <-time.After(1500 * time.Millisecond):
+		t.Fatal("Relay with throttled IdleTimeout hung on silent peers")
+	}
+}
+
+type monotonicDeadlineConn struct {
+	net.Conn
+	mu        sync.Mutex
+	last      time.Time
+	calls     int
+	regressed bool
+}
+
+func (c *monotonicDeadlineConn) SetDeadline(dl time.Time) error {
+	c.mu.Lock()
+	c.calls++
+	if !c.last.IsZero() && dl.Before(c.last) {
+		c.regressed = true
+	} else {
+		c.last = dl
+	}
+	c.mu.Unlock()
+	return c.Conn.SetDeadline(dl)
+}
+
+func TestRelayIdleDeadlinesMonotonicAcrossSides(t *testing.T) {
+	t.Parallel()
+
+	aPeer, aRaw := tcpRelayPair(t)
+	bRaw, bPeer := tcpRelayPair(t)
+	a := &monotonicDeadlineConn{Conn: aRaw}
+	b := &monotonicDeadlineConn{Conn: bRaw}
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		RelayOptions{IdleTimeout: 300 * time.Millisecond}.Relay(a, b)
+	}()
+
+	var wg sync.WaitGroup
+	wg.Add(2)
+	pump := func(src, dst net.Conn) {
+		defer wg.Done()
+		payload := bytes.Repeat([]byte("M"), 256)
+		buf := make([]byte, 256)
+		for i := 0; i < 6; i++ {
+			if _, err := src.Write(payload); err != nil {
+				return
+			}
+			if _, err := io.ReadFull(dst, buf); err != nil {
+				return
+			}
+			time.Sleep(15 * time.Millisecond)
+		}
+	}
+	go pump(aPeer, bPeer)
+	go pump(bPeer, aPeer)
+	wg.Wait()
+
+	_ = aPeer.Close()
+	_ = bPeer.Close()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("Relay timed out waiting for shutdown")
+	}
+
+	a.mu.Lock()
+	aReg, aCalls := a.regressed, a.calls
+	a.mu.Unlock()
+	b.mu.Lock()
+	bReg, bCalls := b.regressed, b.calls
+	b.mu.Unlock()
+	if aReg || bReg {
+		t.Fatalf("SetDeadline regressed backward (aReg=%v, bReg=%v)", aReg, bReg)
+	}
+	if aCalls < 2 || bCalls < 2 {
+		t.Fatalf("expected repeated SetDeadline refreshes, got aCalls=%d bCalls=%d", aCalls, bCalls)
 	}
 }

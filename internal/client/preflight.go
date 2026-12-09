@@ -5,8 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"log"
-	"net"
+	"log/slog"
 	"strings"
 	"time"
 
@@ -124,21 +123,23 @@ func (r PreflightReport) HasFailures() bool {
 // Format renders a human-readable stage-by-stage preflight check report.
 func (r PreflightReport) Format() string {
 	var b strings.Builder
-	fmt.Fprintf(&b, "rdp-broker preflight check: server=%s", r.ServerAddr)
+	fmt.Fprintf(&b, "rdp-broker preflight check: server=%s", obs.SanitizeTerminal(r.ServerAddr))
 	if r.Target != "" {
-		fmt.Fprintf(&b, " target=%s", r.Target)
+		fmt.Fprintf(&b, " target=%s", obs.SanitizeTerminal(r.Target))
 	}
 	fmt.Fprintf(&b, " total=%s\n", r.TotalDuration.Round(time.Microsecond))
 
 	for _, s := range r.Stages {
-		tag := strings.ToUpper(string(s.Status))
+		tag := obs.SanitizeTerminal(strings.ToUpper(string(s.Status)))
+		name := obs.SanitizeTerminal(s.Name)
+		detail := obs.SanitizeTerminal(s.Detail)
 		if s.Duration > 0 {
-			fmt.Fprintf(&b, "  [%s] %d. %s (%s): %s\n", tag, s.Number, s.Name, s.Duration.Round(time.Microsecond), s.Detail)
+			fmt.Fprintf(&b, "  [%s] %d. %s (%s): %s\n", tag, s.Number, name, s.Duration.Round(time.Microsecond), detail)
 		} else {
-			fmt.Fprintf(&b, "  [%s] %d. %s: %s\n", tag, s.Number, s.Name, s.Detail)
+			fmt.Fprintf(&b, "  [%s] %d. %s: %s\n", tag, s.Number, name, detail)
 		}
 		if s.Remediation != "" {
-			fmt.Fprintf(&b, "         remediation: %s\n", s.Remediation)
+			fmt.Fprintf(&b, "         remediation: %s\n", obs.SanitizeTerminal(s.Remediation))
 		}
 	}
 
@@ -198,43 +199,32 @@ func RunPreflight(ctx context.Context, cfg Config, opts PreflightOptions) Prefli
 		return report
 	}
 
-	// Stage 1: TCP Dial.
-	s1Start := time.Now()
-	rawTCP, err := (&net.Dialer{Timeout: stageTimeout}).DialContext(ctx, "tcp", cfg.ServerAddr)
-	s1Dur := time.Since(s1Start)
-	report.Stages[0].Duration = s1Dur
-	if err != nil {
-		report.Stages[0].Status = PreflightFail
-		report.Stages[0].Detail = fmt.Sprintf("TCP dial to %s failed: %v", cfg.ServerAddr, err)
-		report.Stages[0].Remediation = proto.Remediation(proto.ErrCatTCPDial)
-		skipRemaining(1, "skipped because Stage 1 (TCP Dial) failed")
-		return report
-	}
-	report.Stages[0].Status = PreflightPass
-	report.Stages[0].Detail = fmt.Sprintf("connected to %s (tcp_dial_rtt=%v)", cfg.ServerAddr, s1Dur)
-
-	var controlConn net.Conn
-	var sess *transport.ClientSession
-	defer func() {
-		if sess != nil {
-			_ = sess.Close()
-		} else if controlConn != nil {
-			_ = controlConn.Close()
-		} else {
-			_ = rawTCP.Close()
-		}
-	}()
-
-	// Stages 2-4: X.224 CR/CC, uTLS + Cert Pin, and Knock + Session Grant.
+	// Stages 1-4: TCP Dial, X.224 CR/CC, uTLS + Cert Pin, and Knock + Session Grant.
+	var s1Dur time.Duration
 	var tcpRTT time.Duration
-	var grant proto.SessionGrant
+	var tcpDialFailed bool
 	failedStageIdx := -1
-	controlConn, grant, err = proto.ClientControlHandshake(ctx, rawTCP, proto.ControlClientOptions{
+	res, errCat, err := transport.DialControl(ctx, transport.DialControlOptions{
+		ServerAddr:   cfg.ServerAddr,
 		PSK:          cfg.PSK,
 		SNI:          cfg.SNI,
 		CertPins:     cfg.CertPins,
 		Insecure:     cfg.Insecure,
+		DialTimeout:  stageTimeout,
 		StageTimeout: stageTimeout,
+		OnTCPDial: func(dur time.Duration, derr error) {
+			s1Dur = dur
+			report.Stages[0].Duration = dur
+			if derr != nil {
+				tcpDialFailed = true
+				report.Stages[0].Status = PreflightFail
+				report.Stages[0].Detail = fmt.Sprintf("TCP dial to %s failed: %v", cfg.ServerAddr, derr)
+				report.Stages[0].Remediation = proto.Remediation(proto.ErrCatTCPDial)
+				return
+			}
+			report.Stages[0].Status = PreflightPass
+			report.Stages[0].Detail = fmt.Sprintf("connected to %s (tcp_dial_rtt=%v)", cfg.ServerAddr, dur)
+		},
 		OnStage: func(ev proto.StageEvent) {
 			switch ev.Stage {
 			case proto.StageX224:
@@ -301,16 +291,48 @@ func RunPreflight(ctx context.Context, cfg Config, opts PreflightOptions) Prefli
 			}
 		},
 	})
+
+	var sess *transport.ClientSession
+	defer func() {
+		if sess != nil {
+			_ = sess.Close()
+		} else if res.Conn != nil {
+			_ = res.Conn.Close()
+		}
+	}()
+
 	if err != nil {
+		if tcpDialFailed {
+			skipRemaining(1, "skipped because Stage 1 (TCP Dial) failed")
+			return report
+		}
 		if failedStageIdx < 0 {
-			failedStageIdx = 1
-			report.Stages[1].Status = PreflightFail
-			report.Stages[1].Detail = fmt.Sprintf("X.224 CR/CC exchange failed: %v", err)
-			report.Stages[1].Remediation = proto.Remediation(proto.ErrCatX224)
+			cat := errCat
+			if cat == "" {
+				cat = transport.ClassifyHandshakeError(err)
+			}
+			switch cat {
+			case proto.ErrCatCertPin, proto.ErrCatTLS:
+				failedStageIdx = 2
+				report.Stages[2].Status = PreflightFail
+				report.Stages[2].Detail = fmt.Sprintf("uTLS handshake failed: %v", err)
+				report.Stages[2].Remediation = proto.Remediation(cat)
+			case proto.ErrCatSessionGrant:
+				failedStageIdx = 3
+				report.Stages[3].Status = PreflightFail
+				report.Stages[3].Detail = fmt.Sprintf("failed to read 8-byte v4 session grant (%v); server likely rejected knock and spliced connection to decoy", err)
+				report.Stages[3].Remediation = proto.Remediation(cat)
+			default:
+				failedStageIdx = 1
+				report.Stages[1].Status = PreflightFail
+				report.Stages[1].Detail = fmt.Sprintf("X.224 CR/CC exchange failed: %v", err)
+				report.Stages[1].Remediation = proto.Remediation(cat)
+			}
 		}
 		skipRemaining(failedStageIdx+1, fmt.Sprintf("skipped because Stage %d (%s) failed", report.Stages[failedStageIdx].Number, report.Stages[failedStageIdx].Name))
 		return report
 	}
+	report.TCPRTT = res.TCPRTT
 
 	// Stage 5: Opt-in SOCKS5 Target Dial.
 	if opts.Target == "" {
@@ -331,10 +353,10 @@ func RunPreflight(ctx context.Context, cfg Config, opts PreflightOptions) Prefli
 		return report
 	}
 
-	sess, err = transport.DialClientSession(controlConn, grant, transport.ClientSessionOptions{
+	sess, err = transport.DialClientSession(res.Conn, res.Grant, transport.ClientSessionOptions{
 		ServerAddr: cfg.ServerAddr,
-		TCPRTT:     tcpRTT,
-		Logger:     log.New(io.Discard, "", 0),
+		TCPRTT:     res.TCPRTT,
+		Logger:     slog.New(slog.DiscardHandler),
 	})
 	if err != nil {
 		report.Stages[4].Duration = time.Since(s5Start)

@@ -1,6 +1,11 @@
 package cli
 
-import "flag"
+import (
+	"flag"
+
+	"github.com/bubbleofmoon/rdp-broker/internal/proto"
+	"github.com/bubbleofmoon/rdp-broker/internal/securefile"
+)
 
 // EnvLink is the environment variable carrying a one-line rdpbroker:// share link.
 const EnvLink = "RDP_BROKER_LINK"
@@ -35,6 +40,9 @@ func ResolveLink(linkFile, linkFlag string, linkExplicit bool) (string, LinkSour
 		TrimFlag:     true,
 		TrimEnvRight: true,
 		EmptyFlagErr: "empty -link value",
+		ReadFile: func(path string) ([]byte, error) {
+			return securefile.ReadOwnerOnlyFile(path, proto.MaxLinkFileBytes)
+		},
 	})
 	if err != nil {
 		return "", LinkSourceNone, err

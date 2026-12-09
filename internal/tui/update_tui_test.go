@@ -329,8 +329,8 @@ func TestStartupUpdateCheckClientAndServer(t *testing.T) {
 			Updater: fu,
 		})
 		cm = runInitCmd(t, cm, cm.Init()).(Model)
-		if cm.toast != "" || cm.toastIsErr {
-			t.Fatalf("client startup error should be silent, got toast=%q isErr=%v", cm.toast, cm.toastIsErr)
+		if ft := footerToastLine(cm.View()); ft != "" {
+			t.Fatalf("client startup error should be silent, got toast=%q", ft)
 		}
 
 		sm := NewServerModel(newFakeServerBackend(server.ServerStatusSnapshot{ListenAddr: ":3389"}, "secret"), Options{
@@ -338,8 +338,8 @@ func TestStartupUpdateCheckClientAndServer(t *testing.T) {
 			Updater: fu,
 		})
 		sm = runInitCmd(t, sm, sm.Init()).(ServerModel)
-		if sm.toast != "" || sm.toastIsErr {
-			t.Fatalf("server startup error should be silent, got toast=%q isErr=%v", sm.toast, sm.toastIsErr)
+		if ft := footerToastLine(sm.View()); ft != "" {
+			t.Fatalf("server startup error should be silent, got toast=%q", ft)
 		}
 	})
 }
@@ -653,8 +653,42 @@ func TestUpdateHotkeyConfirmationProgressAndPostUpdateUX(t *testing.T) {
 		cm2 = next.(Model)
 		next, _ = cm2.Update(updCmd())
 		cm2 = next.(Model)
-		if !cm2.toastIsErr || !strings.Contains(cm2.toast, "checksum mismatch") {
-			t.Fatalf("expected error toast with checksum mismatch, got toast=%q isErr=%v", cm2.toast, cm2.toastIsErr)
+		if !strings.Contains(footerToastLine(cm2.View()), "✖ Update failed: checksum mismatch") {
+			t.Fatalf("expected error toast with checksum mismatch:\n%s", cm2.View())
+		}
+	})
+
+	t.Run("live_canRestart_and_startup_check_ignored_while_confirming", func(t *testing.T) {
+		canRestart := true
+		fc := newFakeAttachClient(client.ClientStatusSnapshot{State: client.StateConnected})
+		fc.canRestart = &canRestart
+		fu := &fakeUpdateService{
+			checkRes:  updater.CheckResult{LatestVersion: "v2.0.0", UpdateAvailable: true},
+			updateRes: updater.UpdateResult{CurrentVersion: "v1.0.0", LatestVersion: "v2.0.0", Updated: true},
+		}
+		m := NewModel(fc, Options{Version: "v1.0.0", NoUpdateCheck: true, Updater: fu})
+		next, _ := m.Update(tea.WindowSizeMsg{Width: 120, Height: 36})
+		m = next.(Model)
+		next, chkCmd := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'u'}})
+		m = next.(Model)
+		next, _ = m.Update(chkCmd())
+		m = next.(Model)
+		next, _ = m.Update(updateCheckResultMsg{manual: false, res: updater.CheckResult{LatestVersion: "v9.9.9", UpdateAvailable: true}})
+		m = next.(Model)
+		if !strings.Contains(m.View(), "Update to v2.0.0? [y/N]") {
+			t.Fatalf("background startup check overwrote confirming version:\n%s", m.View())
+		}
+
+		next, updCmd := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'y'}})
+		m = next.(Model)
+		next, _ = m.Update(updCmd())
+		m = next.(Model)
+		if !strings.Contains(m.View(), "press [R]") {
+			t.Fatalf("expected [R] prompt when CanRestartDaemon=true:\n%s", m.View())
+		}
+		canRestart = false
+		if strings.Contains(m.View(), "press [R]") {
+			t.Fatalf("stale cached CanRestartDaemon offered [R] after ExecID mismatch:\n%s", m.View())
 		}
 	})
 }

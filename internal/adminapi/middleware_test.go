@@ -293,3 +293,30 @@ func TestNormalizeLoopbackAddr(t *testing.T) {
 		}
 	}
 }
+
+func TestMiddlewareAndConfigFailClosedOnWhitespaceOrEmptyTokens(t *testing.T) {
+	t.Parallel()
+
+	called := false
+	mw := Middleware(MiddlewareOptions{
+		Token: "   \t\n ",
+	}, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		called = true
+		w.WriteHeader(http.StatusOK)
+	}))
+
+	req := httptest.NewRequest(http.MethodGet, "http://198.51.100.10:9090/api/v1/status", nil)
+	req.RemoteAddr = "198.51.100.20:54321"
+	rec := httptest.NewRecorder()
+	mw.ServeHTTP(rec, req)
+	if rec.Code != http.StatusUnauthorized || called {
+		t.Fatalf("non-loopback request with empty/whitespace server token = status %d (called=%v), want 401 and false", rec.Code, called)
+	}
+
+	if _, err := NewHost(HostConfig{Addr: "127.0.0.1:0", LoopbackOnly: true, Token: "   "}); err == nil {
+		t.Fatal("NewHost accepted whitespace-only Token, want error")
+	}
+	if _, err := NewClient(ClientConfig{AdminAddr: "127.0.0.1:9090", Token: "   ", ExplicitToken: true}); err == nil {
+		t.Fatal("NewClient accepted whitespace-only Token, want error")
+	}
+}

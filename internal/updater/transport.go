@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/bubbleofmoon/rdp-broker/internal/adminapi"
 	"github.com/bubbleofmoon/rdp-broker/internal/proto"
 )
 
@@ -42,9 +43,9 @@ func (t *socksFallbackTransport) CloseIdleConnections() {
 
 func (u *Updater) effectiveSOCKSAddr(socksAddr string) string {
 	if s := strings.TrimSpace(socksAddr); s != "" {
-		return s
+		return adminapi.NormalizeLoopbackAddr(s)
 	}
-	return strings.TrimSpace(u.opts.SOCKSAddr)
+	return adminapi.NormalizeLoopbackAddr(strings.TrimSpace(u.opts.SOCKSAddr))
 }
 
 func (u *Updater) newHTTPClient(socksAddr string, checkRedirect func(*http.Request, []*http.Request) error) *http.Client {

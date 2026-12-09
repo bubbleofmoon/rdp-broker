@@ -2,17 +2,17 @@ package client
 
 import (
 	"context"
-	"errors"
 	"fmt"
-	"net"
 	"sort"
 	"strings"
 	"sync/atomic"
 	"time"
 
+	"github.com/bubbleofmoon/rdp-broker/internal/adminapi"
 	"github.com/bubbleofmoon/rdp-broker/internal/obs"
 	"github.com/bubbleofmoon/rdp-broker/internal/proto"
 	"github.com/bubbleofmoon/rdp-broker/internal/version"
+	"golang.org/x/sys/cpu"
 )
 
 // ConnectionState represents the client's high-level tunnel connection state.
@@ -96,6 +96,12 @@ func (s ClientStatusSnapshot) Redacted(r *obs.Redactor, privacy bool) ClientStat
 	out.StateReason = r.RedactText(out.StateReason, privacy)
 	out.LastError = r.RedactText(out.LastError, privacy)
 	out.ServerAddr = r.MaskHostIf(out.ServerAddr, privacy)
+	if out.SOCKSAddr != "" {
+		out.SOCKSAddr = r.StripSecrets(out.SOCKSAddr)
+		if privacy && adminapi.ValidateLoopbackAdminConfig(out.SOCKSAddr) != nil {
+			out.SOCKSAddr = r.MaskHost(out.SOCKSAddr)
+		}
+	}
 	out.CertPins = redactCertPinStrings(s.CertPins, r, privacy)
 	if len(s.Streams) > 0 {
 		out.Streams = make([]StreamSnapshot, len(s.Streams))
@@ -123,34 +129,35 @@ type activeStream struct {
 	id        uint64
 	target    string
 	startedAt time.Time
+	_         cpu.CacheLinePad
 	bytesTX   atomic.Uint64
+	_         cpu.CacheLinePad
 	bytesRX   atomic.Uint64
+	_         cpu.CacheLinePad
 }
 
 // Snapshot returns a consistent, thread-safe telemetry snapshot of the client.
 func (c *Client) Snapshot() ClientStatusSnapshot {
 	now := time.Now()
 
-	t := c.tunnel
-	t.mu.Lock()
-	closed := t.closed
-	connecting := t.connecting
-	serverAddr := t.cfg.ServerAddr
-	certPins := t.cfg.CertPins
-	insecure := t.cfg.Insecure
-	sess := t.sess
-	connectedAt := t.connectedAt
-	reconnectCount := t.reconnectCount
-	lastErr := t.lastError
-	lastErrCat := t.lastErrorCat
-	lastErrAt := t.lastErrorAt
-	t.mu.Unlock()
+	st := c.tunnel.Status()
+	c.cfgMu.Lock()
+	serverAddr := c.cfg.ServerAddr
+	cfgSOCKSAddr := c.cfg.SOCKSAddr
+	certPins := c.cfg.CertPins
+	insecure := c.cfg.Insecure
+	cfgLogLevel := c.cfg.LogLevel
+	c.cfgMu.Unlock()
+
+	c.lifecycleMu.RLock()
+	ln := c.ln
+	c.lifecycleMu.RUnlock()
 
 	socksAddr := ""
-	if c.ln != nil {
-		socksAddr = c.ln.Addr().String()
+	if ln != nil {
+		socksAddr = ln.Addr().String()
 	} else {
-		socksAddr = c.cfg.SOCKSAddr
+		socksAddr = cfgSOCKSAddr
 	}
 
 	c.streamMu.Lock()
@@ -179,7 +186,7 @@ func (c *Client) Snapshot() ClientStatusSnapshot {
 		return streams[i].ID < streams[j].ID
 	})
 
-	logLevel := c.cfg.LogLevel
+	logLevel := cfgLogLevel
 	if c.logStore != nil {
 		logLevel = strings.ToLower(c.logStore.Level().String())
 	} else if logLevel == "" {
@@ -200,23 +207,23 @@ func (c *Client) Snapshot() ClientStatusSnapshot {
 		RecentStreams:  recent,
 		BytesTX:        c.bytesTX.Load(),
 		BytesRX:        c.bytesRX.Load(),
-		ReconnectCount: reconnectCount,
+		ReconnectCount: st.ReconnectCount,
 		SOCKS5Errors: SOCKS5ErrorCounters{
 			Handshake:         c.socksHandshakeErrs.Load(),
 			TargetUnreachable: c.socksTargetErrs.Load(),
 			Transport:         c.socksTransportErrs.Load(),
 		},
-		LastError:         lastErr,
-		LastErrorCategory: lastErrCat,
-		LastErrorAt:       lastErrAt,
+		LastError:         st.LastError,
+		LastErrorCategory: st.LastErrorCategory,
+		LastErrorAt:       st.LastErrorAt,
 	}
 
-	if sess != nil && !sess.IsClosed() {
-		snap.SessionID = sess.SessionID()
-		snap.SessionIDHex = fmt.Sprintf("%08x", sess.SessionID())
-		snap.ConnectedAt = connectedAt
-		snap.TCPRTT = sess.TCPRTT()
-		if closed {
+	if st.Connected {
+		snap.SessionID = st.SessionID
+		snap.SessionIDHex = fmt.Sprintf("%08x", st.SessionID)
+		snap.ConnectedAt = st.ConnectedAt
+		snap.TCPRTT = st.TCPRTT
+		if st.Closed {
 			snap.State = StateDisconnected
 			snap.StateReason = "client closed"
 		} else {
@@ -227,18 +234,18 @@ func (c *Client) Snapshot() ClientStatusSnapshot {
 	}
 
 	switch {
-	case closed:
+	case st.Closed:
 		snap.State = StateDisconnected
 		snap.StateReason = "client closed"
-	case connecting:
+	case st.Connecting:
 		snap.State = StateConnecting
 		snap.StateReason = fmt.Sprintf("connecting to %s", serverAddr)
 	case !c.started.Load():
 		snap.State = StateDisconnected
 		snap.StateReason = "not started"
-	case lastErr != "":
+	case st.LastError != "":
 		snap.State = StateError
-		snap.StateReason = lastErr
+		snap.StateReason = st.LastError
 	default:
 		snap.State = StateDisconnected
 		snap.StateReason = "disconnected"
@@ -249,12 +256,7 @@ func (c *Client) Snapshot() ClientStatusSnapshot {
 // Reconnect cleanly closes any active tunnel session and initiates a fresh
 // session connection.
 func (c *Client) Reconnect() error {
-	if err := c.tunnel.beginReconnect(); err != nil {
-		return err
-	}
-	c.slog.Info("reconnecting tunnel session")
-	c.triggerAsyncReconnect()
-	return nil
+	return c.tunnel.Reconnect()
 }
 
 // SetLogLevel dynamically updates the client's structured log verbosity
@@ -264,7 +266,9 @@ func (c *Client) SetLogLevel(level string) error {
 		return err
 	}
 	norm := strings.ToLower(c.logStore.Level().String())
-	c.tunnel.setLogLevel(norm)
+	c.cfgMu.Lock()
+	c.cfg.LogLevel = norm
+	c.cfgMu.Unlock()
 	c.slog.Info("updated log level", "log_level", norm)
 	return nil
 }
@@ -272,21 +276,8 @@ func (c *Client) SetLogLevel(level string) error {
 // RunPreflight executes an isolated, user-triggered 5-stage preflight check
 // using the client's current configuration without disturbing active streams.
 func (c *Client) RunPreflight(ctx context.Context, opts PreflightOptions) PreflightReport {
-	c.tunnel.mu.Lock()
-	cfg := c.tunnel.cfg
-	c.tunnel.mu.Unlock()
+	c.cfgMu.Lock()
+	cfg := c.cfg
+	c.cfgMu.Unlock()
 	return RunPreflight(ctx, cfg, opts)
-}
-
-func (c *Client) triggerAsyncReconnect() {
-	if !c.started.Load() {
-		return
-	}
-	c.wg.Add(1)
-	go func() {
-		defer c.wg.Done()
-		if _, err := c.tunnel.ensureSession(c.tunnel.ctx); err != nil && !errors.Is(err, net.ErrClosed) {
-			c.slog.Warn(fmt.Sprintf("[client] reconnect failed: %v", err))
-		}
-	}()
 }

@@ -1,17 +1,22 @@
 package transport
 
 import (
+	"bufio"
 	"context"
 	"errors"
-	"log"
+	"fmt"
+	"log/slog"
 	"net"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/bubbleofmoon/rdp-broker/internal/proto"
 
 	"github.com/xtaci/smux"
 )
+
+var errUnexpectedStreamType = errors.New("unexpected stream type")
 
 const (
 	// DefaultMaxConcurrentStreams caps concurrent active mux streams accepted per ServerSession.
@@ -26,8 +31,8 @@ func newSmuxConfig() *smux.Config {
 	cfg.Version = 2
 	cfg.KeepAliveInterval = 10 * time.Second
 	cfg.KeepAliveTimeout = 30 * time.Second
-	cfg.MaxReceiveBuffer = 8 * 1024 * 1024
-	cfg.MaxStreamBuffer = 2 * 1024 * 1024
+	cfg.MaxReceiveBuffer = 16 * 1024 * 1024
+	cfg.MaxStreamBuffer = 4 * 1024 * 1024
 	return cfg
 }
 
@@ -41,14 +46,21 @@ type ServerSession struct {
 
 // OpenServerSession writes the SessionGrant on controlConn, logs the
 // authenticated session, and opens the smux server session.
-func OpenServerSession(controlConn net.Conn, grant proto.SessionGrant, logger *log.Logger) (*ServerSession, error) {
+func OpenServerSession(controlConn net.Conn, grant proto.SessionGrant, logger *slog.Logger) (*ServerSession, error) {
 	if logger == nil {
-		logger = log.Default()
+		logger = slog.Default()
 	}
 	if err := proto.WriteSessionGrant(controlConn, grant); err != nil {
 		return nil, err
 	}
-	logger.Printf("[server] authenticated %s (sessionID=%08x)", controlConn.RemoteAddr(), grant.SessionID)
+	remote := ""
+	if addr := controlConn.RemoteAddr(); addr != nil {
+		remote = addr.String()
+	}
+	logger.Info("authenticated session",
+		"remote", remote,
+		"sessionID", fmt.Sprintf("%08x", grant.SessionID),
+	)
 
 	tcpMux, err := smux.Server(controlConn, newSmuxConfig())
 	if err != nil {
@@ -83,14 +95,23 @@ func (s *ServerSession) Serve(handleProxy func(stream net.Conn, target string)) 
 		go func() {
 			defer wg.Done()
 			defer func() { <-streamSem }()
-			_ = stream.SetReadDeadline(time.Now().Add(streamHeaderReadTimeout))
-			st, target, err := proto.ReadStreamHeader(stream)
-			_ = stream.SetReadDeadline(time.Time{})
-			if err != nil || st != proto.StreamTypeProxy {
+			var target string
+			proxyConn, err := proto.ReadWithBufferedConn(stream, streamHeaderReadTimeout, func(br *bufio.Reader) error {
+				st, t, rerr := proto.ReadStreamHeader(br)
+				if rerr != nil {
+					return rerr
+				}
+				if st != proto.StreamTypeProxy {
+					return errUnexpectedStreamType
+				}
+				target = t
+				return nil
+			})
+			if err != nil {
 				_ = stream.Close()
 				return
 			}
-			handleProxy(stream, target)
+			handleProxy(proxyConn, target)
 		}()
 	}
 	_ = s.Close()
@@ -112,15 +133,74 @@ func (s *ServerSession) Close() error {
 type ClientSessionOptions struct {
 	ServerAddr string
 	TCPRTT     time.Duration
-	Logger     *log.Logger
+	Logger     *slog.Logger
 }
 
 // ClientSession owns a client-side smux session over the TLS control channel.
 type ClientSession struct {
-	tcpMux    *smux.Session
-	sessionID uint32
-	tcpRTT    time.Duration
-	closeOnce sync.Once
+	tcpMux      *smux.Session
+	sessionID   uint32
+	tcpRTT      time.Duration
+	connDead    *atomic.Bool
+	closeOnce   sync.Once
+	closed      chan struct{}
+	openCh      chan *openReq
+	openWG      sync.WaitGroup
+	abortMu     sync.Mutex
+	abortClosed bool
+	abortWG     sync.WaitGroup
+}
+
+type connDeathTracker struct {
+	net.Conn
+	dead *atomic.Bool
+}
+
+func (d *connDeathTracker) markIfFatal(err error) {
+	if err == nil {
+		return
+	}
+	var ne net.Error
+	if errors.As(err, &ne) && ne.Timeout() {
+		return
+	}
+	d.dead.Store(true)
+}
+
+func (d *connDeathTracker) Read(p []byte) (int, error) {
+	n, err := d.Conn.Read(p)
+	d.markIfFatal(err)
+	return n, err
+}
+
+func (d *connDeathTracker) Write(p []byte) (int, error) {
+	n, err := d.Conn.Write(p)
+	d.markIfFatal(err)
+	return n, err
+}
+
+type openStreamResult struct {
+	stream *smux.Stream
+	err    error
+}
+
+const (
+	openReqPending uint32 = iota
+	openReqSent
+	openReqAbandoned
+)
+
+type openReq struct {
+	done  chan openStreamResult
+	state atomic.Uint32
+}
+
+var openReqPool = sync.Pool{
+	New: func() any {
+		return &openReq{
+			done: make(chan openStreamResult, 1),
+		}
+	},
 }
 
 // DialClientSession opens the TCP control-channel smux session and returns a
@@ -128,18 +208,75 @@ type ClientSession struct {
 func DialClientSession(controlConn net.Conn, grant proto.SessionGrant, opts ClientSessionOptions) (*ClientSession, error) {
 	logger := opts.Logger
 	if logger == nil {
-		logger = log.Default()
+		logger = slog.Default()
 	}
-	tcpMux, err := smux.Client(controlConn, newSmuxConfig())
+	connDead := &atomic.Bool{}
+	trackedConn := &connDeathTracker{Conn: controlConn, dead: connDead}
+	tcpMux, err := smux.Client(trackedConn, newSmuxConfig())
 	if err != nil {
 		return nil, err
 	}
-	logger.Printf("[client] connected to %s (sessionID=%08x, transport=TCP)", opts.ServerAddr, grant.SessionID)
-	return &ClientSession{
+	logger.Info("connected to server",
+		"server_addr", opts.ServerAddr,
+		"sessionID", fmt.Sprintf("%08x", grant.SessionID),
+		"transport", "TCP",
+	)
+	cs := &ClientSession{
 		tcpMux:    tcpMux,
 		sessionID: grant.SessionID,
 		tcpRTT:    opts.TCPRTT,
-	}, nil
+		connDead:  connDead,
+		closed:    make(chan struct{}),
+		openCh:    make(chan *openReq),
+	}
+	cs.openWG.Add(1)
+	go cs.openLoop()
+	return cs, nil
+}
+
+func (c *ClientSession) openLoop() {
+	defer c.openWG.Done()
+	for {
+		select {
+		case <-c.closed:
+			return
+		case req := <-c.openCh:
+			s, err := c.tcpMux.OpenStream()
+			if err != nil && c.connDead != nil {
+				c.connDead.Store(true)
+			}
+			if req.state.CompareAndSwap(openReqPending, openReqSent) {
+				req.done <- openStreamResult{stream: s, err: err}
+			} else if s != nil {
+				c.spawnAbort(func() { _ = s.Close() })
+			}
+		}
+	}
+}
+
+func (c *ClientSession) spawnAbort(fn func()) {
+	c.abortMu.Lock()
+	if c.abortClosed {
+		c.abortMu.Unlock()
+		fn()
+		return
+	}
+	c.abortWG.Add(1)
+	c.abortMu.Unlock()
+	go func() {
+		defer c.abortWG.Done()
+		fn()
+	}()
+}
+
+func (c *ClientSession) abandonOpenReq(req *openReq) {
+	if !req.state.CompareAndSwap(openReqPending, openReqAbandoned) {
+		res := <-req.done
+		if res.stream != nil {
+			c.spawnAbort(func() { _ = res.stream.Close() })
+		}
+		openReqPool.Put(req)
+	}
 }
 
 // OpenProxyStream opens a muxed proxy stream to the target encoded in rawAddr
@@ -154,33 +291,37 @@ func (c *ClientSession) OpenProxyStream(ctx context.Context, rawAddr []byte) (ne
 		return nil, err
 	}
 
-	type openStreamResult struct {
-		stream *smux.Stream
-		err    error
+	req := openReqPool.Get().(*openReq)
+	select {
+	case <-req.done:
+	default:
 	}
-	openCh := make(chan openStreamResult)
-	abandoned := make(chan struct{})
-	go func() {
-		s, oerr := c.tcpMux.OpenStream()
-		select {
-		case openCh <- openStreamResult{stream: s, err: oerr}:
-		case <-abandoned:
-			if s != nil {
-				_ = s.Close()
-			}
-		}
-	}()
+	req.state.Store(openReqPending)
+
+	select {
+	case c.openCh <- req:
+	case <-dialCtx.Done():
+		openReqPool.Put(req)
+		return nil, dialCtx.Err()
+	case <-c.closed:
+		openReqPool.Put(req)
+		return nil, net.ErrClosed
+	}
 
 	var stream *smux.Stream
 	select {
-	case <-dialCtx.Done():
-		close(abandoned)
-		return nil, dialCtx.Err()
-	case res := <-openCh:
+	case res := <-req.done:
+		openReqPool.Put(req)
 		if res.err != nil {
 			return nil, res.err
 		}
 		stream = res.stream
+	case <-dialCtx.Done():
+		c.abandonOpenReq(req)
+		return nil, dialCtx.Err()
+	case <-c.closed:
+		c.abandonOpenReq(req)
+		return nil, net.ErrClosed
 	}
 
 	var closeOnce sync.Once
@@ -188,10 +329,10 @@ func (c *ClientSession) OpenProxyStream(ctx context.Context, rawAddr []byte) (ne
 	abortStream := func() {
 		_ = stream.SetDeadline(time.Now())
 		closeOnce.Do(func() {
-			go func() {
+			c.spawnAbort(func() {
 				defer close(closeDone)
 				_ = stream.Close()
-			}()
+			})
 		})
 	}
 	closeStreamBounded := func() {
@@ -202,35 +343,20 @@ func (c *ClientSession) OpenProxyStream(ctx context.Context, rawAddr []byte) (ne
 		}
 	}
 
-	done := make(chan struct{})
-	var wg sync.WaitGroup
-	var stopOnce sync.Once
-	stopWatcher := func() {
-		stopOnce.Do(func() {
-			close(done)
-			wg.Wait()
-		})
-	}
-	wg.Add(1)
-	defer stopWatcher()
-	go func() {
-		defer wg.Done()
-		select {
-		case <-dialCtx.Done():
-			abortStream()
-		case <-done:
-		}
-	}()
+	stop := context.AfterFunc(dialCtx, abortStream)
+	defer stop()
 
 	if deadline, ok := dialCtx.Deadline(); ok {
 		_ = stream.SetDeadline(deadline)
 	}
 
 	if err := proto.WriteProxyHeader(stream, rawAddr); err != nil {
+		stop()
 		closeStreamBounded()
 		return nil, err
 	}
 	if err := proto.ReadProxyDialStatus(stream); err != nil {
+		stop()
 		closeStreamBounded()
 		if errors.Is(err, proto.ErrTargetUnreachable) {
 			return nil, proto.ErrTargetUnreachable
@@ -238,7 +364,10 @@ func (c *ClientSession) OpenProxyStream(ctx context.Context, rawAddr []byte) (ne
 		return nil, err
 	}
 
-	stopWatcher()
+	if !stop() {
+		closeStreamBounded()
+		return nil, dialCtx.Err()
+	}
 	if err := dialCtx.Err(); err != nil {
 		closeStreamBounded()
 		return nil, err
@@ -257,21 +386,39 @@ func (c *ClientSession) TCPRTT() time.Duration {
 	return c.tcpRTT
 }
 
-// IsClosed reports whether the underlying mux session has closed.
+// IsClosed reports whether the underlying mux session has closed or failed.
 func (c *ClientSession) IsClosed() bool {
 	if c == nil || c.tcpMux == nil {
+		return true
+	}
+	if c.connDead != nil && c.connDead.Load() {
 		return true
 	}
 	return c.tcpMux.IsClosed()
 }
 
-// Close closes the client mux session.
+func (c *ClientSession) numStreams() int {
+	if c.IsClosed() {
+		return 0
+	}
+	return c.tcpMux.NumStreams()
+}
+
+// Close closes the client mux session and joins background open/abort helpers.
 func (c *ClientSession) Close() error {
 	var err error
 	c.closeOnce.Do(func() {
+		if c.closed != nil {
+			close(c.closed)
+		}
 		if c.tcpMux != nil {
 			err = c.tcpMux.Close()
 		}
+		c.openWG.Wait()
+		c.abortMu.Lock()
+		c.abortClosed = true
+		c.abortMu.Unlock()
+		c.abortWG.Wait()
 	})
 	return err
 }

@@ -1,93 +1,362 @@
 package server
 
 import (
+	"container/list"
 	"context"
 	"errors"
 	"fmt"
 	"net"
 	"net/netip"
+	"strings"
+	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
+)
+
+const (
+	defaultEgressDialTimeout     = 10 * time.Second
+	defaultEgressCacheTTL        = 30 * time.Second
+	defaultEgressCacheMaxEntries = 1024
 )
 
 // ErrEgressBlocked indicates a proxy target dial was denied by the non-public egress ACL.
 var ErrEgressBlocked = errors.New("egress blocked")
 
-var (
-	cgnatPrefix       = netip.MustParsePrefix("100.64.0.0/10")
-	thisNetworkPrefix = netip.MustParsePrefix("0.0.0.0/8")
-	ipv4BroadcastAddr = netip.MustParseAddr("255.255.255.255")
-)
+var blockedEgressPrefixes = []netip.Prefix{
+	// IPv4 special-use, CGNAT, documentation, benchmarking, and reserved ranges.
+	netip.MustParsePrefix("0.0.0.0/8"),       // "This" network (RFC 1122)
+	netip.MustParsePrefix("100.64.0.0/10"),   // CGNAT / Shared Address Space (RFC 6598)
+	netip.MustParsePrefix("192.0.0.0/24"),    // IETF Protocol Assignments (RFC 6890)
+	netip.MustParsePrefix("192.0.2.0/24"),    // TEST-NET-1 documentation (RFC 5737)
+	netip.MustParsePrefix("192.88.99.0/24"),  // Deprecated 6to4 relay anycast (RFC 7526)
+	netip.MustParsePrefix("198.18.0.0/15"),   // Benchmarking (RFC 2544)
+	netip.MustParsePrefix("198.51.100.0/24"), // TEST-NET-2 documentation (RFC 5737)
+	netip.MustParsePrefix("203.0.113.0/24"),  // TEST-NET-3 documentation (RFC 5737)
+	netip.MustParsePrefix("240.0.0.0/4"),     // Reserved for future use (RFC 1112)
+
+	// IPv6 NAT64 / translation / transition, deprecated site-local, and IANA special-use ranges.
+	netip.MustParsePrefix("64:ff9b::/96"),    // NAT64 well-known prefix (RFC 6052)
+	netip.MustParsePrefix("64:ff9b:1::/48"),  // NAT64 / SIIT local-use prefix (RFC 8215)
+	netip.MustParsePrefix("100::/64"),        // Discard-only address block (RFC 6666)
+	netip.MustParsePrefix("2001::/32"),       // Teredo tunneling (RFC 4380)
+	netip.MustParsePrefix("2001:2::/48"),     // IPv6 benchmarking (RFC 5180)
+	netip.MustParsePrefix("2001:db8::/32"),   // IPv6 documentation (RFC 3849)
+	netip.MustParsePrefix("2002::/16"),       // 6to4 tunneling (RFC 3056)
+	netip.MustParsePrefix("3fff::/20"),       // IPv6 documentation (RFC 9637)
+	netip.MustParsePrefix("fec0::/10"),       // Deprecated IPv6 site-local (RFC 3879)
+	netip.MustParsePrefix("::ffff:0:0:0/96"), // SIIT IPv4-translated (RFC 2765 / RFC 6145)
+}
 
 // CheckEgressIP verifies that addr is a globally routable unicast address.
-// It rejects loopback, RFC1918/RFC4193 private, link-local, CGNAT
-// (100.64.0.0/10), multicast, unspecified ("0.0.0.0/8", "::"), and broadcast
-// addresses, including IPv4-mapped IPv6 encodings.
+// It rejects non-global-unicast, loopback, RFC1918/RFC4193 private, link-local,
+// CGNAT (100.64.0.0/10), deprecated IPv6 site-local (fec0::/10), IPv6
+// NAT64/translation/transition ranges (64:ff9b::/96, 64:ff9b:1::/48,
+// 2001::/32, 2002::/16, ::ffff:0:0:0/96), IANA special/documentation/discard/
+// benchmarking/reserved ranges (100::/64, 2001:2::/48, 2001:db8::/32,
+// 3fff::/20, 192.0.0.0/24, 192.0.2.0/24, 192.88.99.0/24, 198.18.0.0/15,
+// 198.51.100.0/24, 203.0.113.0/24, 240.0.0.0/4), multicast, unspecified
+// ("0.0.0.0/8", "::"), and broadcast addresses, including IPv4-mapped IPv6
+// encodings.
 func CheckEgressIP(addr netip.Addr) error {
 	addr = addr.Unmap().WithZone("")
 	if !addr.IsValid() {
 		return fmt.Errorf("%w: invalid IP address", ErrEgressBlocked)
 	}
-	if addr.IsLoopback() ||
-		addr.IsPrivate() ||
-		addr.IsLinkLocalUnicast() ||
-		addr.IsLinkLocalMulticast() ||
-		addr.IsInterfaceLocalMulticast() ||
-		addr.IsMulticast() ||
-		addr.IsUnspecified() ||
-		thisNetworkPrefix.Contains(addr) ||
-		cgnatPrefix.Contains(addr) ||
-		addr == ipv4BroadcastAddr {
+	if !addr.IsGlobalUnicast() || addr.IsPrivate() || inBlockedEgressPrefix(addr) {
 		return fmt.Errorf("%w for non-public IP %s", ErrEgressBlocked, addr)
 	}
 	return nil
 }
 
-// NewEgressDialer builds a net.Dialer that enforces CheckEgressIP on the
-// resolved peer socket address via Control unless allowPrivate is true.
-func NewEgressDialer(timeout time.Duration, allowPrivate bool) *net.Dialer {
-	d := &net.Dialer{Timeout: timeout}
-	if allowPrivate {
-		return d
-	}
-	d.Control = func(_, address string, _ syscall.RawConn) error {
-		host, _, err := net.SplitHostPort(address)
-		if err != nil {
-			return fmt.Errorf("egress ACL: invalid peer address %q: %w", address, err)
+func inBlockedEgressPrefix(addr netip.Addr) bool {
+	for _, prefix := range blockedEgressPrefixes {
+		if prefix.Contains(addr) {
+			return true
 		}
-		ip, err := netip.ParseAddr(host)
-		if err != nil {
-			return fmt.Errorf("egress ACL: invalid peer IP %q: %w", host, err)
-		}
-		return CheckEgressIP(ip)
 	}
+	return false
+}
+
+type egressResolver interface {
+	LookupNetIP(ctx context.Context, network, host string) ([]netip.Addr, error)
+}
+
+type egressDialerOptions struct {
+	AllowPrivate    bool
+	Timeout         time.Duration
+	Resolver        egressResolver
+	Now             func() time.Time
+	CacheTTL        time.Duration
+	CacheMaxEntries int
+	DialContext     func(ctx context.Context, network, address string) (net.Conn, error)
+}
+
+type egressCacheEntry struct {
+	key       string
+	ips       []netip.Addr
+	expiresAt time.Time
+}
+
+// egressDialer performs single-lookup DNS resolution, non-public IP ACL
+// validation, bounded public-IP TTL caching, and direct IP dialing via a
+// reused net.Dialer with a socket Control TOCTOU backstop.
+type egressDialer struct {
+	allowPrivate    bool
+	resolver        egressResolver
+	now             func() time.Time
+	cacheTTL        time.Duration
+	cacheMaxEntries int
+	dialer          *net.Dialer
+	dialHook        func(ctx context.Context, network, address string) (net.Conn, error)
+
+	blocked atomic.Uint64
+
+	mu      sync.Mutex
+	entries map[string]*list.Element
+	lru     *list.List
+}
+
+func newEgressDialer(opts egressDialerOptions) *egressDialer {
+	timeout := opts.Timeout
+	if timeout <= 0 {
+		timeout = defaultEgressDialTimeout
+	}
+	resolver := opts.Resolver
+	if resolver == nil {
+		resolver = net.DefaultResolver
+	}
+	nowFn := opts.Now
+	if nowFn == nil {
+		nowFn = time.Now
+	}
+	cacheTTL := opts.CacheTTL
+	if cacheTTL <= 0 {
+		cacheTTL = defaultEgressCacheTTL
+	}
+	cacheMax := opts.CacheMaxEntries
+	if cacheMax <= 0 {
+		cacheMax = defaultEgressCacheMaxEntries
+	}
+
+	d := &egressDialer{
+		allowPrivate:    opts.AllowPrivate,
+		resolver:        resolver,
+		now:             nowFn,
+		cacheTTL:        cacheTTL,
+		cacheMaxEntries: cacheMax,
+		dialHook:        opts.DialContext,
+		entries:         make(map[string]*list.Element),
+		lru:             list.New(),
+	}
+
+	netDialer := &net.Dialer{Timeout: timeout}
+	if !opts.AllowPrivate {
+		netDialer.Control = func(_, address string, _ syscall.RawConn) error {
+			host, _, err := net.SplitHostPort(address)
+			if err != nil {
+				d.blocked.Add(1)
+				return fmt.Errorf("egress ACL: invalid peer address %q: %w", address, err)
+			}
+			ip, err := netip.ParseAddr(host)
+			if err != nil {
+				d.blocked.Add(1)
+				return fmt.Errorf("egress ACL: invalid peer IP %q: %w", host, err)
+			}
+			if err := CheckEgressIP(ip); err != nil {
+				d.blocked.Add(1)
+				return err
+			}
+			return nil
+		}
+	}
+	d.dialer = netDialer
 	return d
 }
 
-func dialProxyTarget(ctx context.Context, target string, allowPrivate bool) (net.Conn, error) {
-	if !allowPrivate {
-		host, _, err := net.SplitHostPort(target)
-		if err != nil {
-			return nil, fmt.Errorf("invalid proxy target %q: %w", target, err)
+// BlockedCount returns the total number of outbound proxy dials rejected by the
+// egress ACL (pre-dial literal/DNS checks and socket Control TOCTOU checks).
+func (d *egressDialer) BlockedCount() uint64 {
+	if d == nil {
+		return 0
+	}
+	return d.blocked.Load()
+}
+
+// DialContext resolves, validates, and connects to target ("host:port").
+func (d *egressDialer) DialContext(ctx context.Context, target string) (net.Conn, error) {
+	if d.allowPrivate {
+		return d.dialAddress(ctx, target)
+	}
+
+	host, port, err := net.SplitHostPort(target)
+	if err != nil {
+		return nil, fmt.Errorf("invalid proxy target %q: %w", target, err)
+	}
+	if host == "" {
+		return nil, fmt.Errorf("invalid proxy target %q: empty host", target)
+	}
+
+	if ip, err := netip.ParseAddr(host); err == nil {
+		ip = ip.Unmap().WithZone("")
+		if err := CheckEgressIP(ip); err != nil {
+			d.blocked.Add(1)
+			return nil, err
 		}
-		if ip, err := netip.ParseAddr(host); err == nil {
-			if err := CheckEgressIP(ip); err != nil {
-				return nil, err
+		return d.dialAddress(ctx, net.JoinHostPort(ip.String(), port))
+	}
+
+	ips, err := d.resolvePublicIPs(ctx, host)
+	if err != nil {
+		return nil, err
+	}
+
+	var lastErr error
+	deadline, hasDeadline := ctx.Deadline()
+	for i, ip := range ips {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			if lastErr != nil {
+				return nil, lastErr
 			}
-		} else {
-			ips, err := net.DefaultResolver.LookupNetIP(ctx, "ip", host)
-			if err != nil {
-				return nil, fmt.Errorf("resolve proxy target %q: %w", host, err)
-			}
-			if len(ips) == 0 {
-				return nil, fmt.Errorf("resolve proxy target %q: no addresses", host)
-			}
-			for _, ip := range ips {
-				if err := CheckEgressIP(ip); err != nil {
-					return nil, err
+			return nil, ctxErr
+		}
+		ipCtx := ctx
+		var cancel context.CancelFunc
+		if len(ips) > 1 {
+			if hasDeadline {
+				if i < len(ips)-1 {
+					remaining := time.Until(deadline)
+					if remaining <= 0 {
+						if lastErr != nil {
+							return nil, lastErr
+						}
+						return nil, context.DeadlineExceeded
+					}
+					slice := remaining / time.Duration(len(ips)-i)
+					floor := min(2*time.Second, remaining/2)
+					if slice < floor {
+						slice = floor
+					}
+					if d.dialer.Timeout > 0 && slice > d.dialer.Timeout {
+						slice = d.dialer.Timeout
+					}
+					ipCtx, cancel = context.WithTimeout(ctx, slice)
 				}
+			} else if d.dialer.Timeout > 0 {
+				ipCtx, cancel = context.WithTimeout(ctx, d.dialer.Timeout)
 			}
+		}
+		conn, err := d.dialAddress(ipCtx, net.JoinHostPort(ip.String(), port))
+		if cancel != nil {
+			cancel()
+		}
+		if err == nil {
+			return conn, nil
+		}
+		lastErr = err
+		if errors.Is(err, ErrEgressBlocked) {
+			return nil, err
 		}
 	}
-	return NewEgressDialer(10*time.Second, allowPrivate).DialContext(ctx, "tcp", target)
+	return nil, lastErr
+}
+
+func (d *egressDialer) dialAddress(ctx context.Context, address string) (net.Conn, error) {
+	if d.dialHook != nil {
+		return d.dialHook(ctx, "tcp", address)
+	}
+	return d.dialer.DialContext(ctx, "tcp", address)
+}
+
+func normalizeEgressHost(host string) string {
+	return strings.ToLower(strings.TrimSuffix(host, "."))
+}
+
+func (d *egressDialer) resolvePublicIPs(ctx context.Context, host string) ([]netip.Addr, error) {
+	key := normalizeEgressHost(host)
+	if ips, ok := d.lookupCache(key, d.now()); ok {
+		return ips, nil
+	}
+
+	rawIPs, err := d.resolver.LookupNetIP(ctx, "ip", host)
+	if err != nil {
+		return nil, fmt.Errorf("resolve proxy target %q: %w", host, err)
+	}
+	if len(rawIPs) == 0 {
+		return nil, fmt.Errorf("resolve proxy target %q: no addresses", host)
+	}
+
+	validated := make([]netip.Addr, 0, len(rawIPs))
+	for _, rawIP := range rawIPs {
+		ip := rawIP.Unmap().WithZone("")
+		if err := CheckEgressIP(ip); err != nil {
+			d.blocked.Add(1)
+			return nil, err
+		}
+		validated = append(validated, ip)
+	}
+
+	d.storeCache(key, validated, d.now())
+	return validated, nil
+}
+
+func (d *egressDialer) lookupCache(key string, now time.Time) ([]netip.Addr, bool) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+
+	elem, ok := d.entries[key]
+	if !ok {
+		return nil, false
+	}
+	ent := elem.Value.(*egressCacheEntry)
+	if !now.Before(ent.expiresAt) {
+		d.lru.Remove(elem)
+		delete(d.entries, key)
+		return nil, false
+	}
+	d.lru.MoveToFront(elem)
+	return ent.ips, true
+}
+
+func (d *egressDialer) storeCache(key string, ips []netip.Addr, now time.Time) {
+	expiresAt := now.Add(d.cacheTTL)
+
+	d.mu.Lock()
+	defer d.mu.Unlock()
+
+	if elem, ok := d.entries[key]; ok {
+		ent := elem.Value.(*egressCacheEntry)
+		ent.ips = ips
+		ent.expiresAt = expiresAt
+		d.lru.MoveToFront(elem)
+		return
+	}
+
+	if len(d.entries) >= d.cacheMaxEntries {
+		for elem := d.lru.Back(); elem != nil; {
+			prev := elem.Prev()
+			ent := elem.Value.(*egressCacheEntry)
+			if !now.Before(ent.expiresAt) {
+				d.lru.Remove(elem)
+				delete(d.entries, ent.key)
+			}
+			elem = prev
+		}
+		for len(d.entries) >= d.cacheMaxEntries {
+			oldest := d.lru.Back()
+			if oldest == nil {
+				break
+			}
+			ent := oldest.Value.(*egressCacheEntry)
+			d.lru.Remove(oldest)
+			delete(d.entries, ent.key)
+		}
+	}
+
+	elem := d.lru.PushFront(&egressCacheEntry{
+		key:       key,
+		ips:       ips,
+		expiresAt: expiresAt,
+	})
+	d.entries[key] = elem
 }

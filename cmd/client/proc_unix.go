@@ -1,6 +1,6 @@
 //go:build !windows
 
-package adminapi
+package main
 
 import (
 	"errors"

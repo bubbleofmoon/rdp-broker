@@ -38,7 +38,12 @@ type HandshakeError struct {
 	Err      error
 }
 
-func (e *HandshakeError) Error() string { return e.Err.Error() }
+func (e *HandshakeError) Error() string {
+	if e == nil || e.Err == nil {
+		return ""
+	}
+	return e.Err.Error()
+}
 func (e *HandshakeError) Unwrap() error { return e.Err }
 
 // CertPinMismatchError reports a TLS leaf certificate pin verification failure,
@@ -102,7 +107,7 @@ type StageEvent struct {
 
 // ControlClientOptions configures the RDP-shaped client control-channel
 // handshake: Win11 SChannel uTLS profile, ClientHello.Random knock, fail-closed
-// certificate pinning, and v3 SessionGrant receipt.
+// certificate pinning, and v4 SessionGrant receipt.
 type ControlClientOptions struct {
 	PSK          []byte
 	SNI          string
@@ -204,10 +209,10 @@ func ClientControlHandshake(ctx context.Context, raw net.Conn, opts ControlClien
 		ctx = context.Background()
 	}
 	if len(opts.PSK) == 0 {
-		return nil, SessionGrant{}, errors.New("empty PSK")
+		return nil, SessionGrant{}, &HandshakeError{Category: ErrCatConfig, Err: errors.New("empty PSK")}
 	}
 	if !opts.Insecure && len(opts.CertPins) == 0 {
-		return nil, SessionGrant{}, errors.New("refusing to connect without TLS certificate pin")
+		return nil, SessionGrant{}, &HandshakeError{Category: ErrCatConfig, Err: errors.New("refusing to connect without TLS certificate pin")}
 	}
 
 	timeout := opts.Timeout

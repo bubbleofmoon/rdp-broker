@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"strings"
 	"time"
+	"unicode/utf8"
 )
 
 var sparkBlocks = []rune{'▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'}
@@ -134,4 +135,69 @@ func truncateRunes(s string, maxRunes int) string {
 		return "…"
 	}
 	return string(r[:maxRunes-1]) + "…"
+}
+
+// visibleRuneLen counts visible runes in s, ignoring ANSI CSI escape sequences.
+func visibleRuneLen(s string) int {
+	n := 0
+	for i := 0; i < len(s); {
+		if seqLen := ansiCSISequenceLen(s[i:]); seqLen > 0 {
+			i += seqLen
+			continue
+		}
+		_, size := utf8.DecodeRuneInString(s[i:])
+		n++
+		i += size
+	}
+	return n
+}
+
+// truncateANSI truncates s to at most maxVisible display runes while preserving
+// ANSI CSI escape sequences intact and resetting styling if truncated.
+func truncateANSI(s string, maxVisible int) string {
+	if maxVisible <= 0 {
+		return ""
+	}
+	if visibleRuneLen(s) <= maxVisible {
+		return s
+	}
+	if maxVisible == 1 {
+		return "…"
+	}
+	var out strings.Builder
+	visible := 0
+	sawANSI := false
+	limit := maxVisible - 1
+	for i := 0; i < len(s); {
+		if seqLen := ansiCSISequenceLen(s[i:]); seqLen > 0 {
+			sawANSI = true
+			out.WriteString(s[i : i+seqLen])
+			i += seqLen
+			continue
+		}
+		r, size := utf8.DecodeRuneInString(s[i:])
+		if visible >= limit {
+			out.WriteRune('…')
+			break
+		}
+		out.WriteRune(r)
+		visible++
+		i += size
+	}
+	if sawANSI {
+		out.WriteString("\x1b[0m")
+	}
+	return out.String()
+}
+
+func ansiCSISequenceLen(s string) int {
+	if len(s) < 2 || s[0] != 0x1b || s[1] != '[' {
+		return 0
+	}
+	for i := 2; i < len(s); i++ {
+		if s[i] >= 0x40 && s[i] <= 0x7e {
+			return i + 1
+		}
+	}
+	return len(s)
 }

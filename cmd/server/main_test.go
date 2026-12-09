@@ -7,6 +7,7 @@ import (
 	"errors"
 	"io"
 	"log"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -885,15 +886,21 @@ func TestServerCLITUIAutoHeadlessOnDispatchAndAttachHint(t *testing.T) {
 
 func TestServerCLIUpdateFlag(t *testing.T) {
 	t.Run("parses_without_psk_or_cert_and_rejects_print_link_combo", func(t *testing.T) {
-		opts, err := parseServerCLI([]string{"-update", "-psk-file", filepath.Join(t.TempDir(), "missing.psk")}, io.Discard)
+		opts, err := parseServerCLI([]string{"-update"}, io.Discard)
 		if err != nil {
 			t.Fatalf("parseServerCLI(-update): %v", err)
 		}
 		if !opts.Update {
 			t.Fatal("expected opts.Update = true")
 		}
-		if _, err := parseServerCLI([]string{"-update", "-print-link", "1.2.3.4:3389"}, io.Discard); err == nil {
-			t.Fatal("expected error combining -update and -print-link")
+		for _, bad := range [][]string{
+			{"-update", "-psk-file", filepath.Join(t.TempDir(), "missing.psk")},
+			{"-update", "-listen", ":4443"},
+			{"-update", "-print-link", "1.2.3.4:3389"},
+		} {
+			if _, err := parseServerCLI(bad, io.Discard); err == nil {
+				t.Fatalf("parseServerCLI(%v) succeeded, want error", bad)
+			}
 		}
 	})
 
@@ -1022,7 +1029,7 @@ func TestServerCLIAttachValidationAndAdminTokenPrecedence(t *testing.T) {
 }
 
 func TestServerCLIAttachDiscoveryOverridesAndLifecycle(t *testing.T) {
-	t.Run("missing_and_stale_state_file_fail_clearly", func(t *testing.T) {
+	t.Run("missing_state_file_fails_clearly", func(t *testing.T) {
 		isolateConfigDirEnv(t, t.TempDir())
 
 		var stdout, stderr bytes.Buffer
@@ -1031,42 +1038,6 @@ func TestServerCLIAttachDiscoveryOverridesAndLifecycle(t *testing.T) {
 		}
 		if !strings.Contains(stderr.String(), "no running server") {
 			t.Fatalf("expected clear missing state error, got:\n%s", stderr.String())
-		}
-
-		// Write stale state file with a dead PID.
-		statePath, err := adminapi.DefaultStatePath(adminapi.ServerStateFile)
-		if err != nil {
-			t.Fatal(err)
-		}
-		deadCmd := exec.Command(os.Args[0], "-test.run=^TestServerCLIHelperProcess$")
-		deadCmd.Env = append(os.Environ(), "RDP_BROKER_SERVER_CLI_HELPER=1")
-		if err := deadCmd.Start(); err != nil {
-			t.Fatal(err)
-		}
-		_ = deadCmd.Wait()
-		staleBytes, err := json.Marshal(adminapi.RuntimeState{
-			PID:       deadCmd.Process.Pid,
-			AdminAddr: "127.0.0.1:19998",
-			Token:     "stale-token",
-			StartedAt: time.Now().UTC(),
-		})
-		if err != nil {
-			t.Fatal(err)
-		}
-		if err := os.MkdirAll(filepath.Dir(statePath), 0o700); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(statePath, staleBytes, 0o600); err != nil {
-			t.Fatal(err)
-		}
-
-		stdout.Reset()
-		stderr.Reset()
-		if code := runServer([]string{"-attach"}, &stdout, &stderr, nil); code != 1 {
-			t.Fatalf("runServer(-attach stale state) = %d, want 1", code)
-		}
-		if !strings.Contains(stderr.String(), "not running") {
-			t.Fatalf("expected stale PID error, got:\n%s", stderr.String())
 		}
 	})
 
@@ -1505,4 +1476,212 @@ func TestServerCLIAttachRejectsNonLoopbackHTTPAndSupportsPinnedHTTPS(t *testing.
 			t.Fatalf("explicit-addr attach config = %+v, want StateFile=%q AllowStateReload=false CertPin=%s ExplicitCertPin=false", rcExplicitAddr, statePath, pin)
 		}
 	})
+}
+
+func TestServerStaleStateFileWithLiveNonOwnerPID(t *testing.T) {
+	t.Chdir(t.TempDir())
+	isolateConfigDirEnv(t, t.TempDir())
+	t.Setenv("RDP_BROKER_PSK", "")
+	t.Setenv("RDP_BROKER_ADMIN_TOKEN", "")
+
+	statePath, err := adminapi.DefaultStatePath(adminapi.ServerStateFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Dir(statePath), 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	// Start a real live helper process that does NOT hold <statePath>.lock.
+	nonOwnerCmd := exec.Command(os.Args[0], "-test.run=^TestServerCLIHelperProcess$")
+	nonOwnerCmd.Env = append(os.Environ(), "RDP_BROKER_SERVER_CLI_HELPER=1")
+	stdinPipe, err := nonOwnerCmd.StdinPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := nonOwnerCmd.Start(); err != nil {
+		t.Fatalf("start helper child: %v", err)
+	}
+	defer func() {
+		_ = stdinPipe.Close()
+		_ = nonOwnerCmd.Wait()
+	}()
+
+	// Dummy HTTP server to verify -attach does NOT dial the recorded address when stale.
+	var attachDialHits atomic.Int32
+	dummyAdmin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		attachDialHits.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer dummyAdmin.Close()
+	dummyAddr := strings.TrimPrefix(dummyAdmin.URL, "http://")
+
+	staleBytes, err := json.Marshal(adminapi.RuntimeState{
+		PID:       nonOwnerCmd.Process.Pid,
+		AdminAddr: dummyAddr,
+		Token:     "stale-non-owner-token",
+		StartedAt: time.Now().UTC(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(statePath, staleBytes, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(statePath+".lock", nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. server -attach must reject the stale state file with matching
+	//    "no running daemon / removed stale runtime state file" output
+	//    and must not dial the recorded admin address or launch the TUI.
+	deps := serverRunnerDeps{
+		runTUI: func(context.Context, tui.ServerBackend, tui.Options) error {
+			return errors.New("unexpected TUI launch on stale attach")
+		},
+	}
+	var stdout, stderr bytes.Buffer
+	if code := runServerWithDeps([]string{"-attach"}, &stdout, &stderr, nil, deps); code != 1 {
+		t.Fatalf("runServer(-attach stale live PID) = %d, want 1; stderr=%s", code, stderr.String())
+	}
+	if !strings.Contains(stderr.String(), "no running daemon / removed stale runtime state file") {
+		t.Fatalf("expected 'no running daemon / removed stale runtime state file' on stderr, got:\n%s", stderr.String())
+	}
+	if attachDialHits.Load() != 0 {
+		t.Fatalf("expected -attach not to dial recorded addr on stale state, got %d hits", attachDialHits.Load())
+	}
+	if _, serr := os.Stat(statePath); !errors.Is(serr, os.ErrNotExist) {
+		t.Fatalf("expected stale state file cleaned up, stat err = %v", serr)
+	}
+	if _, serr := os.Stat(statePath + ".lock"); !errors.Is(serr, os.ErrNotExist) {
+		t.Fatalf("expected stale lock file cleaned up, stat err = %v", serr)
+	}
+
+	// 2. Explicit -admin attach must not adopt token or StateFile from a stale state file
+	//    even when the stale state file records os.Getpid() and matching AdminAddr.
+	selfStaleBytes, err := json.Marshal(adminapi.RuntimeState{
+		PID:       os.Getpid(),
+		AdminAddr: dummyAddr,
+		Token:     "stale-self-token",
+		StartedAt: time.Now().UTC(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(statePath, selfStaleBytes, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	optsExplicit, err := parseServerCLI([]string{"-attach", "-admin", dummyAddr}, io.Discard)
+	if err != nil {
+		t.Fatalf("parseServerCLI(-attach -admin): %v", err)
+	}
+	rcExplicit, err := resolveAttachRemoteConfig(optsExplicit)
+	if err != nil {
+		t.Fatalf("resolveAttachRemoteConfig(-attach -admin): %v", err)
+	}
+	if rcExplicit.Token != "" || rcExplicit.StateFile != "" {
+		t.Fatalf("expected explicit -admin attach not to adopt stale state file, got %+v", rcExplicit)
+	}
+
+	// 3. Bare start must NOT print the -attach hint when no process holds the lock.
+	if err := os.WriteFile(statePath, staleBytes, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	stdout.Reset()
+	stderr.Reset()
+	if code := runServer(nil, &stdout, &stderr, nil); code == 0 {
+		t.Fatal("expected bare invocation without PSK to exit non-zero")
+	}
+	if strings.Contains(stderr.String(), "rdp-broker-server -attach") {
+		t.Fatalf("stale state file with live non-owner PID triggered -attach hint:\n%s", stderr.String())
+	}
+
+	// 4. Flagged server start must succeed cleanly despite stale state file with live non-owner PID.
+	sigCh := make(chan os.Signal, 1)
+	go func() {
+		time.Sleep(80 * time.Millisecond)
+		sigCh <- os.Interrupt
+	}()
+	stdout.Reset()
+	stderr.Reset()
+	if code := runServer([]string{"-listen", "127.0.0.1:0", "-psk", "stale-non-owner-psk", "-replay-file=", "-tui=off"}, &stdout, &stderr, sigCh); code != 0 {
+		t.Fatalf("expected server to start cleanly despite stale live non-owner PID, exit=%d stderr=%s", code, stderr.String())
+	}
+
+	// 5. While a real lock holder holds AcquireRuntimeState, bare and flagged server start
+	//    must still print the -attach hint and exit non-zero.
+	liveLease, err := adminapi.AcquireRuntimeState(statePath, adminapi.RuntimeState{
+		PID:       nonOwnerCmd.Process.Pid,
+		AdminAddr: "127.0.0.1:19996",
+		Token:     "real-owner-token",
+	})
+	if err != nil {
+		t.Fatalf("AcquireRuntimeState: %v", err)
+	}
+	defer func() { _ = liveLease.Release() }()
+
+	stdout.Reset()
+	stderr.Reset()
+	if code := runServer(nil, &stdout, &stderr, nil); code == 0 {
+		t.Fatal("expected non-zero exit for bare start while real lock holder exists")
+	}
+	if !strings.Contains(stderr.String(), "rdp-broker-server -attach") {
+		t.Fatalf("expected -attach hint on bare start while lock held, got:\n%s", stderr.String())
+	}
+
+	stdout.Reset()
+	stderr.Reset()
+	if code := runServer([]string{"-listen", "127.0.0.1:0", "-psk", "stale-non-owner-psk", "-replay-file=", "-tui=off"}, &stdout, &stderr, nil); code == 0 {
+		t.Fatal("expected non-zero exit for flagged start while real lock holder exists")
+	}
+	if !strings.Contains(stderr.String(), "rdp-broker-server -attach") {
+		t.Fatalf("expected -attach hint on flagged start while lock held, got:\n%s", stderr.String())
+	}
+}
+
+func TestServerCLIRejectsEmptyPrintLinkAndUpdateFlagCombos(t *testing.T) {
+	t.Parallel()
+
+	if _, err := parseServerCLI([]string{"-psk", "test-psk", "-print-link", "   "}, io.Discard); err == nil {
+		t.Fatal("expected whitespace-only -print-link to be rejected")
+	}
+	for _, bad := range [][]string{
+		{"-update", "-admin", "127.0.0.1:9090"},
+		{"-update", "-tui=off"},
+		{"-psk", "test-psk", "-print-link", "1.2.3.4", "-admin", "127.0.0.1:9090"},
+		{"-psk", "test-psk", "-print-link", "1.2.3.4", "-tui=on"},
+	} {
+		if _, err := parseServerCLI(bad, io.Discard); err == nil {
+			t.Fatalf("parseServerCLI(%v) succeeded, want error", bad)
+		}
+	}
+}
+
+func TestServerCLIStartFailureClosesReplayFile(t *testing.T) {
+	dir := t.TempDir()
+	t.Chdir(dir)
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+
+	replayPath := filepath.Join(dir, "replay.log")
+	statePath := filepath.Join(dir, "server-daemon.json")
+	var stdout, stderr bytes.Buffer
+	code := runServer([]string{
+		"-listen", ln.Addr().String(),
+		"-psk", "test-start-failure-psk",
+		"-replay-file", replayPath,
+		"-state-file", statePath,
+		"-tui=off",
+	}, &stdout, &stderr, nil)
+	if code == 0 {
+		t.Fatalf("expected non-zero exit when listen address %s is already bound", ln.Addr().String())
+	}
+	// On Windows an unclosed replay file handle rejects os.Remove with sharing violation.
+	if err := os.Remove(replayPath); err != nil && !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected replay file handle to be closed on failed Start(), os.Remove(%q) = %v", replayPath, err)
+	}
 }

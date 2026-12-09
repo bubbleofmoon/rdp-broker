@@ -3,7 +3,6 @@ package client
 import (
 	"encoding/json"
 	"fmt"
-	"os"
 	"path/filepath"
 	"runtime"
 	"runtime/debug"
@@ -12,6 +11,7 @@ import (
 
 	"github.com/bubbleofmoon/rdp-broker/internal/obs"
 	"github.com/bubbleofmoon/rdp-broker/internal/proto"
+	"github.com/bubbleofmoon/rdp-broker/internal/securefile"
 	"github.com/bubbleofmoon/rdp-broker/internal/version"
 )
 
@@ -111,9 +111,9 @@ func (c *Client) BuildDiagnosticBundle(opts DiagnosticBundleOptions) DiagnosticB
 	redactor := c.logStore.Redactor()
 	snap := c.Snapshot().Redacted(redactor, opts.Privacy)
 
-	c.tunnel.mu.Lock()
-	cfg := c.tunnel.cfg
-	c.tunnel.mu.Unlock()
+	c.cfgMu.Lock()
+	cfg := c.cfg
+	c.cfgMu.Unlock()
 
 	pins := redactCertPinStrings(formatCertPins(cfg.CertPins), redactor, opts.Privacy)
 	if pins == nil {
@@ -169,15 +169,17 @@ func (c *Client) BuildDiagnosticBundle(opts DiagnosticBundleOptions) DiagnosticB
 }
 
 // ExportDiagnosticBundle writes a redacted DiagnosticBundle JSON file to path
-// (or ./rdp-broker-diag-<UTC>.json when path is empty) with mode 0600, returning
-// the written file path.
+// (or ./rdp-broker-diag-<UTC>.json when path is empty) as an owner-only file
+// (0600 on POSIX; protected owner-only DACL on Windows), returning the written
+// file path.
 func (c *Client) ExportDiagnosticBundle(path string, opts DiagnosticBundleOptions) (string, error) {
 	return WriteDiagnosticBundleFile(path, c.BuildDiagnosticBundle(opts))
 }
 
 // WriteDiagnosticBundleFile writes bundle as indented JSON to path (or
-// ./rdp-broker-diag-<UTC>.json when path is empty) with mode 0600 (on Unix),
-// returning the written file path.
+// ./rdp-broker-diag-<UTC>.json when path is empty) atomically as an owner-only
+// file (0600 on POSIX; protected owner-only DACL on Windows), returning the
+// written file path.
 func WriteDiagnosticBundleFile(path string, bundle DiagnosticBundle) (string, error) {
 	outPath := strings.TrimSpace(path)
 	if outPath == "" {
@@ -190,22 +192,8 @@ func WriteDiagnosticBundleFile(path string, bundle DiagnosticBundle) (string, er
 	}
 	data = append(data, '\n')
 
-	f, err := os.OpenFile(outPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
-	if err != nil {
-		return "", fmt.Errorf("open diagnostic bundle %s: %w", outPath, err)
-	}
-	if runtime.GOOS != "windows" {
-		if err := f.Chmod(0o600); err != nil {
-			_ = f.Close()
-			return "", fmt.Errorf("chmod diagnostic bundle %s: %w", outPath, err)
-		}
-	}
-	if _, err := f.Write(data); err != nil {
-		_ = f.Close()
+	if err := securefile.WriteOwnerOnlyFileAt(outPath, data); err != nil {
 		return "", fmt.Errorf("write diagnostic bundle %s: %w", outPath, err)
-	}
-	if err := f.Close(); err != nil {
-		return "", fmt.Errorf("close diagnostic bundle %s: %w", outPath, err)
 	}
 	return outPath, nil
 }

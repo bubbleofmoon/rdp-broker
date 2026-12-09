@@ -1,6 +1,7 @@
 package adminapi
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"io"
@@ -23,9 +24,18 @@ func DecodeJSONBody(w http.ResponseWriter, r *http.Request, maxBytes int64, dst 
 	if maxBytes <= 0 {
 		maxBytes = 1 << 20
 	}
-	var body io.Reader = io.LimitReader(r.Body, maxBytes+1)
+	var body io.Reader
 	if w != nil {
 		body = http.MaxBytesReader(w, r.Body, maxBytes)
+	} else {
+		raw, err := io.ReadAll(io.LimitReader(r.Body, maxBytes+1))
+		if err != nil {
+			return err
+		}
+		if int64(len(raw)) > maxBytes {
+			return errors.New("http: request body too large")
+		}
+		body = bytes.NewReader(raw)
 	}
 	dec := json.NewDecoder(body)
 	if err := dec.Decode(dst); err != nil {

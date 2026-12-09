@@ -307,9 +307,13 @@ func TestServerAdminNonLoopbackBindEnforcesTLSAndToken(t *testing.T) {
 		t.Fatal("srv.adminLoopback = true for 0.0.0.0:0, want false")
 	}
 
-	// Test the admin handler directly via httptest and wrapAdminListener on a loopback
+	// Test the admin handler directly via httptest and Host.StartWithListener on a loopback
 	// socket so ephemeral Go test binaries do not trigger Windows Defender Firewall prompts.
-	handler := srv.newAdminHTTPServer(srv.adminLoopback).Handler
+	host, err := srv.newAdminHost(srv.adminLoopback, time.Now().UTC())
+	if err != nil {
+		t.Fatalf("newAdminHost: %v", err)
+	}
+	handler := host.Handler()
 
 	req := httptest.NewRequest(http.MethodGet, "https://vps.example.test:9090/api/v1/status", nil)
 	rec := httptest.NewRecorder()
@@ -326,21 +330,17 @@ func TestServerAdminNonLoopbackBindEnforcesTLSAndToken(t *testing.T) {
 		t.Fatalf("authenticated non-loopback request = %d, want 200", rec.Code)
 	}
 
-	// Verify wrapAdminListener enforces TLS on non-loopback admin listeners.
+	// Verify Host.StartWithListener enforces TLS on non-loopback admin listeners.
 	rawLn, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatalf("net.Listen: %v", err)
 	}
-	tlsLn := srv.wrapAdminListener(rawLn)
-	adminSrv := srv.newAdminHTTPServer(srv.adminLoopback)
-	srvDone := make(chan struct{})
-	go func() {
-		defer close(srvDone)
-		_ = adminSrv.Serve(tlsLn)
-	}()
+	if err := host.StartWithListener(rawLn); err != nil {
+		_ = rawLn.Close()
+		t.Fatalf("StartWithListener: %v", err)
+	}
 	defer func() {
-		_ = adminSrv.Close()
-		<-srvDone
+		_ = host.Close()
 	}()
 
 	// Plaintext HTTP against the non-loopback TLS listener must fail.
@@ -760,7 +760,11 @@ func TestServerAdminStatusReportsVersion(t *testing.T) {
 		t.Fatalf("New: %v", err)
 	}
 	defer srv.Close()
-	handler := srv.newAdminHTTPServer(true).Handler
+	host, err := srv.newAdminHost(true, time.Now().UTC())
+	if err != nil {
+		t.Fatalf("newAdminHost: %v", err)
+	}
+	handler := host.Handler()
 
 	checkStatusVersion := func(want string) {
 		t.Helper()
@@ -877,9 +881,11 @@ func TestServerAdminLogLevelAndLinkEndpoints(t *testing.T) {
 		t.Fatalf("POST /api/v1/log-level debug = %d, body=%s", resp.StatusCode, body)
 	}
 	var lvlResp struct {
-		Level string `json:"level"`
+		OK       bool   `json:"ok"`
+		Level    string `json:"level"`
+		LogLevel string `json:"log_level"`
 	}
-	if err := json.Unmarshal([]byte(body), &lvlResp); err != nil || lvlResp.Level != "debug" {
+	if err := json.Unmarshal([]byte(body), &lvlResp); err != nil || !lvlResp.OK || lvlResp.Level != "debug" || lvlResp.LogLevel != "debug" {
 		t.Fatalf("unexpected log-level response: %q err=%v", body, err)
 	}
 	if got := srv.Status().LogLevel; got != "debug" {
@@ -887,8 +893,16 @@ func TestServerAdminLogLevelAndLinkEndpoints(t *testing.T) {
 	}
 
 	resp, body = doAdminPostJSON(t, base+"/api/v1/log-level", "", auth, "application/json", `{"level":"info"}`)
-	if resp.StatusCode != http.StatusOK || !strings.Contains(body, `"info"`) {
+	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("POST /api/v1/log-level info = %d, body=%s", resp.StatusCode, body)
+	}
+	lvlResp = struct {
+		OK       bool   `json:"ok"`
+		Level    string `json:"level"`
+		LogLevel string `json:"log_level"`
+	}{}
+	if err := json.Unmarshal([]byte(body), &lvlResp); err != nil || !lvlResp.OK || lvlResp.Level != "info" || lvlResp.LogLevel != "info" {
+		t.Fatalf("unexpected log-level info response: %q err=%v", body, err)
 	}
 	for _, bad := range []string{`{"level":"warn"}`, `{"level":""}`, `{bad-json`} {
 		resp, _ = doAdminPostJSON(t, base+"/api/v1/log-level", "", auth, "application/json", bad)
@@ -1009,7 +1023,11 @@ func TestServerAdminLogLevelAndLinkEndpoints(t *testing.T) {
 			t.Fatalf("New(unresolved): %v", err)
 		}
 		defer srvUnres.Close()
-		handler := srvUnres.newAdminHTTPServer(true).Handler
+		unresHost, err := srvUnres.newAdminHost(true, time.Now().UTC())
+		if err != nil {
+			t.Fatalf("newAdminHost(unresolved): %v", err)
+		}
+		handler := unresHost.Handler()
 		req := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:9090/api/v1/link", strings.NewReader(`{}`))
 		req.Header.Set("Authorization", "Bearer "+unresToken)
 		req.Header.Set("Content-Type", "application/json")
@@ -1042,5 +1060,25 @@ func TestConfigRejectsWhitespaceAdminToken(t *testing.T) {
 	}
 	if _, err := New(cfg); err == nil {
 		t.Fatal("New() succeeded with whitespace-only AdminToken, want error")
+	}
+}
+
+func TestServerWhitespaceAdminAddrStartsWithoutAdminHost(t *testing.T) {
+	t.Parallel()
+
+	srv, err := New(Config{
+		ListenAddr: "127.0.0.1:0",
+		PSK:        []byte("ws-admin-addr-psk"),
+		AdminAddr:  "   \t  ",
+	})
+	if err != nil {
+		t.Fatalf("New(whitespace AdminAddr): %v", err)
+	}
+	if err := srv.Start(); err != nil {
+		t.Fatalf("Start(whitespace AdminAddr): %v", err)
+	}
+	defer func() { _ = srv.Close() }()
+	if srv.AdminAddr() != nil {
+		t.Fatalf("AdminAddr() = %v, want nil", srv.AdminAddr())
 	}
 }

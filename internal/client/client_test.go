@@ -12,9 +12,6 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
-
-	"github.com/bubbleofmoon/rdp-broker/internal/proto"
-	"github.com/bubbleofmoon/rdp-broker/internal/transport"
 )
 
 func TestClientConfigValidate(t *testing.T) {
@@ -488,150 +485,6 @@ func TestClientSOCKS5AdmissionCap(t *testing.T) {
 	_ = held
 }
 
-func newTestPipeClientSession(t *testing.T, id uint32) (*transport.ClientSession, func()) {
-	t.Helper()
-	cConn, sConn := net.Pipe()
-	grant := proto.SessionGrant{Version: proto.GrantVersion, SessionID: id}
-	srvReady := make(chan *transport.ServerSession, 1)
-	go func() {
-		ss, err := transport.OpenServerSession(sConn, grant, log.New(io.Discard, "", 0))
-		if err != nil {
-			_ = sConn.Close()
-			return
-		}
-		srvReady <- ss
-	}()
-	gotGrant, err := proto.ReadSessionGrant(cConn)
-	if err != nil {
-		_ = cConn.Close()
-		_ = sConn.Close()
-		t.Fatalf("ReadSessionGrant: %v", err)
-	}
-	cs, err := transport.DialClientSession(cConn, gotGrant, transport.ClientSessionOptions{
-		ServerAddr: "127.0.0.1:3389",
-		Logger:     log.New(io.Discard, "", 0),
-	})
-	if err != nil {
-		_ = cConn.Close()
-		_ = sConn.Close()
-		t.Fatalf("DialClientSession: %v", err)
-	}
-	var ss *transport.ServerSession
-	select {
-	case ss = <-srvReady:
-	case <-time.After(2 * time.Second):
-		_ = cs.Close()
-		_ = sConn.Close()
-		t.Fatal("timed out waiting for OpenServerSession")
-	}
-	cleanup := func() {
-		_ = cs.Close()
-		_ = ss.Close()
-		_ = cConn.Close()
-		_ = sConn.Close()
-	}
-	t.Cleanup(cleanup)
-	return cs, cleanup
-}
-
-func TestTunnelSupersededReconnectDoesNotPublishStaleSession(t *testing.T) {
-	t.Parallel()
-
-	cfg := Config{
-		ServerAddr: "127.0.0.1:3389",
-		SOCKSAddr:  "127.0.0.1:0",
-		PSK:        []byte("superseded-psk"),
-		Insecure:   true,
-	}
-
-	t.Run("superseded_attempt_with_uncanceled_ctx_not_published", func(t *testing.T) {
-		s1, _ := newTestPipeClientSession(t, 1)
-		tun := newTunnel(cfg, log.New(io.Discard, "", 0), nil, nil)
-		defer tun.close()
-
-		tun.connectFn = func(context.Context, Config) (*transport.ClientSession, proto.ErrorCategory, error) {
-			return s1, "", nil
-		}
-
-		// Simulate the exact race window where beginReconnect cleared t.inFlight
-		// before attempt1's attemptCtx was canceled.
-		staleAttempt := &dialAttempt{done: make(chan struct{}), ctx: context.Background()}
-		tun.wg.Add(1)
-		tun.runDialAttempt(staleAttempt, staleAttempt.ctx, func() {}, cfg)
-
-		if staleAttempt.sess != nil {
-			t.Fatalf("staleAttempt.sess = %v, want nil when superseded", staleAttempt.sess)
-		}
-		if staleAttempt.err == nil {
-			t.Fatal("staleAttempt.err = nil, want non-nil error")
-		}
-		if !s1.IsClosed() {
-			t.Fatal("superseded ClientSession s1 was not closed")
-		}
-		tun.mu.Lock()
-		published := tun.sess
-		tun.mu.Unlock()
-		if published != nil {
-			t.Fatalf("tun.sess = %v, want nil (must not publish superseded session)", published)
-		}
-	})
-
-	t.Run("reconnect_replaces_in_flight_attempt_and_publishes_new_session", func(t *testing.T) {
-		s1, _ := newTestPipeClientSession(t, 101)
-		s2, _ := newTestPipeClientSession(t, 202)
-		tun := newTunnel(cfg, log.New(io.Discard, "", 0), nil, nil)
-		defer tun.close()
-
-		attempt1Entered := make(chan struct{})
-		releaseAttempt1 := make(chan struct{})
-		var calls atomic.Int32
-		tun.connectFn = func(ctx context.Context, _ Config) (*transport.ClientSession, proto.ErrorCategory, error) {
-			if calls.Add(1) == 1 {
-				close(attempt1Entered)
-				<-releaseAttempt1
-				return s1, "", nil
-			}
-			return s2, "", nil
-		}
-
-		type ensureRes struct {
-			sess *transport.ClientSession
-			err  error
-		}
-		res1Ch := make(chan ensureRes, 1)
-		go func() {
-			s, err := tun.ensureSession(context.Background())
-			res1Ch <- ensureRes{sess: s, err: err}
-		}()
-
-		<-attempt1Entered
-		if err := tun.beginReconnect(); err != nil {
-			t.Fatalf("beginReconnect: %v", err)
-		}
-
-		got2, err := tun.ensureSession(context.Background())
-		if err != nil {
-			t.Fatalf("ensureSession #2: %v", err)
-		}
-		if got2 != s2 {
-			t.Fatalf("ensureSession #2 returned session %v, want s2 (%v)", got2, s2)
-		}
-
-		close(releaseAttempt1)
-		res1 := <-res1Ch
-		if res1.err == nil || res1.sess != nil {
-			t.Fatalf("superseded ensureSession #1 = (%v, %v), want (nil, error)", res1.sess, res1.err)
-		}
-		if !s1.IsClosed() {
-			t.Fatal("superseded session s1 was not closed")
-		}
-		gotCurrent, err := tun.ensureSession(context.Background())
-		if err != nil || gotCurrent != s2 {
-			t.Fatalf("subsequent ensureSession = (%v, %v), want s2", gotCurrent, err)
-		}
-	})
-}
-
 func TestClientStartSetsConnectingSynchronously(t *testing.T) {
 	t.Parallel()
 
@@ -678,5 +531,52 @@ func TestClientStartSetsConnectingSynchronously(t *testing.T) {
 		if snap.State != StateConnecting {
 			t.Fatalf("iter %d immediate Snapshot().State after Start() = %q, want %q", i, snap.State, StateConnecting)
 		}
+	}
+}
+
+func TestClientConfigPoolSizeValidation(t *testing.T) {
+	t.Parallel()
+
+	base := func(pool int) Config {
+		return Config{
+			ServerAddr: "127.0.0.1:3389",
+			SOCKSAddr:  "127.0.0.1:0",
+			PSK:        []byte("pool-cfg-psk"),
+			Insecure:   true,
+			PoolSize:   pool,
+		}
+	}
+
+	for _, okPool := range []int{0, 1, 2, 8} {
+		if err := base(okPool).Validate(); err != nil {
+			t.Fatalf("Validate(PoolSize=%d) = %v, want nil", okPool, err)
+		}
+	}
+	for _, badPool := range []int{-1, 9} {
+		if err := base(badPool).Validate(); err == nil {
+			t.Fatalf("Validate(PoolSize=%d) = nil, want error", badPool)
+		}
+	}
+}
+
+func TestClientConfigRejectsBadServerAndSOCKSAndMasksNonLoopbackSOCKS(t *testing.T) {
+	t.Parallel()
+
+	badServer := Config{ServerAddr: "bad-host", SOCKSAddr: "127.0.0.1:1080", PSK: []byte("psk"), Insecure: true}
+	if err := badServer.Validate(); err == nil {
+		t.Fatal("expected invalid ServerAddr to fail Validate")
+	}
+	badSOCKS := Config{ServerAddr: "127.0.0.1:3389", SOCKSAddr: "127.0.0.1:abc", PSK: []byte("psk"), Insecure: true}
+	if err := badSOCKS.Validate(); err == nil {
+		t.Fatal("expected non-numeric SOCKSAddr port to fail Validate")
+	}
+
+	snap := ClientStatusSnapshot{
+		ServerAddr: "198.51.100.10:3389",
+		SOCKSAddr:  "0.0.0.0:1080",
+	}
+	masked := snap.Redacted(nil, true)
+	if masked.SOCKSAddr == "0.0.0.0:1080" || !strings.HasSuffix(masked.SOCKSAddr, ":1080") {
+		t.Fatalf("Redacted(privacy=true).SOCKSAddr = %q, want masked IP with :1080", masked.SOCKSAddr)
 	}
 }

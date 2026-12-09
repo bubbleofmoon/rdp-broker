@@ -1,6 +1,7 @@
 package tui
 
 import (
+	"context"
 	"fmt"
 	"strings"
 	"time"
@@ -11,7 +12,14 @@ import (
 	"github.com/bubbleofmoon/rdp-broker/internal/obs"
 )
 
-const toastAutoDismissTTL = 6 * time.Second
+const (
+	defaultTickInterval = 500 * time.Millisecond
+	toastAutoDismissTTL = 6 * time.Second
+	minLogBoxLines      = 4
+	footerReserveLines  = 2
+)
+
+type tickMsg time.Time
 
 type toastKind int
 
@@ -22,10 +30,18 @@ const (
 	toastError
 )
 
+type toastAction int
+
+const (
+	toastNoop toastAction = iota
+	toastSet
+	toastClear
+)
+
 type toastUpdate struct {
-	set  bool
-	kind toastKind
-	msg  string
+	action toastAction
+	kind   toastKind
+	msg    string
 }
 
 // dashboardShell encapsulates the shared terminal layout, log filtering/scrolling,
@@ -34,6 +50,9 @@ type toastUpdate struct {
 type dashboardShell struct {
 	width  int
 	height int
+
+	tickInterval time.Duration
+	update       updateState
 
 	logs          []obs.LogEntry
 	pausedLogs    []obs.LogEntry
@@ -45,7 +64,6 @@ type dashboardShell struct {
 	privacy    bool
 	showHelp   bool
 	toast      string
-	toastIsErr bool
 	toastKind  toastKind
 	toastSetAt time.Time
 	lastTick   time.Time
@@ -53,10 +71,15 @@ type dashboardShell struct {
 	quitting   bool
 }
 
-func newDashboardShell() dashboardShell {
+func newDashboardShell(tickInterval time.Duration, upd updateState) dashboardShell {
+	if tickInterval <= 0 {
+		tickInterval = defaultTickInterval
+	}
 	return dashboardShell{
-		width:  100,
-		height: 32,
+		width:        100,
+		height:       32,
+		tickInterval: tickInterval,
+		update:       upd,
 	}
 }
 
@@ -110,39 +133,31 @@ func (s *dashboardShell) onTick(now time.Time) {
 
 func (s *dashboardShell) clearToast() {
 	s.toast = ""
-	s.toastIsErr = false
 	s.toastKind = toastNone
 	s.toastSetAt = time.Time{}
 }
 
-func (s *dashboardShell) setToast(msg string, isErr bool) {
-	if strings.TrimSpace(msg) == "" {
+func (s *dashboardShell) clearNonErrorToast() {
+	if s.toastKind != toastError {
 		s.clearToast()
-		return
 	}
-	s.toast = obs.SanitizeTerminal(msg)
-	s.toastIsErr = isErr
-	if isErr {
-		s.toastKind = toastError
-	} else {
-		s.toastKind = toastInfo
-	}
-	s.toastSetAt = s.clockNow()
 }
 
-func (s *dashboardShell) setProgressToast(msg string) {
-	if strings.TrimSpace(msg) == "" {
+func (s *dashboardShell) setToast(kind toastKind, msg string) {
+	if kind == toastNone || strings.TrimSpace(msg) == "" {
 		s.clearToast()
 		return
 	}
+	if kind != toastProgress && kind != toastError {
+		kind = toastInfo
+	}
 	s.toast = obs.SanitizeTerminal(msg)
-	s.toastIsErr = false
-	s.toastKind = toastProgress
+	s.toastKind = kind
 	s.toastSetAt = s.clockNow()
 }
 
 func (s *dashboardShell) dismissErrorToast() bool {
-	if s.toast == "" || !s.toastIsErr {
+	if s.toast == "" || s.toastKind != toastError {
 		return false
 	}
 	s.clearToast()
@@ -150,25 +165,180 @@ func (s *dashboardShell) dismissErrorToast() bool {
 }
 
 func (s *dashboardShell) applyToast(u toastUpdate) {
-	if !u.set {
+	switch u.action {
+	case toastClear:
+		s.clearToast()
+	case toastSet:
+		s.setToast(u.kind, u.msg)
+	}
+}
+
+func tickCmdWithInterval(interval time.Duration) tea.Cmd {
+	if interval <= 0 {
+		interval = defaultTickInterval
+	}
+	return tea.Tick(interval, func(t time.Time) tea.Msg {
+		return tickMsg(t)
+	})
+}
+
+func (s dashboardShell) tickCmd() tea.Cmd {
+	return tickCmdWithInterval(s.tickInterval)
+}
+
+func (s *dashboardShell) handleTick(msg tickMsg, work func(now time.Time) tea.Cmd) tea.Cmd {
+	if s.quitting {
+		return nil
+	}
+	s.onTick(time.Time(msg))
+	nextTick := s.tickCmd()
+	if work == nil {
+		return nextTick
+	}
+	if extra := work(s.clockNow()); extra != nil {
+		return tea.Batch(nextTick, extra)
+	}
+	return nextTick
+}
+
+func (s *dashboardShell) triggerWithToast(fn func() (toastUpdate, tea.Cmd)) tea.Cmd {
+	s.showHelp = false
+	upd, cmd := fn()
+	s.applyToast(upd)
+	return cmd
+}
+
+func (s *dashboardShell) triggerUpdate(ctx context.Context, socksAddr string) tea.Cmd {
+	return s.triggerWithToast(func() (toastUpdate, tea.Cmd) {
+		return s.update.trigger(ctx, socksAddr)
+	})
+}
+
+func (s *dashboardShell) handleUpdateConfirmKey(msg tea.KeyMsg, ctx context.Context, socksAddr string) (bool, tea.Cmd) {
+	handled, upd, cmd := s.update.handleConfirmKey(msg, ctx, socksAddr, s.clockNow())
+	if handled {
+		s.applyToast(upd)
+	}
+	return handled, cmd
+}
+
+func (s *dashboardShell) handleUpdateMsg(msg tea.Msg) bool {
+	handled, upd := s.update.handleMsg(msg)
+	if handled {
+		s.applyToast(upd)
+	}
+	return handled
+}
+
+func (s dashboardShell) renderUpdateBanner(innerW int) string {
+	return s.update.renderBanner(innerW, s.spinFrame, s.clockNow())
+}
+
+func (s *dashboardShell) handleEsc(closeOverlay func() bool) {
+	if s.showHelp {
+		s.showHelp = false
 		return
 	}
-	switch u.kind {
-	case toastNone:
-		s.clearToast()
-	case toastProgress:
-		s.setProgressToast(u.msg)
-	case toastError:
-		s.setToast(u.msg, true)
-	default:
-		s.setToast(u.msg, false)
+	if closeOverlay != nil && closeOverlay() {
+		return
 	}
+	if s.filterQuery != "" {
+		s.clearFilter()
+		return
+	}
+	s.dismissErrorToast()
+}
+
+type shellKeyHooks struct {
+	ctx               context.Context
+	updateSOCKSAddr   string
+	onQuit            func()
+	handleTextEdit    func(tea.KeyMsg) (bool, tea.Cmd)
+	handlePreConfirm  func(tea.KeyMsg) (bool, tea.Cmd)
+	handlePostConfirm func(tea.KeyMsg) (bool, tea.Cmd)
+	closeOverlay      func() bool
+}
+
+// handleShellKey enforces the shared client/server key-precedence pipeline:
+// Ctrl+C -> text editing -> confirm prompts -> log scroll -> Esc -> shared single-key actions.
+func (s *dashboardShell) handleShellKey(msg tea.KeyMsg, h shellKeyHooks) (bool, tea.Cmd) {
+	if msg.Type == tea.KeyCtrlC {
+		if h.onQuit != nil {
+			h.onQuit()
+		}
+		s.quitting = true
+		return true, tea.Quit
+	}
+
+	if h.handleTextEdit != nil {
+		if handled, cmd := h.handleTextEdit(msg); handled {
+			return true, cmd
+		}
+	}
+	if s.filterEditing {
+		s.handleFilterEditKey(msg)
+		return true, nil
+	}
+
+	if h.handlePreConfirm != nil {
+		if handled, cmd := h.handlePreConfirm(msg); handled {
+			return true, cmd
+		}
+	}
+	if handled, cmd := s.handleUpdateConfirmKey(msg, h.ctx, h.updateSOCKSAddr); handled {
+		return true, cmd
+	}
+	if h.handlePostConfirm != nil {
+		if handled, cmd := h.handlePostConfirm(msg); handled {
+			return true, cmd
+		}
+	}
+
+	if s.handleLogScrollKey(msg) {
+		return true, nil
+	}
+
+	if msg.Type == tea.KeyEsc {
+		s.handleEsc(h.closeOverlay)
+		return true, nil
+	}
+
+	switch msg.String() {
+	case "q":
+		if h.onQuit != nil {
+			h.onQuit()
+		}
+		s.quitting = true
+		return true, tea.Quit
+	case "?":
+		s.showHelp = !s.showHelp
+		return true, nil
+	case "/":
+		s.filterEditing = true
+		s.showHelp = false
+		return true, nil
+	case "p":
+		s.togglePause()
+		return true, nil
+	case "u":
+		return true, s.triggerUpdate(h.ctx, h.updateSOCKSAddr)
+	}
+
+	return false, nil
+}
+
+func (s dashboardShell) logBoxLines(sections []string) int {
+	usedLines := 0
+	for _, sec := range sections {
+		usedLines += strings.Count(sec, "\n") + 1
+	}
+	return max(minLogBoxLines, s.effectiveHeight()-usedLines-footerReserveLines)
 }
 
 func (s *dashboardShell) clearFilter() {
 	s.filterQuery = ""
 	s.logScrollBack = 0
-	s.setToast("Log filter cleared", false)
+	s.setToast(toastInfo, "Log filter cleared")
 }
 
 func (s *dashboardShell) handleFilterEditKey(msg tea.KeyMsg) {
@@ -180,9 +350,9 @@ func (s *dashboardShell) handleFilterEditKey(msg tea.KeyMsg) {
 		s.filterEditing = false
 		s.logScrollBack = 0
 		if s.filterQuery == "" {
-			s.setToast("Log filter cleared", false)
+			s.setToast(toastInfo, "Log filter cleared")
 		} else {
-			s.setToast(fmt.Sprintf("Log filter: %q", s.filterQuery), false)
+			s.setToast(toastInfo, fmt.Sprintf("Log filter: %q", s.filterQuery))
 		}
 	case tea.KeyBackspace, tea.KeyDelete:
 		r := []rune(s.filterQuery)
@@ -231,19 +401,19 @@ func (s *dashboardShell) togglePause() {
 	if s.logsPaused {
 		s.pausedLogs = make([]obs.LogEntry, len(s.logs))
 		copy(s.pausedLogs, s.logs)
-		s.setToast("Log scroll paused", false)
+		s.setToast(toastInfo, "Log scroll paused")
 		return
 	}
 	s.pausedLogs = nil
-	s.setToast("Log scroll resumed", false)
+	s.setToast(toastInfo, "Log scroll resumed")
 }
 
 func (s *dashboardShell) togglePrivacy(onToast, offToast string) bool {
 	s.privacy = !s.privacy
 	if s.privacy {
-		s.setToast(onToast, false)
+		s.setToast(toastInfo, onToast)
 	} else {
-		s.setToast(offToast, false)
+		s.setToast(toastInfo, offToast)
 	}
 	return s.privacy
 }
@@ -329,7 +499,7 @@ func formatLogLine(e obs.LogEntry, innerW int) string {
 
 func (s dashboardShell) renderHelpBox(innerW int, lines []string) string {
 	for i := range lines {
-		lines[i] = truncateRunes(lines[i], innerW)
+		lines[i] = truncateANSI(lines[i], innerW)
 	}
 	return boxStyle.BorderForeground(colorBrand).Width(innerW + 2).Render(strings.Join(lines, "\n"))
 }
@@ -353,11 +523,11 @@ func (s dashboardShell) renderFooterBar(keys, confirmPrompt string, redactor *ob
 	toast = obs.SanitizeTerminal(toast)
 	var prefix, suffix string
 	var style lipgloss.Style
-	switch {
-	case s.toastIsErr || s.toastKind == toastError:
+	switch s.toastKind {
+	case toastError:
 		prefix = "✖ "
 		style = toastErrStyle
-	case s.toastKind == toastProgress:
+	case toastProgress:
 		prefix = spinnerGlyph(s.spinFrame) + " "
 		suffix = formatWaitElapsed(s.toastSetAt, s.clockNow())
 		style = toastProgressStyle

@@ -16,7 +16,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/bubbleofmoon/rdp-broker/internal/adminapi"
+	"github.com/bubbleofmoon/rdp-broker/internal/obs"
+	"github.com/bubbleofmoon/rdp-broker/internal/securefile"
 	"github.com/bubbleofmoon/rdp-broker/internal/version"
 )
 
@@ -160,6 +161,9 @@ type githubAsset struct {
 // Check queries GitHub Releases (respecting the 1-hour ETag cache unless force is true).
 // When socksAddr is non-empty, it overrides Options.SOCKSAddr for this call.
 func (u *Updater) Check(ctx context.Context, socksAddr string, force bool) (CheckResult, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	current := strings.TrimSpace(u.opts.CurrentVersion)
 	isDev := version.IsDev(current)
 	res := CheckResult{
@@ -172,9 +176,10 @@ func (u *Updater) Check(ctx context.Context, socksAddr string, force bool) (Chec
 	cached, hasCache := readCache(cPath)
 	if hasCache {
 		if ver, ok := parseStableSemver(cached.LatestVersion); ok {
-			if !force && !cached.CheckedAt.IsZero() && now.Sub(cached.CheckedAt) < CacheTTL {
+			age := now.Sub(cached.CheckedAt)
+			if !force && !cached.CheckedAt.IsZero() && age >= 0 && age < CacheTTL {
 				res.LatestVersion = ver.canonical()
-				res.ReleaseURL = cached.ReleaseURL
+				res.ReleaseURL = u.sanitizeReleaseURL(cached.ReleaseURL)
 				res.UpdateAvailable = isNewerStable(current, ver)
 				res.FromCache = true
 				return res, nil
@@ -210,6 +215,7 @@ func (u *Updater) Check(ctx context.Context, socksAddr string, force bool) (Chec
 	if resp.StatusCode == http.StatusNotModified && hasCache {
 		if ver, ok := parseStableSemver(cached.LatestVersion); ok {
 			cached.CheckedAt = now
+			cached.ReleaseURL = u.sanitizeReleaseURL(cached.ReleaseURL)
 			writeCache(cPath, cached)
 			res.LatestVersion = ver.canonical()
 			res.ReleaseURL = cached.ReleaseURL
@@ -240,7 +246,7 @@ func (u *Updater) Check(ctx context.Context, socksAddr string, force bool) (Chec
 	}
 
 	res.LatestVersion = ver.canonical()
-	res.ReleaseURL = rel.HTMLURL
+	res.ReleaseURL = u.sanitizeReleaseURL(rel.HTMLURL)
 	res.UpdateAvailable = isNewerStable(current, ver)
 	if len(rel.Assets) > 0 {
 		res.assetURLs = make(map[string]string, len(rel.Assets))
@@ -311,7 +317,7 @@ func (u *Updater) checkViaWebRedirect(ctx context.Context, socksAddr, current st
 	}
 
 	res.LatestVersion = ver.canonical()
-	res.ReleaseURL = resolved.String()
+	res.ReleaseURL = u.sanitizeReleaseURL(resolved.String())
 	res.UpdateAvailable = isNewerStable(current, ver)
 	writeCache(cachePath, cacheEntry{
 		LatestVersion: res.LatestVersion,
@@ -319,6 +325,17 @@ func (u *Updater) checkViaWebRedirect(ctx context.Context, socksAddr, current st
 		CheckedAt:     now,
 	})
 	return res, nil
+}
+
+func (u *Updater) sanitizeReleaseURL(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
+	}
+	if err := u.validateURLString(trimmed); err != nil {
+		return ""
+	}
+	return obs.SanitizeTerminal(trimmed)
 }
 
 func parseReleaseTagFromPath(p string) (string, bool) {
@@ -340,6 +357,9 @@ func parseReleaseTagFromPath(p string) (string, bool) {
 // it overrides Options.SOCKSAddr for this call. When expectedVersion is
 // non-empty, Update refuses to install a different version than confirmed.
 func (u *Updater) Update(ctx context.Context, socksAddr, expectedVersion string) (UpdateResult, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	var wantVer semver
 	hasExpected := strings.TrimSpace(expectedVersion) != ""
 	if hasExpected {
@@ -373,9 +393,9 @@ func (u *Updater) Update(ctx context.Context, socksAddr, expectedVersion string)
 	res.TargetPath = targetPath
 
 	targetDir := filepath.Dir(targetPath)
-	lock, err := adminapi.AcquireFileLock(targetPath + ".update.lock")
+	lock, err := securefile.AcquireFileLock(targetPath + ".update.lock")
 	if err != nil {
-		if errors.Is(err, adminapi.ErrLockContention) {
+		if errors.Is(err, securefile.ErrLockContention) {
 			return res, fmt.Errorf("%w for %s: %w", ErrUpdateInProgress, targetPath, err)
 		}
 		if errors.Is(err, os.ErrPermission) {
@@ -438,6 +458,14 @@ func (u *Updater) Update(ctx context.Context, socksAddr, expectedVersion string)
 	if err != nil {
 		return res, err
 	}
+	if runtime.GOOS != "windows" {
+		if err := tmpFile.Chmod(0o755); err != nil {
+			return res, fmt.Errorf("chmod staged binary: %w", err)
+		}
+	}
+	if err := tmpFile.Sync(); err != nil {
+		return res, fmt.Errorf("sync staged binary: %w", err)
+	}
 	if err := tmpFile.Close(); err != nil {
 		return res, fmt.Errorf("close staged binary: %w", err)
 	}
@@ -461,7 +489,16 @@ func (u *Updater) Update(ctx context.Context, socksAddr, expectedVersion string)
 
 func (u *Updater) resolveTargetPath() (string, error) {
 	if p := strings.TrimSpace(u.opts.TargetPath); p != "" {
-		return filepath.Abs(p)
+		abs, err := filepath.Abs(p)
+		if err != nil {
+			return "", err
+		}
+		if info, lerr := os.Lstat(abs); lerr == nil && info.Mode()&os.ModeSymlink != 0 {
+			if resolved, serr := filepath.EvalSymlinks(abs); serr == nil && strings.TrimSpace(resolved) != "" {
+				return resolved, nil
+			}
+		}
+		return abs, nil
 	}
 	exe, err := os.Executable()
 	if err != nil {

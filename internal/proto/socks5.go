@@ -1,6 +1,7 @@
 package proto
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"crypto/rand"
@@ -51,88 +52,140 @@ func ReadProxyDialStatus(r io.Reader) error {
 	return nil
 }
 
-const defaultSOCKS5HandshakeTimeout = 10 * time.Second
+const (
+	defaultSOCKS5HandshakeTimeout = 10 * time.Second
+	bufferedHeaderReaderSize      = 512
+)
 
-// AcceptSOCKS5 handles the local SOCKS5 handshake (CONNECT only) with a bounded
-// read deadline and clears the read deadline before returning for stream relay.
-// It returns the raw SOCKS target address bytes (ATYP || ADDR || PORT).
-func AcceptSOCKS5(conn net.Conn) (rawAddr []byte, err error) {
-	return acceptSOCKS5(conn, defaultSOCKS5HandshakeTimeout)
+var bufferedHeaderReaderPool = sync.Pool{
+	New: func() any {
+		return bufio.NewReaderSize(nil, bufferedHeaderReaderSize)
+	},
 }
 
-func acceptSOCKS5(conn net.Conn, timeout time.Duration) (rawAddr []byte, err error) {
+// ReadWithBufferedConn runs fn against a pooled 512-byte bufio.Reader backed
+// by conn under an optional read timeout, clears the read deadline before
+// returning, and wraps any unread buffered bytes in a PrefixConn.
+func ReadWithBufferedConn(conn net.Conn, timeout time.Duration, fn func(*bufio.Reader) error) (net.Conn, error) {
 	if timeout > 0 {
 		_ = conn.SetReadDeadline(time.Now().Add(timeout))
 		defer func() {
 			_ = conn.SetReadDeadline(time.Time{})
 		}()
 	}
-	var hdr [2]byte
-	if _, err := io.ReadFull(conn, hdr[:]); err != nil {
-		return nil, err
-	}
-	if hdr[0] != 0x05 {
-		return nil, errors.New("unsupported SOCKS version")
-	}
-	methods := make([]byte, hdr[1])
-	if _, err := io.ReadFull(conn, methods); err != nil {
-		return nil, err
-	}
-	if hdr[1] == 0 || !bytes.Contains(methods, []byte{0x00}) {
-		_, _ = conn.Write([]byte{0x05, 0xff})
-		return nil, errors.New("SOCKS5 client did not offer no-auth method (0x00)")
-	}
-	// No authentication required.
-	if _, err := conn.Write([]byte{0x05, 0x00}); err != nil {
-		return nil, err
-	}
+	br := bufferedHeaderReaderPool.Get().(*bufio.Reader)
+	br.Reset(conn)
+	defer func() {
+		br.Reset(nil)
+		bufferedHeaderReaderPool.Put(br)
+	}()
 
-	var req [4]byte
-	if _, err := io.ReadFull(conn, req[:]); err != nil {
+	if err := fn(br); err != nil {
 		return nil, err
 	}
-	if req[0] != 0x05 || req[1] != 0x01 {
-		_ = SendSOCKS5Reply(conn, 0x07)
-		return nil, errors.New("only CONNECT is supported")
+	if n := br.Buffered(); n > 0 {
+		leftover := make([]byte, n)
+		if _, err := io.ReadFull(br, leftover); err != nil {
+			return nil, err
+		}
+		return NewPrefixConn(conn, leftover), nil
 	}
+	return conn, nil
+}
 
-	switch req[3] {
-	case 0x01: // IPv4
-		rawAddr = make([]byte, 1+4+2)
-		rawAddr[0] = req[3]
-		if _, err := io.ReadFull(conn, rawAddr[1:]); err != nil {
-			return nil, err
-		}
-	case 0x03: // Domain
-		var dlen [1]byte
-		if _, err := io.ReadFull(conn, dlen[:]); err != nil {
-			return nil, err
-		}
-		if dlen[0] == 0 {
-			_ = SendSOCKS5Reply(conn, 0x01)
-			return nil, errors.New("empty domain name")
-		}
-		rawAddr = make([]byte, 1+1+int(dlen[0])+2)
-		rawAddr[0] = req[3]
-		rawAddr[1] = dlen[0]
-		if _, err := io.ReadFull(conn, rawAddr[2:]); err != nil {
-			return nil, err
-		}
-		if err := validateSOCKS5Domain(rawAddr[2 : 2+int(dlen[0])]); err != nil {
-			_ = SendSOCKS5Reply(conn, 0x01)
-			return nil, err
-		}
-	case 0x04: // IPv6
-		rawAddr = make([]byte, 1+16+2)
-		rawAddr[0] = req[3]
-		if _, err := io.ReadFull(conn, rawAddr[1:]); err != nil {
-			return nil, err
-		}
-	default:
-		_ = SendSOCKS5Reply(conn, 0x08)
-		return nil, fmt.Errorf("unsupported atyp: %d", req[3])
+// AcceptSOCKS5 handles the local SOCKS5 handshake (CONNECT only) with a bounded
+// read deadline and clears the read deadline before returning for stream relay.
+// It returns the raw SOCKS target address bytes (ATYP || ADDR || PORT) and the
+// net.Conn to relay from (wrapping any buffered pipelined bytes in PrefixConn).
+func AcceptSOCKS5(conn net.Conn) (rawAddr []byte, peer net.Conn, err error) {
+	return acceptSOCKS5(conn, defaultSOCKS5HandshakeTimeout)
+}
+
+func acceptSOCKS5(conn net.Conn, timeout time.Duration) ([]byte, net.Conn, error) {
+	if timeout > 0 {
+		_ = conn.SetWriteDeadline(time.Now().Add(timeout))
+		defer func() {
+			_ = conn.SetWriteDeadline(time.Time{})
+		}()
 	}
-	return rawAddr, nil
+	var rawAddr []byte
+	peer, err := ReadWithBufferedConn(conn, timeout, func(br *bufio.Reader) error {
+		var hdr [2]byte
+		if _, err := io.ReadFull(br, hdr[:]); err != nil {
+			return err
+		}
+		if hdr[0] != 0x05 {
+			return errors.New("unsupported SOCKS version")
+		}
+		var methodsBuf [255]byte
+		methods := methodsBuf[:hdr[1]]
+		if _, err := io.ReadFull(br, methods); err != nil {
+			return err
+		}
+		if hdr[1] == 0 || !bytes.Contains(methods, []byte{0x00}) {
+			_, _ = conn.Write([]byte{0x05, 0xff})
+			return errors.New("SOCKS5 client did not offer no-auth method (0x00)")
+		}
+		// No authentication required.
+		if _, err := conn.Write([]byte{0x05, 0x00}); err != nil {
+			return err
+		}
+
+		var req [4]byte
+		if _, err := io.ReadFull(br, req[:]); err != nil {
+			return err
+		}
+		if req[0] != 0x05 || req[1] != 0x01 {
+			_ = SendSOCKS5Reply(conn, 0x07)
+			return errors.New("only CONNECT is supported")
+		}
+
+		switch req[3] {
+		case 0x01: // IPv4
+			rawAddr = make([]byte, 1+4+2)
+			rawAddr[0] = req[3]
+			if _, err := io.ReadFull(br, rawAddr[1:]); err != nil {
+				return err
+			}
+		case 0x03: // Domain
+			var dlen [1]byte
+			if _, err := io.ReadFull(br, dlen[:]); err != nil {
+				return err
+			}
+			if dlen[0] == 0 {
+				_ = SendSOCKS5Reply(conn, 0x01)
+				return errors.New("empty domain name")
+			}
+			rawAddr = make([]byte, 1+1+int(dlen[0])+2)
+			rawAddr[0] = req[3]
+			rawAddr[1] = dlen[0]
+			if _, err := io.ReadFull(br, rawAddr[2:]); err != nil {
+				return err
+			}
+			if err := validateSOCKS5Domain(rawAddr[2 : 2+int(dlen[0])]); err != nil {
+				_ = SendSOCKS5Reply(conn, 0x01)
+				return err
+			}
+		case 0x04: // IPv6
+			rawAddr = make([]byte, 1+16+2)
+			rawAddr[0] = req[3]
+			if _, err := io.ReadFull(br, rawAddr[1:]); err != nil {
+				return err
+			}
+		default:
+			_ = SendSOCKS5Reply(conn, 0x08)
+			return fmt.Errorf("unsupported atyp: %d", req[3])
+		}
+		if binary.BigEndian.Uint16(rawAddr[len(rawAddr)-2:]) == 0 {
+			_ = SendSOCKS5Reply(conn, 0x01)
+			return errors.New("invalid zero port")
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, nil, err
+	}
+	return rawAddr, peer, nil
 }
 
 func SendSOCKS5Reply(conn net.Conn, rep byte) error {
@@ -357,8 +410,15 @@ func ReadStreamHeader(r io.Reader) (streamType byte, target string, err error) {
 		return 0, "", err
 	}
 	if padLen[0] > 0 {
-		if _, err := io.CopyN(io.Discard, r, int64(padLen[0])); err != nil {
-			return 0, "", err
+		if br, ok := r.(*bufio.Reader); ok {
+			if _, err := br.Discard(int(padLen[0])); err != nil {
+				return 0, "", err
+			}
+		} else {
+			var discard [256]byte
+			if _, err := io.ReadFull(r, discard[:padLen[0]]); err != nil {
+				return 0, "", err
+			}
 		}
 	}
 
@@ -387,7 +447,8 @@ func readSOCKS5Addr(r io.Reader) (string, error) {
 		if dlen[0] == 0 {
 			return "", errors.New("empty domain name")
 		}
-		dom := make([]byte, dlen[0])
+		var domBuf [255]byte
+		dom := domBuf[:dlen[0]]
 		if _, err := io.ReadFull(r, dom); err != nil {
 			return "", err
 		}
@@ -410,6 +471,9 @@ func readSOCKS5Addr(r io.Reader) (string, error) {
 		return "", err
 	}
 	port := binary.BigEndian.Uint16(portBuf[:])
+	if port == 0 {
+		return "", errors.New("invalid zero port")
+	}
 	return net.JoinHostPort(host, strconv.Itoa(int(port))), nil
 }
 
@@ -424,6 +488,9 @@ func validateSOCKS5Domain(dom []byte) error {
 		}
 		if b == ' ' {
 			return errors.New("invalid whitespace in domain name")
+		}
+		if b == ':' || b == '[' || b == ']' {
+			return errors.New("invalid address delimiter in domain name")
 		}
 		hasNonSpace = true
 	}

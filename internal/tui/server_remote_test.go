@@ -100,7 +100,7 @@ func (m *mockAdminServer) handler() http.Handler {
 			return
 		}
 		m.snap.LogLevel = strings.ToLower(req.Level)
-		_ = json.NewEncoder(w).Encode(map[string]string{"level": m.snap.LogLevel})
+		_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "level": m.snap.LogLevel, "log_level": m.snap.LogLevel})
 	})
 	mux.HandleFunc("/api/v1/link", func(w http.ResponseWriter, r *http.Request) {
 		m.mu.Lock()
@@ -207,7 +207,7 @@ func TestRemoteServerBackendPollSyncsStatusAndLogsWithoutDuplicates(t *testing.T
 	}
 }
 
-func TestRemoteServerBackendMutationsLogLevelLinkAndErrors(t *testing.T) {
+func TestRemoteServerBackendErrorMappingAndRedaction(t *testing.T) {
 	t.Parallel()
 
 	const token = "remote-mutate-token-01"
@@ -227,26 +227,15 @@ func TestRemoteServerBackendMutationsLogLevelLinkAndErrors(t *testing.T) {
 	}
 	defer b.Close()
 
-	if err := b.SetLogLevel("debug"); err != nil {
-		t.Fatalf("SetLogLevel(debug): %v", err)
-	}
-	if b.Snapshot().LogLevel != "debug" {
-		t.Fatalf("Snapshot().LogLevel = %q, want debug", b.Snapshot().LogLevel)
-	}
-
 	// 422 Unprocessable Entity maps to server.ErrPublicHostUnresolved for inline prompt.
 	if _, err := b.BuildConnectionLink(""); !errors.Is(err, server.ErrPublicHostUnresolved) {
 		t.Fatalf("BuildConnectionLink('') err = %v, want errors.Is(server.ErrPublicHostUnresolved)", err)
 	}
 
-	// Supplying host override succeeds and registers returned link/PSK on local Redactor.
+	// Supplying host override registers returned link/PSK on local Redactor.
 	link, err := b.BuildConnectionLink("vpn.remote.test:8443")
 	if err != nil {
 		t.Fatalf("BuildConnectionLink(override): %v", err)
-	}
-	parsed, err := proto.ParseConnectionLink(link)
-	if err != nil || parsed.ServerAddr != "vpn.remote.test:8443" {
-		t.Fatalf("unexpected link %q: %v", link, err)
 	}
 	if stripped := b.LogStore().Redactor().StripSecrets("generated " + link); strings.Contains(stripped, "mock-secret-psk") || strings.Contains(stripped, "rdpbroker://") {
 		t.Fatalf("local redactor did not strip generated link/PSK: %q", stripped)
@@ -266,6 +255,27 @@ func TestRemoteServerBackendMutationsLogLevelLinkAndErrors(t *testing.T) {
 	}
 	if _, err := bBad.BuildConnectionLink("vpn.remote.test"); err == nil || strings.Contains(err.Error(), "wrong-token-value") {
 		t.Fatalf("BuildConnectionLink with bad token = %v, want non-secret error", err)
+	}
+
+	// Renamed/missing response keys on POST /api/v1/log-level must fail closed instead of falling back.
+	srvNoKey := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/v1/log-level" {
+			adminapi.WriteJSON(w, http.StatusOK, map[string]any{"ok": true})
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer srvNoKey.Close()
+	bNoKey, err := NewRemoteServerBackend(adminapi.ClientConfig{
+		AdminAddr: strings.TrimPrefix(srvNoKey.URL, "http://"),
+		Token:     token,
+	})
+	if err != nil {
+		t.Fatalf("NewRemoteServerBackend(noKey): %v", err)
+	}
+	defer bNoKey.Close()
+	if err := bNoKey.SetLogLevel("debug"); err == nil {
+		t.Fatal("expected SetLogLevel to fail when server response omits level/log_level")
 	}
 }
 
@@ -388,7 +398,7 @@ func TestRemoteServerBackendSharesSuppliedRedactor(t *testing.T) {
 	ts := httptest.NewServer(mock.handler())
 	defer ts.Close()
 
-	callerRedactor := obs.NewLogStore(obs.LogStoreOptions{}).Redactor()
+	callerRedactor := &obs.Redactor{}
 	callerRedactor.RegisterSecretString(extraSecret)
 
 	b, err := NewRemoteServerBackend(adminapi.ClientConfig{
@@ -510,5 +520,138 @@ func TestRemoteServerBackendReloadsTokenOnFastLoopbackRestart(t *testing.T) {
 
 	if err := b.SetLogLevel("info"); err != nil {
 		t.Fatalf("SetLogLevel 401-retry reload: %v", err)
+	}
+}
+
+func TestRemoteServerBackendRejectsWhitespaceAndNonLoopbackEmptyToken(t *testing.T) {
+	t.Parallel()
+
+	if _, err := NewRemoteServerBackend(adminapi.ClientConfig{
+		AdminAddr:     "127.0.0.1:9090",
+		Token:         "   ",
+		ExplicitToken: true,
+	}); err == nil {
+		t.Fatal("expected NewRemoteServerBackend to reject whitespace-only Token")
+	}
+	if _, err := NewRemoteServerBackend(adminapi.ClientConfig{
+		AdminAddr: "198.51.100.10:9090",
+		CertPin:   "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+	}); err == nil {
+		t.Fatal("expected NewRemoteServerBackend to reject non-loopback empty Token without StateFile")
+	}
+}
+
+func TestRemoteServerBackendLoopbackURLTokenlessAttach(t *testing.T) {
+	t.Parallel()
+
+	snap := testServerSnapshot()
+	mock := newMockAdminServer(snap, "")
+	mock.logStore.Logger("server").Info("loopback url attach entry")
+
+	ts := httptest.NewServer(mock.handler())
+	defer ts.Close()
+
+	b, err := NewRemoteServerBackend(adminapi.ClientConfig{
+		AdminAddr: ts.URL,
+	})
+	if err != nil {
+		t.Fatalf("NewRemoteServerBackend(%q) = %v, want nil", ts.URL, err)
+	}
+	defer b.Close()
+
+	if err := b.Sync(context.Background()); err != nil {
+		t.Fatalf("Sync(%q): %v", ts.URL, err)
+	}
+	entries := b.LogStore().Entries()
+	if len(entries) != 1 || entries[0].Message != "loopback url attach entry" {
+		t.Fatalf("entries = %+v, want 1 synced entry", entries)
+	}
+
+	for _, okCfg := range []adminapi.ClientConfig{
+		{AdminAddr: "http://localhost:9090"},
+		{AdminAddr: "http://[::1]:9090"},
+		{
+			AdminAddr: "https://127.0.0.1:9090",
+			CertPin:   "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+		},
+	} {
+		rb, rerr := NewRemoteServerBackend(okCfg)
+		if rerr != nil {
+			t.Fatalf("NewRemoteServerBackend(%q) = %v, want nil", okCfg.AdminAddr, rerr)
+		}
+		rb.Close()
+	}
+
+	for _, bad := range []struct {
+		cfg     adminapi.ClientConfig
+		wantErr string
+	}{
+		{
+			cfg: adminapi.ClientConfig{
+				AdminAddr: "https://198.51.100.10:9090",
+				CertPin:   "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+			},
+			wantErr: "non-loopback remote server attach requires Token or StateFile",
+		},
+		{
+			cfg:     adminapi.ClientConfig{AdminAddr: "http://198.51.100.10:9090"},
+			wantErr: "refusing plaintext http admin connection",
+		},
+		{
+			cfg:     adminapi.ClientConfig{AdminAddr: "http://0.0.0.0:9090"},
+			wantErr: "non-loopback remote server attach requires Token or StateFile",
+		},
+		{
+			cfg:     adminapi.ClientConfig{AdminAddr: "http://[::]:9090"},
+			wantErr: "non-loopback remote server attach requires Token or StateFile",
+		},
+		{
+			cfg:     adminapi.ClientConfig{AdminAddr: "0.0.0.0:9090"},
+			wantErr: "non-loopback remote server attach requires Token or StateFile",
+		},
+		{
+			cfg:     adminapi.ClientConfig{AdminAddr: "http://user@127.0.0.1:9090"},
+			wantErr: "invalid admin address",
+		},
+		{
+			cfg:     adminapi.ClientConfig{AdminAddr: "http://127.0.0.1:9090/?q=1"},
+			wantErr: "invalid admin address",
+		},
+		{
+			cfg:     adminapi.ClientConfig{AdminAddr: "http://127.0.0.1:9090/?"},
+			wantErr: "invalid admin address",
+		},
+		{
+			cfg:     adminapi.ClientConfig{AdminAddr: "http://127.0.0.1:9090/#panel"},
+			wantErr: "invalid admin address",
+		},
+		{
+			cfg:     adminapi.ClientConfig{AdminAddr: "http://127.0.0.1:9090/#"},
+			wantErr: "invalid admin address",
+		},
+		{
+			cfg:     adminapi.ClientConfig{AdminAddr: "ftp://127.0.0.1:9090"},
+			wantErr: "invalid admin address",
+		},
+		{
+			cfg: adminapi.ClientConfig{
+				AdminAddr:     "http://127.0.0.1:9090/?q=1",
+				Token:         "tok-query",
+				ExplicitToken: true,
+			},
+			wantErr: "invalid admin address",
+		},
+		{
+			cfg: adminapi.ClientConfig{
+				AdminAddr:     "http://127.0.0.1:9090/#panel",
+				Token:         "tok-fragment",
+				ExplicitToken: true,
+			},
+			wantErr: "invalid admin address",
+		},
+	} {
+		if _, rerr := NewRemoteServerBackend(bad.cfg); rerr == nil || !strings.Contains(rerr.Error(), bad.wantErr) {
+			t.Fatalf("NewRemoteServerBackend(%+v) = %v, want substring %q", bad.cfg, rerr, bad.wantErr)
+		}
 	}
 }

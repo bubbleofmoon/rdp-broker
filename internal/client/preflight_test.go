@@ -120,28 +120,42 @@ func TestRunPreflightCancellationDuringX224AndTLS(t *testing.T) {
 		}
 		defer ln.Close()
 
-		accepted := make(chan net.Conn, 1)
+		accepted := make(chan struct{})
+		done := make(chan struct{})
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
 		go func() {
+			defer close(done)
 			c, err := ln.Accept()
-			if err == nil {
-				accepted <- c
+			if err != nil {
+				return
+			}
+			defer c.Close()
+			if _, err := proto.ReadTPKT(c); err == nil {
+				close(accepted)
+			}
+			<-ctx.Done()
+		}()
+
+		go func() {
+			select {
+			case <-accepted:
+				cancel()
+			case <-time.After(3 * time.Second):
+				cancel()
 			}
 		}()
 
-		ctx, cancel := context.WithCancel(context.Background())
-		time.AfterFunc(30*time.Millisecond, cancel)
 		report := RunPreflight(ctx, Config{
 			ServerAddr: ln.Addr().String(),
 			SOCKSAddr:  "127.0.0.1:0",
 			PSK:        []byte("preflight-cancel-psk"),
 			Insecure:   true,
 		}, PreflightOptions{Timeout: 5 * time.Second})
+		cancel()
+		_ = ln.Close()
+		<-done
 
-		select {
-		case c := <-accepted:
-			_ = c.Close()
-		default:
-		}
 		if report.Passed() {
 			t.Fatal("expected canceled preflight to fail")
 		}
@@ -180,16 +194,21 @@ func TestRunPreflightCancellationDuringX224AndTLS(t *testing.T) {
 			if _, err := c.Write(proto.X224ConnConfirm); err != nil {
 				return
 			}
+			// Wait for client to finish X.224 stage and begin TLS handshake (ClientHello).
+			var helloStart [1]byte
+			if _, err := io.ReadFull(c, helloStart[:]); err != nil {
+				return
+			}
 			close(stalledTLS)
-			// Hold TLS ClientHello unread until client cancels.
+			// Hold rest of TLS handshake unread until client cancels.
 			_, _ = io.Copy(io.Discard, c)
 		}()
 
 		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
 		go func() {
 			select {
 			case <-stalledTLS:
-				time.Sleep(25 * time.Millisecond)
 				cancel()
 			case <-time.After(3 * time.Second):
 				cancel()
@@ -202,6 +221,7 @@ func TestRunPreflightCancellationDuringX224AndTLS(t *testing.T) {
 			PSK:        []byte("preflight-cancel-psk"),
 			Insecure:   true,
 		}, PreflightOptions{Timeout: 5 * time.Second})
+		cancel()
 		_ = ln.Close()
 		<-done
 

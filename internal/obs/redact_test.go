@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"strings"
 	"testing"
+	"unicode/utf8"
 )
 
 func TestUnconditionalSecretRedaction(t *testing.T) {
@@ -110,6 +111,107 @@ func TestShortSecretRedactionDoesNotClobberUnrelatedTokens(t *testing.T) {
 	// Substring in normal message should not corrupt "RDP_BROKER_PSK" or "psk-file".
 	if got := r.StripSecrets("failed reading psk-file"); got != "failed reading psk-file" {
 		t.Fatalf("StripSecrets corrupted benign text: %q", got)
+	}
+
+	// Delimited short secrets (<6 chars) must still be redacted across messages and errors.
+	r2 := &Redactor{}
+	r2.RegisterSecret([]byte("psk"))
+	r2.RegisterSecretString("tok12")
+	r2.RegisterSecretString("a")
+	r2.RegisterSecretString("1234")
+	r2.RegisterSecretString("RED")
+	r2.RegisterSecretString("super-long-secret-token")
+	r2.RegisterSecretString("=") // punctuation-only secret stays exact-only
+
+	redactCases := []struct {
+		name string
+		in   string
+		want string
+	}{
+		{
+			name: "standalone_short",
+			in:   "tok12",
+			want: RedactedPlaceholder,
+		},
+		{
+			name: "key_value_and_bearer",
+			in:   "secret=psk key=tok12 Authorization: Bearer tok12",
+			want: "secret=" + RedactedPlaceholder + " key=" + RedactedPlaceholder + " Authorization: Bearer " + RedactedPlaceholder,
+		},
+		{
+			name: "short_base64_and_1byte",
+			in:   "header Bearer cHNr token=a b64=YQ== id=1234",
+			want: "header Bearer " + RedactedPlaceholder + " token=" + RedactedPlaceholder + " b64=" + RedactedPlaceholder + " id=" + RedactedPlaceholder,
+		},
+		{
+			name: "delimiters_quotes_parens_query",
+			in:   "bad=\"psk\", group=(tok12); ?k=a&n=1234",
+			want: "bad=\"" + RedactedPlaceholder + "\", group=(" + RedactedPlaceholder + "); ?k=" + RedactedPlaceholder + "&n=" + RedactedPlaceholder,
+		},
+		{
+			name: "preserve_compounds_and_paths",
+			in:   "failed reading psk-file from /etc/psk or C:\\tmp\\psk PORT=12345 tag=tok123 RDP_BROKER_PSK=ok rdp-broker.psk",
+			want: "failed reading psk-file from /etc/psk or C:\\tmp\\psk PORT=12345 tag=tok123 RDP_BROKER_PSK=ok rdp-broker.psk",
+		},
+		{
+			name: "preserve_unicode_word_neighbors",
+			in:   "日本語tok12日本語 and tok12!",
+			want: "日本語tok12日本語 and " + RedactedPlaceholder + "!",
+		},
+		{
+			name: "do_not_corrupt_placeholder_with_RED",
+			in:   "val=super-long-secret-token err=RED color=RED-flag",
+			want: "val=" + RedactedPlaceholder + " err=" + RedactedPlaceholder + " color=RED-flag",
+		},
+	}
+	for _, tc := range redactCases {
+		if got := r2.StripSecrets(tc.in); got != tc.want {
+			t.Fatalf("%s: StripSecrets(%q) = %q, want %q", tc.name, tc.in, got, tc.want)
+		}
+	}
+	if got := r2.StripAttrValue("op", "="); got != RedactedPlaceholder {
+		t.Fatalf("StripAttrValue exact punctuation secret = %q, want %q", got, RedactedPlaceholder)
+	}
+
+	// Decomposed combining marks must stay treated as word characters, not delimiters.
+	rMark := &Redactor{}
+	rMark.RegisterSecretString("cafe")
+	if got := rMark.StripSecrets("order=cafe\u0301 item=cafe!"); got != "order=cafe\u0301 item=[REDACTED]!" {
+		t.Fatalf("StripSecrets combining-mark handling = %q, want %q", got, "order=cafe\u0301 item=[REDACTED]!")
+	}
+
+	// Short invalid-UTF-8 binary secrets must not slice valid multibyte UTF-8 log text;
+	// their hex, base64, and exact forms still redact.
+	rBin := &Redactor{}
+	binSuffix := []byte{'a', 0xc3}
+	binPrefix := []byte{0xc3, 'a'}
+	rBin.RegisterSecret(binSuffix)
+	rBin.RegisterSecret(binPrefix)
+	utf8Line := "token=a\u00e9 and token=\u00e9a"
+	gotUTF8 := rBin.StripSecrets(utf8Line)
+	if !utf8.ValidString(gotUTF8) || gotUTF8 != utf8Line {
+		t.Fatalf("StripSecrets corrupted valid UTF-8 with binary short secret: got %q (%x), want %q", gotUTF8, gotUTF8, utf8Line)
+	}
+	if got := rBin.StripSecrets("hex=" + hex.EncodeToString(binSuffix) + " b64=" + base64.StdEncoding.EncodeToString(binSuffix)); got != "hex=[REDACTED] b64=[REDACTED]" {
+		t.Fatalf("StripSecrets failed to redact encoded binary short secret forms: %q", got)
+	}
+	if got := rBin.StripAttrValue("bin", string(binSuffix)); got != RedactedPlaceholder {
+		t.Fatalf("StripAttrValue exact binary short secret = %q, want %q", got, RedactedPlaceholder)
+	}
+}
+
+func TestShortSecretStripZeroAllocs(t *testing.T) {
+	r := &Redactor{}
+	r.RegisterSecret([]byte("psk"))
+	r.RegisterSecretString("tok12")
+	const benignCompound = "failed reading psk-file for RDP_BROKER_PSK"
+	allocs := testing.AllocsPerRun(50, func() {
+		if got := r.StripSecrets(benignCompound); got != benignCompound {
+			t.Fatalf("unexpected mutation: %q", got)
+		}
+	})
+	if allocs != 0 {
+		t.Fatalf("StripSecrets(benignCompound with short secrets) allocs = %.1f, want 0", allocs)
 	}
 }
 
@@ -277,3 +379,141 @@ func TestSanitizeTerminalControlAndANSIInjection(t *testing.T) {
 		t.Fatalf("SanitizeTerminal(%q) = %q", utf8Msg, got)
 	}
 }
+
+func TestStripSecretsFastPathParityAndZeroAllocs(t *testing.T) {
+	r := &Redactor{}
+	const secret = "super-secret-psk-12345"
+	const rawLink = "rdpbroker://link-secret@203.0.113.10:3389?pin=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+	r.RegisterLink(rawLink, []byte(secret))
+
+	cases := []struct {
+		name string
+		in   string
+		want string
+	}{
+		{
+			name: "benign_no_scheme",
+			in:   "[client] connected to 203.0.113.10:3389 (sessionID=deadbeef, transport=TCP)",
+			want: "[client] connected to 203.0.113.10:3389 (sessionID=deadbeef, transport=TCP)",
+		},
+		{
+			name: "secret_without_scheme",
+			in:   "handshake failed for psk=" + secret + " on 203.0.113.10:3389",
+			want: "handshake failed for psk=" + RedactedPlaceholder + " on 203.0.113.10:3389",
+		},
+		{
+			name: "partial_colon_slash_no_scheme",
+			in:   "path rdpbroker:/not-a-link ok",
+			want: "path rdpbroker:/not-a-link ok",
+		},
+		{
+			name: "uppercase_connection_link",
+			in:   "uri=RDPBROKER://other@198.51.100.2:3389?pin=abcd done",
+			want: "uri=" + RedactedPlaceholder + " done",
+		},
+		{
+			name: "other_scheme_preserved",
+			in:   "see https://example.com/docs and " + rawLink,
+			want: "see https://example.com/docs and " + RedactedPlaceholder,
+		},
+	}
+	for _, tc := range cases {
+		if got := r.StripSecrets(tc.in); got != tc.want {
+			t.Fatalf("%s: StripSecrets(%q) = %q, want %q", tc.name, tc.in, got, tc.want)
+		}
+	}
+
+	// Nil redactor still strips connection links and passes through benign lines.
+	if got := (*Redactor)(nil).StripSecrets("plain line"); got != "plain line" {
+		t.Fatalf("nil StripSecrets(plain) = %q", got)
+	}
+	if got := (*Redactor)(nil).StripSecrets("x " + rawLink); got != "x "+RedactedPlaceholder {
+		t.Fatalf("nil StripSecrets(link) = %q", got)
+	}
+
+	const normalLine = "[client] connected to 203.0.113.10:3389 (sessionID=deadbeef, transport=TCP)"
+	allocs := testing.AllocsPerRun(100, func() {
+		if got := r.StripSecrets(normalLine); got != normalLine {
+			t.Fatalf("unexpected mutation: %q", got)
+		}
+	})
+	if allocs != 0 {
+		t.Fatalf("StripSecrets(normalLine) allocs = %.1f, want 0", allocs)
+	}
+}
+
+func TestRedactorSanitizeError(t *testing.T) {
+	if got := (*Redactor)(nil).SanitizeError(nil); got != "" {
+		t.Fatalf("nil.SanitizeError(nil) = %q, want empty", got)
+	}
+	if got := (&Redactor{}).SanitizeError(nil); got != "" {
+		t.Fatalf("SanitizeError(nil) = %q, want empty", got)
+	}
+
+	linkErr := errString("dial rdpbroker://psk-val@203.0.113.1:3389?pin=abcd \x1b[31mboom\x07")
+	nilGot := (*Redactor)(nil).SanitizeError(linkErr)
+	if strings.Contains(nilGot, "psk-val") || strings.Contains(nilGot, "\x1b") || strings.Contains(nilGot, "\x07") {
+		t.Fatalf("nil.SanitizeError leaked secret/control bytes: %q", nilGot)
+	}
+	if !strings.Contains(nilGot, RedactedPlaceholder) || !strings.Contains(nilGot, `\x1b`) {
+		t.Fatalf("nil.SanitizeError missing redaction/escape markers: %q", nilGot)
+	}
+
+	r := &Redactor{}
+	r.RegisterSecretString("bearer-tok-99")
+	got := r.SanitizeError(errString("auth failed \r\nBearer bearer-tok-99"))
+	if strings.Contains(got, "bearer-tok-99") || strings.Contains(got, "\r") || strings.Contains(got, "\n") {
+		t.Fatalf("SanitizeError leaked secret/newline: %q", got)
+	}
+	if !strings.Contains(got, RedactedPlaceholder) || !strings.Contains(got, `\r\n`) {
+		t.Fatalf("SanitizeError unexpected output: %q", got)
+	}
+
+	benignErr := errString("connection refused")
+	allocs := testing.AllocsPerRun(50, func() {
+		if s := r.SanitizeError(benignErr); s != "connection refused" {
+			t.Fatalf("unexpected: %q", s)
+		}
+	})
+	if allocs != 0 {
+		t.Fatalf("SanitizeError(benignErr) allocs = %.1f, want 0", allocs)
+	}
+}
+
+func TestRedactEntryMasksHostBeforeSanitizeTerminal(t *testing.T) {
+	t.Parallel()
+
+	r := &Redactor{}
+	entry := LogEntry{
+		Seq:       1,
+		Level:     "INFO",
+		Component: "client",
+		Message:   "dial 198.51.100.42:3389 failed",
+		Attrs: []LogAttr{
+			{Key: "addr", Value: "198.51.100.42:3389"},
+			{Key: "target", Value: "198.51.100.42:3389"},
+			{Key: "cert_pin", Value: "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"},
+		},
+	}
+	got := r.RedactEntry(entry, true)
+	if strings.Contains(got.Message, "198.51.100.42") || strings.Contains(got.Attrs[0].Value, "198.51.100.42") || strings.Contains(got.Attrs[1].Value, "198.51.100.42") {
+		t.Fatalf("RedactEntry(privacy=true) failed to mask public IP: %+v", got)
+	}
+
+	priv := r.RedactText("[client] [PASS] connect psk=my-secret-val [2001:db8::1]:3389 [fe80::1%eth0]:8080 203.0.113.10:3389", true)
+	r2 := &Redactor{}
+	r2.RegisterSecretString("my-secret-val")
+	priv2 := r2.RedactText("[client] [PASS] psk=my-secret-val [2001:db8::1]:3389 [fe80::1%eth0]:8080 203.0.113.10:3389", true)
+	for _, wantKeep := range []string{"[client]", "[PASS]", "[REDACTED]", "<redacted-host>:3389", "<redacted-host>:8080"} {
+		if !strings.Contains(priv2, wantKeep) {
+			t.Fatalf("RedactText(privacy=true) corrupted or missed %q in %q", wantKeep, priv2)
+		}
+	}
+	if strings.Contains(priv, "203.0.113.10") || strings.Contains(priv2, "2001:db8::1") {
+		t.Fatalf("RedactText leaked IP: %q / %q", priv, priv2)
+	}
+}
+
+type errString string
+
+func (e errString) Error() string { return string(e) }

@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -17,6 +18,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -201,9 +203,17 @@ func TestE2EClientDaemonAdminAPIStreamingSpeedTestAndLeak(t *testing.T) {
 		}
 
 		// 4. Verify POST /api/v1/log-level and GET /api/v1/logs?since_seq=... with redaction.
-		rLvl, _ := clientAdminRequest(t, http.MethodPost, base+"/api/v1/log-level", st.Token, `{"level":"debug"}`)
+		rLvl, lvlBody := clientAdminRequest(t, http.MethodPost, base+"/api/v1/log-level", st.Token, `{"level":"debug"}`)
 		if rLvl.StatusCode != http.StatusOK {
 			t.Fatalf("POST /api/v1/log-level = %d", rLvl.StatusCode)
+		}
+		var lvlOut struct {
+			OK       bool   `json:"ok"`
+			Level    string `json:"level"`
+			LogLevel string `json:"log_level"`
+		}
+		if err := json.Unmarshal([]byte(lvlBody), &lvlOut); err != nil || !lvlOut.OK || lvlOut.Level != "debug" || lvlOut.LogLevel != "debug" {
+			t.Fatalf("unexpected POST /api/v1/log-level response: %q err=%v", lvlBody, err)
 		}
 		cl.LogStore().Logger("client").Info("e2e-daemon-log-1", "token", st.Token)
 		cl.LogStore().Logger("client").Debug("e2e-daemon-log-2", "psk", string(testPSK))
@@ -657,4 +667,183 @@ func TestE2EClientDaemonAttachDetachReattachShutdownAndLeak(t *testing.T) {
 
 	runCycle()
 	assertNoGoroutineLeak(t, baseline)
+}
+
+func TestE2EClientAttachAdapterAdminAPIContract(t *testing.T) {
+	logger, _ := newLogger(t)
+	srv, err := server.New(server.Config{
+		ListenAddr:   "127.0.0.1:0",
+		PSK:          testPSK,
+		AllowPrivate: true,
+		Logger:       logger,
+	})
+	if err != nil {
+		t.Fatalf("server.New: %v", err)
+	}
+	if err := srv.Start(); err != nil {
+		t.Fatalf("server.Start: %v", err)
+	}
+	defer srv.Close()
+
+	pin, err := proto.ParseCertPin(srv.CertPin())
+	if err != nil {
+		t.Fatalf("ParseCertPin: %v", err)
+	}
+	statePath := filepath.Join(t.TempDir(), "state", adminapi.ClientStateFile)
+	cl := client.New(client.Config{
+		ServerAddr: srv.Addr().String(),
+		SOCKSAddr:  "127.0.0.1:0",
+		PSK:        testPSK,
+		CertPins:   []proto.CertPin{pin},
+		AdminAddr:  "127.0.0.1:0",
+		StateFile:  statePath,
+		LogLevel:   "info",
+		Logger:     logger,
+	})
+	if err := cl.Start(); err != nil {
+		t.Fatalf("cl.Start: %v", err)
+	}
+	defer func() { _ = cl.Close() }()
+
+	fastOrigin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/latency":
+			w.WriteHeader(http.StatusNoContent)
+		case "/download":
+			w.Header().Set("Content-Type", "application/octet-stream")
+			_, _ = w.Write(bytes.Repeat([]byte("S"), 64*1024))
+		default:
+			_, _ = fmt.Fprintf(w, "ok:%s", r.URL.Path)
+		}
+	}))
+	defer fastOrigin.Close()
+
+	rc, err := tui.NewRemoteClient(adminapi.ClientConfig{StateFile: statePath})
+	if err != nil {
+		t.Fatalf("NewRemoteClient: %v", err)
+	}
+	defer rc.Close()
+
+	var adapter tui.Client = rc
+	ctx := context.Background()
+	if err := rc.Sync(ctx); err != nil {
+		t.Fatalf("initial Sync: %v", err)
+	}
+
+	// 1. Reconnect triggers POST /api/v1/reconnect on the real daemon and leaves SOCKS5 healthy.
+	if err := adapter.Reconnect(); err != nil {
+		t.Fatalf("adapter.Reconnect: %v", err)
+	}
+	if got := socksHTTPGet(t, cl.Addr().String(), fastOrigin.Listener.Addr().String(), "/after-reconnect"); got != "ok:/after-reconnect" {
+		t.Fatalf("post-reconnect socksHTTPGet = %q, want ok:/after-reconnect", got)
+	}
+
+	// 2. SetLogLevel updates the real daemon level and surfaces the normalized daemon response.
+	if err := adapter.SetLogLevel("DEBUG"); err != nil {
+		t.Fatalf("adapter.SetLogLevel(DEBUG): %v", err)
+	}
+	if got := adapter.Snapshot().LogLevel; got != "debug" {
+		t.Fatalf("adapter.Snapshot().LogLevel = %q, want debug", got)
+	}
+	if got := adapter.LogStore().Level(); got != slog.LevelDebug {
+		t.Fatalf("adapter.LogStore().Level() = %v, want debug", got)
+	}
+	if got := cl.LogStore().Level(); got != slog.LevelDebug {
+		t.Fatalf("cl.LogStore().Level() = %v, want debug", got)
+	}
+	if err := adapter.SetLogLevel("INFO"); err != nil {
+		t.Fatalf("adapter.SetLogLevel(INFO): %v", err)
+	}
+	if got := cl.LogStore().Level(); got != slog.LevelInfo {
+		t.Fatalf("cl.LogStore().Level() = %v, want info", got)
+	}
+
+	// 3. RunPreflight drives POST /api/v1/preflight end to end.
+	pf := adapter.RunPreflight(ctx, client.PreflightOptions{})
+	if !pf.Passed() || len(pf.Stages) < 4 {
+		t.Fatalf("adapter.RunPreflight failed: %+v", pf)
+	}
+
+	// 4. RunSpeedTest streams NDJSON progress + final report from the real daemon.
+	fastOpts := client.SpeedTestOptions{
+		LatencyURL:    fastOrigin.URL + "/latency",
+		DownloadURL:   fastOrigin.URL + "/download",
+		DownloadBytes: 64 * 1024,
+		MultiStreams:  2,
+		SkipUpload:    true,
+	}
+	var progressPhases []int
+	stRep := adapter.RunSpeedTest(ctx, fastOpts, func(p client.SpeedTestProgress) {
+		progressPhases = append(progressPhases, p.Phase)
+	})
+	if !stRep.Passed() || len(progressPhases) == 0 || stRep.SingleDownload.Bytes == 0 {
+		t.Fatalf("adapter.RunSpeedTest failed: rep=%+v phases=%v", stRep, progressPhases)
+	}
+
+	// 5. While a speedtest is in flight: concurrent RunPreflight / RunSpeedTest get 409 Conflict,
+	//    and cancelling the caller context cancels the daemon speedtest and origin request.
+	downloadStarted := make(chan struct{})
+	var startOnce sync.Once
+	originCancelled := make(chan struct{})
+	var cancelOnce sync.Once
+	var blockingHits atomic.Int32
+	blockingOrigin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/latency":
+			w.WriteHeader(http.StatusNoContent)
+		case "/download":
+			hit := blockingHits.Add(1)
+			startOnce.Do(func() { close(downloadStarted) })
+			<-r.Context().Done()
+			if hit == 1 {
+				cancelOnce.Do(func() { close(originCancelled) })
+			}
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer blockingOrigin.Close()
+
+	cancelCtx, cancelSpeed := context.WithCancel(ctx)
+	defer cancelSpeed()
+	blockingDone := make(chan client.SpeedTestReport, 1)
+	go func() {
+		blockingDone <- adapter.RunSpeedTest(cancelCtx, client.SpeedTestOptions{
+			LatencyURL:    blockingOrigin.URL + "/latency",
+			DownloadURL:   blockingOrigin.URL + "/download",
+			DownloadBytes: 1024 * 1024,
+			MultiStreams:  2,
+			SkipUpload:    true,
+		}, nil)
+	}()
+
+	select {
+	case <-downloadStarted:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for active speedtest to start on daemon")
+	}
+
+	pfConflict := adapter.RunPreflight(ctx, client.PreflightOptions{})
+	if pfConflict.Passed() || !pfConflict.Conflict {
+		t.Fatalf("expected RunPreflight 409 Conflict during active speedtest, got %+v", pfConflict)
+	}
+	stConflict := adapter.RunSpeedTest(ctx, fastOpts, nil)
+	if stConflict.Passed() || !stConflict.Conflict {
+		t.Fatalf("expected RunSpeedTest 409 Conflict during active speedtest, got %+v", stConflict)
+	}
+
+	cancelSpeed()
+	select {
+	case <-originCancelled:
+	case <-time.After(5 * time.Second):
+		t.Fatal("daemon did not propagate speedtest HTTP request cancellation to origin")
+	}
+	select {
+	case rep := <-blockingDone:
+		if !rep.Cancelled {
+			t.Fatalf("expected Cancelled=true after cancelSpeed(), got %+v", rep)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for cancelled RunSpeedTest to return")
+	}
 }

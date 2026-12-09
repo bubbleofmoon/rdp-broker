@@ -14,6 +14,10 @@ param(
 
 $ErrorActionPreference = "Stop"
 
+if (-not [string]::IsNullOrWhiteSpace($E2E) -and (-not [string]::IsNullOrWhiteSpace($Run) -or $Pkg.Count -gt 0)) {
+    throw "cannot combine -E2E with -Run or -Pkg"
+}
+
 function Invoke-GoTestWithTimingWarn {
     param(
         [string[]]$TestArgs,
@@ -28,12 +32,12 @@ function Invoke-GoTestWithTimingWarn {
     if ($rc -ne 0) {
         throw "go test failed with exit $rc"
     }
-    $noTestsMatched = $false
+    $ranAnyPackageTests = $false
     foreach ($line in $lines) {
-        if ($line -match '\[no tests to run\]') {
-            $noTestsMatched = $true
-        }
         if ($line -match '^ok\s+(\S+)\s+([0-9]+(?:\.[0-9]+)?)s\b') {
+            if ($line -notmatch '\[no tests to run\]') {
+                $ranAnyPackageTests = $true
+            }
             $pkgName = $Matches[1]
             $sec = [double]$Matches[2]
             $threshold = if ($pkgName -match '/internal/(updater|e2e)($|/)') { 35.0 } else { 15.0 }
@@ -42,8 +46,8 @@ function Invoke-GoTestWithTimingWarn {
             }
         }
     }
-    if ($RequireTests -and $noTestsMatched) {
-        throw "go test matched no tests ([no tests to run])"
+    if ($RequireTests -and -not $ranAnyPackageTests) {
+        throw "go test matched no tests in any package ([no tests to run])"
     }
 }
 
@@ -100,8 +104,8 @@ function Invoke-WSLRaceTests {
     }
     $targetArgs = ($Targets -join " ")
     Write-Host "[check] go test -race -count=1 (via WSL: $targetArgs)"
-    $raceCmd = 'export PATH="/usr/local/go/bin:$HOME/go/bin:$HOME/.local/go/bin:$PATH" && cd ''' + $wslPath + ''' && go test -race -count=1 ' + $targetArgs
-    & wsl -e bash -lc $raceCmd
+    $raceScript = 'export PATH="/usr/local/go/bin:$HOME/go/bin:$HOME/.local/go/bin:$PATH" && cd "$1" && shift && go test -race -count=1 "$@"'
+    & wsl -e bash -lc $raceScript bash $wslPath @Targets
     if ($LASTEXITCODE -ne 0) { throw "WSL go test -race failed with exit $LASTEXITCODE" }
 }
 
@@ -151,8 +155,23 @@ function Invoke-WSLLinuxTests {
             }
 
             Write-Host "[check] linux/amd64 run (via WSL) $pkg"
-            $bashCmd = 'tmpbin="/tmp/' + $binName + '"; trap ''rm -f "$tmpbin"'' EXIT; cp "' + $wslBin + '" "$tmpbin" && chmod +x "$tmpbin" && cd "' + $wslPkgDir + '" && "$tmpbin" -test.count=1'
-            & wsl -e bash -lc $bashCmd
+            $wslRunnerWin = Join-Path $tmpDir "wsl-run.sh"
+            $bashScript = @'
+#!/bin/bash
+set -eu
+tmpbin="$(mktemp "/tmp/${1}.XXXXXX")" || exit 1
+trap 'rm -f "$tmpbin"' EXIT
+cp "$2" "$tmpbin"
+chmod +x "$tmpbin"
+cd "$3"
+"$tmpbin" -test.count=1
+'@
+            [System.IO.File]::WriteAllText($wslRunnerWin, ($bashScript -replace "`r`n", "`n"), (New-Object System.Text.UTF8Encoding($false)))
+            $wslRunnerPath = (& wsl -e wslpath -a ($wslRunnerWin -replace '\\', '/')).Trim()
+            if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($wslRunnerPath)) {
+                throw "failed to translate '$wslRunnerWin' via wslpath"
+            }
+            & wsl -e bash $wslRunnerPath $binName $wslBin $wslPkgDir
             if ($LASTEXITCODE -ne 0) { throw "WSL linux test for $pkg failed with exit $LASTEXITCODE" }
         }
         if ($ran -eq 0) {
@@ -191,6 +210,10 @@ To run the Go race detector on Windows, either:
 
 Resolve-GoBin
 
+if ($Pkg.Count -gt 0) {
+    $Pkg = @($Pkg | ForEach-Object { $_ -split ',' } | ForEach-Object { $_.Trim() } | Where-Object { $_ -ne '' })
+}
+
 $useNativeRace = $false
 $useWSLRace = $false
 if ($Race) {
@@ -207,12 +230,87 @@ $repoRoot = Split-Path -Parent $PSScriptRoot
 $modDir = if (Test-Path (Join-Path $repoRoot "go.mod")) { $repoRoot } else { Join-Path $repoRoot "rdp-broker" }
 
 Write-Host "[check] PowerShell script syntax"
-foreach ($psFile in Get-ChildItem -Path $PSScriptRoot -Filter "*.ps1") {
+$psFiles = @()
+$psFiles += Get-ChildItem -Path $PSScriptRoot -Filter "*.ps1"
+$installContribDir = Join-Path $modDir "contrib\install"
+if (Test-Path $installContribDir) {
+    $psFiles += Get-ChildItem -Path $installContribDir -Filter "*.ps1"
+}
+foreach ($psFile in $psFiles) {
     $parseErrors = $null
-    [void][System.Management.Automation.Language.Parser]::ParseFile($psFile.FullName, [ref]$null, [ref]$parseErrors)
+    $psAst = [System.Management.Automation.Language.Parser]::ParseFile($psFile.FullName, [ref]$null, [ref]$parseErrors)
     if ($parseErrors -and $parseErrors.Count -gt 0) {
         $parseErrors | ForEach-Object { Write-Host "$($psFile.Name):$($_.Extent.StartLineNumber): $($_.Message)" }
         throw "PowerShell syntax error(s) in $($psFile.Name)"
+    }
+    $badTypeAsts = $psAst.FindAll({
+        param($node)
+        if ($node -is [System.Management.Automation.Language.TypeExpressionAst]) {
+            return $node.TypeName.FullName -ieq 'System.IO.FileSystemRights'
+        }
+        if ($node -is [System.Management.Automation.Language.TypeConstraintAst]) {
+            return $node.TypeName.FullName -ieq 'System.IO.FileSystemRights'
+        }
+        return $false
+    }, $true)
+    foreach ($bt in $badTypeAsts) {
+        if ($bt.Extent.StartScriptPosition.Line -notmatch '#\s*check:allow-io-filesystemrights') {
+            Write-Host "$($psFile.FullName):$($bt.Extent.StartLineNumber): $($bt.Extent.Text)"
+            throw "invalid System.IO FileSystemRights type reference in $($psFile.Name) (use System.Security.AccessControl.FileSystemRights)"
+        }
+    }
+}
+
+$shFiles = @()
+if (Test-Path $installContribDir) {
+    $shFiles += Get-ChildItem -Path $installContribDir -Filter "*.sh"
+}
+$preCommitHook = Join-Path $repoRoot ".githooks\pre-commit"
+if (Test-Path $preCommitHook) {
+    $shFiles += Get-Item -Path $preCommitHook
+}
+if ($shFiles.Count -gt 0) {
+    Write-Host "[check] shell script chmod fail-closed & syntax check"
+    $chmodHits = $shFiles | Select-String -Pattern '\bchmod\b[^\r\n]*\|\|\s*true' |
+        Where-Object { $_.Line -notmatch '#\s*check:allow-chmod-ignore' }
+    if ($chmodHits) {
+        $chmodHits | ForEach-Object { Write-Host "$($_.Path):$($_.LineNumber): $($_.Line.Trim())" }
+        throw "fail-open chmod (... || true) found in shell script (fail closed or annotate # check:allow-chmod-ignore)"
+    }
+
+    $useWSLSh = $false
+    $useNativeSh = $false
+    $wslCmdInfo = Get-Command wsl -ErrorAction SilentlyContinue
+    if ($wslCmdInfo) {
+        $prevErr = $ErrorActionPreference
+        $ErrorActionPreference = "Continue"
+        try {
+            & wsl -e sh -c "exit 0" *> $null
+            if ($LASTEXITCODE -eq 0) { $useWSLSh = $true }
+        }
+        finally {
+            $global:LASTEXITCODE = 0
+            $ErrorActionPreference = $prevErr
+        }
+    }
+    if (-not $useWSLSh -and (Get-Command sh -ErrorAction SilentlyContinue)) {
+        $useNativeSh = $true
+    }
+    if ($useWSLSh -or $useNativeSh) {
+        foreach ($shFile in $shFiles) {
+            if ($useWSLSh) {
+                $wslShPath = (& wsl -e wslpath -a ($shFile.FullName -replace '\\', '/')).Trim()
+                if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($wslShPath)) {
+                    throw "failed to translate '$($shFile.FullName)' via wslpath"
+                }
+                & wsl -e sh -n $wslShPath
+            } else {
+                & sh -n $shFile.FullName
+            }
+            if ($LASTEXITCODE -ne 0) { throw "sh -n syntax check failed for $($shFile.FullName) (exit $LASTEXITCODE)" }
+        }
+    } else {
+        Write-Warning "[check][skip] neither WSL sh nor native sh found on PATH; skipping sh -n syntax check"
     }
 }
 
@@ -308,6 +406,18 @@ try {
         }
     }
 
+    if (Test-Path $installContribDir) {
+        Write-Host "[check] installer HTTP redirect & release asset matrix check"
+        $installerCheckScript = Join-Path $PSScriptRoot "check_installers.go"
+        $installerCheckArgs = @("run", $installerCheckScript, "-self-test", "-install-dir", $installContribDir)
+        $releaseWorkflow = Join-Path $repoRoot ".github\workflows\release.yml"
+        if (Test-Path $releaseWorkflow) {
+            $installerCheckArgs += @("-release-workflow", $releaseWorkflow)
+        }
+        & go @installerCheckArgs
+        if ($LASTEXITCODE -ne 0) { throw "installer check failed with exit $LASTEXITCODE" }
+    }
+
     Write-Host "[check] non-test error-string match check"
     $errStrHits = Get-ChildItem -Path $modDir -Include "*.go" -Exclude "*_test.go" -Recurse |
         Select-String -Pattern 'strings\.Contains\([^,]*\.Error\(\)' |
@@ -362,12 +472,32 @@ try {
         Write-Host "[check] TUI direct toast assignment check"
         $toastHits = Get-ChildItem -Path $tuiDir -Filter "*.go" |
             Where-Object { $_.Name -ne "shell.go" -and $_.Name -notlike "*_test.go" } |
-            Select-String -Pattern '\.toast\s*=' |
+            Select-String -Pattern '\.toast[A-Za-z0-9_]*\s*(?:\+=|=(?!=))' |
             Where-Object { $_.Line -notmatch '//\s*check:allow-toast-assign' }
         if ($toastHits) {
             $toastHits | ForEach-Object { Write-Host "$($_.Path):$($_.LineNumber): $($_.Line.Trim())" }
-            throw "direct .toast assignment found outside shell.go (use setToast/setProgressToast/applyToast or annotate // check:allow-toast-assign)"
+            throw "direct toast field assignment found outside shell.go (use setToast/applyToast/clearToast or annotate // check:allow-toast-assign)"
         }
+    }
+
+    Write-Host "[check] duplicate Windows extended-path prefix check"
+    $securefileDir = (Join-Path $modDir "internal\securefile") + [IO.Path]::DirectorySeparatorChar
+    $extPathHits = Get-ChildItem -Path $modDir -Include "*.go" -Exclude "*_test.go" -Recurse |
+        Where-Object { -not $_.FullName.StartsWith($securefileDir, [System.StringComparison]::OrdinalIgnoreCase) } |
+        Select-String -Pattern '(?:"\\\\\\\\\?\\\\|`\\\\\?\\)' |
+        Where-Object { $_.Line -notmatch '//\s*check:allow-win-long-path' }
+    if ($extPathHits) {
+        $extPathHits | ForEach-Object { Write-Host "$($_.Path):$($_.LineNumber): $($_.Line.Trim())" }
+        throw "raw Windows extended-path literal found outside internal/securefile (use securefile helpers or annotate // check:allow-win-long-path)"
+    }
+
+    Write-Host "[check] throwaway LogStore redactor allocation check"
+    $throwawayHits = Get-ChildItem -Path $modDir -Include "*.go" -Recurse |
+        Select-String -Pattern 'obs\.NewLogStore\([^)]*\)\.Redactor\s*\(' |
+        Where-Object { $_.Line -notmatch '//\s*check:allow-throwaway-logstore' }
+    if ($throwawayHits) {
+        $throwawayHits | ForEach-Object { Write-Host "$($_.Path):$($_.LineNumber): $($_.Line.Trim())" }
+        throw "throwaway obs.NewLogStore(...).Redactor() allocation found (use &obs.Redactor{} directly or annotate // check:allow-throwaway-logstore)"
     }
 
     $unitPkgs = @(& go list ./... | Where-Object { $_ -notmatch '/internal/e2e($|/)' })

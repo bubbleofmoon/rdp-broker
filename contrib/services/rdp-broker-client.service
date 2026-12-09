@@ -5,13 +5,8 @@ Wants=network-online.target
 
 [Service]
 Type=simple
-# Store RDP_BROKER_LINK or RDP_BROKER_PSK in ~/.config/rdp-broker/client.env (chmod 0600)
-# rather than passing secrets on the ExecStart command line.
-EnvironmentFile=%h/.config/rdp-broker/client.env
-ExecStart=%h/.local/bin/rdp-broker-client -daemon -socks 127.0.0.1:1080
-ExecStop=%h/.local/bin/rdp-broker-client -stop
-# Note: in -attach post-update [R] exits with code 75 (EX_TEMPFAIL) so
-# Restart=on-failure restarts the daemon on the new binary, while -stop / Shift+Q exits 0.
+ExecStart="/home/REPLACE_WITH_USERNAME/.local/bin/rdp-broker-client" "-daemon" "-link-file" "/home/REPLACE_WITH_USERNAME/.config/rdp-broker/client.link" "-socks" "127.0.0.1:1080"
+ExecStop="/home/REPLACE_WITH_USERNAME/.local/bin/rdp-broker-client" "-stop"
 Restart=on-failure
 RestartSec=5s
 

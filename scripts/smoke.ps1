@@ -25,6 +25,32 @@ function Get-FreeTCPPort {
     return $p
 }
 
+function Wait-TcpPort {
+    param(
+        [string]$HostName = "127.0.0.1",
+        [int]$Port,
+        [int]$Attempts = 40,
+        [int]$DelayMs = 75
+    )
+    for ($i = 0; $i -lt $Attempts; $i++) {
+        $c = New-Object System.Net.Sockets.TcpClient
+        try {
+            $iar = $c.BeginConnect($HostName, $Port, $null, $null)
+            if ($iar.AsyncWaitHandle.WaitOne(150, $false) -and $c.Connected) {
+                $c.EndConnect($iar)
+                return
+            }
+        }
+        catch {
+        }
+        finally {
+            $c.Dispose()
+        }
+        Start-Sleep -Milliseconds $DelayMs
+    }
+    throw "Timed out waiting for TCP listener ${HostName}:$Port"
+}
+
 function Wait-LogMatch {
     param(
         [string]$Path,
@@ -71,6 +97,64 @@ function Wait-FileExists {
     throw "Timed out waiting for non-empty file $Path"
 }
 
+function Assert-OwnerOnlyWindowsAcl {
+    param(
+        [string]$TargetPath,
+        [switch]$IsDirectory
+    )
+    $identity = [System.Security.Principal.WindowsIdentity]::GetCurrent()
+    $currentUserSid = $identity.User.Value
+    $currentUserName = $identity.Name
+
+    $icaclsLines = @(& icacls.exe $TargetPath 2>&1)
+    $icaclsText = ($icaclsLines | Out-String)
+    if ($LASTEXITCODE -ne 0) {
+        throw "icacls.exe failed on ${TargetPath}:`n$icaclsText"
+    }
+    if ($icaclsText -match '\(I\)|BUILTIN\\Users|Everyone|Authenticated Users') {
+        throw "Unexpected inherited or broad ACE on ${TargetPath}:`n$icaclsText"
+    }
+
+    $escapedPath = [regex]::Escape($TargetPath)
+    $escapedUser = [regex]::Escape($currentUserName)
+    $escapedSid = [regex]::Escape($currentUserSid)
+    $sawAce = $false
+    foreach ($rawLine in $icaclsLines) {
+        $line = [string]$rawLine
+        if ([string]::IsNullOrWhiteSpace($line)) { continue }
+        if ($line -match '^\s*Successfully processed \d+ files') { continue }
+        $acePart = ($line -replace "^$escapedPath\s*", "").Trim()
+        if ([string]::IsNullOrWhiteSpace($acePart)) { continue }
+        $sawAce = $true
+        if ($acePart -notmatch "^(?i)(?:$escapedUser|\*$escapedSid):") {
+            throw "Non-owner ACE '$acePart' found on ${TargetPath}:`n$icaclsText"
+        }
+    }
+    if (-not $sawAce) {
+        throw "No ACE lines found in icacls output for ${TargetPath}:`n$icaclsText"
+    }
+
+    $acl = if ($IsDirectory) {
+        [System.IO.Directory]::GetAccessControl($TargetPath)
+    } else {
+        [System.IO.File]::GetAccessControl($TargetPath)
+    }
+    if (-not $acl.AreAccessRulesProtected) {
+        throw "DACL inheritance is enabled on $TargetPath"
+    }
+    $rules = $acl.GetAccessRules($true, $true, [System.Security.Principal.SecurityIdentifier])
+    if ($rules.Count -eq 0) {
+        throw "Empty DACL on $TargetPath"
+    }
+    foreach ($rule in $rules) {
+        if ($rule.AccessControlType -ne [System.Security.AccessControl.AccessControlType]::Allow -or
+            $rule.IsInherited -or
+            $rule.IdentityReference.Value -ne $currentUserSid) {
+            throw "Unexpected ACE ($($rule.IdentityReference.Value), inherited=$($rule.IsInherited), type=$($rule.AccessControlType)) on $TargetPath"
+        }
+    }
+}
+
 Resolve-GoBin
 
 $repoRoot = Split-Path -Parent $PSScriptRoot
@@ -106,6 +190,11 @@ New-Item -ItemType Directory -Path $tmp | Out-Null
 $procs = @()
 $savedEnvPSK = $env:RDP_BROKER_PSK
 $savedEnvLink = $env:RDP_BROKER_LINK
+$savedAppData = $env:APPDATA
+$savedLocalAppData = $env:LOCALAPPDATA
+$savedPath = $env:PATH
+$savedSchLog = $env:SMOKE_SCHTASKS_LOG
+$savedSchState = $env:SMOKE_SCHTASKS_STATE
 
 try {
     $helperSrc = @'
@@ -129,7 +218,9 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"path/filepath"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -149,6 +240,16 @@ var win11CR = []byte{
 }
 
 func main() {
+	if strings.EqualFold(filepath.Base(os.Args[0]), "schtasks.exe") {
+		runSchtasksShim()
+		return
+	}
+	if strings.EqualFold(filepath.Base(os.Args[0]), "rdp-broker-client.exe") {
+		if marker := os.Getenv("SMOKE_DECOY_MARKER"); marker != "" {
+			_ = os.WriteFile(marker, []byte("decoy-exe"), 0o600)
+		}
+		return
+	}
 	if len(os.Args) < 2 {
 		fatalf("usage: helper <subcmd> ...")
 	}
@@ -481,6 +582,59 @@ func runReplayProbe(addr, helloPath string) {
 		fatalf("replay expected Handshake ServerHello (0x02), got %#02x", body[0])
 	}
 	fmt.Println("REPLAY_SPLICED_TO_DECOY")
+}
+
+func runSchtasksShim() {
+	logPath := os.Getenv("SMOKE_SCHTASKS_LOG")
+	statePath := os.Getenv("SMOKE_SCHTASKS_STATE")
+	if logPath != "" {
+		if f, err := os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600); err == nil {
+			fmt.Fprintf(f, "argv:%s\n", strings.Join(os.Args[1:], " "))
+			_ = f.Close()
+		}
+	}
+	if len(os.Args) < 2 {
+		os.Exit(1)
+	}
+	switch strings.ToLower(os.Args[1]) {
+	case "/query":
+		raw, err := os.ReadFile(statePath)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "ERROR: The system cannot find the file specified.")
+			os.Exit(1)
+		}
+		_, _ = os.Stdout.Write(raw)
+	case "/create":
+		var xmlPath string
+		for i := 2; i+1 < len(os.Args); i++ {
+			if strings.EqualFold(os.Args[i], "/xml") {
+				xmlPath = os.Args[i+1]
+			}
+		}
+		raw, err := os.ReadFile(xmlPath)
+		if err != nil {
+			fatalf("schtasks shim read %s: %v", xmlPath, err)
+		}
+		if err := os.MkdirAll(filepath.Dir(statePath), 0o700); err != nil {
+			fatalf("schtasks shim mkdir: %v", err)
+		}
+		if err := os.WriteFile(statePath, raw, 0o600); err != nil {
+			fatalf("schtasks shim write: %v", err)
+		}
+	case "/delete":
+		if _, err := os.Stat(statePath); err != nil {
+			fmt.Fprintln(os.Stderr, "ERROR: The system cannot find the file specified.")
+			os.Exit(1)
+		}
+		_ = os.Remove(statePath)
+	case "/run":
+		if _, err := os.Stat(statePath); err != nil {
+			fmt.Fprintln(os.Stderr, "ERROR: The system cannot find the file specified.")
+			os.Exit(1)
+		}
+	default:
+		os.Exit(1)
+	}
 }
 '@
 
@@ -889,7 +1043,7 @@ func runReplayProbe(addr, helloPath string) {
     $pBad = Start-Process -FilePath $clientExe -ArgumentList $badArgs -WorkingDirectory $tmp -NoNewWindow -PassThru -RedirectStandardOutput $badOut -RedirectStandardError $badErr
     $procs += $pBad
 
-    Start-Sleep -Milliseconds 700
+    Wait-TcpPort -Port $socksBadPort
     $ErrorActionPreference = "Continue"
     $badBody = (& curl.exe -s --max-time 5 --socks5-hostname "127.0.0.1:$socksBadPort" "http://127.0.0.1:$targetPort/bad-pin")
     $badExit = $LASTEXITCODE
@@ -898,7 +1052,374 @@ func runReplayProbe(addr, helloPath string) {
     if ($badExit -eq 0) { throw "Mismatched pin unexpectedly succeeded: $badBody" }
     Wait-LogMatch -Path $badErr -Pattern 'pin mismatch' -Attempts 20 -DelayMs 50 | Out-Null
 
-    Write-Host "[smoke] PASS shared_pin=$sharedPin auto_pin=$autoPin no_psk_exit=$srvNoPskExit/$cliNoPskExit tcp_get=$rSingle replay=SPLICED_TO_DECOY acl_deny_exit=$denyExit doctor_fail_exit=$doctorFailExit link_speedtest=PASS admin_link=200 admin_pprof=$pprofStatus pprof_auth=$pprofUnauthStatus/$pprofAuthStatus/$pprofCmdlineStatus allow_get=$rAllow daemon_get=$rDaemon daemon_stop_again_exit=$stopAgainExit bad_pin_exit=$badExit"
+    # 4. Isolated install-client.ps1 smoke: non-argv link persistence -> -autostart=status -> -Uninstall -Purge.
+    $installScript = Join-Path $modDir "contrib\install\install-client.ps1"
+    $instRoot = Join-Path $tmp "installer-smoke"
+    $instAppData = Join-Path $instRoot "appdata"
+    $instLocalAppData = Join-Path $instRoot "localappdata"
+    $instDir = Join-Path $instLocalAppData "rdp-broker"
+    $shimDir = Join-Path $instRoot "shim"
+    $schLog = Join-Path $instRoot "schtasks.log"
+    $schState = Join-Path $instRoot "schtasks.xml"
+    New-Item -ItemType Directory -Force -Path $instAppData, $instLocalAppData, $shimDir | Out-Null
+    Copy-Item -Force $helperExe (Join-Path $shimDir "schtasks.exe")
+
+    $helpText = (Get-Help $installScript -Full | Out-String)
+    if ($helpText -match '(?m)\s-Link\b(?!File|Stdin)') {
+        throw "install-client.ps1 Get-Help still exposes -Link"
+    }
+
+    $env:APPDATA = $instAppData
+    $env:LOCALAPPDATA = $instLocalAppData
+    $env:PATH = "$shimDir;$savedPath"
+    $env:SMOKE_SCHTASKS_LOG = $schLog
+    $env:SMOKE_SCHTASKS_STATE = $schState
+    $env:RDP_BROKER_LINK = $printedLink
+    try {
+        # Ambient RDP_BROKER_LINK without -Autostart/-Start/-LinkStdin must NOT silently persist client.link (ADR-0009).
+        & $installScript -Binary $clientExe -InstallDir $instDir | Out-Null
+        if ($LASTEXITCODE -ne 0) {
+            throw "install-client.ps1 (no-autostart) failed with exit $LASTEXITCODE"
+        }
+        $ambientLinkPath = Join-Path $instAppData "rdp-broker\client.link"
+        if (Test-Path $ambientLinkPath) {
+            throw "install-client.ps1 silently wrote $ambientLinkPath from ambient RDP_BROKER_LINK without opt-in"
+        }
+
+        # -LinkStdin must reject unpinned links before persisting.
+        $unpinnedRejected = $false
+        try {
+            "rdpbroker://smoke-v3-acl-psk@127.0.0.1:$srv3Port" | & $installScript -Binary $clientExe -InstallDir $instDir -LinkStdin -LinkFile (Join-Path $instRoot "unpinned.link") | Out-Null
+            if ($LASTEXITCODE -ne 0) { $unpinnedRejected = $true }
+        }
+        catch {
+            $unpinnedRejected = $true
+        }
+        if (-not $unpinnedRejected -or (Test-Path (Join-Path $instRoot "unpinned.link"))) {
+            throw "install-client.ps1 -LinkStdin accepted unpinned link"
+        }
+
+        # -LinkStdin with custom pre-existing -LinkFile dir preserves safe existing dir ACL (ADR-0009) while writing owner-only file ACL.
+        $customLinkDir = Join-Path $instRoot "custom-preexisting"
+        New-Item -ItemType Directory -Force -Path $customLinkDir | Out-Null
+        $beforeCustomAcl = Get-Acl -LiteralPath $customLinkDir
+        $customLinkFile = Join-Path $customLinkDir "custom.link"
+        $printedLink | & $installScript -Binary $clientExe -InstallDir $instDir -LinkStdin -LinkFile $customLinkFile | Out-Null
+        if ($LASTEXITCODE -ne 0 -or -not (Test-Path $customLinkFile)) {
+            throw "install-client.ps1 -LinkStdin -LinkFile failed (exit=$LASTEXITCODE)"
+        }
+        $afterCustomAcl = Get-Acl -LiteralPath $customLinkDir
+        if ($afterCustomAcl.Sddl -cne $beforeCustomAcl.Sddl -or $afterCustomAcl.AreAccessRulesProtected -ne $beforeCustomAcl.AreAccessRulesProtected) {
+            throw "install-client.ps1 mutated pre-existing safe directory ACL on $customLinkDir (before=$($beforeCustomAcl.Sddl), after=$($afterCustomAcl.Sddl))"
+        }
+        Assert-OwnerOnlyWindowsAcl -TargetPath $customLinkFile
+
+        # -LinkStdin with newly created custom -LinkFile subdir applies protected owner-only ACLs on new dir + file.
+        $newCustomLinkDir = Join-Path $instRoot "custom-created"
+        $newCustomLinkFile = Join-Path $newCustomLinkDir "new.link"
+        $printedLink | & $installScript -Binary $clientExe -InstallDir $instDir -LinkStdin -LinkFile $newCustomLinkFile | Out-Null
+        if ($LASTEXITCODE -ne 0 -or -not (Test-Path $newCustomLinkFile)) {
+            throw "install-client.ps1 -LinkStdin -LinkFile (new dir) failed (exit=$LASTEXITCODE)"
+        }
+        Assert-OwnerOnlyWindowsAcl -TargetPath $newCustomLinkDir -IsDirectory
+        Assert-OwnerOnlyWindowsAcl -TargetPath $newCustomLinkFile
+
+        # When PowerShell 7+ (PSEdition Core) is available, verify FileSystemAclExtensions nested-parent ACLs and explicit leading UTF-8 BOM -LinkStdin handling end-to-end.
+        $pwshCmd = Get-Command pwsh.exe -ErrorAction SilentlyContinue
+        $pwshEdition = ""
+        $pwshMajor = 0
+        if ($pwshCmd) {
+            $prevErr = $ErrorActionPreference
+            $ErrorActionPreference = "Continue"
+            try {
+                $probeLines = @(& $pwshCmd.Source -NoProfile -Command '$PSVersionTable.PSEdition; $PSVersionTable.PSVersion.Major' 2>$null)
+                if ($probeLines.Count -ge 2) {
+                    $pwshEdition = ([string]$probeLines[0]).Trim()
+                    [void][int]::TryParse(([string]$probeLines[1]).Trim(), [ref]$pwshMajor)
+                }
+            }
+            finally {
+                $global:LASTEXITCODE = 0
+                $ErrorActionPreference = $prevErr
+            }
+        }
+        if ($pwshEdition -eq "Core" -and $pwshMajor -ge 7) {
+            $pwshNestedDir1 = Join-Path $instRoot "pwsh-created"
+            $pwshNestedDir2 = Join-Path $pwshNestedDir1 "nested"
+            $pwshNestedLinkFile = Join-Path $pwshNestedDir2 "new.link"
+            $savedOutputEncoding = $global:OutputEncoding
+            $global:OutputEncoding = New-Object System.Text.UTF8Encoding($false)
+            try {
+                ("$([char]0xFEFF)$printedLink") | & $pwshCmd.Source -NoProfile -ExecutionPolicy Bypass -File $installScript -Binary $clientExe -InstallDir $instDir -LinkStdin -LinkFile $pwshNestedLinkFile | Out-Null
+            }
+            finally {
+                $global:OutputEncoding = $savedOutputEncoding
+            }
+            if ($LASTEXITCODE -ne 0 -or -not (Test-Path $pwshNestedLinkFile)) {
+                throw "install-client.ps1 (pwsh $pwshMajor Core) -LinkStdin -LinkFile failed (exit=$LASTEXITCODE)"
+            }
+            $pwshSavedBytes = [System.IO.File]::ReadAllBytes($pwshNestedLinkFile)
+            if (-not [System.Linq.Enumerable]::SequenceEqual($pwshSavedBytes, (New-Object System.Text.UTF8Encoding($false)).GetBytes($printedLink + "`n"))) {
+                throw "install-client.ps1 (pwsh $pwshMajor Core) saved link content mismatch after BOM strip"
+            }
+            Assert-OwnerOnlyWindowsAcl -TargetPath $pwshNestedDir1 -IsDirectory
+            Assert-OwnerOnlyWindowsAcl -TargetPath $pwshNestedDir2 -IsDirectory
+            Assert-OwnerOnlyWindowsAcl -TargetPath $pwshNestedLinkFile
+        } else {
+            Write-Host "[smoke][skip] pwsh.exe 7+ (Core) not runnable; skipping PowerShell 7 ACL smoke check"
+        }
+
+        # -Start (implies -Autostart) delegates default client.link creation to rdp-broker-client -autostart=on and invokes schtasks /Run.
+        & $installScript -Binary $clientExe -InstallDir $instDir -Start | Out-Null
+        if ($LASTEXITCODE -ne 0) {
+            throw "install-client.ps1 -Start failed with exit $LASTEXITCODE"
+        }
+    }
+    finally {
+        Remove-Item Env:RDP_BROKER_LINK -ErrorAction SilentlyContinue
+    }
+
+    $installedExe = Join-Path $instDir "rdp-broker-client.exe"
+    $installedConfDir = Join-Path $instAppData "rdp-broker"
+    $installedLink = Join-Path $installedConfDir "client.link"
+    if (-not (Test-Path $installedExe) -or -not (Test-Path $installedLink)) {
+        throw "install-client.ps1 did not create $installedExe or $installedLink"
+    }
+    Assert-OwnerOnlyWindowsAcl -TargetPath $installedConfDir -IsDirectory
+    Assert-OwnerOnlyWindowsAcl -TargetPath $installedLink
+    $instDoctorOut = (& $installedExe -doctor -link-file $installedLink | Out-String)
+    if ($LASTEXITCODE -ne 0 -or $instDoctorOut -notmatch 'result: PASS') {
+        throw "installed client -doctor -link-file failed (exit=$LASTEXITCODE):`n$instDoctorOut"
+    }
+    $instStatusOut = (& $installedExe -autostart=status | Out-String).Trim()
+    if ($LASTEXITCODE -ne 0 -or $instStatusOut -notmatch 'autostart: enabled') {
+        throw "installed client -autostart=status failed (exit=$LASTEXITCODE): $instStatusOut"
+    }
+    $schLogRaw = Get-Content -Raw $schLog
+    $schXmlRaw = Get-Content -Raw $schState
+    if ($schLogRaw -notmatch '(?m)^argv:/Create\b' -or $schLogRaw -notmatch '(?m)^argv:/Run /TN rdp-broker-client$') {
+        throw "install-client.ps1 -Start did not execute expected schtasks /Create + /Run calls:`n$schLogRaw"
+    }
+    if ($schLogRaw -match 'smoke-v3-acl-psk|rdpbroker://' -or $schXmlRaw -match 'smoke-v3-acl-psk|rdpbroker://') {
+        throw "autostart task or schtasks argv leaked PSK"
+    }
+    # Explicit missing -LinkFile with -Autostart must fail closed rather than falling back to default client.link.
+    $missingCustomLink = Join-Path $instRoot "does-not-exist.link"
+    $missingFailed = $false
+    try {
+        & $installScript -Binary $clientExe -InstallDir $instDir -Autostart -LinkFile $missingCustomLink *>$null
+    }
+    catch {
+        $missingFailed = $true
+    }
+    finally {
+        $global:LASTEXITCODE = 0
+    }
+    if (-not $missingFailed) {
+        throw "install-client.ps1 -Autostart with missing explicit -LinkFile unexpectedly succeeded"
+    }
+    & $installScript -InstallDir $instDir -Uninstall -Purge | Out-Null
+    if ($LASTEXITCODE -ne 0 -or (Test-Path $installedExe) -or (Test-Path $installedConfDir) -or (Test-Path $schState)) {
+        throw "install-client.ps1 -Uninstall -Purge left artifacts behind"
+    }
+
+    # -Uninstall must not execute a decoy rdp-broker-client (.exe or .cmd) on PATH when $installedExe is absent.
+    $decoyWinMarker = Join-Path $instRoot "decoy-win.marker"
+    $decoyWinExe = Join-Path $shimDir "rdp-broker-client.exe"
+    $decoyWinShim = Join-Path $shimDir "rdp-broker-client.cmd"
+    Copy-Item -Force $helperExe $decoyWinExe
+    Set-Content -Path $decoyWinShim -Value "@echo off`r`necho decoy>`"$decoyWinMarker`"`r`nexit /b 0" -Encoding Ascii
+    $env:SMOKE_DECOY_MARKER = $decoyWinMarker
+    try {
+        & $installScript -InstallDir $instDir -Uninstall | Out-Null
+        if ($LASTEXITCODE -ne 0) {
+            throw "install-client.ps1 -Uninstall with PATH decoy failed (exit=$LASTEXITCODE)"
+        }
+        if (Test-Path $decoyWinMarker) {
+            throw "install-client.ps1 -Uninstall executed decoy rdp-broker-client on PATH"
+        }
+    }
+    finally {
+        Remove-Item Env:SMOKE_DECOY_MARKER -ErrorAction SilentlyContinue
+        Remove-Item -LiteralPath $decoyWinExe, $decoyWinShim, $decoyWinMarker -Force -ErrorAction SilentlyContinue
+    }
+
+    # Relative -InstallDir must fail closed.
+    $relInstallRejected = $false
+    try {
+        & $installScript -Binary $clientExe -InstallDir ".\relbin" | Out-Null
+        if ($LASTEXITCODE -ne 0) { $relInstallRejected = $true }
+    }
+    catch {
+        $relInstallRejected = $true
+    }
+    $global:LASTEXITCODE = 0
+    if (-not $relInstallRejected) {
+        throw "install-client.ps1 unexpectedly accepted relative -InstallDir '.\relbin'"
+    }
+
+    # 5. Isolated install-client.sh smoke via WSL (when WSL and Linux client binary are available).
+    $linuxClientExe = Join-Path $binDir "rdp-broker-client-linux-amd64"
+    $wslSmokeStatus = "skipped"
+    $wslCmd = Get-Command wsl -ErrorAction SilentlyContinue
+    if ($wslCmd -and (Test-Path $linuxClientExe)) {
+        $prevErr = $ErrorActionPreference
+        $ErrorActionPreference = "Continue"
+        & wsl -e true *> $null
+        $wslReady = ($LASTEXITCODE -eq 0)
+        $global:LASTEXITCODE = 0
+        $ErrorActionPreference = $prevErr
+        if ($wslReady) {
+            $installShWin = Join-Path $modDir "contrib\install\install-client.sh"
+            $wslInstallSh = (& wsl -e wslpath -a ($installShWin -replace '\\', '/')).Trim()
+            if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($wslInstallSh)) {
+                throw "wslpath failed for $installShWin"
+            }
+            $wslLinuxBin = (& wsl -e wslpath -a ($linuxClientExe -replace '\\', '/')).Trim()
+            if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($wslLinuxBin)) {
+                throw "wslpath failed for $linuxClientExe"
+            }
+            $wslSmokeScript = @'
+set -eu
+INSTALL_SH="$1"
+LINUX_BIN="$2"
+LINK_VAL="$3"
+
+WORK="$(mktemp -d)"
+cleanup() { rm -rf "$WORK"; }
+trap cleanup EXIT INT TERM
+
+export HOME="$WORK/home"
+export XDG_CONFIG_HOME="$WORK/cfg"
+BIN_DIR="$WORK/bin"
+SHIM_DIR="$WORK/shim"
+export SMOKE_SYSTEMCTL_LOG="$WORK/systemctl.log"
+mkdir -p "$HOME" "$XDG_CONFIG_HOME" "$SHIM_DIR"
+
+cat > "$SHIM_DIR/systemctl" <<'EOS'
+#!/bin/sh
+set -eu
+printf 'argv:%s\n' "$*" >> "$SMOKE_SYSTEMCTL_LOG"
+[ "${1:-}" = "--user" ] || exit 1
+shift
+unit="${2:-rdp-broker-client.service}"
+wants="$XDG_CONFIG_HOME/systemd/user/default.target.wants/$unit"
+case "${1:-}" in
+  daemon-reload|restart)
+    exit 0 ;;
+  enable)
+    mkdir -p "$(dirname "$wants")"
+    ln -sf "../$unit" "$wants"
+    exit 0 ;;
+  disable)
+    rm -f "$wants"
+    exit 0 ;;
+  is-enabled)
+    [ -L "$wants" ] && exit 0
+    exit 1 ;;
+  *)
+    exit 1 ;;
+esac
+EOS
+chmod 0755 "$SHIM_DIR/systemctl"
+export PATH="$SHIM_DIR:$PATH"
+
+# --link must be rejected.
+if sh "$INSTALL_SH" --binary "$LINUX_BIN" --install-dir "$BIN_DIR" --link "$LINK_VAL" >/dev/null 2>&1; then
+  echo "install-client.sh unexpectedly accepted --link" >&2
+  exit 1
+fi
+
+# Ambient RDP_BROKER_LINK without opt-in must not write client.link.
+RDP_BROKER_LINK="$LINK_VAL" sh "$INSTALL_SH" --binary "$LINUX_BIN" --install-dir "$BIN_DIR" >/dev/null
+if [ -e "$XDG_CONFIG_HOME/rdp-broker/client.link" ]; then
+  echo "install-client.sh silently created client.link without opt-in" >&2
+  exit 1
+fi
+
+# Pre-existing safe custom --link-file parent dir preserves 0755 permissions (ADR-0009) while file gets 0600.
+CUSTOM_DIR="$WORK/custom_preexisting"
+mkdir -p "$CUSTOM_DIR"
+chmod 0755 "$CUSTOM_DIR"
+CUSTOM_LINK="$CUSTOM_DIR/custom.link"
+printf '%s\n' "$LINK_VAL" | sh "$INSTALL_SH" --binary "$LINUX_BIN" --install-dir "$BIN_DIR" --link-stdin --link-file "$CUSTOM_LINK" >/dev/null
+dir_perm="$(printf '%.10s' "$(ls -ld "$CUSTOM_DIR" | awk '{print $1}')")"
+file_perm="$(printf '%.10s' "$(ls -ld "$CUSTOM_LINK" | awk '{print $1}')")"
+[ "$dir_perm" = "drwxr-xr-x" ] || { echo "expected preserved 0755 on $CUSTOM_DIR, got $dir_perm" >&2; exit 1; }
+[ "$file_perm" = "-rw-------" ] || { echo "expected 0600 on $CUSTOM_LINK, got $file_perm" >&2; exit 1; }
+
+# Newly created custom --link-file parent dir receives 0700 and file receives 0600.
+CUSTOM_NEW_DIR="$WORK/custom_new"
+CUSTOM_NEW_LINK="$CUSTOM_NEW_DIR/custom.link"
+printf '%s\n' "$LINK_VAL" | sh "$INSTALL_SH" --binary "$LINUX_BIN" --install-dir "$BIN_DIR" --link-stdin --link-file "$CUSTOM_NEW_LINK" >/dev/null
+new_dir_perm="$(printf '%.10s' "$(ls -ld "$CUSTOM_NEW_DIR" | awk '{print $1}')")"
+new_file_perm="$(printf '%.10s' "$(ls -ld "$CUSTOM_NEW_LINK" | awk '{print $1}')")"
+[ "$new_dir_perm" = "drwx------" ] || { echo "expected 0700 on $CUSTOM_NEW_DIR, got $new_dir_perm" >&2; exit 1; }
+[ "$new_file_perm" = "-rw-------" ] || { echo "expected 0600 on $CUSTOM_NEW_LINK, got $new_file_perm" >&2; exit 1; }
+
+# --start (implies --autostart) with RDP_BROKER_LINK installs, creates 0700/0600 link, enables and restarts systemd unit.
+RDP_BROKER_LINK="$LINK_VAL" sh "$INSTALL_SH" --binary "$LINUX_BIN" --install-dir "$BIN_DIR" --start >/dev/null
+INSTALLED_BIN="$BIN_DIR/rdp-broker-client"
+INSTALLED_LINK="$XDG_CONFIG_HOME/rdp-broker/client.link"
+UNIT_FILE="$XDG_CONFIG_HOME/systemd/user/rdp-broker-client.service"
+[ -x "$INSTALLED_BIN" ] || { echo "missing $INSTALLED_BIN" >&2; exit 1; }
+[ -f "$INSTALLED_LINK" ] || { echo "missing $INSTALLED_LINK" >&2; exit 1; }
+[ -f "$UNIT_FILE" ] || { echo "missing $UNIT_FILE" >&2; exit 1; }
+conf_perm="$(printf '%.10s' "$(ls -ld "$XDG_CONFIG_HOME/rdp-broker" | awk '{print $1}')")"
+link_perm="$(printf '%.10s' "$(ls -ld "$INSTALLED_LINK" | awk '{print $1}')")"
+[ "$conf_perm" = "drwx------" ] || { echo "expected 0700 on config dir, got $conf_perm" >&2; exit 1; }
+[ "$link_perm" = "-rw-------" ] || { echo "expected 0600 on client.link, got $link_perm" >&2; exit 1; }
+
+status_out="$("$INSTALLED_BIN" -autostart=status)"
+case "$status_out" in
+  "autostart: enabled"*) ;;
+  *) echo "unexpected -autostart=status output: $status_out" >&2; exit 1 ;;
+esac
+if grep -qE 'smoke-v3-acl-psk|rdpbroker://' "$UNIT_FILE" "$SMOKE_SYSTEMCTL_LOG"; then
+  echo "systemd unit or systemctl log leaked PSK/link" >&2
+  exit 1
+fi
+grep -q '^argv:--user restart rdp-broker-client\.service$' "$SMOKE_SYSTEMCTL_LOG"
+
+# Explicit missing --link-file with --autostart must fail closed rather than falling back to default client.link.
+if sh "$INSTALL_SH" --binary "$LINUX_BIN" --install-dir "$BIN_DIR" --autostart --link-file "$WORK/does-not-exist.link" >/dev/null 2>&1; then
+  echo "install-client.sh --autostart with missing explicit --link-file unexpectedly succeeded" >&2
+  exit 1
+fi
+
+# --uninstall --purge cleans binary, unit, and config dir.
+sh "$INSTALL_SH" --install-dir "$BIN_DIR" --uninstall --purge >/dev/null
+[ ! -e "$INSTALLED_BIN" ] || { echo "$INSTALLED_BIN not removed" >&2; exit 1; }
+[ ! -e "$UNIT_FILE" ] || { echo "$UNIT_FILE not removed" >&2; exit 1; }
+[ ! -e "$XDG_CONFIG_HOME/rdp-broker" ] || { echo "config dir not purged" >&2; exit 1; }
+
+# --uninstall must not execute a decoy rdp-broker-client on PATH when $INSTALLED_BIN is absent.
+DECOY_MARKER="$WORK/decoy.marker"
+cat > "$SHIM_DIR/rdp-broker-client" <<'EOS'
+#!/bin/sh
+: > "$SMOKE_DECOY_MARKER"
+exit 0
+EOS
+chmod 0755 "$SHIM_DIR/rdp-broker-client"
+SMOKE_DECOY_MARKER="$DECOY_MARKER" sh "$INSTALL_SH" --install-dir "$BIN_DIR" --uninstall >/dev/null
+[ ! -e "$DECOY_MARKER" ] || { echo "install-client.sh --uninstall executed decoy rdp-broker-client on PATH" >&2; exit 1; }
+rm -f "$SHIM_DIR/rdp-broker-client" "$DECOY_MARKER"
+'@
+            $wslScriptWin = Join-Path $tmp "wsl-smoke.sh"
+            [System.IO.File]::WriteAllText($wslScriptWin, ($wslSmokeScript -replace "`r`n", "`n"), (New-Object System.Text.UTF8Encoding($false)))
+            $wslScriptPath = (& wsl -e wslpath -a ($wslScriptWin -replace '\\', '/')).Trim()
+            if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($wslScriptPath)) {
+                throw "wslpath failed for $wslScriptWin"
+            }
+            & wsl -e bash $wslScriptPath $wslInstallSh $wslLinuxBin $printedLink
+            if ($LASTEXITCODE -ne 0) {
+                throw "WSL install-client.sh smoke check failed with exit $LASTEXITCODE"
+            }
+            $wslSmokeStatus = "PASS"
+        }
+    }
+
+    Write-Host "[smoke] PASS shared_pin=$sharedPin auto_pin=$autoPin no_psk_exit=$srvNoPskExit/$cliNoPskExit tcp_get=$rSingle replay=SPLICED_TO_DECOY acl_deny_exit=$denyExit doctor_fail_exit=$doctorFailExit link_speedtest=PASS admin_link=200 admin_pprof=$pprofStatus pprof_auth=$pprofUnauthStatus/$pprofAuthStatus/$pprofCmdlineStatus allow_get=$rAllow daemon_get=$rDaemon daemon_stop_again_exit=$stopAgainExit bad_pin_exit=$badExit installer_autostart=PASS installer_sh=$wslSmokeStatus"
 }
 finally {
     if ($null -eq $savedEnvPSK) {
@@ -911,6 +1432,11 @@ finally {
     } else {
         $env:RDP_BROKER_LINK = $savedEnvLink
     }
+    $env:APPDATA = $savedAppData
+    $env:LOCALAPPDATA = $savedLocalAppData
+    $env:PATH = $savedPath
+    if ($null -eq $savedSchLog) { Remove-Item Env:SMOKE_SCHTASKS_LOG -ErrorAction SilentlyContinue } else { $env:SMOKE_SCHTASKS_LOG = $savedSchLog }
+    if ($null -eq $savedSchState) { Remove-Item Env:SMOKE_SCHTASKS_STATE -ErrorAction SilentlyContinue } else { $env:SMOKE_SCHTASKS_STATE = $savedSchState }
     foreach ($p in $procs) {
         Stop-TrackedProcess $p
     }

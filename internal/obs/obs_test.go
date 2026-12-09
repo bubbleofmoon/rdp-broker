@@ -462,3 +462,69 @@ func TestLogStoreIngestRemoteAssignsSeqAndNotifiesSubscribers(t *testing.T) {
 		}
 	}
 }
+
+func TestQuerySinceZeroAllocsWhenAtTailOnFullRing(t *testing.T) {
+	store := NewLogStore(LogStoreOptions{
+		Capacity: DefaultRingCapacity,
+		Level:    slog.LevelInfo,
+	})
+	logger := store.Logger("server")
+	for i := 0; i < DefaultRingCapacity; i++ {
+		logger.Info("tick", "idx", i)
+	}
+	if store.Len() != DefaultRingCapacity {
+		t.Fatalf("Len() = %d, want %d", store.Len(), DefaultRingCapacity)
+	}
+
+	// Polling at or past the newest Seq on a full 1,000-entry ring must perform zero allocations.
+	for _, since := range []uint64{DefaultRingCapacity, DefaultRingCapacity + 50} {
+		allocs := testing.AllocsPerRun(50, func() {
+			if got := store.QuerySince("", since, 200); len(got) != 0 {
+				t.Fatalf("QuerySince('', %d, 200) len = %d, want 0", since, len(got))
+			}
+		})
+		if allocs != 0 {
+			t.Fatalf("QuerySince('', %d, 200) allocs = %.1f, want 0", since, allocs)
+		}
+	}
+
+	// Small delta near tail must clone only the returned entries, not the full ring.
+	var delta []LogEntry
+	deltaAllocs := testing.AllocsPerRun(50, func() {
+		delta = store.QuerySince("", DefaultRingCapacity-2, 200)
+	})
+	if len(delta) != 2 || delta[0].Seq != DefaultRingCapacity-1 || delta[1].Seq != DefaultRingCapacity {
+		t.Fatalf("delta = %+v, want seqs [%d, %d]", delta, DefaultRingCapacity-1, DefaultRingCapacity)
+	}
+	if deltaAllocs > 5 {
+		t.Fatalf("QuerySince small delta allocs = %.1f, want <= 5 (no full-ring clone)", deltaAllocs)
+	}
+}
+
+func TestQuerySinceNonMonotonicIngestRemote(t *testing.T) {
+	t.Parallel()
+
+	store := NewLogStore(LogStoreOptions{Capacity: 8, Level: slog.LevelInfo})
+	ts := time.Date(2026, 12, 2, 1, 2, 3, 0, time.UTC)
+	store.IngestRemote(
+		LogEntry{Seq: 10, Time: ts, Level: "INFO", Message: "seq-10"},
+		LogEntry{Seq: 5, Time: ts, Level: "INFO", Message: "seq-5"},
+		LogEntry{Seq: 8, Time: ts, Level: "INFO", Message: "seq-8"},
+	)
+
+	// Newest entry is Seq=8 <= 9, yet Seq=10 > 9 is present because IngestRemote was non-monotonic.
+	gotAfter9 := store.QuerySince("", 9, 10)
+	if len(gotAfter9) != 1 || gotAfter9[0].Seq != 10 {
+		t.Fatalf("QuerySince('', 9, 10) = %+v, want [seq 10]", gotAfter9)
+	}
+
+	gotRecent2 := store.QuerySince("", 0, 2)
+	if len(gotRecent2) != 2 || gotRecent2[0].Seq != 5 || gotRecent2[1].Seq != 8 {
+		t.Fatalf("QuerySince('', 0, 2) = %+v, want [seq 5, seq 8]", gotRecent2)
+	}
+
+	gotEarliest2 := store.QuerySince("", 4, 2)
+	if len(gotEarliest2) != 2 || gotEarliest2[0].Seq != 10 || gotEarliest2[1].Seq != 5 {
+		t.Fatalf("QuerySince('', 4, 2) = %+v, want [seq 10, seq 5]", gotEarliest2)
+	}
+}

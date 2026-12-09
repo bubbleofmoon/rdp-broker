@@ -130,6 +130,7 @@ type LogStore struct {
 	head        int
 	count       int
 	nextSeq     uint64
+	monotonic   bool
 	subs        map[uint64]*subscriber
 	nextSubID   uint64
 	plainWriter io.Writer
@@ -159,6 +160,7 @@ func NewLogStore(opts LogStoreOptions) *LogStore {
 		redactor:    red,
 		buf:         make([]LogEntry, capacity),
 		cap:         capacity,
+		monotonic:   true,
 		subs:        make(map[uint64]*subscriber),
 		plainWriter: opts.PlainWriter,
 		plainLogger: opts.PlainLogger,
@@ -291,33 +293,76 @@ func (s *LogStore) QuerySince(minLevel string, sinceSeq uint64, limit int) []Log
 		minLvl = parseLevelString(minLevel)
 	}
 
-	all := s.Entries()
-	if len(all) == 0 {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.count == 0 {
 		return nil
 	}
-	var filtered []LogEntry
-	if !filterLevel && sinceSeq == 0 {
-		filtered = all
-	} else {
-		filtered = make([]LogEntry, 0, len(all))
-		for _, e := range all {
-			if e.Seq <= sinceSeq {
-				continue
-			}
+	tailIdx := (s.head + s.count - 1) % s.cap
+	if sinceSeq > 0 && s.monotonic && s.buf[tailIdx].Seq <= sinceSeq {
+		return nil
+	}
+
+	if sinceSeq == 0 && limit > 0 {
+		capHint := limit
+		if s.count < capHint {
+			capHint = s.count
+		}
+		var out []LogEntry
+		for i := s.count - 1; i >= 0; i-- {
+			idx := (s.head + i) % s.cap
+			e := s.buf[idx]
 			if filterLevel && parseLevelString(e.Level) < minLvl {
 				continue
 			}
-			filtered = append(filtered, e)
+			if out == nil {
+				out = make([]LogEntry, 0, capHint)
+			}
+			out = append(out, e.Clone())
+			if len(out) == limit {
+				break
+			}
+		}
+		slices.Reverse(out)
+		return out
+	}
+
+	startOffset := 0
+	if sinceSeq > 0 && s.monotonic {
+		// Scan backward from tail to locate the earliest entry with Seq > sinceSeq.
+		startOffset = s.count
+		for i := s.count - 1; i >= 0; i-- {
+			idx := (s.head + i) % s.cap
+			if s.buf[idx].Seq <= sinceSeq {
+				break
+			}
+			startOffset = i
 		}
 	}
-	if limit > 0 && len(filtered) > limit {
-		if sinceSeq > 0 {
-			filtered = filtered[:limit]
-		} else {
-			filtered = filtered[len(filtered)-limit:]
+
+	capHint := s.count - startOffset
+	if limit > 0 && limit < capHint {
+		capHint = limit
+	}
+	var out []LogEntry
+	for i := startOffset; i < s.count; i++ {
+		idx := (s.head + i) % s.cap
+		e := s.buf[idx]
+		if sinceSeq > 0 && e.Seq <= sinceSeq {
+			continue
+		}
+		if filterLevel && parseLevelString(e.Level) < minLvl {
+			continue
+		}
+		if out == nil {
+			out = make([]LogEntry, 0, capHint)
+		}
+		out = append(out, e.Clone())
+		if limit > 0 && len(out) == limit {
+			break
 		}
 	}
-	return filtered
+	return out
 }
 
 // Subscribe registers a non-blocking live subscriber channel with the given
@@ -369,6 +414,12 @@ func (s *LogStore) IngestRemote(entries ...LogEntry) {
 		} else if clean.Seq > s.nextSeq {
 			s.nextSeq = clean.Seq
 		}
+		if s.count > 0 {
+			tailIdx := (s.head + s.count - 1) % s.cap
+			if clean.Seq <= s.buf[tailIdx].Seq {
+				s.monotonic = false
+			}
+		}
 		s.appendLocked(clean)
 		s.mu.Unlock()
 	}
@@ -398,15 +449,18 @@ func (s *LogStore) recordEntry(entry LogEntry) {
 	s.nextSeq++
 	entry.Seq = s.nextSeq
 	s.appendLocked(entry)
-	pw := s.plainWriter
-	pl := s.plainLogger
+	hasOut := s.plainWriter != nil || s.plainLogger != nil
 	s.mu.Unlock()
 
-	if pw == nil && pl == nil {
+	if !hasOut {
 		return
 	}
 	s.outMu.Lock()
 	defer s.outMu.Unlock()
+	s.mu.RLock()
+	pw := s.plainWriter
+	pl := s.plainLogger
+	s.mu.RUnlock()
 	if pl != nil {
 		pl.Print(entry.FormatBody())
 		return

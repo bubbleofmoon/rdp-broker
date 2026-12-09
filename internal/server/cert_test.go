@@ -13,8 +13,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/bubbleofmoon/rdp-broker/internal/adminapi"
 	"github.com/bubbleofmoon/rdp-broker/internal/proto"
+	"github.com/bubbleofmoon/rdp-broker/internal/securefile"
 )
 
 func TestResolveServerCert(t *testing.T) {
@@ -446,12 +446,12 @@ func TestWriteCertPairAtomicRollback(t *testing.T) {
 		if err := os.WriteFile(keyPath, origKey, 0o600); err != nil {
 			t.Fatal(err)
 		}
-		lock, err := adminapi.AcquireFileLock(certPath + ".lock")
+		lock, err := securefile.AcquireFileLock(certPath + ".lock")
 		if err != nil {
 			t.Fatalf("AcquireFileLock: %v", err)
 		}
-		err = writeCertPairAtomicWith(certPath, keyPath, der, priv, replaceFileDurable)
-		if !errors.Is(err, adminapi.ErrLockContention) {
+		err = writeCertPairAtomicWith(certPath, keyPath, der, priv, securefile.ReplaceFileDurable)
+		if !errors.Is(err, securefile.ErrLockContention) {
 			_ = lock.Release()
 			t.Fatalf("writeCertPairAtomicWith under contention = %v, want ErrLockContention", err)
 		}
@@ -466,7 +466,7 @@ func TestWriteCertPairAtomicRollback(t *testing.T) {
 		if err := lock.Release(); err != nil {
 			t.Fatalf("lock.Release: %v", err)
 		}
-		if err := writeCertPairAtomicWith(certPath, keyPath, der, priv, replaceFileDurable); err != nil {
+		if err := writeCertPairAtomicWith(certPath, keyPath, der, priv, securefile.ReplaceFileDurable); err != nil {
 			t.Fatalf("writeCertPairAtomicWith after release: %v", err)
 		}
 		if _, err := os.Stat(certPath + ".lock"); !errors.Is(err, os.ErrNotExist) {
@@ -503,7 +503,7 @@ func TestLoadOrPersistCertLockAndCollision(t *testing.T) {
 				if _, _, err := loadOrPersistCert(tc.cert, tc.key); err == nil {
 					t.Fatalf("loadOrPersistCert(%q, %q) succeeded, want collision error", tc.cert, tc.key)
 				}
-				if err := writeCertPairAtomicWith(tc.cert, tc.key, der, priv, replaceFileDurable); err == nil {
+				if err := writeCertPairAtomicWith(tc.cert, tc.key, der, priv, securefile.ReplaceFileDurable); err == nil {
 					t.Fatalf("writeCertPairAtomicWith(%q, %q) succeeded, want collision error", tc.cert, tc.key)
 				}
 			})
@@ -585,7 +585,7 @@ func TestLoadOrPersistCertLockAndCollision(t *testing.T) {
 		certPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
 		keyPEM := pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: keyDER})
 
-		lock, err := adminapi.AcquireFileLock(certPath + ".lock")
+		lock, err := securefile.AcquireFileLock(certPath + ".lock")
 		if err != nil {
 			t.Fatalf("AcquireFileLock: %v", err)
 		}
@@ -638,7 +638,7 @@ func TestLoadOrPersistCertLockAndCollision(t *testing.T) {
 
 		// Hold the lock file externally; loading an already-persisted pair
 		// must not block on or require creating/acquiring the lock.
-		lock, err := adminapi.AcquireFileLock(certPath + ".lock")
+		lock, err := securefile.AcquireFileLock(certPath + ".lock")
 		if err != nil {
 			t.Fatalf("AcquireFileLock: %v", err)
 		}
@@ -726,7 +726,7 @@ func TestLoadOrPersistCertLockAndCollision(t *testing.T) {
 			if _, _, err := loadOrPersistCert(symCert, symKey); err == nil {
 				t.Fatal("loadOrPersistCert succeeded with symlink lockPath, want error")
 			}
-			if err := writeCertPairAtomicWith(symCert, symKey, der, priv, replaceFileDurable); err == nil {
+			if err := writeCertPairAtomicWith(symCert, symKey, der, priv, securefile.ReplaceFileDurable); err == nil {
 				t.Fatal("writeCertPairAtomicWith succeeded with symlink lockPath, want error")
 			}
 			if got, err := os.ReadFile(symKey); err != nil || !bytes.Equal(got, sentinel) {
@@ -751,7 +751,7 @@ func TestLoadOrPersistCertLockAndCollision(t *testing.T) {
 			if _, _, err := loadOrPersistCert(aliasCert, aliasKey); err == nil {
 				t.Fatal("loadOrPersistCert succeeded for symlinked dir alias to cert lock")
 			}
-			if err := writeCertPairAtomicWith(aliasCert, aliasKey, der, priv, replaceFileDurable); err == nil {
+			if err := writeCertPairAtomicWith(aliasCert, aliasKey, der, priv, securefile.ReplaceFileDurable); err == nil {
 				t.Fatal("writeCertPairAtomicWith succeeded for symlinked dir alias to cert lock")
 			}
 
@@ -856,7 +856,7 @@ func TestLoadOrPersistCertLockAndCollision(t *testing.T) {
 			if _, _, err := loadOrPersistCert(certPath, danglingKey); err == nil {
 				t.Fatal("loadOrPersistCert succeeded for dangling relative symlink across link/../cert.pem.lock")
 			}
-			if err := writeCertPairAtomicWith(certPath, danglingKey, der, priv, replaceFileDurable); err == nil {
+			if err := writeCertPairAtomicWith(certPath, danglingKey, der, priv, securefile.ReplaceFileDurable); err == nil {
 				t.Fatal("writeCertPairAtomicWith succeeded for dangling relative symlink across link/../cert.pem.lock")
 			}
 			if _, err := os.Stat(filepath.Join(dirA, "cert.pem.lock")); !errors.Is(err, os.ErrNotExist) {
@@ -887,7 +887,7 @@ func TestLoadOrPersistCertLockAndCollision(t *testing.T) {
 		if gotLock, err := os.ReadFile(lockPath); err != nil || !bytes.Equal(gotLock, sentinel) {
 			t.Fatalf("lockPath modified or removed by loadOrPersistCert: got=%q err=%v", gotLock, err)
 		}
-		if err := writeCertPairAtomicWith(certPath, keyPath, der, priv, replaceFileDurable); err == nil {
+		if err := writeCertPairAtomicWith(certPath, keyPath, der, priv, securefile.ReplaceFileDurable); err == nil {
 			t.Fatal("writeCertPairAtomicWith succeeded when keyFile and lockPath are hardlinked")
 		}
 		if got, err := os.ReadFile(keyPath); err != nil || !bytes.Equal(got, sentinel) {
@@ -918,4 +918,194 @@ func TestLoadOrPersistCertLockAndCollision(t *testing.T) {
 			t.Fatalf("Config.Validate() err = %v, want ENOTDIR", err)
 		}
 	})
+}
+
+func TestAutoPersistCertRejectsSymlinks(t *testing.T) {
+	_, der, priv, err := generateSelfSignedCert()
+	if err != nil {
+		t.Fatalf("generateSelfSignedCert: %v", err)
+	}
+	wantPin := proto.CertPinFromDER(der)
+	keyDER, err := x509.MarshalECPrivateKey(priv)
+	if err != nil {
+		t.Fatalf("MarshalECPrivateKey: %v", err)
+	}
+	certPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
+	keyPEM := pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: keyDER})
+
+	symlinkOrSkip := func(t *testing.T, target, link string) {
+		t.Helper()
+		if err := os.Symlink(target, link); err != nil {
+			if runtime.GOOS == "windows" {
+				t.Skipf("os.Symlink unavailable: %v", err)
+			}
+			t.Fatalf("os.Symlink(%q, %q): %v", target, link, err)
+		}
+	}
+
+	cases := []struct {
+		name       string
+		certIsLink bool
+		dangling   bool
+	}{
+		{name: "live_cert_symlink", certIsLink: true, dangling: false},
+		{name: "dangling_cert_symlink", certIsLink: true, dangling: true},
+		{name: "live_key_symlink", certIsLink: false, dangling: false},
+		{name: "dangling_key_symlink", certIsLink: false, dangling: true},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			certPath := filepath.Join(dir, "auto-cert.pem")
+			keyPath := filepath.Join(dir, "auto-key.pem")
+
+			var targetPath string
+			var wantBytes []byte
+			if tc.certIsLink {
+				targetPath = filepath.Join(dir, "target-cert.pem")
+				wantBytes = certPEM
+				if !tc.dangling {
+					if err := os.WriteFile(targetPath, wantBytes, 0o644); err != nil {
+						t.Fatal(err)
+					}
+					if runtime.GOOS != "windows" {
+						if err := os.Chmod(targetPath, 0o644); err != nil {
+							t.Fatal(err)
+						}
+					}
+					if err := os.WriteFile(keyPath, keyPEM, 0o600); err != nil {
+						t.Fatal(err)
+					}
+				}
+				symlinkOrSkip(t, targetPath, certPath)
+			} else {
+				targetPath = filepath.Join(dir, "target-key.pem")
+				wantBytes = keyPEM
+				if !tc.dangling {
+					if err := os.WriteFile(certPath, certPEM, 0o644); err != nil {
+						t.Fatal(err)
+					}
+					if err := os.WriteFile(targetPath, wantBytes, 0o644); err != nil {
+						t.Fatal(err)
+					}
+					if runtime.GOOS != "windows" {
+						if err := os.Chmod(targetPath, 0o644); err != nil {
+							t.Fatal(err)
+						}
+					}
+				}
+				symlinkOrSkip(t, targetPath, keyPath)
+			}
+
+			if _, err := ResolveCertPin(Config{
+				PSK:          []byte("psk"),
+				AutoCertFile: certPath,
+				AutoKeyFile:  keyPath,
+			}); !errors.Is(err, securefile.ErrSymlink) {
+				t.Fatalf("ResolveCertPin err = %v, want securefile.ErrSymlink", err)
+			}
+			if _, _, err := loadOrPersistCert(certPath, keyPath); !errors.Is(err, securefile.ErrSymlink) {
+				t.Fatalf("loadOrPersistCert err = %v, want securefile.ErrSymlink", err)
+			}
+			if err := writeCertPairAtomicWith(certPath, keyPath, der, priv, securefile.ReplaceFileDurable); !errors.Is(err, securefile.ErrSymlink) {
+				t.Fatalf("writeCertPairAtomicWith err = %v, want securefile.ErrSymlink", err)
+			}
+			if !tc.dangling {
+				if _, _, err := loadExistingAutoCertPair(certPath, keyPath); !errors.Is(err, securefile.ErrSymlink) {
+					t.Fatalf("loadExistingAutoCertPair err = %v, want securefile.ErrSymlink", err)
+				}
+				got, err := os.ReadFile(targetPath)
+				if err != nil {
+					t.Fatalf("ReadFile(%q): %v", targetPath, err)
+				}
+				if !bytes.Equal(got, wantBytes) {
+					t.Fatalf("symlink target %q was modified", targetPath)
+				}
+				if !tc.certIsLink && runtime.GOOS != "windows" {
+					info, err := os.Stat(targetPath)
+					if err != nil {
+						t.Fatal(err)
+					}
+					if info.Mode().Perm() != 0o644 {
+						t.Fatalf("symlink target key mode = %#o, want unchanged 0644", info.Mode().Perm())
+					}
+				}
+			} else if _, err := os.Stat(targetPath); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("dangling symlink target %q unexpectedly exists: err=%v", targetPath, err)
+			}
+		})
+	}
+
+	if runtime.GOOS != "windows" {
+		t.Run("permissive_existing_key_restricted_on_reload", func(t *testing.T) {
+			dir := t.TempDir()
+			certPath := filepath.Join(dir, "auto-cert.pem")
+			keyPath := filepath.Join(dir, "auto-key.pem")
+			if err := os.WriteFile(certPath, certPEM, 0o644); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(keyPath, keyPEM, 0o644); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Chmod(keyPath, 0o644); err != nil {
+				t.Fatal(err)
+			}
+
+			gotPin, err := ResolveCertPin(Config{
+				PSK:          []byte("psk"),
+				AutoCertFile: certPath,
+				AutoKeyFile:  keyPath,
+			})
+			if err != nil {
+				t.Fatalf("ResolveCertPin: %v", err)
+			}
+			if gotPin != wantPin {
+				t.Fatalf("pin = %s, want %s", gotPin, wantPin)
+			}
+			info, err := os.Stat(keyPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if info.Mode().Perm() != 0o600 {
+				t.Fatalf("key mode = %#o, want 0600", info.Mode().Perm())
+			}
+		})
+	}
+
+	for _, target := range []string{"cert", "key"} {
+		t.Run("oversized_"+target+"_snapshot_rejected_before_replace", func(t *testing.T) {
+			dir := t.TempDir()
+			certPath := filepath.Join(dir, "auto-cert.pem")
+			keyPath := filepath.Join(dir, "auto-key.pem")
+			oversized := bytes.Repeat([]byte("A"), maxAutoCertFileBytes+1)
+			if target == "cert" {
+				if err := os.WriteFile(certPath, oversized, 0o644); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(keyPath, keyPEM, 0o600); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				if err := os.WriteFile(certPath, certPEM, 0o644); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(keyPath, oversized, 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			calls := 0
+			err := writeCertPairAtomicWith(certPath, keyPath, der, priv, func(tmp, dst string) error {
+				calls++
+				return securefile.ReplaceFileDurable(tmp, dst)
+			})
+			if !errors.Is(err, securefile.ErrFileTooLarge) {
+				t.Fatalf("writeCertPairAtomicWith(oversized %s) err = %v, want securefile.ErrFileTooLarge", target, err)
+			}
+			if calls != 0 {
+				t.Fatalf("replaceFn called %d times, want 0", calls)
+			}
+		})
+	}
 }

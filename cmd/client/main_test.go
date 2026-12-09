@@ -12,13 +12,16 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/bubbleofmoon/rdp-broker/internal/adminapi"
+	"github.com/bubbleofmoon/rdp-broker/internal/autostart"
 	"github.com/bubbleofmoon/rdp-broker/internal/client"
+	"github.com/bubbleofmoon/rdp-broker/internal/securefile"
 	"github.com/bubbleofmoon/rdp-broker/internal/tui"
 	"github.com/bubbleofmoon/rdp-broker/internal/updater"
 	"github.com/bubbleofmoon/rdp-broker/internal/version"
@@ -366,7 +369,7 @@ func TestClientCLILinkPrecedenceConflictAndRedaction(t *testing.T) {
 		}
 
 		linkPath := filepath.Join(t.TempDir(), "broker.link")
-		if err := os.WriteFile(linkPath, []byte(fileLink+"\n"), 0o600); err != nil {
+		if err := securefile.WriteOwnerOnlyFile(linkPath, []byte(fileLink+"\n")); err != nil {
 			t.Fatal(err)
 		}
 		opts, err = parseClientCLI([]string{"-link", flagLink, "-link-file", linkPath}, io.Discard)
@@ -375,6 +378,25 @@ func TestClientCLILinkPrecedenceConflictAndRedaction(t *testing.T) {
 		}
 		if opts.LinkFromCLIFlag || opts.Config.ServerAddr != "192.0.2.30:5555" || string(opts.Config.PSK) != "file-secret-key" {
 			t.Fatalf("unexpected -link-file opts: %+v", opts)
+		}
+
+		badLinkPath := filepath.Join(t.TempDir(), "insecure.link")
+		if err := os.WriteFile(badLinkPath, []byte(fileLink+"\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		checkPerms := true
+		if runtime.GOOS != "windows" {
+			if err := os.Chmod(badLinkPath, 0o644); err != nil {
+				t.Fatal(err)
+			}
+			if info, err := os.Stat(badLinkPath); err != nil || info.Mode().Perm()&0o077 == 0 {
+				checkPerms = false
+			}
+		}
+		if checkPerms {
+			if _, err := parseClientCLI([]string{"-link-file", badLinkPath}, io.Discard); !errors.Is(err, securefile.ErrInsecurePermissions) {
+				t.Fatalf("parseClientCLI(insecure -link-file) err = %v, want ErrInsecurePermissions", err)
+			}
 		}
 	})
 
@@ -723,43 +745,6 @@ func TestClientCLIDaemonLifecycleAndStopCommand(t *testing.T) {
 		}
 		if !strings.Contains(strings.ToLower(stopErr2.String()), "no running") {
 			t.Fatalf("expected clear 'no running' error on stderr, got %q", stopErr2.String())
-		}
-
-		// Stale state file with dead PID is cleaned up and -stop exits non-zero clearly.
-		deadCmd := exec.Command(os.Args[0], "-test.run=^TestClientCLIHelperProcess$")
-		deadCmd.Env = append(os.Environ(), "RDP_BROKER_CLIENT_CLI_HELPER=1")
-		inPipe, err := deadCmd.StdinPipe()
-		if err != nil {
-			t.Fatal(err)
-		}
-		if err := deadCmd.Start(); err != nil {
-			t.Fatal(err)
-		}
-		deadPID := deadCmd.Process.Pid
-		_ = inPipe.Close()
-		_ = deadCmd.Wait()
-
-		staleBytes, err := json.Marshal(adminapi.RuntimeState{
-			PID:       deadPID,
-			AdminAddr: "127.0.0.1:19995",
-			Token:     "stale-token",
-			StartedAt: time.Now().UTC(),
-		})
-		if err != nil {
-			t.Fatal(err)
-		}
-		if err := os.MkdirAll(filepath.Dir(statePath), 0o700); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(statePath, staleBytes, 0o600); err != nil {
-			t.Fatal(err)
-		}
-		var staleOut, staleErr bytes.Buffer
-		if code := runClient([]string{"-stop", "-state-file", statePath}, &staleOut, &staleErr, nil); code == 0 {
-			t.Fatal("expected non-zero exit for -stop on stale state file")
-		}
-		if _, err := os.Stat(statePath); !errors.Is(err, os.ErrNotExist) {
-			t.Fatalf("expected stale state file to be removed, err=%v", err)
 		}
 	})
 
@@ -1453,5 +1438,576 @@ func TestClientRunStopRedactsAndSanitizesErrors(t *testing.T) {
 	got := stderr.String()
 	if strings.Contains(got, secret) || strings.Contains(got, "\x1b") {
 		t.Fatalf("runStop leaked token or ANSI escape sequence: %q", got)
+	}
+}
+
+type fakeAutostartRunner struct {
+	enabled     bool
+	lastTaskXML string
+}
+
+func (f *fakeAutostartRunner) Run(_ context.Context, name string, args ...string) autostart.CommandResult {
+	switch {
+	case name == "schtasks.exe" && len(args) > 0 && args[0] == "/Query":
+		if !f.enabled {
+			return autostart.CommandResult{ExitCode: 1, Err: errors.New("not found")}
+		}
+		if f.lastTaskXML != "" {
+			return autostart.CommandResult{Output: []byte(f.lastTaskXML)}
+		}
+		return autostart.CommandResult{Output: []byte("<Task><Settings><Enabled>true</Enabled></Settings></Task>")}
+	case name == "schtasks.exe" && len(args) > 0 && args[0] == "/Create":
+		for i := 0; i+1 < len(args); i++ {
+			if args[i] == "/XML" {
+				if raw, err := os.ReadFile(args[i+1]); err == nil {
+					f.lastTaskXML = string(raw)
+				}
+			}
+		}
+		f.enabled = true
+		return autostart.CommandResult{}
+	case name == "schtasks.exe" && len(args) > 0 && args[0] == "/Delete":
+		f.enabled = false
+		return autostart.CommandResult{}
+	case name == "systemctl" && len(args) >= 2 && args[1] == "is-enabled":
+		if !f.enabled {
+			return autostart.CommandResult{ExitCode: 1, Err: &exec.ExitError{}}
+		}
+		return autostart.CommandResult{Output: []byte("enabled\n")}
+	case name == "systemctl" && len(args) >= 2 && args[1] == "enable":
+		f.enabled = true
+		return autostart.CommandResult{}
+	case name == "systemctl" && len(args) >= 2 && args[1] == "disable":
+		f.enabled = false
+		return autostart.CommandResult{}
+	default:
+		return autostart.CommandResult{}
+	}
+}
+
+func TestClientCLIAutostartAndAdapter(t *testing.T) {
+	const (
+		samplePin  = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+		sampleLink = "rdpbroker://autostartpsk@203.0.113.10:3389?pin=" + samplePin
+	)
+
+	t.Setenv("RDP_BROKER_LINK", "")
+	t.Setenv("RDP_BROKER_PSK", "")
+
+	for _, bad := range [][]string{
+		{"-autostart=invalid"},
+		{"-autostart=status", "-doctor"},
+		{"-autostart=off", "-daemon"},
+		{"-autostart=status", "-link", sampleLink},
+		{"-autostart=off", "-psk", "secret"},
+		{"-autostart=on", "-insecure", "-psk", "secret"},
+		{"-autostart=on", "-server", "203.0.113.10:3389"},
+		{"-autostart=on", "-socks", "0.0.0.0:1080"},
+		{"-autostart=on", "-socks", "127.0.0.1:0"},
+		{"-autostart=on", "-server", "203.0.113.10", "-psk", "secret", "-pin", samplePin},
+	} {
+		if _, err := parseClientCLI(bad, io.Discard); err == nil {
+			t.Fatalf("expected parseClientCLI(%v) to fail", bad)
+		}
+	}
+
+	tmp := t.TempDir()
+	runner := &fakeAutostartRunner{}
+	mgrOpts := autostart.Options{
+		OS:        "windows",
+		Runner:    runner,
+		ExecPath:  filepath.Join(tmp, "rdp-broker-client.exe"),
+		HomeDir:   filepath.Join(tmp, "home"),
+		ConfigDir: filepath.Join(tmp, "cfg"),
+		UID:       "1000",
+	}
+	deps := clientRunnerDeps{
+		newAutostart: func() *autostart.Manager {
+			return autostart.New(mgrOpts)
+		},
+	}
+
+	// Status when disabled.
+	var out, errBuf bytes.Buffer
+	if code := runClientWithDeps([]string{"-autostart=status"}, &out, &errBuf, nil, deps); code != 0 {
+		t.Fatalf("-autostart=status exited %d; stderr=%s", code, errBuf.String())
+	}
+	if !strings.Contains(out.String(), "autostart: disabled") {
+		t.Fatalf("unexpected status output: %q", out.String())
+	}
+
+	// On without any existing link fails with actionable save-path hint, not missing PSK (#33).
+	out.Reset()
+	errBuf.Reset()
+	if code := runClientWithDeps([]string{"-autostart=on"}, &out, &errBuf, nil, deps); code != 1 {
+		t.Fatalf("-autostart=on without link exited %d, want 1", code)
+	}
+	if !strings.Contains(errBuf.String(), "no connection link file found") {
+		t.Fatalf("expected actionable save-path hint on stderr, got %q", errBuf.String())
+	}
+
+	// On via RDP_BROKER_LINK saves client.link and enables autostart.
+	t.Setenv("RDP_BROKER_LINK", sampleLink)
+	out.Reset()
+	errBuf.Reset()
+	if code := runClientWithDeps([]string{"-autostart=on"}, &out, &errBuf, nil, deps); code != 0 {
+		t.Fatalf("-autostart=on via env exited %d; stderr=%s", code, errBuf.String())
+	}
+	if !strings.Contains(out.String(), "autostart enabled") || strings.Contains(out.String(), "autostartpsk") {
+		t.Fatalf("unexpected enable output: %q", out.String())
+	}
+
+	// Status now reports enabled.
+	out.Reset()
+	errBuf.Reset()
+	if code := runClientWithDeps([]string{"-autostart=status"}, &out, &errBuf, nil, deps); code != 0 {
+		t.Fatalf("-autostart=status (enabled) exited %d; stderr=%s", code, errBuf.String())
+	}
+	if !strings.Contains(out.String(), "autostart: enabled") {
+		t.Fatalf("expected enabled status output, got %q", out.String())
+	}
+
+	// Off disables autostart.
+	out.Reset()
+	errBuf.Reset()
+	if code := runClientWithDeps([]string{"-autostart=off"}, &out, &errBuf, nil, deps); code != 0 {
+		t.Fatalf("-autostart=off exited %d; stderr=%s", code, errBuf.String())
+	}
+	if !strings.Contains(out.String(), "autostart disabled") {
+		t.Fatalf("unexpected disable output: %q", out.String())
+	}
+
+	// On with NO link/PSK/flags falls back to previously saved client.link (#33).
+	t.Setenv("RDP_BROKER_LINK", "")
+	out.Reset()
+	errBuf.Reset()
+	if code := runClientWithDeps([]string{"-autostart=on"}, &out, &errBuf, nil, deps); code != 0 {
+		t.Fatalf("-autostart=on fallback to saved link exited %d; stderr=%s", code, errBuf.String())
+	}
+	if !strings.Contains(out.String(), "autostart enabled") {
+		t.Fatalf("unexpected fallback enable output: %q", out.String())
+	}
+
+	// Flag mode with invalid -server (no port) fails hard even when client.link already exists (#33).
+	out.Reset()
+	errBuf.Reset()
+	if code := runClientWithDeps([]string{"-autostart=on", "-server", "203.0.113.10", "-psk", "secret", "-pin", samplePin}, &out, &errBuf, nil, deps); code != 1 {
+		t.Fatalf("-autostart=on with portless -server exited %d, want 1", code)
+	}
+
+	// Non-loopback SOCKS opt-in propagates to registered OS service definition.
+	out.Reset()
+	errBuf.Reset()
+	if code := runClientWithDeps([]string{"-autostart=on", "-socks", "0.0.0.0:1080", "-socks-allow-non-loopback"}, &out, &errBuf, nil, deps); code != 0 {
+		t.Fatalf("-autostart=on with -socks-allow-non-loopback exited %d; stderr=%s", code, errBuf.String())
+	}
+	if !strings.Contains(runner.lastTaskXML, "-socks 0.0.0.0:1080 -socks-allow-non-loopback") {
+		t.Fatalf("registered service missing non-loopback args:\n%s", runner.lastTaskXML)
+	}
+
+	// Local TUI flow via runClientWithDeps: NeedsSaveLink prompt, save consent, and status refresh.
+	runner2 := &fakeAutostartRunner{}
+	deps2 := clientRunnerDeps{
+		newAutostart: func() *autostart.Manager {
+			return autostart.New(autostart.Options{
+				OS:        "windows",
+				Runner:    runner2,
+				ExecPath:  filepath.Join(tmp, "rdp-broker-client.exe"),
+				HomeDir:   filepath.Join(tmp, "home2"),
+				ConfigDir: filepath.Join(tmp, "cfg2"),
+				UID:       "1000",
+			})
+		},
+		runTUI: func(ctx context.Context, _ tui.Client, opts tui.Options) error {
+			info, err := opts.Autostart.Status(ctx)
+			if err != nil {
+				return fmt.Errorf("Status: %w", err)
+			}
+			if !info.NeedsSaveLink || info.SaveLinkPath == "" {
+				return fmt.Errorf("expected NeedsSaveLink=true, got %+v", info)
+			}
+			if _, err := opts.Autostart.Enable(ctx, false); !errors.Is(err, autostart.ErrLinkRequired) {
+				return fmt.Errorf("expected ErrLinkRequired when saveLink=false, got %v", err)
+			}
+			enInfo, err := opts.Autostart.Enable(ctx, true)
+			if err != nil {
+				return fmt.Errorf("Enable(true): %w", err)
+			}
+			if !enInfo.Enabled {
+				return fmt.Errorf("expected Enabled=true after save, got %+v", enInfo)
+			}
+			if _, err := opts.Autostart.Disable(ctx); err != nil {
+				return fmt.Errorf("Disable: %w", err)
+			}
+			infoAfter, err := opts.Autostart.Status(ctx)
+			if err != nil {
+				return fmt.Errorf("Status after disable: %w", err)
+			}
+			if infoAfter.NeedsSaveLink {
+				return fmt.Errorf("expected NeedsSaveLink=false when saved link matches, got %+v", infoAfter)
+			}
+			return nil
+		},
+	}
+	t.Setenv("RDP_BROKER_LINK", sampleLink)
+	out.Reset()
+	errBuf.Reset()
+	if code := runClientWithDeps([]string{"-socks", "127.0.0.1:0", "-tui=on"}, &out, &errBuf, nil, deps2); code != 0 {
+		t.Fatalf("local TUI autostart flow exited %d; stderr=%s", code, errBuf.String())
+	}
+	t.Setenv("RDP_BROKER_LINK", "")
+
+	// Local TUI in -insecure mode blocks autostart.
+	depsInsecure := clientRunnerDeps{
+		newAutostart: deps2.newAutostart,
+		runTUI: func(ctx context.Context, _ tui.Client, opts tui.Options) error {
+			info, err := opts.Autostart.Status(ctx)
+			if err != nil {
+				return err
+			}
+			if info.BlockedReason == "" {
+				return fmt.Errorf("expected BlockedReason in -insecure mode, got %+v", info)
+			}
+			if _, err := opts.Autostart.Enable(ctx, true); !errors.Is(err, autostart.ErrInsecureUnsupported) {
+				return fmt.Errorf("expected ErrInsecureUnsupported, got %v", err)
+			}
+			return nil
+		},
+	}
+	out.Reset()
+	errBuf.Reset()
+	if code := runClientWithDeps([]string{"-server", "127.0.0.1:1", "-socks", "127.0.0.1:0", "-insecure", "-psk", "test-psk", "-tui=on"}, &out, &errBuf, nil, depsInsecure); code != 0 {
+		t.Fatalf("insecure TUI autostart check exited %d; stderr=%s", code, errBuf.String())
+	}
+
+	// Attach mode without saved link shows BlockedReason.
+	const attachTok = "attach-autostart-test-tok"
+	var daemonSOCKS atomic.Value
+	daemonSOCKS.Store("127.0.0.1:1080")
+	daemonSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/v1/status":
+			_ = json.NewEncoder(w).Encode(client.ClientStatusSnapshot{
+				State:     client.StateConnected,
+				SOCKSAddr: daemonSOCKS.Load().(string),
+			})
+		case "/api/v1/logs":
+			_ = json.NewEncoder(w).Encode([]any{})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer daemonSrv.Close()
+	adminAddr := strings.TrimPrefix(daemonSrv.URL, "http://")
+
+	depsAttachEmpty := clientRunnerDeps{
+		newAutostart: func() *autostart.Manager {
+			return autostart.New(autostart.Options{
+				OS:        "windows",
+				Runner:    &fakeAutostartRunner{},
+				ExecPath:  filepath.Join(tmp, "rdp-broker-client.exe"),
+				HomeDir:   filepath.Join(tmp, "home3"),
+				ConfigDir: filepath.Join(tmp, "cfg3"),
+				UID:       "1000",
+			})
+		},
+		runTUI: func(ctx context.Context, _ tui.Client, opts tui.Options) error {
+			info, err := opts.Autostart.Status(ctx)
+			if err != nil {
+				return err
+			}
+			if info.BlockedReason == "" {
+				return fmt.Errorf("expected BlockedReason in attach mode without saved link, got %+v", info)
+			}
+			return nil
+		},
+	}
+	out.Reset()
+	errBuf.Reset()
+	if code := runClientWithDeps([]string{"-attach", "-state-file=", "-admin", adminAddr, "-admin-token", attachTok}, &out, &errBuf, nil, depsAttachEmpty); code != 0 {
+		t.Fatalf("attach empty link TUI flow exited %d; stderr=%s", code, errBuf.String())
+	}
+
+	// Attach mode preserves non-loopback SOCKS opt-in from live daemon snapshot (#34).
+	daemonSOCKS.Store("0.0.0.0:1080")
+	runnerAttachNonLoop := &fakeAutostartRunner{}
+	mgrAttach := autostart.New(autostart.Options{
+		OS:        "windows",
+		Runner:    runnerAttachNonLoop,
+		ExecPath:  filepath.Join(tmp, "rdp-broker-client.exe"),
+		HomeDir:   filepath.Join(tmp, "home4"),
+		ConfigDir: filepath.Join(tmp, "cfg4"),
+		UID:       "1000",
+	})
+	if _, err := mgrAttach.SaveLinkFile("", sampleLink); err != nil {
+		t.Fatal(err)
+	}
+	depsAttachNonLoop := clientRunnerDeps{
+		newAutostart: func() *autostart.Manager { return mgrAttach },
+		runTUI: func(ctx context.Context, _ tui.Client, opts tui.Options) error {
+			info, err := opts.Autostart.Status(ctx)
+			if err != nil {
+				return err
+			}
+			if info.BlockedReason != "" {
+				return fmt.Errorf("unexpected BlockedReason for attach non-loopback daemon: %q", info.BlockedReason)
+			}
+			enInfo, err := opts.Autostart.Enable(ctx, false)
+			if err != nil {
+				return fmt.Errorf("attach Enable: %w", err)
+			}
+			if !enInfo.Enabled {
+				return fmt.Errorf("expected Enabled=true, got %+v", enInfo)
+			}
+			return nil
+		},
+	}
+	out.Reset()
+	errBuf.Reset()
+	if code := runClientWithDeps([]string{"-attach", "-state-file=", "-admin", adminAddr, "-admin-token", attachTok}, &out, &errBuf, nil, depsAttachNonLoop); code != 0 {
+		t.Fatalf("attach non-loopback TUI flow exited %d; stderr=%s", code, errBuf.String())
+	}
+	if !strings.Contains(runnerAttachNonLoop.lastTaskXML, "-socks 0.0.0.0:1080 -socks-allow-non-loopback") {
+		t.Fatalf("attach non-loopback autostart missing opt-in flag in registered service:\n%s", runnerAttachNonLoop.lastTaskXML)
+	}
+}
+
+func TestClientCLIAutostartErrorAndTerminalSanitization(t *testing.T) {
+	t.Setenv("RDP_BROKER_LINK", "")
+	t.Setenv("RDP_BROKER_PSK", "")
+
+	// 1. parseClientCLI errors routed through cli.SanitizeError redact PSK and escape ANSI.
+	var out, errBuf bytes.Buffer
+	if code := runClientWithDeps([]string{"-link", "rdpbroker://secret-psk@bad\x1b[31mhost:3389"}, &out, &errBuf, nil, clientRunnerDeps{}); code != 1 {
+		t.Fatalf("malformed -link exited %d, want 1", code)
+	}
+	if strings.Contains(errBuf.String(), "secret-psk") || strings.Contains(errBuf.String(), "\x1b") {
+		t.Fatalf("parseClientCLI error leaked PSK or ANSI: %q", errBuf.String())
+	}
+
+	// 2. Insecure default client.link fails with actionable permissions error instead of missing-link error.
+	tmp := t.TempDir()
+	cfgDir := filepath.Join(tmp, "cfg-\u009b31mansi")
+	mgr := autostart.New(autostart.Options{
+		OS:        "windows",
+		Runner:    &fakeAutostartRunner{},
+		ExecPath:  filepath.Join(tmp, "rdp-broker-client.exe"),
+		HomeDir:   filepath.Join(tmp, "home"),
+		ConfigDir: cfgDir,
+		UID:       "1000",
+	})
+	defLink, err := mgr.DefaultLinkFilePath()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Dir(defLink), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	const sampleLink = "rdpbroker://autostartpsk@203.0.113.10:3389?pin=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+	if err := os.WriteFile(defLink, []byte(sampleLink+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if runtime.GOOS != "windows" {
+		if err := os.Chmod(defLink, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if info, serr := os.Stat(defLink); serr == nil && info.Mode().Perm()&0o077 == 0 {
+			t.Skipf("umask prevented 0644 (got %#o)", info.Mode().Perm())
+		}
+	}
+
+	deps := clientRunnerDeps{
+		newAutostart: func() *autostart.Manager { return mgr },
+	}
+	out.Reset()
+	errBuf.Reset()
+	if code := runClientWithDeps([]string{"-autostart=on"}, &out, &errBuf, nil, deps); code != 1 {
+		t.Fatalf("-autostart=on with insecure default link exited %d, want 1", code)
+	}
+	if strings.Contains(errBuf.String(), "no connection link file found") {
+		t.Fatalf("expected actionable permissions error instead of missing-link hint, got %q", errBuf.String())
+	}
+	if !strings.Contains(errBuf.String(), "insecure file ownership or permissions") {
+		t.Fatalf("expected insecure permissions error on stderr, got %q", errBuf.String())
+	}
+
+	// 3. runAutostart sanitizes LinkFile and ConfigPath before printing to stdout.
+	if _, err := mgr.SaveLinkFile("", sampleLink); err != nil {
+		t.Fatal(err)
+	}
+	out.Reset()
+	errBuf.Reset()
+	if code := runClientWithDeps([]string{"-autostart=on"}, &out, &errBuf, nil, deps); code != 0 {
+		t.Fatalf("-autostart=on exited %d; stderr=%s", code, errBuf.String())
+	}
+	if strings.Contains(out.String(), "\u009b") {
+		t.Fatalf("runAutostart stdout contained raw C1 CSI control rune: %q", out.String())
+	}
+
+	// Also verify -autostart=status on Linux backend with C1 CSI in ConfigDir sanitizes ConfigPath.
+	linuxMgr := autostart.New(autostart.Options{
+		OS:        "linux",
+		Runner:    &fakeAutostartRunner{},
+		ExecPath:  filepath.Join(tmp, "rdp-broker-client"),
+		HomeDir:   filepath.Join(tmp, "home-linux"),
+		ConfigDir: filepath.Join(tmp, "cfg-\u009b31mansi"),
+		UID:       "1000",
+	})
+	linuxDeps := clientRunnerDeps{
+		newAutostart: func() *autostart.Manager { return linuxMgr },
+	}
+	out.Reset()
+	errBuf.Reset()
+	if code := runClientWithDeps([]string{"-autostart=status"}, &out, &errBuf, nil, linuxDeps); code != 0 {
+		t.Fatalf("-autostart=status exited %d; stderr=%s", code, errBuf.String())
+	}
+	if strings.Contains(out.String(), "\u009b") {
+		t.Fatalf("runAutostart status stdout contained raw C1 CSI control rune: %q", out.String())
+	}
+}
+
+func TestClientCLIPoolFlag(t *testing.T) {
+	t.Parallel()
+
+	cfg, err := parseClientArgs([]string{"-insecure", "-psk", "pool-test-psk"}, io.Discard)
+	if err != nil {
+		t.Fatalf("default -pool parseClientArgs: %v", err)
+	}
+	if cfg.PoolSize != 2 {
+		t.Fatalf("default PoolSize = %d, want 2", cfg.PoolSize)
+	}
+
+	for _, n := range []int{1, 2, 8} {
+		cfg, err := parseClientArgs([]string{"-insecure", "-psk", "pool-test-psk", "-pool", fmt.Sprintf("%d", n)}, io.Discard)
+		if err != nil {
+			t.Fatalf("-pool %d parseClientArgs: %v", n, err)
+		}
+		if cfg.PoolSize != n {
+			t.Fatalf("-pool %d -> PoolSize = %d, want %d", n, cfg.PoolSize, n)
+		}
+	}
+
+	const sampleLink = "rdpbroker://poolpsk@203.0.113.10:3389?pin=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+	cfg, err = parseClientArgs([]string{"-link", sampleLink, "-pool", "4"}, io.Discard)
+	if err != nil {
+		t.Fatalf("-link with -pool 4: %v", err)
+	}
+	if cfg.PoolSize != 4 {
+		t.Fatalf("-link with -pool 4 -> PoolSize = %d, want 4", cfg.PoolSize)
+	}
+
+	for _, bad := range []int{-1, 0, 9} {
+		if _, err := parseClientArgs([]string{"-insecure", "-psk", "pool-test-psk", "-pool", fmt.Sprintf("%d", bad)}, io.Discard); err == nil {
+			t.Fatalf("expected error for invalid -pool %d", bad)
+		}
+	}
+}
+
+func TestClientStaleStateFileWithLiveNonOwnerPID(t *testing.T) {
+	var hits atomic.Int32
+	dummyAdmin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer dummyAdmin.Close()
+	dummyAddr := strings.TrimPrefix(dummyAdmin.URL, "http://")
+
+	for _, action := range []string{"-stop", "-attach"} {
+		t.Run(action, func(t *testing.T) {
+			statePath := filepath.Join(t.TempDir(), "run", adminapi.ClientStateFile)
+			if err := os.MkdirAll(filepath.Dir(statePath), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			raw, err := json.Marshal(adminapi.RuntimeState{
+				PID:       os.Getpid(),
+				AdminAddr: dummyAddr,
+				Token:     "stale-client-token",
+				StartedAt: time.Now().UTC(),
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(statePath, raw, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(statePath+".lock", nil, 0o600); err != nil {
+				t.Fatal(err)
+			}
+
+			deps := clientRunnerDeps{
+				runTUI: func(context.Context, tui.Client, tui.Options) error {
+					return errors.New("unexpected TUI launch on stale attach")
+				},
+			}
+			var stdout, stderr bytes.Buffer
+			if code := runClientWithDeps([]string{action, "-state-file", statePath}, &stdout, &stderr, nil, deps); code != 1 {
+				t.Fatalf("runClient(%s stale live PID) = %d, want 1; stderr=%s", action, code, stderr.String())
+			}
+			if !strings.Contains(stderr.String(), "no running daemon / removed stale runtime state file") {
+				t.Fatalf("expected stale state cleanup message on stderr, got:\n%s", stderr.String())
+			}
+			if _, serr := os.Stat(statePath); !errors.Is(serr, os.ErrNotExist) {
+				t.Fatalf("expected stale state file removed, stat err = %v", serr)
+			}
+			if _, serr := os.Stat(statePath + ".lock"); !errors.Is(serr, os.ErrNotExist) {
+				t.Fatalf("expected stale lock file removed, stat err = %v", serr)
+			}
+		})
+	}
+	if hits.Load() != 0 {
+		t.Fatalf("expected stale client -stop/-attach not to dial recorded addr, got %d hits", hits.Load())
+	}
+}
+
+func TestClientCLIAttachAndStopModeIsolationAndLogLevel(t *testing.T) {
+	t.Setenv("RDP_BROKER_ADMIN_TOKEN", "")
+	opts, err := parseClientCLI([]string{"-attach", "-admin", "127.0.0.1:9191", "-admin-token", "tok"}, io.Discard)
+	if err != nil {
+		t.Fatalf("parseClientCLI(-attach -admin): %v", err)
+	}
+	if opts.Config.StateFile != "" {
+		t.Fatalf("-attach -admin without -state-file set StateFile = %q, want empty", opts.Config.StateFile)
+	}
+
+	for _, bad := range [][]string{
+		{"-attach", "-log-level", "verbose"},
+		{"-stop", "-log-level", "bogus"},
+		{"-attach", "-server", "127.0.0.1:3389"},
+		{"-attach", "-pool", "4"},
+		{"-stop", "-server", "127.0.0.1:3389"},
+		{"-stop", "-psk", "secret"},
+		{"-update", "-socks", ""},
+		{"-update", "-socks", "bad-socks"},
+		{"-update", "-server", "127.0.0.1:3389"},
+		{"-update", "-tui=off"},
+		{"-autostart=on", "-admin", "127.0.0.1:9090"},
+		{"-autostart=on", "-pool", "4"},
+	} {
+		if _, err := parseClientCLI(bad, io.Discard); err == nil {
+			t.Fatalf("parseClientCLI(%v) succeeded, want error", bad)
+		}
+	}
+
+	// Malformed link containing spaces/quotes in PSK must not leak PSK fragment on stderr.
+	t.Setenv("RDP_BROKER_LINK", "")
+	for _, badLink := range []string{
+		"rdpbroker://my secret psk@203.0.113.10:3389?pin=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+		"rdpbroker://secret\"psk@203.0.113.10:3389?pin=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+	} {
+		var out, errBuf bytes.Buffer
+		if code := runClientWithDeps([]string{"-link", badLink}, &out, &errBuf, nil, clientRunnerDeps{}); code != 1 {
+			t.Fatalf("malformed -link exited %d, want 1", code)
+		}
+		if strings.Contains(errBuf.String(), "secret") || strings.Contains(errBuf.String(), "psk") {
+			t.Fatalf("malformed -link leaked PSK on stderr: %q", errBuf.String())
+		}
+	}
+
+	// Ambient RDP_BROKER_PSK must not hijack bare -autostart=on away from client.link fallback.
+	t.Setenv("RDP_BROKER_PSK", "ambient-unrelated-psk")
+	if opts, err := parseClientCLI([]string{"-autostart=on"}, io.Discard); err != nil {
+		t.Fatalf("parseClientCLI(-autostart=on with ambient RDP_BROKER_PSK): %v", err)
+	} else if opts.AutostartConfig.Mode != autostart.ModeOn {
+		t.Fatalf("AutostartConfig.Mode = %q, want on", opts.AutostartConfig.Mode)
 	}
 }

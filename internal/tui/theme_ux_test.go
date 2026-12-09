@@ -9,6 +9,7 @@ import (
 	"time"
 
 	tea "github.com/charmbracelet/bubbletea"
+	"github.com/charmbracelet/lipgloss"
 
 	"github.com/bubbleofmoon/rdp-broker/internal/client"
 	"github.com/bubbleofmoon/rdp-broker/internal/updater"
@@ -237,6 +238,98 @@ func TestToastLifecycleAutoDismissErrorPersistenceAndEsc(t *testing.T) {
 		m = applyServerKey(t, m, tea.KeyMsg{Type: tea.KeyEsc})
 		if strings.Contains(m.View(), "SetLogLevel failed") || footerToastLine(m.View()) != "" {
 			t.Fatalf("expected Esc on base server dashboard to dismiss error toast:\n%s", m.View())
+		}
+	})
+
+	t.Run("noop_preserves_toast_and_error_persists_across_drawers", func(t *testing.T) {
+		fc := newFakeClient(client.ClientStatusSnapshot{State: client.StateConnected})
+		fc.reconnectErr = errors.New("dial timeout")
+		fu := &fakeUpdateService{
+			checkRes: updater.CheckResult{CurrentVersion: "v1.0.0", LatestVersion: "v1.2.0", UpdateAvailable: true},
+		}
+		fa := &fakeAutostartService{
+			info: AutostartInfo{Supported: true, Backend: "launchd"},
+		}
+		m := NewModel(fc, Options{
+			Version:      "v1.0.0",
+			TickInterval: time.Millisecond,
+			Updater:      fu,
+			Autostart:    fa,
+		})
+		initCmd := m.Init()
+		next, _ := m.Update(tickMsg(t0))
+		m = next.(Model)
+
+		// Pin an error toast via 'r'.
+		m = applyKey(t, m, tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'r'}})
+		if !strings.Contains(footerToastLine(m.View()), "✖ Reconnect failed: dial timeout") {
+			t.Fatalf("expected pinned error toast:\n%s", m.View())
+		}
+
+		// Background startup update check and autostart status from Init() (no-op toast updates) preserve the error toast.
+		m = runInitCmd(t, m, initCmd).(Model)
+		if fu.checkCount() == 0 || fa.statusCnt == 0 {
+			t.Fatalf("expected Init() to run update check (%d) and autostart status (%d)", fu.checkCount(), fa.statusCnt)
+		}
+		if !strings.Contains(m.View(), "update v1.2.0 [u]") {
+			t.Fatalf("expected startup update check badge from fakeUpdateService:\n%s", m.View())
+		}
+		if !strings.Contains(footerToastLine(m.View()), "✖ Reconnect failed: dial timeout") {
+			t.Fatalf("expected background noop updates to preserve error toast:\n%s", m.View())
+		}
+
+		// Opening preflight drawer ('d') preserves a pinned error toast.
+		next, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'d'}})
+		m = next.(Model)
+		if !strings.Contains(footerToastLine(m.View()), "✖ Reconnect failed: dial timeout") {
+			t.Fatalf("expected error toast to persist when opening preflight drawer:\n%s", m.View())
+		}
+
+		// Driving 'u' and 'b' commands through Model.Update/View exercises no-op re-presses while in flight and completes cleanly.
+		fu2 := &fakeUpdateService{
+			checkRes: updater.CheckResult{CurrentVersion: "v1.0.0", LatestVersion: "v1.0.0", UpdateAvailable: false},
+		}
+		fa2 := &fakeAutostartService{
+			info: AutostartInfo{Supported: true, Backend: "launchd"},
+		}
+		m2 := NewModel(fc, Options{
+			Version:       "v1.0.0",
+			NoUpdateCheck: true,
+			Updater:       fu2,
+			Autostart:     fa2,
+		})
+		next, uCmd := m2.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'u'}})
+		m2 = next.(Model)
+		progressToast := footerToastLine(m2.View())
+		if !strings.Contains(progressToast, "Checking for updates...") {
+			t.Fatalf("expected update progress toast, got %q", progressToast)
+		}
+		// Re-pressing 'u' while checking is a no-op that preserves the progress toast.
+		next, uDupCmd := m2.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'u'}})
+		m2 = next.(Model)
+		if uDupCmd != nil || footerToastLine(m2.View()) != progressToast {
+			t.Fatalf("expected duplicate 'u' during check to preserve progress toast: %q", footerToastLine(m2.View()))
+		}
+		m2 = runInitCmd(t, m2, uCmd).(Model)
+		if !strings.Contains(footerToastLine(m2.View()), "Already up to date") {
+			t.Fatalf("expected completed 'u' command toast, got %q", footerToastLine(m2.View()))
+		}
+
+		next, bCmd := m2.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'b'}})
+		m2 = next.(Model)
+		bootProgress := footerToastLine(m2.View())
+		if !strings.Contains(bootProgress, "Checking start on boot...") {
+			t.Fatalf("expected autostart progress toast, got %q", bootProgress)
+		}
+		// Re-pressing 'b' while busy is a no-op that preserves the progress toast.
+		next, bDupCmd := m2.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'b'}})
+		m2 = next.(Model)
+		if bDupCmd != nil || footerToastLine(m2.View()) != bootProgress {
+			t.Fatalf("expected duplicate 'b' while busy to preserve progress toast: %q", footerToastLine(m2.View()))
+		}
+		m2 = runInitCmd(t, m2, bCmd).(Model)
+		if !strings.Contains(footerToastLine(m2.View()), "Start on boot ON (launchd)") || !strings.Contains(m2.View(), "BOOT ON") {
+			t.Fatalf("expected completed 'b' command to enable autostart and show BOOT ON:\n%s", m2.View())
 		}
 	})
 }
@@ -633,4 +726,149 @@ func TestWaitUXProgressBarsSpinnersElapsedTimersAndInlineUpdateBanner(t *testing
 			t.Fatalf("expected persistent ✖ error toast after server update failure:\n%s", sm.View())
 		}
 	})
+}
+
+func TestPreflightDrawerBadgeSurvivesNarrowWidth(t *testing.T) {
+	t.Parallel()
+
+	longStageWord := strings.Repeat("TcpDialCheck", 5) + "TailToken" // 69 chars > innerW (56)
+	longPinWord := "sha256:" + strings.Repeat("ab12cd34", 8)         // 71 chars > innerW (56)
+
+	fc := newFakeClient(client.ClientStatusSnapshot{
+		State:      client.StateConnected,
+		ServerAddr: "203.0.113.10:3389",
+		SOCKSAddr:  "127.0.0.1:1080",
+	})
+	fc.preflightReport = client.PreflightReport{
+		ServerAddr:    "203.0.113.10:3389",
+		TotalDuration: 12 * time.Millisecond,
+		Stages: []client.PreflightStage{
+			{Number: 1, Name: longStageWord, Status: client.PreflightPass, Duration: 3 * time.Millisecond, Detail: "connected"},
+			{Number: 2, Name: "X.224 CR/CC", Status: client.PreflightPass, Duration: 4 * time.Millisecond, Detail: "selectedProtocol=0x2"},
+			{Number: 3, Name: "uTLS + Cert Pin", Status: client.PreflightFail, Duration: 5 * time.Millisecond, Detail: longPinWord, Remediation: "update -pin"},
+			{Number: 4, Name: "Knock + Session Grant", Status: client.PreflightSkip, Detail: "skipped"},
+			{Number: 5, Name: "SOCKS5 Target Dial", Status: client.PreflightSkip, Detail: "skipped"},
+		},
+	}
+
+	m := NewModel(fc, Options{Version: "v1.0.0", NoUpdateCheck: true})
+	m = applyKey(t, m, tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'d'}})
+
+	// Test at minimum supported terminal width (60 cols -> drawer inner width 56,
+	// narrower than "[tag] " + one 69-char/71-char word) and below-minimum resize (30x20).
+	for _, sz := range []tea.WindowSizeMsg{{Width: 60, Height: 24}, {Width: 30, Height: 20}} {
+		next, _ := m.Update(sz)
+		m = next.(Model)
+		view := m.View()
+
+		// Extract only the Preflight Check Drawer box lines.
+		lines := strings.Split(view, "\n")
+		startIdx := -1
+		for i, ln := range lines {
+			if strings.Contains(ln, "Preflight Check Drawer") {
+				startIdx = max(0, i-1)
+				break
+			}
+		}
+		if startIdx < 0 {
+			t.Fatalf("missing Preflight Check Drawer at %+v:\n%s", sz, view)
+		}
+		endIdx := -1
+		for i := startIdx + 1; i < len(lines); i++ {
+			if strings.HasPrefix(lines[i], "╰") {
+				endIdx = i
+				break
+			}
+		}
+		if endIdx < 0 {
+			t.Fatalf("unterminated Preflight Check Drawer box at %+v:\n%s", sz, view)
+		}
+		drawerLines := lines[startIdx : endIdx+1]
+		drawer := strings.Join(drawerLines, "\n")
+
+		// Every preflight layer must retain its status badge.
+		if got := strings.Count(drawer, "[PASS]"); got != 2 {
+			t.Fatalf("at %+v expected 2 [PASS] badges, got %d:\n%s", sz, got, drawer)
+		}
+		if got := strings.Count(drawer, "[FAIL]"); got != 1 {
+			t.Fatalf("at %+v expected 1 [FAIL] badge, got %d:\n%s", sz, got, drawer)
+		}
+		if got := strings.Count(drawer, "[SKIP]"); got != 2 {
+			t.Fatalf("at %+v expected 2 [SKIP] badges, got %d:\n%s", sz, got, drawer)
+		}
+		// Unspaced stage name and pin wrap cleanly rather than dropping tail tokens.
+		if !strings.Contains(drawer, "TailToken") {
+			t.Fatalf("at %+v narrow preflight drawer truncated long single-word stage name:\n%s", sz, drawer)
+		}
+		compact := strings.NewReplacer("│", "", " ", "", "\n", "").Replace(drawer)
+		if !strings.Contains(compact, longPinWord) {
+			t.Fatalf("at %+v narrow preflight drawer dropped part of long pin word:\n%s", sz, drawer)
+		}
+		// No wrapped output line may exceed the drawer width (effective min width 60).
+		for i, ln := range drawerLines {
+			if w := lipgloss.Width(ln); w > 60 {
+				t.Fatalf("at %+v drawer line %d exceeded drawer width 60 (got %d): %q\n%s", sz, i, w, ln, drawer)
+			}
+		}
+	}
+
+	// At full TUI minimum width 60 (innerW=56), wide status tags across all 5
+	// layers are wider than innerW minus one word, forcing badge-own-line wrapping
+	// across every layer through Model.Update/Model.View while keeping drawer width <= 60.
+	wideStages := []client.PreflightStage{
+		{Number: 1, Name: "TCP Dial", Status: client.PreflightPass, Duration: 2 * time.Millisecond, Detail: "ok"},
+		{Number: 2, Name: "X.224 CR/CC", Status: client.PreflightFail, Duration: 3 * time.Millisecond, Detail: "legacy"},
+		{Number: 3, Name: "uTLS + Cert Pin", Status: client.PreflightStatus("warn"), Duration: 4 * time.Millisecond, Detail: "mismatch", Remediation: "check pin"},
+		{Number: 4, Name: "Knock + Session Grant", Status: client.PreflightSkip, Detail: "skipped"},
+		{Number: 5, Name: "SOCKS5 Target Dial", Status: client.PreflightPass, Duration: 1 * time.Millisecond, Detail: "ready"},
+	}
+	wideTags := []string{
+		"PASS_" + strings.Repeat("A", 49),
+		"FAIL_" + strings.Repeat("B", 49),
+		"WARN_" + strings.Repeat("C", 49),
+		"SKIP_" + strings.Repeat("D", 49),
+		"INFO_" + strings.Repeat("E", 49),
+	}
+	for i := range wideTags {
+		wideStages[i].Status = client.PreflightStatus(strings.ToLower(wideTags[i]))
+	}
+	fc.preflightReport = client.PreflightReport{
+		ServerAddr:    "203.0.113.10:3389",
+		TotalDuration: 10 * time.Millisecond,
+		Stages:        wideStages,
+	}
+	m3 := NewModel(fc, Options{Version: "v1.0.0", NoUpdateCheck: true})
+	m3 = applyKey(t, m3, tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'d'}})
+	next3, _ := m3.Update(tea.WindowSizeMsg{Width: 60, Height: 24})
+	m3 = next3.(Model)
+	v3 := m3.View()
+	v3Lines := strings.Split(v3, "\n")
+	for i, tag := range wideTags {
+		wantBadge := "[" + tag + "]"
+		if !strings.Contains(v3, wantBadge) {
+			t.Fatalf("layer %d badge %s missing at min width 60:\n%s", i+1, wantBadge, v3)
+		}
+		ownLine := false
+		for _, ln := range v3Lines {
+			if strings.Trim(ln, "│ ") == wantBadge {
+				ownLine = true
+				break
+			}
+		}
+		if !ownLine {
+			t.Fatalf("expected layer %d badge %s on its own line at min width 60:\n%s", i+1, wantBadge, v3)
+		}
+	}
+	for _, wantLayer := range []string{"1. TCP Dial", "2. X.224 CR/CC", "3. uTLS + Cert Pin", "4. Knock + Session Grant", "5. SOCKS5 Target Dial"} {
+		if !strings.Contains(v3, wantLayer) {
+			t.Fatalf("layer body %q missing after badge wrap:\n%s", wantLayer, v3)
+		}
+	}
+	for i, ln := range strings.Split(v3, "\n") {
+		if strings.Contains(ln, "│") || strings.HasPrefix(ln, "╭") || strings.HasPrefix(ln, "╰") {
+			if w := lipgloss.Width(ln); w > 60 {
+				t.Fatalf("multi-layer drawer line %d exceeded width 60 (got %d): %q", i, w, ln)
+			}
+		}
+	}
 }

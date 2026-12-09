@@ -1,15 +1,16 @@
 package server
 
 import (
+	"crypto/tls"
 	"errors"
 	"net/http"
 	"net/http/pprof"
+	"os"
 	"path"
 	"strings"
 	"time"
 
 	"github.com/bubbleofmoon/rdp-broker/internal/adminapi"
-	"github.com/bubbleofmoon/rdp-broker/internal/obs"
 )
 
 const maxServerAdminBodyBytes = 4096
@@ -28,11 +29,51 @@ func isLegacyUnauthenticatedReadRoute(p string) bool {
 	return p == "/api/v1/status" || p == "/api/v1/logs"
 }
 
-func (s *Server) newAdminHTTPServer(loopbackOnly bool) *http.Server {
-	mux := http.NewServeMux()
+func (s *Server) newAdminHost(loopbackOnly bool, startedAt time.Time) (*adminapi.Host, error) {
+	var tlsCfg *tls.Config
+	if !loopbackOnly && s.gate != nil {
+		tlsCfg = s.gate.tlsCfg
+	}
+	return adminapi.NewHost(adminapi.HostConfig{
+		Addr:         s.cfg.AdminAddr,
+		LoopbackOnly: loopbackOnly,
+		Token:        s.adminToken,
+		RequireTokenFunc: func(r *http.Request) bool {
+			if s.adminRequireTokenForReads {
+				return true
+			}
+			return !isLegacyUnauthenticatedReadRoute(r.URL.Path)
+		},
+		TLSConfig: tlsCfg,
+		StateFile: s.cfg.StateFile,
+		BuildState: func(addr, scheme string) adminapi.RuntimeState {
+			certPin := ""
+			if scheme == "https" {
+				certPin = s.CertPin()
+			}
+			return adminapi.RuntimeState{
+				PID:         os.Getpid(),
+				AdminAddr:   addr,
+				AdminScheme: scheme,
+				CertPin:     certPin,
+				Token:       s.adminToken,
+				StartedAt:   startedAt,
+			}
+		},
+		LogStore:     s.logStore,
+		HonorPrivacy: false,
+		SetLogLevel:  s.SetLogLevel,
+		MaxBodyBytes: maxServerAdminBodyBytes,
+		ErrorLog:     s.logger,
+		OnServeError: func(serr error) {
+			s.slog.Warn("[server] admin HTTP server exited", "err", serr.Error())
+		},
+		RegisterRoutes: s.registerAdminRoutes,
+	})
+}
+
+func (s *Server) registerAdminRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("/api/v1/status", s.handleAdminStatus)
-	mux.HandleFunc("/api/v1/logs", s.handleAdminLogs)
-	mux.HandleFunc("/api/v1/log-level", s.handleAdminLogLevel)
 	mux.HandleFunc("/api/v1/link", s.handleAdminLink)
 	if s.cfg.Pprof {
 		mux.HandleFunc("/debug/pprof/cmdline", http.NotFound)
@@ -49,26 +90,6 @@ func (s *Server) newAdminHTTPServer(loopbackOnly bool) *http.Server {
 		mux.HandleFunc("/debug/pprof/symbol", pprof.Symbol)
 		mux.HandleFunc("/debug/pprof/trace", pprof.Trace)
 	}
-
-	handler := adminapi.Middleware(adminapi.MiddlewareOptions{
-		LoopbackOnly: loopbackOnly,
-		Token:        s.adminToken,
-		RequireTokenFunc: func(r *http.Request) bool {
-			if s.adminRequireTokenForReads {
-				return true
-			}
-			return !isLegacyUnauthenticatedReadRoute(r.URL.Path)
-		},
-	}, mux)
-	return &http.Server{
-		Handler:           handler,
-		ReadHeaderTimeout: 5 * time.Second,
-		ReadTimeout:       10 * time.Second,
-		WriteTimeout:      35 * time.Second,
-		IdleTimeout:       60 * time.Second,
-		MaxHeaderBytes:    1 << 16,
-		ErrorLog:          s.logger,
-	}
 }
 
 func (s *Server) handleAdminStatus(w http.ResponseWriter, r *http.Request) {
@@ -76,44 +97,6 @@ func (s *Server) handleAdminStatus(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	adminapi.WriteJSON(w, http.StatusOK, s.Status())
-}
-
-func (s *Server) handleAdminLogs(w http.ResponseWriter, r *http.Request) {
-	if !adminapi.RequireReadOnlyMethod(w, r) {
-		return
-	}
-	q, err := adminapi.ParseLogsQuery(r)
-	if err != nil {
-		adminapi.WriteError(w, http.StatusBadRequest, err.Error())
-		return
-	}
-
-	entries := s.logStore.QuerySince(q.Level, q.SinceSeq, q.Limit)
-	redactor := s.logStore.Redactor()
-	out := make([]obs.LogEntry, len(entries))
-	for i, e := range entries {
-		out[i] = redactor.RedactEntry(e, false)
-	}
-	adminapi.WriteJSON(w, http.StatusOK, out)
-}
-
-func (s *Server) handleAdminLogLevel(w http.ResponseWriter, r *http.Request) {
-	if !adminapi.RequirePostMethod(w, r) {
-		return
-	}
-	var req struct {
-		Level string `json:"level"`
-	}
-	if err := adminapi.DecodeJSONBody(w, r, maxServerAdminBodyBytes, &req); err != nil {
-		adminapi.WriteError(w, http.StatusBadRequest, "invalid JSON body")
-		return
-	}
-	if err := s.SetLogLevel(req.Level); err != nil {
-		adminapi.WriteError(w, http.StatusBadRequest, err.Error())
-		return
-	}
-	normalized := strings.ToLower(strings.TrimSpace(s.logStore.Level().String()))
-	adminapi.WriteJSON(w, http.StatusOK, map[string]string{"level": normalized})
 }
 
 func (s *Server) handleAdminLink(w http.ResponseWriter, r *http.Request) {

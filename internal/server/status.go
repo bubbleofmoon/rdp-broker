@@ -83,27 +83,56 @@ func (s ServerStatusSnapshot) Redacted(r *obs.Redactor, privacy bool) ServerStat
 }
 
 func (s *Server) currentListenAddr() string {
-	if s.tcpLn != nil {
-		return s.tcpLn.Addr().String()
+	s.lifecycleMu.RLock()
+	ln := s.tcpLn
+	s.lifecycleMu.RUnlock()
+	if ln != nil {
+		return ln.Addr().String()
 	}
 	return s.cfg.ListenAddr
 }
 
+const publicHostCacheTTL = 30 * time.Second
+
 func (s *Server) resolvedPublicHost() string {
-	return resolvePublicHost(s.cfg.PublicHost, s.currentListenAddr(), net.InterfaceAddrs)
+	if h, ok := resolveExplicitOrListenHost(s.cfg.PublicHost, s.currentListenAddr()); ok {
+		return h
+	}
+	nowFn := s.now
+	if nowFn == nil {
+		nowFn = time.Now
+	}
+	now := nowFn()
+
+	s.publicHostMu.Lock()
+	defer s.publicHostMu.Unlock()
+	if s.cachedPublicHostOK {
+		if elapsed := now.Sub(s.cachedPublicHostAt); elapsed >= 0 && elapsed < publicHostCacheTTL {
+			return s.cachedPublicHost
+		}
+	}
+	ifaceFn := s.ifaceAddrs
+	if ifaceFn == nil {
+		ifaceFn = net.InterfaceAddrs
+	}
+	host := resolveLocalNonPrivateIP(ifaceFn)
+	s.cachedPublicHost = host
+	s.cachedPublicHostAt = now
+	s.cachedPublicHostOK = true
+	return host
 }
 
-func resolvePublicHost(publicHost, listenAddr string, ifaceAddrs func() ([]net.Addr, error)) string {
+func resolveExplicitOrListenHost(publicHost, listenAddr string) (string, bool) {
 	if h := strings.TrimSpace(publicHost); h != "" {
-		return h
+		return h, true
 	}
 	if host, _, err := net.SplitHostPort(strings.TrimSpace(listenAddr)); err == nil {
 		h := strings.Trim(strings.TrimSpace(host), "[]")
 		if !isWildcardHost(h) {
-			return h
+			return h, true
 		}
 	}
-	return resolveLocalNonPrivateIP(ifaceAddrs)
+	return "", false
 }
 
 func resolveLocalNonPrivateIP(ifaceAddrs func() ([]net.Addr, error)) string {
@@ -196,7 +225,7 @@ func (s *Server) Status() ServerStatusSnapshot {
 		FallbackConns:  s.gate.fallbackUsage(),
 		DecoySplices:   s.gate.decoyStats(),
 		Knocks:         s.gate.knockStats(),
-		EgressBlocked:  s.egressBlocked.Load(),
+		EgressBlocked:  s.egress.BlockedCount(),
 	}
 }
 

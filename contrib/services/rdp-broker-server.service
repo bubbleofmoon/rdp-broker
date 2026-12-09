@@ -10,6 +10,8 @@ Group=rdp-broker
 SupplementaryGroups=ssl-cert
 WorkingDirectory=/var/lib/rdp-broker
 StateDirectory=rdp-broker
+StateDirectoryMode=0750
+UMask=0077
 EnvironmentFile=-/etc/rdp-broker/server.env
 ExecStart=/usr/local/bin/rdp-broker-server \
   -listen :3389 \
@@ -25,6 +27,18 @@ RestartSec=5s
 AmbientCapabilities=CAP_NET_BIND_SERVICE
 CapabilityBoundingSet=CAP_NET_BIND_SERVICE
 NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictNamespaces=true
+RestrictSUIDSGID=true
+LockPersonality=true
+MemoryDenyWriteExecute=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
 
 [Install]
 WantedBy=multi-user.target

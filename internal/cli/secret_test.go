@@ -5,6 +5,7 @@ import (
 	"flag"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -76,6 +77,41 @@ func TestResolveAdminTokenFromFlagSet(t *testing.T) {
 			t.Fatal("expected error for missing -admin-token-file")
 		}
 	})
+
+	t.Run("trims_leading_and_trailing_whitespace_across_sources", func(t *testing.T) {
+		parse := func(args ...string) (*flag.FlagSet, string, string) {
+			fs := flag.NewFlagSet("test", flag.ContinueOnError)
+			fTok := fs.String("admin-token", "", "")
+			fFile := fs.String("admin-token-file", "", "")
+			if err := fs.Parse(args); err != nil {
+				t.Fatalf("fs.Parse(%v): %v", args, err)
+			}
+			return fs, *fFile, *fTok
+		}
+
+		t.Setenv(EnvAdminToken, "  \t env-tok \r\n ")
+		fsEnv, fileEnv, tokEnv := parse()
+		tok, explicit, err := ResolveAdminTokenFromFlagSet(fsEnv, fileEnv, tokEnv)
+		if err != nil || !explicit || tok != "env-tok" {
+			t.Fatalf("env token = (%q, %v, %v), want (env-tok, true, nil)", tok, explicit, err)
+		}
+
+		fsFlag, fileFlag, tokFlag := parse("-admin-token", "  \t flag-tok \n ")
+		tok, explicit, err = ResolveAdminTokenFromFlagSet(fsFlag, fileFlag, tokFlag)
+		if err != nil || !explicit || tok != "flag-tok" {
+			t.Fatalf("flag token = (%q, %v, %v), want (flag-tok, true, nil)", tok, explicit, err)
+		}
+
+		tokPath := filepath.Join(t.TempDir(), "adm-spaces.tok")
+		if err := os.WriteFile(tokPath, []byte("  \t file-tok \r\n "), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		fsFile, fileVal, tokVal := parse("-admin-token-file", tokPath)
+		tok, explicit, err = ResolveAdminTokenFromFlagSet(fsFile, fileVal, tokVal)
+		if err != nil || !explicit || tok != "file-tok" {
+			t.Fatalf("file token = (%q, %v, %v), want (file-tok, true, nil)", tok, explicit, err)
+		}
+	})
 }
 
 func TestSanitizeError(t *testing.T) {
@@ -91,4 +127,87 @@ func TestSanitizeError(t *testing.T) {
 	if !strings.Contains(got, "msg") || !strings.Contains(got, "[REDACTED]") {
 		t.Fatalf("SanitizeError unexpected output: %q", got)
 	}
+}
+
+func TestSanitizeErrorAvoidsLogStoreAllocations(t *testing.T) {
+	benignErr := errors.New("dial tcp 127.0.0.1:9090: connection refused")
+	if allocs := testing.AllocsPerRun(50, func() {
+		if got := SanitizeError(nil, "", benignErr); got != benignErr.Error() {
+			t.Fatalf("SanitizeError(nil, '', err) = %q", got)
+		}
+	}); allocs != 0 {
+		t.Fatalf("SanitizeError(nil, '', benignErr) allocs = %.1f, want 0", allocs)
+	}
+
+	// Token-seeded sanitization must not allocate a 1,000-entry LogStore ring buffer.
+	tokenErr := errors.New("connection refused")
+	allocs := testing.AllocsPerRun(50, func() {
+		if got := SanitizeError(nil, "tok-12345678", tokenErr); got != "connection refused" {
+			t.Fatalf("SanitizeError(nil, tok, err) = %q", got)
+		}
+	})
+	if allocs > 25 {
+		t.Fatalf("SanitizeError(nil, tok, err) allocs = %.1f, want <= 25 (no LogStore ring allocation)", allocs)
+	}
+
+	const runs = 50
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	for i := 0; i < runs; i++ {
+		if got := SanitizeError(nil, "tok-12345678", tokenErr); got != "connection refused" {
+			t.Fatalf("SanitizeError(nil, tok, err) = %q", got)
+		}
+	}
+	runtime.ReadMemStats(&after)
+	bytesPerCall := (after.TotalAlloc - before.TotalAlloc) / runs
+	if bytesPerCall > 4096 {
+		t.Fatalf("SanitizeError(nil, tok, err) allocated %d B/call, want <= 4096 B/call (no LogStore ring)", bytesPerCall)
+	}
+}
+
+func TestResolveAdminTokenRejectsWhitespaceAndSymlinks(t *testing.T) {
+	t.Run("whitespace_flag_and_env_rejected", func(t *testing.T) {
+		t.Setenv(EnvAdminToken, "   \t  ")
+		fs := flag.NewFlagSet("tok", flag.ContinueOnError)
+		fTok := fs.String("admin-token", "", "")
+		fFile := fs.String("admin-token-file", "", "")
+		if err := fs.Parse(nil); err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := ResolveAdminTokenFromFlagSet(fs, *fFile, *fTok); err == nil {
+			t.Fatal("expected whitespace-only RDP_BROKER_ADMIN_TOKEN to be rejected")
+		}
+
+		t.Setenv(EnvAdminToken, "")
+		fs2 := flag.NewFlagSet("tok2", flag.ContinueOnError)
+		fTok2 := fs2.String("admin-token", "", "")
+		fFile2 := fs2.String("admin-token-file", "", "")
+		if err := fs2.Parse([]string{"-admin-token", "   "}); err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := ResolveAdminTokenFromFlagSet(fs2, *fFile2, *fTok2); err == nil {
+			t.Fatal("expected whitespace-only -admin-token flag to be rejected")
+		}
+	})
+
+	t.Run("symlink_secret_file_rejected", func(t *testing.T) {
+		dir := t.TempDir()
+		realPath := filepath.Join(dir, "real.tok")
+		if err := os.WriteFile(realPath, []byte("secret-token\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		symPath := filepath.Join(dir, "sym.tok")
+		if err := os.Symlink(realPath, symPath); err != nil {
+			t.Skipf("os.Symlink unavailable: %v", err)
+		}
+		fs := flag.NewFlagSet("sym", flag.ContinueOnError)
+		fTok := fs.String("admin-token", "", "")
+		fFile := fs.String("admin-token-file", "", "")
+		if err := fs.Parse([]string{"-admin-token-file", symPath}); err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := ResolveAdminTokenFromFlagSet(fs, *fFile, *fTok); err == nil {
+			t.Fatal("expected symlinked -admin-token-file to be rejected")
+		}
+	})
 }

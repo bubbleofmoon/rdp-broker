@@ -6,7 +6,11 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+
+	"github.com/bubbleofmoon/rdp-broker/internal/securefile"
 )
+
+const maxUpdateCacheBytes = 64 << 10
 
 type cacheEntry struct {
 	ETag          string    `json:"etag,omitempty"`
@@ -30,7 +34,7 @@ func readCache(path string) (cacheEntry, bool) {
 	if path == "" {
 		return cacheEntry{}, false
 	}
-	data, err := os.ReadFile(path)
+	data, err := securefile.ReadOwnerOnlyFile(path, maxUpdateCacheBytes)
 	if err != nil {
 		return cacheEntry{}, false
 	}
@@ -42,11 +46,7 @@ func readCache(path string) (cacheEntry, bool) {
 }
 
 func writeCache(path string, entry cacheEntry) {
-	if path == "" {
-		return
-	}
-	dir := filepath.Dir(path)
-	if err := os.MkdirAll(dir, 0o700); err != nil {
+	if strings.TrimSpace(path) == "" {
 		return
 	}
 	data, err := json.MarshalIndent(entry, "", "  ")
@@ -54,27 +54,5 @@ func writeCache(path string, entry cacheEntry) {
 		return
 	}
 	data = append(data, '\n')
-	tmp, err := os.CreateTemp(dir, ".update-check-*.tmp")
-	if err != nil {
-		return
-	}
-	tmpName := tmp.Name()
-	cleanup := true
-	defer func() {
-		if cleanup {
-			_ = os.Remove(tmpName)
-		}
-	}()
-	if _, err := tmp.Write(data); err != nil {
-		_ = tmp.Close()
-		return
-	}
-	if err := tmp.Close(); err != nil {
-		return
-	}
-	_ = os.Chmod(tmpName, 0o600)
-	if err := os.Rename(tmpName, path); err != nil {
-		return
-	}
-	cleanup = false
+	_ = securefile.WriteOwnerOnlyFile(path, data)
 }

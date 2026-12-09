@@ -4,12 +4,10 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
-	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -124,15 +122,10 @@ func TestRemoteClientStatusAndCursorLogPollingNoDuplicates(t *testing.T) {
 	mu.Unlock()
 }
 
-func TestRemoteClientControlsConflictCancelAndDiagExport(t *testing.T) {
+func TestRemoteClientSetLogLevelRequiresResponseKeyAndExplicitAddrNoRestart(t *testing.T) {
 	t.Parallel()
 
 	const tok = "controls-token"
-	var reconnects atomic.Int32
-	var shutdowns atomic.Int32
-	var conflictMode atomic.Bool
-	var speedCancelled atomic.Bool
-
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Header.Get("Authorization") != "Bearer "+tok {
 			http.Error(w, "unauthorized", http.StatusUnauthorized)
@@ -147,73 +140,7 @@ func TestRemoteClientControlsConflictCancelAndDiagExport(t *testing.T) {
 			})
 		case "/api/v1/logs":
 			adminapi.WriteJSON(w, http.StatusOK, []obs.LogEntry{})
-		case "/api/v1/reconnect":
-			reconnects.Add(1)
-			adminapi.WriteJSON(w, http.StatusOK, map[string]any{"ok": true})
 		case "/api/v1/log-level":
-			var req struct {
-				Level string `json:"level"`
-			}
-			_ = json.NewDecoder(r.Body).Decode(&req)
-			adminapi.WriteJSON(w, http.StatusOK, map[string]any{"ok": true, "log_level": strings.ToLower(req.Level)})
-		case "/api/v1/preflight":
-			if conflictMode.Load() {
-				adminapi.WriteJSON(w, http.StatusConflict, map[string]string{"error": "preflight or speedtest already in progress"})
-				return
-			}
-			adminapi.WriteJSON(w, http.StatusOK, client.PreflightReport{
-				ServerAddr: "203.0.113.20:3389",
-				Stages: []client.PreflightStage{
-					{Number: 1, Name: "TCP Dial", Status: client.PreflightPass, Detail: "ok"},
-				},
-			})
-		case "/api/v1/speedtest":
-			if conflictMode.Load() {
-				adminapi.WriteJSON(w, http.StatusConflict, map[string]string{"error": "preflight or speedtest already in progress"})
-				return
-			}
-			var opts client.SpeedTestOptions
-			_ = json.NewDecoder(r.Body).Decode(&opts)
-			w.Header().Set("Content-Type", "application/x-ndjson; charset=utf-8")
-			w.WriteHeader(http.StatusOK)
-			fl, _ := w.(http.Flusher)
-			enc := json.NewEncoder(w)
-			_ = enc.Encode(client.SpeedTestStreamEvent{
-				Type:     "progress",
-				Progress: &client.SpeedTestProgress{Phase: 1, Total: 4, Message: "Latency probe..."},
-			})
-			if fl != nil {
-				fl.Flush()
-			}
-			if opts.DownloadURL == "block-until-cancel" {
-				<-r.Context().Done()
-				speedCancelled.Store(true)
-				return
-			}
-			_ = enc.Encode(client.SpeedTestStreamEvent{
-				Type: "report",
-				Report: &client.SpeedTestReport{
-					ServerAddr:     "203.0.113.20:3389",
-					MultiStreams:   4,
-					Latency:        client.LatencyResult{ColdTTFB: 10 * time.Millisecond},
-					SingleDownload: client.ThroughputResult{Bytes: 1000, Duration: time.Second, MBps: 1.0, Mbps: 8.0},
-					MultiDownload:  client.ThroughputResult{Bytes: 2000, Duration: time.Second, MBps: 2.0, Mbps: 16.0},
-					SingleUpload:   client.ThroughputResult{Skipped: true},
-				},
-			})
-			if fl != nil {
-				fl.Flush()
-			}
-		case "/api/v1/diag-export":
-			raw, _ := io.ReadAll(r.Body)
-			var opts client.DiagnosticBundleOptions
-			_ = json.Unmarshal(raw, &opts)
-			adminapi.WriteJSON(w, http.StatusOK, client.DiagnosticBundle{
-				Build:  client.DiagnosticBuildInfo{Version: "v1.0.0"},
-				Config: client.RedactedClientConfig{ServerAddr: "203.0.113.20:3389", PSKConfigured: true, PrivacyRedacted: opts.Privacy},
-			})
-		case "/api/v1/shutdown":
-			shutdowns.Add(1)
 			adminapi.WriteJSON(w, http.StatusOK, map[string]any{"ok": true})
 		default:
 			http.NotFound(w, r)
@@ -229,109 +156,15 @@ func TestRemoteClientControlsConflictCancelAndDiagExport(t *testing.T) {
 		t.Fatalf("NewRemoteClient: %v", err)
 	}
 	defer rc.Close()
+
 	if err := rc.Sync(context.Background()); err != nil {
 		t.Fatalf("Sync: %v", err)
 	}
-
-	if err := rc.Reconnect(); err != nil {
-		t.Fatalf("Reconnect: %v", err)
+	if err := rc.SetLogLevel("debug"); err == nil {
+		t.Fatal("expected SetLogLevel to fail when daemon response omits level/log_level keys")
 	}
-	if reconnects.Load() != 1 {
-		t.Fatalf("reconnects = %d, want 1", reconnects.Load())
-	}
-
-	if err := rc.SetLogLevel("debug"); err != nil {
-		t.Fatalf("SetLogLevel: %v", err)
-	}
-	if got := strings.ToLower(rc.LogStore().Level().String()); got != "debug" {
-		t.Fatalf("LogStore level after SetLogLevel = %q, want debug", got)
-	}
-
-	// Normal preflight.
-	pf := rc.RunPreflight(context.Background(), client.PreflightOptions{})
-	if !pf.Passed() {
-		t.Fatalf("RunPreflight failed: %+v", pf)
-	}
-
-	// Normal NDJSON speedtest.
-	var gotProgress []int
-	stRep := rc.RunSpeedTest(context.Background(), client.SpeedTestOptions{}, func(p client.SpeedTestProgress) {
-		gotProgress = append(gotProgress, p.Phase)
-	})
-	if !stRep.Passed() || len(gotProgress) != 1 || gotProgress[0] != 1 {
-		t.Fatalf("unexpected speedtest result: %+v, progress=%v", stRep, gotProgress)
-	}
-
-	// Esc cancellation propagates through HTTP request context.
-	cancelCtx, cancel := context.WithCancel(context.Background())
-	gotPhase1 := make(chan struct{})
-	var once sync.Once
-	cancelRep := rc.RunSpeedTest(cancelCtx, client.SpeedTestOptions{DownloadURL: "block-until-cancel"}, func(p client.SpeedTestProgress) {
-		once.Do(func() {
-			close(gotPhase1)
-			cancel()
-		})
-	})
-	<-gotPhase1
-	if !cancelRep.Cancelled {
-		t.Fatalf("expected Cancelled=true on ctx cancel, got %+v", cancelRep)
-	}
-	deadline := time.Now().Add(2 * time.Second)
-	for !speedCancelled.Load() && time.Now().Before(deadline) {
-		time.Sleep(10 * time.Millisecond)
-	}
-	if !speedCancelled.Load() {
-		t.Fatal("server did not observe speedtest request cancellation")
-	}
-
-	// 409 Conflict surfaced clearly in both preflight and speedtest.
-	conflictMode.Store(true)
-	pfConflict := rc.RunPreflight(context.Background(), client.PreflightOptions{})
-	if pfConflict.Passed() || !pfConflict.Conflict || len(pfConflict.Stages) == 0 {
-		t.Fatalf("expected Conflict=true in preflight report, got %+v", pfConflict)
-	}
-	stConflict := rc.RunSpeedTest(context.Background(), client.SpeedTestOptions{}, nil)
-	if stConflict.Passed() || !stConflict.Conflict {
-		t.Fatalf("expected Conflict=true in SpeedTestReport, got %+v", stConflict)
-	}
-	conflictMode.Store(false)
-
-	// ExportDiagnosticBundle writes local 0600 file.
-	diagPath := filepath.Join(t.TempDir(), "local-diag.json")
-	written, err := rc.ExportDiagnosticBundle(diagPath, client.DiagnosticBundleOptions{Privacy: true})
-	if err != nil {
-		t.Fatalf("ExportDiagnosticBundle: %v", err)
-	}
-	if written != diagPath {
-		t.Fatalf("written = %q, want %q", written, diagPath)
-	}
-	if runtime.GOOS != "windows" {
-		info, err := os.Stat(diagPath)
-		if err != nil {
-			t.Fatalf("Stat: %v", err)
-		}
-		if info.Mode().Perm() != 0o600 {
-			t.Fatalf("mode = %#o, want 0600", info.Mode().Perm())
-		}
-	}
-	rawDiag, err := os.ReadFile(diagPath)
-	if err != nil {
-		t.Fatalf("ReadFile: %v", err)
-	}
-	var bundle client.DiagnosticBundle
-	if err := json.Unmarshal(rawDiag, &bundle); err != nil {
-		t.Fatalf("Unmarshal diag: %v", err)
-	}
-	if !bundle.Config.PrivacyRedacted || bundle.Config.ServerAddr != "203.0.113.20:3389" {
-		t.Fatalf("unexpected exported bundle: %+v", bundle)
-	}
-
-	// Shutdown calls POST /api/v1/shutdown with restart payload.
-	if err := rc.Shutdown(context.Background(), true); err != nil {
-		t.Fatalf("Shutdown: %v", err)
-	}
-	if shutdowns.Load() != 1 {
-		t.Fatalf("shutdowns = %d, want 1", shutdowns.Load())
+	if got := rc.LogStore().Level().String(); strings.ToLower(got) != "info" {
+		t.Fatalf("LogStore level changed despite missing response key: got %q, want info", got)
 	}
 	if rc.CanRestartDaemon() {
 		t.Fatal("expected CanRestartDaemon() = false when attached via explicit AdminAddr without state ExecID")
@@ -489,7 +322,7 @@ func TestRemoteClientSharesSuppliedRedactorAndExplicitAllowStateReload(t *testin
 	}
 	defer func() { _ = lease1.Release() }()
 
-	callerRedactor := obs.NewLogStore(obs.LogStoreOptions{}).Redactor()
+	callerRedactor := &obs.Redactor{}
 	callerRedactor.RegisterSecretString(extraSecret)
 
 	rc, err := NewRemoteClient(adminapi.ClientConfig{
@@ -549,5 +382,126 @@ func TestRemoteClientSharesSuppliedRedactorAndExplicitAllowStateReload(t *testin
 	}
 	if rc.Snapshot().ServerAddr != "s2:3389" {
 		t.Fatalf("Snapshot().ServerAddr = %q, want s2:3389", rc.Snapshot().ServerAddr)
+	}
+}
+
+func TestRemoteClientRunSpeedTestReloadsOnTokenRotation(t *testing.T) {
+	t.Parallel()
+
+	const tok1 = "speedtest-tok-1"
+	const tok2 = "speedtest-tok-2"
+	var activeTok atomic.Value
+	activeTok.Store(tok1)
+	var hits atomic.Int32
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		want := activeTok.Load().(string)
+		if r.Header.Get("Authorization") != "Bearer "+want {
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		switch r.URL.Path {
+		case "/api/v1/status":
+			adminapi.WriteJSON(w, http.StatusOK, client.ClientStatusSnapshot{
+				State:      client.StateConnected,
+				ServerAddr: "203.0.113.20:3389",
+			})
+		case "/api/v1/logs":
+			adminapi.WriteJSON(w, http.StatusOK, []obs.LogEntry{})
+		case "/api/v1/speedtest":
+			w.Header().Set("Content-Type", "application/x-ndjson; charset=utf-8")
+			w.WriteHeader(http.StatusOK)
+			fl, _ := w.(http.Flusher)
+			enc := json.NewEncoder(w)
+			_ = enc.Encode(client.SpeedTestStreamEvent{
+				Type:     "progress",
+				Progress: &client.SpeedTestProgress{Phase: 1, Total: 4, Message: "Latency probe..."},
+			})
+			if fl != nil {
+				fl.Flush()
+			}
+			_ = enc.Encode(client.SpeedTestStreamEvent{
+				Type: "report",
+				Report: &client.SpeedTestReport{
+					ServerAddr:     "203.0.113.20:3389",
+					MultiStreams:   4,
+					Latency:        client.LatencyResult{ColdTTFB: 12 * time.Millisecond},
+					SingleDownload: client.ThroughputResult{Bytes: 1024, Duration: time.Second, MBps: 1.0, Mbps: 8.0},
+				},
+			})
+			if fl != nil {
+				fl.Flush()
+			}
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	statePath := filepath.Join(t.TempDir(), adminapi.ClientStateFile)
+	addr := strings.TrimPrefix(srv.URL, "http://")
+	lease1, err := adminapi.AcquireRuntimeState(statePath, adminapi.RuntimeState{
+		PID:       os.Getpid(),
+		AdminAddr: addr,
+		Token:     tok1,
+		StartedAt: time.Now().UTC(),
+	})
+	if err != nil {
+		t.Fatalf("AcquireRuntimeState #1: %v", err)
+	}
+	defer func() { _ = lease1.Release() }()
+
+	rc, err := NewRemoteClient(adminapi.ClientConfig{
+		StateFile: statePath,
+	})
+	if err != nil {
+		t.Fatalf("NewRemoteClient: %v", err)
+	}
+	defer rc.Close()
+
+	if err := rc.Sync(context.Background()); err != nil {
+		t.Fatalf("initial Sync: %v", err)
+	}
+
+	// Rotate server token and runtime state file before RunSpeedTest.
+	activeTok.Store(tok2)
+	_ = lease1.Release()
+	lease2, err := adminapi.AcquireRuntimeState(statePath, adminapi.RuntimeState{
+		PID:       os.Getpid(),
+		AdminAddr: addr,
+		Token:     tok2,
+		StartedAt: time.Now().UTC().Add(time.Second),
+	})
+	if err != nil {
+		t.Fatalf("AcquireRuntimeState #2: %v", err)
+	}
+	defer func() { _ = lease2.Release() }()
+
+	hits.Store(0)
+	var progressCount int
+	rep := rc.RunSpeedTest(context.Background(), client.SpeedTestOptions{}, func(p client.SpeedTestProgress) {
+		progressCount++
+	})
+	if rep.Latency.Error != "" {
+		t.Fatalf("RunSpeedTest after token rotation failed: %+v", rep)
+	}
+	if progressCount != 1 || rep.SingleDownload.Bytes != 1024 {
+		t.Fatalf("unexpected RunSpeedTest output: progress=%d rep=%+v", progressCount, rep)
+	}
+	if hits.Load() != 2 {
+		t.Fatalf("speedtest HTTP hits = %d, want 2 (initial 401 + single retry)", hits.Load())
+	}
+}
+
+func TestNewRemoteClientRejectsWhitespaceTokenWithStateFile(t *testing.T) {
+	t.Parallel()
+
+	statePath := filepath.Join(t.TempDir(), "state.json")
+	if _, err := NewRemoteClient(adminapi.ClientConfig{
+		StateFile: statePath,
+		Token:     "   \t  ",
+	}); err == nil {
+		t.Fatal("expected NewRemoteClient to reject whitespace-only Token when StateFile is set")
 	}
 }

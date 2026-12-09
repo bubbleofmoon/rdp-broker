@@ -1,4 +1,4 @@
-package adminapi
+package securefile
 
 import (
 	"errors"
@@ -56,7 +56,7 @@ func AcquireFileLock(lockPath string) (*FileLock, error) {
 		}
 		if verifyLockFileIdentity(f, cleanPath) {
 			return &FileLock{
-				lockPath: cleanPath,
+				lockPath: f.Name(),
 				file:     f,
 			}, nil
 		}

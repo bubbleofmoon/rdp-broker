@@ -1,16 +1,23 @@
 package proto
 
 import (
+	"crypto/subtle"
 	"errors"
 	"fmt"
 	"net"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
+	"unicode"
 )
 
 // LinkScheme is the canonical URI scheme for single-line rdp-broker share links.
 const LinkScheme = "rdpbroker"
+
+// MaxLinkFileBytes is the maximum permitted byte size when reading a persisted
+// connection link file.
+const MaxLinkFileBytes = 8 * 1024
 
 // ConnectionLink holds all parameters encoded in a single-line rdpbroker:// URI.
 type ConnectionLink struct {
@@ -21,6 +28,15 @@ type ConnectionLink struct {
 	Label      string
 }
 
+// Equal reports whether l and other match on server address, PSK, certificate
+// pins (in order), and SNI, ignoring the display-only Label.
+func (l ConnectionLink) Equal(other ConnectionLink) bool {
+	return l.ServerAddr == other.ServerAddr &&
+		l.SNI == other.SNI &&
+		subtle.ConstantTimeCompare(l.PSK, other.PSK) == 1 &&
+		slices.Equal(l.CertPins, other.CertPins)
+}
+
 // FormatConnectionLink validates l and formats it as:
 // rdpbroker://<psk>@<host>:<port>?pin=<hex1>[,<hex2>][&sni=<hostname>][#<label>].
 func FormatConnectionLink(l ConnectionLink) (string, error) {
@@ -29,6 +45,12 @@ func FormatConnectionLink(l ConnectionLink) (string, error) {
 	}
 	if err := validateHostPort(l.ServerAddr); err != nil {
 		return "", fmt.Errorf("invalid server address %q: %w", l.ServerAddr, err)
+	}
+	if hasControlOrSpace(strings.TrimSpace(l.SNI)) {
+		return "", errors.New("invalid link SNI")
+	}
+	if hasControlChars(strings.TrimSpace(l.Label)) {
+		return "", errors.New("invalid link label")
 	}
 	if len(l.CertPins) == 0 {
 		return "", errors.New("at least one certificate pin is required")
@@ -60,9 +82,18 @@ func ParseConnectionLink(raw string) (ConnectionLink, error) {
 	if trimmed == "" {
 		return ConnectionLink{}, errors.New("empty connection link")
 	}
+	for _, r := range trimmed {
+		if r < 0x20 || r == 0x7f || unicode.IsSpace(r) {
+			return ConnectionLink{}, errors.New("connection link must be a single line without whitespace or control characters")
+		}
+	}
 	u, err := url.Parse(trimmed)
 	if err != nil {
-		return ConnectionLink{}, fmt.Errorf("invalid connection link: %w", err)
+		var ue *url.Error
+		if errors.As(err, &ue) {
+			return ConnectionLink{}, fmt.Errorf("invalid connection link: %w", ue.Err)
+		}
+		return ConnectionLink{}, errors.New("invalid connection link syntax")
 	}
 	if !strings.EqualFold(u.Scheme, LinkScheme) {
 		return ConnectionLink{}, fmt.Errorf("unsupported link scheme %q (want %s://)", u.Scheme, LinkScheme)
@@ -88,9 +119,12 @@ func ParseConnectionLink(raw string) (ConnectionLink, error) {
 	if err != nil {
 		return ConnectionLink{}, fmt.Errorf("invalid link query: %w", err)
 	}
-	for k := range q {
+	for k, vals := range q {
 		if k != "pin" && k != "sni" {
 			return ConnectionLink{}, fmt.Errorf("unsupported link query parameter %q", k)
+		}
+		if len(vals) > 1 {
+			return ConnectionLink{}, fmt.Errorf("duplicate link query parameter %q", k)
 		}
 	}
 
@@ -106,13 +140,40 @@ func ParseConnectionLink(raw string) (ConnectionLink, error) {
 		return ConnectionLink{}, errors.New("connection link missing certificate pin")
 	}
 
+	sni := strings.TrimSpace(q.Get("sni"))
+	if hasControlOrSpace(sni) {
+		return ConnectionLink{}, errors.New("invalid link sni query parameter")
+	}
+	label := strings.TrimSpace(u.Fragment)
+	if hasControlChars(label) {
+		return ConnectionLink{}, errors.New("invalid link label")
+	}
+
 	return ConnectionLink{
 		ServerAddr: u.Host,
 		PSK:        []byte(psk),
 		CertPins:   pins,
-		SNI:        strings.TrimSpace(q.Get("sni")),
-		Label:      strings.TrimSpace(u.Fragment),
+		SNI:        sni,
+		Label:      label,
 	}, nil
+}
+
+func hasControlChars(s string) bool {
+	for _, r := range s {
+		if r < 0x20 || r == 0x7f || (r >= 0x80 && r <= 0x9f) {
+			return true
+		}
+	}
+	return false
+}
+
+func hasControlOrSpace(s string) bool {
+	for _, r := range s {
+		if unicode.IsSpace(r) || r < 0x20 || r == 0x7f || (r >= 0x80 && r <= 0x9f) {
+			return true
+		}
+	}
+	return false
 }
 
 func validatePort(portStr string) error {
@@ -130,6 +191,9 @@ func validateHostPort(addr string) error {
 	}
 	if strings.TrimSpace(host) == "" {
 		return errors.New("empty host")
+	}
+	if hasControlOrSpace(host) {
+		return errors.New("invalid whitespace or control character in host")
 	}
 	return validatePort(portStr)
 }

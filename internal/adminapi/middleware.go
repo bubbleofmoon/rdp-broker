@@ -134,13 +134,20 @@ type MiddlewareOptions struct {
 // token authentication, and application/json Content-Type checks on mutating
 // requests.
 func Middleware(opts MiddlewareOptions, next http.Handler) http.Handler {
+	token := strings.TrimSpace(opts.Token)
+	whitespaceOnlyToken := opts.Token != "" && token == ""
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if opts.LoopbackOnly && !IsLoopbackRequestHost(r.Host) {
 			http.Error(w, "forbidden host", http.StatusForbidden)
 			return
 		}
-		needToken := opts.Token != "" && (opts.RequireTokenFunc == nil || opts.RequireTokenFunc(r))
-		if needToken && !bearerTokenMatches(r.Header.Get("Authorization"), opts.Token) {
+		if (!opts.LoopbackOnly && token == "") || whitespaceOnlyToken {
+			w.Header().Set("WWW-Authenticate", "Bearer")
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		needToken := token != "" && (opts.RequireTokenFunc == nil || opts.RequireTokenFunc(r))
+		if needToken && !bearerTokenMatches(r.Header.Get("Authorization"), token) {
 			w.Header().Set("WWW-Authenticate", "Bearer")
 			http.Error(w, "unauthorized", http.StatusUnauthorized)
 			return

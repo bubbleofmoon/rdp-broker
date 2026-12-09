@@ -7,6 +7,7 @@ import (
 	"io"
 	"log/slog"
 	"strings"
+	"sync"
 	"time"
 
 	tea "github.com/charmbracelet/bubbletea"
@@ -17,10 +18,7 @@ import (
 	"github.com/bubbleofmoon/rdp-broker/internal/version"
 )
 
-const (
-	defaultTickInterval       = 500 * time.Millisecond
-	startupUpdateConnectGrace = 5 * time.Second
-)
+const startupUpdateConnectGrace = 5 * time.Second
 
 // Client defines the client backend surface consumed by the interactive TUI.
 type Client interface {
@@ -65,9 +63,8 @@ type Options struct {
 	NoAltScreen   bool
 	NoUpdateCheck bool
 	Updater       UpdateService
+	Autostart     AutostartService
 }
-
-type tickMsg time.Time
 
 type logEventMsg struct{}
 
@@ -81,8 +78,8 @@ type shutdownResultMsg struct {
 }
 
 type actionResultMsg struct {
+	kind    toastKind
 	toast   string
-	isErr   bool
 	refresh bool
 }
 
@@ -136,7 +133,7 @@ type Model struct {
 	syncInFlight       bool
 
 	startedAt time.Time
-	update    updateState
+	autostart autostartState
 }
 
 // NewModel constructs an initialized TUI state machine bound to c.
@@ -148,7 +145,8 @@ func NewModel(c Client, opts Options) Model {
 		opts.Version = version.Version
 	}
 	snap := c.Snapshot()
-	shell := newDashboardShell()
+	upd := newUpdateState(updater.RoleClient, c.AttachMode(), c.CanRestartDaemon, opts)
+	shell := newDashboardShell(opts.TickInterval, upd)
 	shell.refreshLogs(c.LogStore())
 	m := Model{
 		dashboardShell:     shell,
@@ -160,7 +158,7 @@ func NewModel(c Client, opts Options) Model {
 		rttHist:            newSparkHistory(32),
 		daemonDisconnected: c.Disconnected(),
 		startedAt:          time.Now(),
-		update:             newUpdateState(updater.RoleClient, c.AttachMode(), c.CanRestartDaemon(), opts),
+		autostart:          newAutostartState(opts.Autostart),
 	}
 	m.recordSample(snap)
 	return m
@@ -230,15 +228,6 @@ func runProgram(ctx context.Context, model tea.Model, store *obs.LogStore, opts 
 	return err
 }
 
-func tickCmdWithInterval(interval time.Duration) tea.Cmd {
-	if interval <= 0 {
-		interval = defaultTickInterval
-	}
-	return tea.Tick(interval, func(t time.Time) tea.Msg {
-		return tickMsg(t)
-	})
-}
-
 func (m Model) updateSOCKSAddr() string {
 	if m.daemonDisconnected || m.snap.State != client.StateConnected {
 		return ""
@@ -267,15 +256,17 @@ func (m Model) maybeStartupUpdateCmd(now time.Time) tea.Cmd {
 }
 
 func (m Model) Init() tea.Cmd {
-	tick := m.tickCmd()
+	cmds := []tea.Cmd{m.tickCmd()}
 	if startup := m.maybeStartupUpdateCmd(m.startedAt); startup != nil {
-		return tea.Batch(tick, startup)
+		cmds = append(cmds, startup)
 	}
-	return tick
-}
-
-func (m Model) tickCmd() tea.Cmd {
-	return tickCmdWithInterval(m.opts.TickInterval)
+	if bootCmd := m.autostart.initStatusCmd(m.ctx); bootCmd != nil {
+		cmds = append(cmds, bootCmd)
+	}
+	if len(cmds) == 1 {
+		return cmds[0]
+	}
+	return tea.Batch(cmds...)
 }
 
 func (m *Model) redactor() *obs.Redactor {
@@ -320,23 +311,17 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, nil
 
 	case tickMsg:
-		if m.quitting {
-			return m, nil
-		}
-		m.onTick(time.Time(msg))
-		tickNow := m.clockNow()
-		if m.client.AttachMode() {
-			if m.syncInFlight {
-				return m, m.tickCmd()
+		return m, m.handleTick(msg, func(tickNow time.Time) tea.Cmd {
+			if m.client.AttachMode() {
+				if m.syncInFlight {
+					return nil
+				}
+				m.syncInFlight = true
+				return syncRemoteCmd(m.ctx, m.client)
 			}
-			m.syncInFlight = true
-			return m, tea.Batch(m.tickCmd(), syncRemoteCmd(m.ctx, m.client))
-		}
-		m.refreshAll()
-		if startup := m.maybeStartupUpdateCmd(tickNow); startup != nil {
-			return m, tea.Batch(m.tickCmd(), startup)
-		}
-		return m, m.tickCmd()
+			m.refreshAll()
+			return m.maybeStartupUpdateCmd(tickNow)
+		})
 
 	case remoteSyncMsg:
 		m.syncInFlight = false
@@ -357,7 +342,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, nil
 
 	case actionResultMsg:
-		m.setToast(msg.toast, msg.isErr)
+		m.setToast(msg.kind, msg.toast)
 		if msg.refresh {
 			if m.client.AttachMode() {
 				if !m.syncInFlight {
@@ -372,25 +357,34 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	case shutdownResultMsg:
 		if msg.err != nil {
-			m.setToast(fmt.Sprintf("Daemon stop failed: %v", msg.err), true)
+			m.setToast(toastError, fmt.Sprintf("Daemon stop failed: %v", msg.err))
 			return m, nil
 		}
-		m.setToast("Stopping client daemon...", false)
+		m.setToast(toastInfo, "Stopping client daemon...")
 		m.quitting = true
 		return m, tea.Quit
 
 	case updateCheckResultMsg, updateInstallResultMsg:
-		if _, upd := m.update.handleMsg(msg); upd.set {
-			m.applyToast(upd)
+		otherConfirm := m.confirmStopDaemon || m.autostart.phase == autostartConfirmSave
+		prevPhase := m.update.phase
+		m.handleUpdateMsg(msg)
+		if otherConfirm && prevPhase == updateChecking && m.update.phase == updateConfirming {
+			m.update.phase = updateIdle
 		}
 		return m, nil
+
+	case autostartStatusMsg, autostartActionMsg:
+		allowConfirm := !m.confirmStopDaemon && m.update.phase != updateConfirming
+		_, upd, cmd := m.autostart.handleMsg(m.ctx, msg, allowConfirm)
+		m.applyToast(upd)
+		return m, cmd
 
 	case preflightResultMsg:
 		m.preflightRunning = false
 		rep := msg.report
 		m.preflightReport = &rep
 		if rep.Passed() {
-			m.setToast("Preflight check passed", false)
+			m.setToast(toastInfo, "Preflight check passed")
 		} else {
 			if rep.Conflict {
 				detail := "preflight or speedtest already in progress"
@@ -400,9 +394,9 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 						break
 					}
 				}
-				m.setToast("Preflight check conflict: "+detail, true)
+				m.setToast(toastError, "Preflight check conflict: "+detail)
 			} else {
-				m.setToast("Preflight check detected failure", true)
+				m.setToast(toastError, "Preflight check detected failure")
 			}
 		}
 		return m, nil
@@ -411,7 +405,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if msg.runID == m.speedRunID && m.speedRunning {
 			m.speedProgress = msg.progress
 			if !m.showSpeedTest {
-				m.setProgressToast(fmt.Sprintf("Speed test [%d/%d]: %s", msg.progress.Phase, msg.progress.Total, msg.progress.Message))
+				m.setToast(toastProgress, fmt.Sprintf("Speed test [%d/%d]: %s", msg.progress.Phase, msg.progress.Total, msg.progress.Message))
 			}
 			if m.speedEventCh != nil {
 				return m, waitSpeedEventCmd(m.speedEventCh)
@@ -428,22 +422,22 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.speedReport = &rep
 			switch {
 			case rep.Cancelled:
-				m.setToast("Speed test cancelled", false)
+				m.setToast(toastInfo, "Speed test cancelled")
 			case rep.Passed():
 				ulText := fmt.Sprintf("UL %.2f MB/s", rep.SingleUpload.MBps)
 				if rep.SingleUpload.Skipped {
 					ulText = "UL skipped"
 				}
-				m.setToast(fmt.Sprintf("Speed test PASS: DL %.2f MB/s (%dx %.2f MB/s), %s",
-					rep.SingleDownload.MBps, max(1, rep.MultiStreams), rep.MultiDownload.MBps, ulText), false)
+				m.setToast(toastInfo, fmt.Sprintf("Speed test PASS: DL %.2f MB/s (%dx %.2f MB/s), %s",
+					rep.SingleDownload.MBps, max(1, rep.MultiStreams), rep.MultiDownload.MBps, ulText))
 			case rep.Conflict:
 				msg := rep.Latency.Error
 				if msg == "" {
 					msg = "preflight or speedtest already in progress"
 				}
-				m.setToast("Speed test conflict: "+msg, true)
+				m.setToast(toastError, "Speed test conflict: "+msg)
 			default:
-				m.setToast("Speed test detected failure", true)
+				m.setToast(toastError, "Speed test detected failure")
 			}
 		}
 		return m, nil
@@ -477,109 +471,81 @@ func waitSpeedEventCmd(ch <-chan tea.Msg) tea.Cmd {
 	}
 }
 
-func (m Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
-	if msg.Type == tea.KeyCtrlC {
-		if m.speedCancel != nil {
+func (m *Model) handleStopDaemonConfirmKey(msg tea.KeyMsg) (bool, tea.Cmd) {
+	if !m.confirmStopDaemon {
+		return false, nil
+	}
+	switch {
+	case msg.Type == tea.KeyEsc || strings.EqualFold(msg.String(), "n"):
+		m.confirmStopDaemon = false
+		m.setToast(toastInfo, "Daemon stop cancelled")
+		return true, nil
+	case strings.EqualFold(msg.String(), "y"):
+		m.confirmStopDaemon = false
+		if m.client.AttachMode() {
+			ctx := m.ctx
+			if ctx == nil {
+				ctx = context.Background()
+			}
+			c := m.client
+			return true, func() tea.Msg {
+				return shutdownResultMsg{err: c.Shutdown(ctx, false)}
+			}
+		}
+		return true, func() tea.Msg {
+			return shutdownResultMsg{err: errors.New("daemon shutdown unsupported")}
+		}
+	default:
+		return true, nil
+	}
+}
+
+func (m *Model) closeOverlayOnEsc() bool {
+	if m.showSpeedTest {
+		if m.speedRunning && m.speedCancel != nil {
 			m.speedCancel()
+			m.setToast(toastInfo, "Cancelling speed test...")
+			return true
 		}
-		m.quitting = true
-		return m, tea.Quit
+		m.showSpeedTest = false
+		return true
 	}
-
-	if m.confirmStopDaemon {
-		switch {
-		case msg.Type == tea.KeyEsc || strings.EqualFold(msg.String(), "n"):
-			m.confirmStopDaemon = false
-			m.setToast("Daemon stop cancelled", false)
-			return m, nil
-		case strings.EqualFold(msg.String(), "y"):
-			m.confirmStopDaemon = false
-			if m.client.AttachMode() {
-				ctx := m.ctx
-				if ctx == nil {
-					ctx = context.Background()
-				}
-				c := m.client
-				return m, func() tea.Msg {
-					return shutdownResultMsg{err: c.Shutdown(ctx, false)}
-				}
-			}
-			return m, func() tea.Msg {
-				return shutdownResultMsg{err: errors.New("daemon shutdown unsupported")}
-			}
-		default:
-			return m, nil
-		}
+	if m.showPreflight {
+		m.showPreflight = false
+		return true
 	}
+	return false
+}
 
-	if handled, upd, cmd := m.update.handleConfirmKey(msg, m.ctx, m.updateSOCKSAddr(), m.clockNow()); handled {
-		m.applyToast(upd)
+func (m Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
+	if handled, cmd := m.handleShellKey(msg, shellKeyHooks{
+		ctx:             m.ctx,
+		updateSOCKSAddr: m.updateSOCKSAddr(),
+		onQuit: func() {
+			if m.speedCancel != nil {
+				m.speedCancel()
+			}
+		},
+		handlePreConfirm: m.handleStopDaemonConfirmKey,
+		handlePostConfirm: func(k tea.KeyMsg) (bool, tea.Cmd) {
+			handled, upd, cmd := m.autostart.handleConfirmKey(m.ctx, k)
+			if handled {
+				m.applyToast(upd)
+			}
+			return handled, cmd
+		},
+		closeOverlay: m.closeOverlayOnEsc,
+	}); handled {
 		return m, cmd
 	}
 
-	if m.filterEditing {
-		m.handleFilterEditKey(msg)
-		return m, nil
-	}
-
-	if m.handleLogScrollKey(msg) {
-		return m, nil
-	}
-
-	switch msg.Type {
-	case tea.KeyEsc:
-		if m.showHelp {
-			m.showHelp = false
-			return m, nil
-		}
-		if m.showSpeedTest {
-			if m.speedRunning && m.speedCancel != nil {
-				m.speedCancel()
-				m.setToast("Cancelling speed test...", false)
-				return m, nil
-			}
-			m.showSpeedTest = false
-			return m, nil
-		}
-		if m.showPreflight {
-			m.showPreflight = false
-			return m, nil
-		}
-		if m.filterQuery != "" {
-			m.clearFilter()
-			return m, nil
-		}
-		m.dismissErrorToast()
-		return m, nil
-	}
-
 	switch msg.String() {
-	case "q":
-		if m.speedCancel != nil {
-			m.speedCancel()
-		}
-		m.quitting = true
-		return m, tea.Quit
-
 	case "Q":
 		if m.client.AttachMode() {
 			m.confirmStopDaemon = true
 			m.showHelp = false
 			return m, nil
 		}
-		return m, nil
-
-	case "?":
-		m.showHelp = !m.showHelp
-		return m, nil
-
-	case "/":
-		m.filterEditing = true
-		m.showHelp = false
-		return m, nil
-
-	case "p":
-		m.togglePause()
 		return m, nil
 
 	case "x":
@@ -590,9 +556,10 @@ func (m Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		c := m.client
 		return m, func() tea.Msg {
 			if err := c.Reconnect(); err != nil {
-				return actionResultMsg{toast: fmt.Sprintf("Reconnect failed: %v", err), isErr: true}
+				return actionResultMsg{kind: toastError, toast: fmt.Sprintf("Reconnect failed: %v", err)}
 			}
 			return actionResultMsg{
+				kind:    toastInfo,
 				toast:   "Reconnecting tunnel session...",
 				refresh: true,
 			}
@@ -606,9 +573,10 @@ func (m Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		c := m.client
 		return m, func() tea.Msg {
 			if err := c.SetLogLevel(nextLevel); err != nil {
-				return actionResultMsg{toast: fmt.Sprintf("SetLogLevel failed: %v", err), isErr: true}
+				return actionResultMsg{kind: toastError, toast: fmt.Sprintf("SetLogLevel failed: %v", err)}
 			}
 			return actionResultMsg{
+				kind:    toastInfo,
 				toast:   fmt.Sprintf("Log level -> %s", nextLevel),
 				refresh: true,
 			}
@@ -623,9 +591,7 @@ func (m Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		}
 		m.preflightRunning = true
 		m.preflightStartedAt = m.clockNow()
-		if !m.toastIsErr {
-			m.clearToast()
-		}
+		m.clearNonErrorToast()
 		c := m.client
 		ctx := m.ctx
 		if ctx == nil {
@@ -656,21 +622,36 @@ func (m Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		m.speedCancel = cancel
 		m.speedEventCh = eventCh
 		m.speedProgress = client.SpeedTestProgress{Phase: 0, Total: 4, Message: "Starting tunnel speed test..."}
-		if !m.toastIsErr {
-			m.clearToast()
-		}
+		m.clearNonErrorToast()
 		c := m.client
-		go func() {
-			defer close(eventCh)
-			rep := c.RunSpeedTest(runCtx, client.SpeedTestOptions{}, func(p client.SpeedTestProgress) {
-				select {
-				case eventCh <- speedTestProgressMsg{runID: runID, progress: p}:
-				default:
-				}
+		var startOnce sync.Once
+		return m, func() tea.Msg {
+			startOnce.Do(func() {
+				go func() {
+					defer close(eventCh)
+					rep := c.RunSpeedTest(runCtx, client.SpeedTestOptions{}, func(p client.SpeedTestProgress) {
+						select {
+						case eventCh <- speedTestProgressMsg{runID: runID, progress: p}:
+						default:
+						}
+					})
+					resMsg := speedTestResultMsg{runID: runID, report: rep}
+					select {
+					case eventCh <- resMsg:
+					default:
+						select {
+						case <-eventCh:
+						default:
+						}
+						select {
+						case eventCh <- resMsg:
+						case <-baseCtx.Done():
+						}
+					}
+				}()
 			})
-			eventCh <- speedTestResultMsg{runID: runID, report: rep}
-		}()
-		return m, waitSpeedEventCmd(eventCh)
+			return waitSpeedEventCmd(eventCh)()
+		}
 
 	case "e":
 		c := m.client
@@ -682,18 +663,18 @@ func (m Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 				Version: version,
 			})
 			if err != nil {
-				return actionResultMsg{toast: fmt.Sprintf("Diagnostic export failed: %v", err), isErr: true}
+				return actionResultMsg{kind: toastError, toast: fmt.Sprintf("Diagnostic export failed: %v", err)}
 			}
 			return actionResultMsg{
+				kind:  toastInfo,
 				toast: fmt.Sprintf("Exported diagnostic bundle: %s", written),
 			}
 		}
 
-	case "u":
-		upd, cmd := m.update.trigger(m.ctx, m.updateSOCKSAddr())
-		m.showHelp = false
-		m.applyToast(upd)
-		return m, cmd
+	case "b":
+		return m, m.triggerWithToast(func() (toastUpdate, tea.Cmd) {
+			return m.autostart.trigger(m.ctx)
+		})
 
 	case "R":
 		if m.client.AttachMode() && m.client.CanRestartDaemon() && m.update.phase == updateSucceeded {

@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptrace"
+	"net/url"
 	"sort"
 	"strconv"
 	"strings"
@@ -141,13 +142,13 @@ func (r SpeedTestReport) Passed() bool {
 // Format renders a concise, human-readable latency and throughput summary.
 func (r SpeedTestReport) Format() string {
 	var b strings.Builder
-	fmt.Fprintf(&b, "rdp-broker speedtest: server=%s total=%s\n", r.ServerAddr, r.TotalDuration.Round(time.Millisecond))
+	fmt.Fprintf(&b, "rdp-broker speedtest: server=%s total=%s\n", obs.SanitizeTerminal(r.ServerAddr), r.TotalDuration.Round(time.Millisecond))
 	if r.Cancelled {
 		fmt.Fprintf(&b, "  [CANCELLED] speedtest aborted\n")
 	}
 
 	if r.Latency.Error != "" {
-		fmt.Fprintf(&b, "  1. Latency       : [FAIL] %s\n", r.Latency.Error)
+		fmt.Fprintf(&b, "  1. Latency       : [FAIL] %s\n", obs.SanitizeTerminal(r.Latency.Error))
 	} else {
 		fmt.Fprintf(&b, "  1. Latency       : cold=%s  warm min=%s  med=%s  max=%s (n=%d)\n",
 			r.Latency.ColdTTFB.Round(100*time.Microsecond),
@@ -175,7 +176,7 @@ func writeThroughputLine(b *strings.Builder, label string, res ThroughputResult)
 	case res.Skipped:
 		fmt.Fprintf(b, "  %-17s: [SKIP]\n", label)
 	case res.Error != "":
-		fmt.Fprintf(b, "  %-17s: [FAIL] %s\n", label, res.Error)
+		fmt.Fprintf(b, "  %-17s: [FAIL] %s\n", label, obs.SanitizeTerminal(res.Error))
 	default:
 		fmt.Fprintf(b, "  %-17s: %.2f MB/s (%.2f Mbps) [%s in %s]\n",
 			label, res.MBps, res.Mbps, formatSIBytes(res.Bytes), res.Duration.Round(time.Millisecond))
@@ -219,6 +220,93 @@ func (o SpeedTestOptions) Validate() error {
 	}
 	if o.Timeout < 0 || o.Timeout > MaxSpeedTestTimeout {
 		return fmt.Errorf("speedtest Timeout must be between 0 and %s", MaxSpeedTestTimeout)
+	}
+	for _, tc := range []struct {
+		name string
+		raw  string
+		tmpl bool
+	}{
+		{name: "LatencyURL", raw: o.LatencyURL},
+		{name: "DownloadURL", raw: o.DownloadURL, tmpl: true},
+		{name: "UploadURL", raw: o.UploadURL},
+	} {
+		if tc.raw == "" {
+			continue
+		}
+		candidate := tc.raw
+		if tc.tmpl {
+			candidate = formatBytesURL(candidate, 1000)
+		}
+		u, err := url.Parse(candidate)
+		if err != nil {
+			return fmt.Errorf("speedtest %s invalid: %w", tc.name, sanitizeSpeedTestURLError(err))
+		}
+		if err := validateSpeedTestURL(u); err != nil {
+			return fmt.Errorf("speedtest %s invalid: %w", tc.name, err)
+		}
+	}
+	return nil
+}
+
+func sanitizeSpeedTestURLError(err error) error {
+	var ue *url.Error
+	if errors.As(err, &ue) && ue.Err != nil {
+		if ue.Op != "" {
+			return fmt.Errorf("%s: %w", ue.Op, ue.Err)
+		}
+		return ue.Err
+	}
+	return err
+}
+
+const maxSpeedTestRedirects = 10
+
+func validateSpeedTestURL(u *url.URL) error {
+	if u == nil {
+		return errors.New("missing URL")
+	}
+	scheme := strings.ToLower(u.Scheme)
+	if scheme != "http" && scheme != "https" {
+		return fmt.Errorf("unsupported URL scheme %q (must be http or https)", u.Scheme)
+	}
+	if u.Host == "" || u.Hostname() == "" {
+		return errors.New("URL host must not be empty")
+	}
+	if u.User != nil {
+		return errors.New("URL must not contain userinfo")
+	}
+	return nil
+}
+
+func newSpeedTestHTTPClient(rt http.RoundTripper) *http.Client {
+	return &http.Client{
+		Transport:     rt,
+		CheckRedirect: checkSpeedTestRedirect,
+	}
+}
+
+func checkSpeedTestRedirect(req *http.Request, via []*http.Request) error {
+	if len(via) == 0 {
+		return errors.New("speedtest redirect missing prior request")
+	}
+	if len(via) >= maxSpeedTestRedirects {
+		return fmt.Errorf("stopped after %d redirects", maxSpeedTestRedirects)
+	}
+	if req == nil || req.URL == nil {
+		return errors.New("speedtest redirect missing target URL")
+	}
+	if err := validateSpeedTestURL(req.URL); err != nil {
+		return fmt.Errorf("speedtest redirect blocked: %w", err)
+	}
+	prev := via[len(via)-1]
+	if prev != nil && prev.URL != nil && strings.EqualFold(prev.URL.Scheme, "https") && !strings.EqualFold(req.URL.Scheme, "https") {
+		return fmt.Errorf("speedtest redirect blocked: scheme downgrade from %s to %s", prev.URL.Scheme, req.URL.Scheme)
+	}
+	if via[0] == nil || via[0].URL == nil {
+		return errors.New("speedtest redirect missing origin URL")
+	}
+	if !strings.EqualFold(req.URL.Hostname(), via[0].URL.Hostname()) {
+		return fmt.Errorf("speedtest redirect blocked: cross-host redirect from %q to %q", via[0].URL.Hostname(), req.URL.Hostname())
 	}
 	return nil
 }
@@ -273,8 +361,11 @@ func (c *Client) RunSpeedTest(ctx context.Context, opts SpeedTestOptions, onProg
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	c.cfgMu.Lock()
+	cfg := c.cfg
+	c.cfgMu.Unlock()
 	if err := opts.Validate(); err != nil {
-		return failedConfigSpeedTestReport(c.cfg.ServerAddr, opts, err)
+		return failedConfigSpeedTestReport(cfg.ServerAddr, opts, err)
 	}
 	opts = normalizeSpeedTestOptions(opts)
 	totalPhases := 4
@@ -282,11 +373,11 @@ func (c *Client) RunSpeedTest(ctx context.Context, opts SpeedTestOptions, onProg
 		totalPhases = 3
 	}
 	report := SpeedTestReport{
-		ServerAddr:   c.cfg.ServerAddr,
+		ServerAddr:   cfg.ServerAddr,
 		MultiStreams: opts.MultiStreams,
 	}
-	if err := c.cfg.Validate(); err != nil {
-		return failedConfigSpeedTestReport(c.cfg.ServerAddr, opts, err)
+	if err := cfg.Validate(); err != nil {
+		return failedConfigSpeedTestReport(cfg.ServerAddr, opts, err)
 	}
 
 	runCtx, cancel := context.WithTimeout(ctx, opts.Timeout)
@@ -303,7 +394,7 @@ func (c *Client) RunSpeedTest(ctx context.Context, opts SpeedTestOptions, onProg
 		ExpectContinueTimeout: 2 * time.Second,
 	}
 	defer tr.CloseIdleConnections()
-	httpClient := &http.Client{Transport: tr}
+	httpClient := newSpeedTestHTTPClient(tr)
 
 	emit := func(phase int, msg string) {
 		if onProgress != nil {
@@ -398,11 +489,11 @@ func probeHTTPTTFB(ctx context.Context, hc *http.Client, targetURL string) (time
 	reqCtx := httptrace.WithClientTrace(ctx, trace)
 	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, targetURL, nil)
 	if err != nil {
-		return 0, err
+		return 0, sanitizeSpeedTestURLError(err)
 	}
 	resp, err := hc.Do(req)
 	if err != nil {
-		return 0, err
+		return 0, sanitizeSpeedTestURLError(err)
 	}
 	_, drainErr := drainCapped(resp.Body, maxSpeedTestSmallRespBytes)
 	_ = resp.Body.Close()
@@ -508,11 +599,11 @@ func fetchAndDiscard(ctx context.Context, hc *http.Client, targetURL string, max
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, targetURL, nil)
 	if err != nil {
-		return 0, err
+		return 0, sanitizeSpeedTestURLError(err)
 	}
 	resp, err := hc.Do(req)
 	if err != nil {
-		return 0, err
+		return 0, sanitizeSpeedTestURLError(err)
 	}
 	n, copyErr := drainCapped(resp.Body, maxBytes)
 	_ = resp.Body.Close()
@@ -553,14 +644,14 @@ func measureSingleUpload(ctx context.Context, hc *http.Client, targetURL string,
 	start := time.Now()
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, targetURL, counter)
 	if err != nil {
-		return ThroughputResult{Error: err.Error()}
+		return ThroughputResult{Error: sanitizeSpeedTestURLError(err).Error()}
 	}
 	req.ContentLength = uploadBytes
 	req.Header.Set("Content-Type", "application/octet-stream")
 
 	resp, err := hc.Do(req)
 	if err != nil {
-		return ThroughputResult{Error: err.Error()}
+		return ThroughputResult{Error: sanitizeSpeedTestURLError(err).Error()}
 	}
 	_, drainErr := drainCapped(resp.Body, maxSpeedTestSmallRespBytes)
 	_ = resp.Body.Close()

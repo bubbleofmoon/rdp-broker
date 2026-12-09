@@ -1,0 +1,244 @@
+package autostart
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"unicode/utf16"
+
+	"github.com/bubbleofmoon/rdp-broker/internal/securefile"
+)
+
+const (
+	windowsBackendName = "Task Scheduler"
+	windowsTaskPath    = `\` + WindowsTaskName
+)
+
+type schtasksBackend struct {
+	cfg adapterConfig
+}
+
+func newSchtasksBackend(cfg adapterConfig) *schtasksBackend {
+	return &schtasksBackend{cfg: cfg}
+}
+
+func (*schtasksBackend) supported() bool { return true }
+
+func (b *schtasksBackend) appConfigDir() (string, error) {
+	if b.cfg.configDir != "" {
+		return filepath.Join(filepath.Clean(b.cfg.configDir), "rdp-broker"), nil
+	}
+	cfgDir, err := b.cfg.userConfigDir()
+	if err != nil || strings.TrimSpace(cfgDir) == "" {
+		return "", fmt.Errorf("resolve user config dir: %w", err)
+	}
+	return filepath.Join(filepath.Clean(cfgDir), "rdp-broker"), nil
+}
+
+func (b *schtasksBackend) defaultLinkFilePath() (string, error) {
+	dir, err := b.appConfigDir()
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(dir, "client.link"), nil
+}
+
+func (b *schtasksBackend) candidateLinkFilePaths() []string {
+	return singleLinkCandidate(b.defaultLinkFilePath)
+}
+
+func decodeSchtasksOutput(raw []byte) string {
+	if len(raw) >= 2 && raw[0] == 0xFF && raw[1] == 0xFE {
+		u16 := make([]uint16, 0, (len(raw)-2)/2)
+		for i := 2; i+1 < len(raw); i += 2 {
+			u16 = append(u16, uint16(raw[i])|uint16(raw[i+1])<<8)
+		}
+		return string(utf16.Decode(u16))
+	}
+	if len(raw) >= 2 && raw[0] == 0xFE && raw[1] == 0xFF {
+		u16 := make([]uint16, 0, (len(raw)-2)/2)
+		for i := 2; i+1 < len(raw); i += 2 {
+			u16 = append(u16, uint16(raw[i])<<8|uint16(raw[i+1]))
+		}
+		return string(utf16.Decode(u16))
+	}
+	// Handle BOM-less UTF-16LE output from Windows console tools.
+	if bytes.IndexByte(raw, 0) >= 0 && len(raw)%2 == 0 {
+		u16 := make([]uint16, 0, len(raw)/2)
+		for i := 0; i+1 < len(raw); i += 2 {
+			u16 = append(u16, uint16(raw[i])|uint16(raw[i+1])<<8)
+		}
+		return string(utf16.Decode(u16))
+	}
+	return string(raw)
+}
+
+func isSchtasksDisabledXML(xmlText string) bool {
+	lower := strings.ToLower(xmlText)
+	if start := strings.Index(lower, "<settings>"); start >= 0 {
+		if end := strings.Index(lower[start:], "</settings>"); end >= 0 {
+			lower = lower[start : start+end]
+		}
+	}
+	return strings.Contains(lower, "<enabled>false</enabled>")
+}
+
+func (b *schtasksBackend) status(ctx context.Context) (Status, error) {
+	res := b.cfg.runner.Run(ctx, "schtasks.exe", "/Query", "/TN", WindowsTaskName, "/XML")
+	if ctx.Err() != nil {
+		return Status{}, ctx.Err()
+	}
+	if errors.Is(res.Err, exec.ErrNotFound) {
+		return Status{}, formatCmdErr("schtasks /Query", res)
+	}
+	decoded := decodeSchtasksOutput(res.Output)
+	if res.Err != nil || res.ExitCode != 0 {
+		if strings.Contains(strings.ToLower(decoded), "access is denied") {
+			return Status{}, formatCmdErr("schtasks /Query", res)
+		}
+		return Status{
+			Enabled:    false,
+			Supported:  true,
+			Backend:    windowsBackendName,
+			ConfigPath: windowsTaskPath,
+		}, nil
+	}
+	return Status{
+		Enabled:    !isSchtasksDisabledXML(decoded),
+		Supported:  true,
+		Backend:    windowsBackendName,
+		ConfigPath: windowsTaskPath,
+	}, nil
+}
+
+func (b *schtasksBackend) enable(ctx context.Context, cfg resolvedEnableConfig) (Status, error) {
+	xmlText, err := renderWindowsTaskXML(cfg)
+	if err != nil {
+		return Status{}, err
+	}
+	appDir, err := b.appConfigDir()
+	if err != nil {
+		return Status{}, err
+	}
+	safeAppDir, err := securefile.EnsurePrivateDir(appDir)
+	if err != nil {
+		return Status{}, fmt.Errorf("prepare Task Scheduler config dir: %w", err)
+	}
+	tmpXML, err := securefile.StageFile(safeAppDir, ".rdp-broker-task-*.xml.tmp", []byte(xmlText), 0o600)
+	if err != nil {
+		return Status{}, fmt.Errorf("write temporary Task Scheduler XML: %w", err)
+	}
+	defer func() { _ = os.Remove(tmpXML) }()
+
+	res := b.cfg.runner.Run(ctx, "schtasks.exe", "/Create", "/TN", WindowsTaskName, "/XML", tmpXML, "/F")
+	if res.Err != nil || res.ExitCode != 0 {
+		return Status{}, formatCmdErr("schtasks /Create", res)
+	}
+	return Status{
+		Enabled:    true,
+		Supported:  true,
+		Backend:    windowsBackendName,
+		ConfigPath: windowsTaskPath,
+		LinkFile:   cfg.linkFile,
+	}, nil
+}
+
+func (b *schtasksBackend) disable(ctx context.Context) (Status, error) {
+	st, err := b.status(ctx)
+	if err != nil {
+		return Status{}, err
+	}
+	if !st.Enabled {
+		return st, nil
+	}
+	res := b.cfg.runner.Run(ctx, "schtasks.exe", "/Delete", "/TN", WindowsTaskName, "/F")
+	if res.Err != nil || res.ExitCode != 0 {
+		return Status{}, formatCmdErr("schtasks /Delete", res)
+	}
+	return Status{
+		Enabled:    false,
+		Supported:  true,
+		Backend:    windowsBackendName,
+		ConfigPath: windowsTaskPath,
+	}, nil
+}
+
+func windowsTaskQuote(arg string) (string, error) {
+	if strings.ContainsAny(arg, "\"\r\n\x00") {
+		return "", fmt.Errorf("%w: Windows Task Scheduler argument %q contains unsupported characters", ErrInvalidConfig, arg)
+	}
+	if strings.ContainsAny(arg, " \t%") {
+		return `"` + arg + `"`, nil
+	}
+	return arg, nil
+}
+
+func renderWindowsTaskXML(cfg resolvedEnableConfig) (string, error) {
+	if strings.ContainsAny(cfg.execPath, "\"\r\n\x00") {
+		return "", fmt.Errorf("%w: executable path %q contains unsupported characters", ErrInvalidConfig, cfg.execPath)
+	}
+	rawArgs := cfg.daemonArgs()
+	quotedArgs := make([]string, len(rawArgs))
+	for i, arg := range rawArgs {
+		q, err := windowsTaskQuote(arg)
+		if err != nil {
+			return "", err
+		}
+		quotedArgs[i] = q
+	}
+	cmdEsc, err := xmlEscapeString(cfg.execPath)
+	if err != nil {
+		return "", err
+	}
+	argsEsc, err := xmlEscapeString(strings.Join(quotedArgs, " "))
+	if err != nil {
+		return "", err
+	}
+
+	var b strings.Builder
+	b.WriteString(`<?xml version="1.0" encoding="UTF-8"?>` + "\n")
+	b.WriteString(`<Task version="1.3" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">` + "\n")
+	b.WriteString("  <RegistrationInfo>\n")
+	b.WriteString("    <Description>Run rdp-broker-client background daemon (-daemon) without a console window</Description>\n")
+	b.WriteString("  </RegistrationInfo>\n")
+	b.WriteString("  <Triggers>\n")
+	b.WriteString("    <LogonTrigger>\n")
+	b.WriteString("      <Enabled>true</Enabled>\n")
+	b.WriteString("    </LogonTrigger>\n")
+	b.WriteString("  </Triggers>\n")
+	b.WriteString("  <Principals>\n")
+	b.WriteString(`    <Principal id="Author">` + "\n")
+	b.WriteString("      <LogonType>InteractiveToken</LogonType>\n")
+	b.WriteString("      <RunLevel>LeastPrivilege</RunLevel>\n")
+	b.WriteString("    </Principal>\n")
+	b.WriteString("  </Principals>\n")
+	b.WriteString("  <Settings>\n")
+	b.WriteString("    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>\n")
+	b.WriteString("    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>\n")
+	b.WriteString("    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>\n")
+	b.WriteString("    <AllowHardTerminate>true</AllowHardTerminate>\n")
+	b.WriteString("    <StartWhenAvailable>true</StartWhenAvailable>\n")
+	b.WriteString("    <RunOnlyIfNetworkAvailable>true</RunOnlyIfNetworkAvailable>\n")
+	b.WriteString("    <AllowStartOnDemand>true</AllowStartOnDemand>\n")
+	b.WriteString("    <Enabled>true</Enabled>\n")
+	b.WriteString("    <Hidden>true</Hidden>\n")
+	b.WriteString("    <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>\n")
+	b.WriteString("    <RestartOnFailure>\n")
+	b.WriteString("      <Interval>PT1M</Interval>\n")
+	b.WriteString("      <Count>3</Count>\n")
+	b.WriteString("    </RestartOnFailure>\n")
+	b.WriteString("  </Settings>\n")
+	b.WriteString(`  <Actions Context="Author">` + "\n")
+	b.WriteString("    <Exec>\n")
+	b.WriteString("      <Command>" + cmdEsc + "</Command>\n")
+	b.WriteString("      <Arguments>" + argsEsc + "</Arguments>\n")
+	b.WriteString("    </Exec>\n")
+	b.WriteString("  </Actions>\n")
+	b.WriteString("</Task>\n")
+	return b.String(), nil
+}

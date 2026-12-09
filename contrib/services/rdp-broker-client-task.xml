@@ -33,7 +33,7 @@
   <Actions Context="Author">
     <Exec>
       <Command>%LOCALAPPDATA%\rdp-broker\rdp-broker-client.exe</Command>
-      <Arguments>-daemon -link-file "%APPDATA%\rdp-broker\client.link" -socks 127.0.0.1:1080</Arguments>
+      <Arguments>-daemon -link-file &#34;%APPDATA%\rdp-broker\client.link&#34; -socks 127.0.0.1:1080</Arguments>
     </Exec>
   </Actions>
 </Task>

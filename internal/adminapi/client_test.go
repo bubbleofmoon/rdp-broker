@@ -19,6 +19,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -1314,7 +1315,7 @@ func TestRedactErrPreservesUnwrappingAndStripsSecrets(t *testing.T) {
 	t.Parallel()
 
 	const secret = "super-secret-token-xyz"
-	redactor := obs.NewLogStore(obs.LogStoreOptions{}).Redactor()
+	redactor := &obs.Redactor{}
 	redactor.RegisterSecretString(secret)
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -1358,7 +1359,7 @@ func TestStatusErrorRedactsSecretsAndSanitizesTerminal(t *testing.T) {
 	t.Parallel()
 
 	const secret = "status-secret-token-42"
-	redactor := obs.NewLogStore(obs.LogStoreOptions{}).Redactor()
+	redactor := &obs.Redactor{}
 	redactor.RegisterSecretString(secret)
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -1466,5 +1467,1095 @@ func TestSameAdminAddr(t *testing.T) {
 		if got := SameAdminAddr(tc.a, tc.b); got != tc.want {
 			t.Fatalf("SameAdminAddr(%q, %q) = %v, want %v", tc.a, tc.b, got, tc.want)
 		}
+	}
+}
+
+func TestAdminClientReloadStateRejectsStaleFileWithLiveNonOwnerPID(t *testing.T) {
+	t.Parallel()
+
+	statePath := filepath.Join(t.TempDir(), ServerStateFile)
+	raw, err := json.Marshal(RuntimeState{
+		PID:       os.Getpid(),
+		AdminAddr: "127.0.0.1:19401",
+		Token:     "stale-reload-token",
+		StartedAt: time.Now().UTC(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(statePath, raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(statePath+".lock", nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	c, err := NewClient(ClientConfig{
+		StateFile:        statePath,
+		AllowStateReload: true,
+	})
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+	defer c.Close()
+
+	changed, err := c.ReloadState()
+	if err == nil || changed {
+		t.Fatalf("ReloadState on stale state with live non-owner PID = (%v, %v), want (false, error)", changed, err)
+	}
+	if !errors.Is(err, ErrStaleRuntimeState) {
+		t.Fatalf("ReloadState error = %v, want ErrStaleRuntimeState", err)
+	}
+	if c.HasTarget() {
+		t.Fatal("expected ReloadState failure not to populate target")
+	}
+	if _, serr := os.Stat(statePath); !errors.Is(serr, os.ErrNotExist) {
+		t.Fatalf("expected stale state file removed, stat err = %v", serr)
+	}
+	if _, serr := os.Stat(statePath + ".lock"); !errors.Is(serr, os.ErrNotExist) {
+		t.Fatalf("expected stale lock file removed, stat err = %v", serr)
+	}
+}
+
+func TestAdminClientKeepAliveReusesSingleTCPConnection(t *testing.T) {
+	t.Parallel()
+
+	const tok = "keepalive-test-token"
+	var acceptedTCPConns atomic.Int32
+	var seqCounter atomic.Uint64
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("net.Listen: %v", err)
+	}
+	defer ln.Close()
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/api/v1/status", func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer "+tok {
+			WriteError(w, http.StatusUnauthorized, "unauthorized")
+			return
+		}
+		WriteJSON(w, http.StatusOK, map[string]any{"ok": true})
+	})
+	mux.HandleFunc("/api/v1/logs", func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer "+tok {
+			WriteError(w, http.StatusUnauthorized, "unauthorized")
+			return
+		}
+		seq := seqCounter.Add(1)
+		WriteJSON(w, http.StatusOK, []obs.LogEntry{
+			{Seq: seq, Time: time.Now().UTC(), Level: "INFO", Message: fmt.Sprintf("tick-%d", seq)},
+		})
+	})
+	mux.HandleFunc("/api/v1/stream", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/x-ndjson")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"seq":1}` + "\n"))
+	})
+
+	srv := &http.Server{
+		Handler: mux,
+		ConnState: func(_ net.Conn, state http.ConnState) {
+			if state == http.StateNew {
+				acceptedTCPConns.Add(1)
+			}
+		},
+	}
+	go func() { _ = srv.Serve(ln) }()
+	defer srv.Close()
+
+	c, err := NewClient(ClientConfig{
+		AdminAddr: ln.Addr().String(),
+		Token:     tok,
+	})
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+	defer c.Close()
+
+	store := obs.NewLogStore(obs.LogStoreOptions{LevelString: "info"})
+	for tick := 0; tick < 4; tick++ {
+		var status map[string]any
+		if err := c.DoJSON(context.Background(), http.MethodGet, "/api/v1/status", nil, &status); err != nil {
+			t.Fatalf("tick %d status: %v", tick, err)
+		}
+		if err := c.SyncLogs(context.Background(), store); err != nil {
+			t.Fatalf("tick %d SyncLogs: %v", tick, err)
+		}
+	}
+	if got := acceptedTCPConns.Load(); got != 1 {
+		t.Fatalf("acceptedTCPConns across 4 status+log poll ticks = %d, want 1", got)
+	}
+
+	// Verify fallback streamClient transport (when HTTPClient is provided with nil Transport)
+	// also pools keep-alive connections across PostNDJSON calls.
+	var streamTCPConns atomic.Int32
+	streamLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("net.Listen(stream): %v", err)
+	}
+	defer streamLn.Close()
+	streamSrv := &http.Server{
+		Handler: mux,
+		ConnState: func(_ net.Conn, state http.ConnState) {
+			if state == http.StateNew {
+				streamTCPConns.Add(1)
+			}
+		},
+	}
+	go func() { _ = streamSrv.Serve(streamLn) }()
+	defer streamSrv.Close()
+
+	cStreamFallback, err := NewClient(ClientConfig{
+		AdminAddr:  streamLn.Addr().String(),
+		Token:      tok,
+		HTTPClient: &http.Client{},
+	})
+	if err != nil {
+		t.Fatalf("NewClient(stream fallback): %v", err)
+	}
+	defer cStreamFallback.Close()
+
+	for i := 0; i < 3; i++ {
+		if err := cStreamFallback.PostNDJSON(context.Background(), "/api/v1/stream", nil, nil); err != nil {
+			t.Fatalf("PostNDJSON #%d: %v", i, err)
+		}
+	}
+	if got := streamTCPConns.Load(); got != 1 {
+		t.Fatalf("streamTCPConns across 3 PostNDJSON calls = %d, want 1", got)
+	}
+}
+
+func TestAdminClientDoJSONWithReloadOn401(t *testing.T) {
+	t.Parallel()
+
+	t.Run("state_backed_reloads_and_retries_once_and_resets_cursor", func(t *testing.T) {
+		statePath := filepath.Join(t.TempDir(), ServerStateFile)
+		var activeTok atomic.Value
+		activeTok.Store("tok-1")
+		var hits atomic.Int32
+		var seenSince []string
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			hits.Add(1)
+			want := activeTok.Load().(string)
+			if r.Header.Get("Authorization") != "Bearer "+want {
+				WriteError(w, http.StatusUnauthorized, "unauthorized")
+				return
+			}
+			switch r.URL.Path {
+			case "/api/v1/logs":
+				seenSince = append(seenSince, r.URL.Query().Get("since_seq"))
+				if want == "tok-1" {
+					WriteJSON(w, http.StatusOK, []obs.LogEntry{
+						{Seq: 1, Time: time.Now().UTC(), Level: "INFO", Message: "boot1-a"},
+						{Seq: 2, Time: time.Now().UTC(), Level: "INFO", Message: "boot1-b"},
+					})
+					return
+				}
+				WriteJSON(w, http.StatusOK, []obs.LogEntry{
+					{Seq: 1, Time: time.Now().UTC(), Level: "INFO", Message: "boot2-a"},
+				})
+			case "/api/v1/log-level":
+				WriteJSON(w, http.StatusOK, map[string]any{"ok": true, "level": "debug", "log_level": "debug"})
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer srv.Close()
+
+		addr := strings.TrimPrefix(srv.URL, "http://")
+		lease1, err := AcquireRuntimeState(statePath, RuntimeState{
+			PID:       os.Getpid(),
+			AdminAddr: addr,
+			Token:     "tok-1",
+			StartedAt: time.Now().UTC(),
+		})
+		if err != nil {
+			t.Fatalf("AcquireRuntimeState #1: %v", err)
+		}
+		defer func() { _ = lease1.Release() }()
+
+		c, err := NewClient(ClientConfig{
+			AdminAddr: addr,
+			Token:     "tok-1",
+			StateFile: statePath,
+		})
+		if err != nil {
+			t.Fatalf("NewClient: %v", err)
+		}
+		defer c.Close()
+
+		store := obs.NewLogStore(obs.LogStoreOptions{LevelString: "info"})
+		if err := c.SyncLogs(context.Background(), store); err != nil {
+			t.Fatalf("initial SyncLogs: %v", err)
+		}
+
+		// Rotate token on server and runtime state file.
+		activeTok.Store("tok-2")
+		_ = lease1.Release()
+		lease2, err := AcquireRuntimeState(statePath, RuntimeState{
+			PID:       os.Getpid(),
+			AdminAddr: addr,
+			Token:     "tok-2",
+			StartedAt: time.Now().UTC().Add(time.Second),
+		})
+		if err != nil {
+			t.Fatalf("AcquireRuntimeState #2: %v", err)
+		}
+		defer func() { _ = lease2.Release() }()
+
+		hits.Store(0)
+		var resp map[string]any
+		if err := c.DoJSONWithReload(context.Background(), http.MethodPost, "/api/v1/log-level", map[string]string{"level": "debug"}, &resp); err != nil {
+			t.Fatalf("DoJSONWithReload: %v", err)
+		}
+		if hits.Load() != 2 {
+			t.Fatalf("HTTP hits = %d, want 2 (initial 401 + single retry)", hits.Load())
+		}
+		if resp["level"] != "debug" {
+			t.Fatalf("resp = %+v, want level=debug", resp)
+		}
+
+		// Cursor must have been reset to 0 on reload.
+		if err := c.SyncLogs(context.Background(), store); err != nil {
+			t.Fatalf("SyncLogs after reload: %v", err)
+		}
+		if len(seenSince) < 2 || seenSince[1] != "0" {
+			t.Fatalf("seenSince = %v, want second query since_seq=0", seenSince)
+		}
+	})
+
+	t.Run("explicit_token_returns_401_immediately_without_reload", func(t *testing.T) {
+		statePath := filepath.Join(t.TempDir(), ServerStateFile)
+		var hits atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			hits.Add(1)
+			if r.Header.Get("Authorization") != "Bearer state-valid-tok" {
+				WriteError(w, http.StatusUnauthorized, "unauthorized")
+				return
+			}
+			WriteJSON(w, http.StatusOK, map[string]any{"ok": true})
+		}))
+		defer srv.Close()
+
+		addr := strings.TrimPrefix(srv.URL, "http://")
+		lease, err := AcquireRuntimeState(statePath, RuntimeState{
+			PID:       os.Getpid(),
+			AdminAddr: addr,
+			Token:     "state-valid-tok",
+			StartedAt: time.Now().UTC(),
+		})
+		if err != nil {
+			t.Fatalf("AcquireRuntimeState: %v", err)
+		}
+		defer func() { _ = lease.Release() }()
+
+		c, err := NewClient(ClientConfig{
+			AdminAddr:        addr,
+			Token:            "explicit-wrong-tok",
+			ExplicitToken:    true,
+			StateFile:        statePath,
+			AllowStateReload: true,
+		})
+		if err != nil {
+			t.Fatalf("NewClient: %v", err)
+		}
+		defer c.Close()
+
+		err = c.DoJSONWithReload(context.Background(), http.MethodGet, "/api/v1/status", nil, nil)
+		if !errors.Is(err, ErrUnauthorized) {
+			t.Fatalf("err = %v, want ErrUnauthorized", err)
+		}
+		if hits.Load() != 1 {
+			t.Fatalf("hits = %d, want 1 (no retry when ExplicitToken=true)", hits.Load())
+		}
+	})
+
+	t.Run("unchanged_state_returns_401_immediately_without_retry", func(t *testing.T) {
+		statePath := filepath.Join(t.TempDir(), ServerStateFile)
+		var hits atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			hits.Add(1)
+			WriteError(w, http.StatusUnauthorized, "unauthorized")
+		}))
+		defer srv.Close()
+
+		addr := strings.TrimPrefix(srv.URL, "http://")
+		lease, err := AcquireRuntimeState(statePath, RuntimeState{
+			PID:       os.Getpid(),
+			AdminAddr: addr,
+			Token:     "same-stale-tok",
+			StartedAt: time.Now().UTC(),
+		})
+		if err != nil {
+			t.Fatalf("AcquireRuntimeState: %v", err)
+		}
+		defer func() { _ = lease.Release() }()
+
+		c, err := NewClient(ClientConfig{
+			AdminAddr: addr,
+			Token:     "same-stale-tok",
+			StateFile: statePath,
+		})
+		if err != nil {
+			t.Fatalf("NewClient: %v", err)
+		}
+		defer c.Close()
+
+		err = c.DoJSONWithReload(context.Background(), http.MethodGet, "/api/v1/status", nil, nil)
+		if !errors.Is(err, ErrUnauthorized) {
+			t.Fatalf("err = %v, want ErrUnauthorized", err)
+		}
+		if hits.Load() != 1 {
+			t.Fatalf("hits = %d, want 1 (no retry when state/token unchanged)", hits.Load())
+		}
+	})
+}
+
+func TestAdminClientSyncStatusAndLogsReloadsOn401AndResetsCursor(t *testing.T) {
+	t.Parallel()
+
+	statePath := filepath.Join(t.TempDir(), ClientStateFile)
+	const tok1 = "sync-tok-1"
+	const tok2 = "sync-tok-2"
+
+	srv1 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer "+tok1 {
+			WriteError(w, http.StatusUnauthorized, "unauthorized")
+			return
+		}
+		switch r.URL.Path {
+		case "/api/v1/status":
+			WriteJSON(w, http.StatusOK, map[string]string{"instance": "one"})
+		case "/api/v1/logs":
+			WriteJSON(w, http.StatusOK, []obs.LogEntry{
+				{Seq: 1, Time: time.Now().UTC(), Level: "INFO", Message: "inst1-msg1"},
+				{Seq: 2, Time: time.Now().UTC(), Level: "INFO", Message: "inst1-msg2"},
+			})
+		}
+	}))
+	defer srv1.Close()
+
+	var seenSince2 []string
+	srv2 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer "+tok2 {
+			WriteError(w, http.StatusUnauthorized, "unauthorized")
+			return
+		}
+		switch r.URL.Path {
+		case "/api/v1/status":
+			WriteJSON(w, http.StatusOK, map[string]string{"instance": "two"})
+		case "/api/v1/logs":
+			since := r.URL.Query().Get("since_seq")
+			seenSince2 = append(seenSince2, since)
+			if since != "0" {
+				WriteJSON(w, http.StatusOK, []obs.LogEntry{})
+				return
+			}
+			WriteJSON(w, http.StatusOK, []obs.LogEntry{
+				{Seq: 1, Time: time.Now().UTC(), Level: "INFO", Message: "inst2-msg1"},
+			})
+		}
+	}))
+	defer srv2.Close()
+
+	// Use a proxy handler on a single listener to simulate fast in-place restart on the same port
+	// OR rotated port: first verify fast restart where client is NOT marked disconnected and hits 401!
+	var activeTarget atomic.Value
+	activeTarget.Store(tok1)
+	sharedSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if activeTarget.Load().(string) == tok1 {
+			srv1.Config.Handler.ServeHTTP(w, r)
+			return
+		}
+		srv2.Config.Handler.ServeHTTP(w, r)
+	}))
+	defer sharedSrv.Close()
+
+	addr := strings.TrimPrefix(sharedSrv.URL, "http://")
+	lease1, err := AcquireRuntimeState(statePath, RuntimeState{
+		PID:       os.Getpid(),
+		AdminAddr: addr,
+		Token:     tok1,
+		StartedAt: time.Now().UTC(),
+	})
+	if err != nil {
+		t.Fatalf("AcquireRuntimeState #1: %v", err)
+	}
+	defer func() { _ = lease1.Release() }()
+
+	c, err := NewClient(ClientConfig{
+		StateFile:        statePath,
+		AllowStateReload: true,
+	})
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+	defer c.Close()
+
+	store := obs.NewLogStore(obs.LogStoreOptions{LevelString: "info"})
+	snap, err := SyncStatusAndLogs[map[string]string](context.Background(), c, SyncOptions[map[string]string]{
+		LogStore:        store,
+		FailOnReloadErr: true,
+	})
+	if err != nil {
+		t.Fatalf("initial SyncStatusAndLogs: %v", err)
+	}
+	if snap["instance"] != "one" || len(store.Entries()) != 2 {
+		t.Fatalf("unexpected initial sync: snap=%+v entries=%+v", snap, store.Entries())
+	}
+
+	// Simulate daemon restart with rotated token while client is still attached (not Disconnected()).
+	activeTarget.Store(tok2)
+	_ = lease1.Release()
+	lease2, err := AcquireRuntimeState(statePath, RuntimeState{
+		PID:       os.Getpid(),
+		AdminAddr: strings.TrimPrefix(srv2.URL, "http://"),
+		Token:     tok2,
+		StartedAt: time.Now().UTC().Add(time.Second),
+	})
+	if err != nil {
+		t.Fatalf("AcquireRuntimeState #2: %v", err)
+	}
+	defer func() { _ = lease2.Release() }()
+
+	snap, err = SyncStatusAndLogs[map[string]string](context.Background(), c, SyncOptions[map[string]string]{
+		LogStore:        store,
+		FailOnReloadErr: true,
+	})
+	if err != nil {
+		t.Fatalf("SyncStatusAndLogs after 401 rotation: %v", err)
+	}
+	if snap["instance"] != "two" {
+		t.Fatalf("snap after reload = %+v, want instance=two", snap)
+	}
+	if len(seenSince2) == 0 || seenSince2[0] != "0" {
+		t.Fatalf("srv2 seenSince = %v, want first poll since_seq=0 after cursor reset", seenSince2)
+	}
+	entries := store.Entries()
+	if len(entries) != 3 || entries[2].Message != "inst2-msg1" {
+		t.Fatalf("entries after restart sync = %+v, want inst2-msg1 appended", entries)
+	}
+}
+
+func TestAdminClientConcurrent401ReloadBothSucceed(t *testing.T) {
+	t.Parallel()
+
+	statePath := filepath.Join(t.TempDir(), ServerStateFile)
+	const tok1 = "concurrent-tok-1"
+	const tok2 = "concurrent-tok-2"
+
+	var unauthCount atomic.Int32
+	bothGot401 := make(chan struct{})
+	var closeOnce sync.Once
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer "+tok2 {
+			if unauthCount.Add(1) == 2 {
+				closeOnce.Do(func() { close(bothGot401) })
+			} else {
+				select {
+				case <-bothGot401:
+				case <-time.After(2 * time.Second):
+				}
+			}
+			WriteError(w, http.StatusUnauthorized, "unauthorized")
+			return
+		}
+		WriteJSON(w, http.StatusOK, map[string]bool{"ok": true})
+	}))
+	defer srv.Close()
+
+	addr := strings.TrimPrefix(srv.URL, "http://")
+	// State file already holds rotated tok2, while client starts with stale tok1.
+	lease, err := AcquireRuntimeState(statePath, RuntimeState{
+		PID:       os.Getpid(),
+		AdminAddr: addr,
+		Token:     tok2,
+		StartedAt: time.Now().UTC(),
+	})
+	if err != nil {
+		t.Fatalf("AcquireRuntimeState: %v", err)
+	}
+	defer func() { _ = lease.Release() }()
+
+	c, err := NewClient(ClientConfig{
+		AdminAddr: addr,
+		Token:     tok1,
+		StateFile: statePath,
+	})
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+	defer c.Close()
+
+	if tr := newDefaultAdminTransport(nil); tr.IdleConnTimeout != 30*time.Second {
+		t.Fatalf("newDefaultAdminTransport IdleConnTimeout = %v, want 30s", tr.IdleConnTimeout)
+	}
+
+	var wg sync.WaitGroup
+	errs := make(chan error, 2)
+	for i := 0; i < 2; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			var resp map[string]bool
+			errs <- c.DoJSONWithReload(context.Background(), http.MethodGet, "/api/v1/status", nil, &resp)
+		}()
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		if err != nil {
+			t.Fatalf("concurrent DoJSONWithReload failed: %v", err)
+		}
+	}
+}
+
+func TestAdminClientSyncStatusAndLogsExplicitAddrReloadsRotatedCertPin(t *testing.T) {
+	t.Parallel()
+
+	cert1, pin1 := generateTestLeafCert(t, 41)
+	cert2, pin2 := generateTestLeafCert(t, 42)
+
+	var activeCert atomic.Pointer[tls.Certificate]
+	activeCert.Store(&cert1)
+
+	rawLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("Listen: %v", err)
+	}
+	tlsLn := tls.NewListener(rawLn, &tls.Config{
+		GetCertificate: func(*tls.ClientHelloInfo) (*tls.Certificate, error) {
+			return activeCert.Load(), nil
+		},
+	})
+	srv := &http.Server{
+		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Header.Get("Authorization") != "Bearer same-addr-tok" {
+				WriteError(w, http.StatusUnauthorized, "unauthorized")
+				return
+			}
+			switch r.URL.Path {
+			case "/api/v1/status":
+				WriteJSON(w, http.StatusOK, map[string]string{"pin": "ok"})
+			case "/api/v1/logs":
+				WriteJSON(w, http.StatusOK, []obs.LogEntry{})
+			}
+		}),
+	}
+	go func() { _ = srv.Serve(tlsLn) }()
+	defer srv.Close()
+
+	addr := rawLn.Addr().String()
+	statePath := filepath.Join(t.TempDir(), ServerStateFile)
+	lease, err := AcquireRuntimeState(statePath, RuntimeState{
+		PID:         os.Getpid(),
+		AdminAddr:   addr,
+		AdminScheme: "https",
+		CertPin:     pin1,
+		Token:       "same-addr-tok",
+		StartedAt:   time.Now().UTC(),
+	})
+	if err != nil {
+		t.Fatalf("AcquireRuntimeState #1: %v", err)
+	}
+	defer func() { _ = lease.Release() }()
+
+	// Explicit -admin with AllowStateReload=false and ExplicitCertPin=false.
+	c, err := NewClient(ClientConfig{
+		AdminAddr:        addr,
+		AdminScheme:      "https",
+		CertPin:          pin1,
+		ExplicitCertPin:  false,
+		Token:            "same-addr-tok",
+		ExplicitToken:    true,
+		StateFile:        statePath,
+		AllowStateReload: false,
+	})
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+	defer c.Close()
+
+	if _, err := SyncStatusAndLogs[map[string]string](context.Background(), c, SyncOptions[map[string]string]{}); err != nil {
+		t.Fatalf("initial SyncStatusAndLogs: %v", err)
+	}
+
+	// Server restarts on the SAME address with rotated cert2.
+	activeCert.Store(&cert2)
+	c.Close() // Drop keep-alive sockets to force fresh TLS handshake against cert2.
+	_ = lease.Release()
+	lease, err = AcquireRuntimeState(statePath, RuntimeState{
+		PID:         os.Getpid(),
+		AdminAddr:   addr,
+		AdminScheme: "https",
+		CertPin:     pin2,
+		Token:       "same-addr-tok",
+		StartedAt:   time.Now().UTC().Add(time.Second),
+	})
+	if err != nil {
+		t.Fatalf("AcquireRuntimeState #2: %v", err)
+	}
+
+	snap, err := SyncStatusAndLogs[map[string]string](context.Background(), c, SyncOptions[map[string]string]{})
+	if err != nil {
+		t.Fatalf("SyncStatusAndLogs after same-addr cert pin rotation failed: %v", err)
+	}
+	if snap["pin"] != "ok" {
+		t.Fatalf("unexpected snap: %+v", snap)
+	}
+}
+
+func TestAdminClientSyncStatusAndLogsDoubleRestartReloads401(t *testing.T) {
+	t.Parallel()
+
+	statePath := filepath.Join(t.TempDir(), ServerStateFile)
+	const tok2 = "double-tok-2"
+	const tok3 = "double-tok-3"
+
+	var leaseMu sync.Mutex
+	var lease *StateLease
+	t.Cleanup(func() {
+		leaseMu.Lock()
+		if lease != nil {
+			_ = lease.Release()
+		}
+		leaseMu.Unlock()
+	})
+
+	var activeTok atomic.Value
+	activeTok.Store(tok2)
+	var first401Once sync.Once
+	var srvAddr string
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		want := activeTok.Load().(string)
+		if r.URL.Path == "/api/v1/status" && r.Header.Get("Authorization") == "Bearer "+tok2 {
+			// Simulate second restart occurring right after pre-check ReloadState() read tok2.
+			first401Once.Do(func() {
+				activeTok.Store(tok3)
+				leaseMu.Lock()
+				if lease != nil {
+					_ = lease.Release()
+				}
+				var err error
+				lease, err = AcquireRuntimeState(statePath, RuntimeState{
+					PID:       os.Getpid(),
+					AdminAddr: srvAddr,
+					Token:     tok3,
+					StartedAt: time.Now().UTC().Add(2 * time.Second),
+				})
+				leaseMu.Unlock()
+				if err != nil {
+					t.Errorf("AcquireRuntimeState tok3: %v", err)
+				}
+			})
+			WriteError(w, http.StatusUnauthorized, "unauthorized")
+			return
+		}
+		if r.Header.Get("Authorization") != "Bearer "+want {
+			WriteError(w, http.StatusUnauthorized, "unauthorized")
+			return
+		}
+		switch r.URL.Path {
+		case "/api/v1/status":
+			WriteJSON(w, http.StatusOK, map[string]string{"tok": want})
+		case "/api/v1/logs":
+			WriteJSON(w, http.StatusOK, []obs.LogEntry{})
+		}
+	}))
+	defer srv.Close()
+	srvAddr = strings.TrimPrefix(srv.URL, "http://")
+
+	var err error
+	leaseMu.Lock()
+	lease, err = AcquireRuntimeState(statePath, RuntimeState{
+		PID:       os.Getpid(),
+		AdminAddr: srvAddr,
+		Token:     tok2,
+		StartedAt: time.Now().UTC().Add(time.Second),
+	})
+	leaseMu.Unlock()
+	if err != nil {
+		t.Fatalf("AcquireRuntimeState tok2: %v", err)
+	}
+
+	c, err := NewClient(ClientConfig{
+		AdminAddr:        srvAddr,
+		Token:            "stale-tok-1",
+		StateFile:        statePath,
+		AllowStateReload: true,
+	})
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+	defer c.Close()
+
+	// Pre-mark disconnected so SyncStatusAndLogs runs initial ReloadState() (getting tok2 -> instanceChanged=true),
+	// then hits 401 when server restarts again to tok3.
+	c.MarkDisconnected(errors.New("prior disconnect"))
+
+	snap, err := SyncStatusAndLogs[map[string]string](context.Background(), c, SyncOptions[map[string]string]{
+		FailOnReloadErr: true,
+	})
+	if err != nil {
+		t.Fatalf("SyncStatusAndLogs double-restart failed: %v", err)
+	}
+	if snap["tok"] != tok3 {
+		t.Fatalf("snap = %+v, want tok=%s", snap, tok3)
+	}
+}
+
+func TestAdminClientConcurrentTransportReloadRace(t *testing.T) {
+	t.Parallel()
+
+	statePath := filepath.Join(t.TempDir(), ServerStateFile)
+	srvNew := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer race-tok-new" {
+			WriteError(w, http.StatusUnauthorized, "unauthorized")
+			return
+		}
+		switch r.URL.Path {
+		case "/api/v1/status":
+			WriteJSON(w, http.StatusOK, map[string]string{"srv": "new"})
+		case "/api/v1/logs":
+			WriteJSON(w, http.StatusOK, []obs.LogEntry{})
+		}
+	}))
+	defer srvNew.Close()
+
+	// Dead server address so both concurrent requests fail with transport error first.
+	deadLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	deadAddr := deadLn.Addr().String()
+	_ = deadLn.Close()
+
+	lease, err := AcquireRuntimeState(statePath, RuntimeState{
+		PID:       os.Getpid(),
+		AdminAddr: strings.TrimPrefix(srvNew.URL, "http://"),
+		Token:     "race-tok-new",
+		StartedAt: time.Now().UTC(),
+	})
+	if err != nil {
+		t.Fatalf("AcquireRuntimeState: %v", err)
+	}
+	defer func() { _ = lease.Release() }()
+
+	// Inject a custom HTTPClient that synchronizes two concurrent /api/v1/status calls
+	// against deadAddr so both capture statusUsed=deadAddr before either reloads state.
+	var entered atomic.Int32
+	bothEntered := make(chan struct{})
+	var closeOnce sync.Once
+	rt := roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		if req.URL.Host == deadAddr && req.URL.Path == "/api/v1/status" {
+			if entered.Add(1) == 2 {
+				closeOnce.Do(func() { close(bothEntered) })
+			} else {
+				select {
+				case <-bothEntered:
+				case <-time.After(2 * time.Second):
+				}
+			}
+			return nil, errors.New("connection refused")
+		}
+		return http.DefaultTransport.RoundTrip(req)
+	})
+
+	c, err := NewClient(ClientConfig{
+		AdminAddr:        deadAddr,
+		Token:            "race-tok-old",
+		StateFile:        statePath,
+		AllowStateReload: true,
+		HTTPClient:       &http.Client{Transport: rt, Timeout: 3 * time.Second},
+	})
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+	defer c.Close()
+
+	var wg sync.WaitGroup
+	errs := make(chan error, 2)
+	for i := 0; i < 2; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_, serr := SyncStatusAndLogs[map[string]string](context.Background(), c, SyncOptions[map[string]string]{})
+			errs <- serr
+		}()
+	}
+	wg.Wait()
+	close(errs)
+	for serr := range errs {
+		if serr != nil {
+			t.Fatalf("concurrent SyncStatusAndLogs failed on transport reload race: %v", serr)
+		}
+	}
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(req *http.Request) (*http.Response, error) {
+	return f(req)
+}
+
+func TestAdminClientNilRedactorStripsLinksAndTerminalEscapes(t *testing.T) {
+	t.Parallel()
+
+	const link = "rdpbroker://supersecret@example.com:3389?pin=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		WriteError(w, http.StatusBadRequest, "bad \x1b[31m\x1b]52;c;evil\x07 "+link)
+	}))
+	defer srv.Close()
+
+	// Nil Redactor.
+	c, err := NewClient(ClientConfig{
+		AdminAddr: strings.TrimPrefix(srv.URL, "http://"),
+		Token:     "tok",
+		Redactor:  nil,
+	})
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+	defer c.Close()
+
+	c.MarkDisconnected(errors.New("err \x1b[31m " + link + "\x07"))
+	lastErr := c.LastError()
+	if strings.Contains(lastErr, "rdpbroker://") || strings.Contains(lastErr, "\x1b") || strings.Contains(lastErr, "\x07") {
+		t.Fatalf("MarkDisconnected with nil redactor leaked link or terminal escape: %q", lastErr)
+	}
+
+	err = c.DoJSON(context.Background(), http.MethodGet, "/api/v1/status", nil, nil)
+	var se *StatusError
+	if !errors.As(err, &se) {
+		t.Fatalf("DoJSON err = %v, want *StatusError", err)
+	}
+	if strings.Contains(se.Message, "rdpbroker://") || strings.Contains(se.Message, "\x1b") || strings.Contains(se.Message, "\x07") {
+		t.Fatalf("formatStatusError with nil redactor leaked link or escape: %q", se.Message)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	err = c.DoJSON(ctx, http.MethodGet, "/api/v1/status?link="+link, nil, nil)
+	if err == nil {
+		t.Fatal("expected canceled DoJSON error")
+	}
+	if strings.Contains(err.Error(), "rdpbroker://") || strings.Contains(err.Error(), "supersecret") {
+		t.Fatalf("redactErr with nil redactor leaked link: %q", err.Error())
+	}
+}
+
+func TestAdminClientReloadStateClosesIdleConnectionsOnSameAddrRestart(t *testing.T) {
+	t.Parallel()
+
+	var connCount atomic.Int32
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := &http.Server{
+		ConnState: func(_ net.Conn, st http.ConnState) {
+			if st == http.StateNew {
+				connCount.Add(1)
+			}
+		},
+		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			WriteJSON(w, http.StatusOK, map[string]bool{"ok": true})
+		}),
+	}
+	go func() { _ = srv.Serve(ln) }()
+	defer srv.Close()
+
+	addr := ln.Addr().String()
+	statePath := filepath.Join(t.TempDir(), ServerStateFile)
+	lease, err := AcquireRuntimeState(statePath, RuntimeState{
+		PID:       os.Getpid(),
+		AdminAddr: addr,
+		Token:     "ka-same-tok",
+		StartedAt: time.Now().UTC(),
+	})
+	if err != nil {
+		t.Fatalf("AcquireRuntimeState #1: %v", err)
+	}
+	defer func() { _ = lease.Release() }()
+
+	c, err := NewClient(ClientConfig{
+		AdminAddr:        addr,
+		Token:            "ka-same-tok",
+		StateFile:        statePath,
+		AllowStateReload: true,
+	})
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+	defer c.Close()
+
+	if err := c.DoJSON(context.Background(), http.MethodGet, "/api/v1/status", nil, nil); err != nil {
+		t.Fatalf("first DoJSON: %v", err)
+	}
+	if got := connCount.Load(); got != 1 {
+		t.Fatalf("connCount after request 1 = %d, want 1", got)
+	}
+
+	// Simulate same-address restart (same baseURL, same token, new StartedAt -> changed == true).
+	_ = lease.Release()
+	lease, err = AcquireRuntimeState(statePath, RuntimeState{
+		PID:       os.Getpid(),
+		AdminAddr: addr,
+		Token:     "ka-same-tok",
+		StartedAt: time.Now().UTC().Add(time.Second),
+	})
+	if err != nil {
+		t.Fatalf("AcquireRuntimeState #2: %v", err)
+	}
+	if changed, err := c.ReloadState(); err != nil || !changed {
+		t.Fatalf("ReloadState = (%v, %v), want (true, nil)", changed, err)
+	}
+
+	if err := c.DoJSON(context.Background(), http.MethodGet, "/api/v1/status", nil, nil); err != nil {
+		t.Fatalf("second DoJSON: %v", err)
+	}
+	if got := connCount.Load(); got != 2 {
+		t.Fatalf("connCount after same-addr ReloadState = %d, want 2 (idle keep-alive socket was not closed)", got)
+	}
+}
+
+func TestAdminClientSyncLogsConcurrentResetCursorDoesNotCommitStaleSeq(t *testing.T) {
+	t.Parallel()
+
+	inFetch := make(chan struct{})
+	releaseFetch := make(chan struct{})
+	var fetchOnce sync.Once
+	var seenSince []string
+	var mu sync.Mutex
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		since := r.URL.Query().Get("since_seq")
+		mu.Lock()
+		seenSince = append(seenSince, since)
+		mu.Unlock()
+		fetchOnce.Do(func() {
+			close(inFetch)
+			<-releaseFetch
+		})
+		WriteJSON(w, http.StatusOK, []obs.LogEntry{
+			{Seq: 5, Time: time.Now().UTC(), Level: "INFO", Message: "stale-instance-log"},
+		})
+	}))
+	defer srv.Close()
+
+	c, err := NewClient(ClientConfig{
+		AdminAddr: strings.TrimPrefix(srv.URL, "http://"),
+		Token:     "cursor-gen-tok",
+		LogLimit:  10,
+	})
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+	defer c.Close()
+
+	store := obs.NewLogStore(obs.LogStoreOptions{})
+	syncErr := make(chan error, 1)
+	go func() {
+		syncErr <- c.SyncLogs(context.Background(), store)
+	}()
+
+	<-inFetch
+	c.ResetLogCursor()
+	close(releaseFetch)
+
+	if err := <-syncErr; err != nil {
+		t.Fatalf("first SyncLogs: %v", err)
+	}
+	if err := c.SyncLogs(context.Background(), store); err != nil {
+		t.Fatalf("second SyncLogs: %v", err)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(seenSince) != 2 || seenSince[0] != "0" || seenSince[1] != "0" {
+		t.Fatalf("seenSince = %v, want [0 0] (concurrent ResetLogCursor must prevent committing stale Seq 5)", seenSince)
+	}
+}
+
+func TestClientCustomHTTPClientWithoutTransportRebuildsPinnedTLSOnReload(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	statePath := filepath.Join(dir, "state.json")
+
+	cert, pin := generateTestLeafCert(t, 99)
+
+	// Start TLS Host with self-signed cert.
+	h, err := NewHost(HostConfig{
+		Addr:         "127.0.0.1:0",
+		LoopbackOnly: false,
+		Token:        "pin-tok-1",
+		TLSConfig:    &tls.Config{Certificates: []tls.Certificate{cert}},
+		RegisterRoutes: func(mux *http.ServeMux) {
+			mux.HandleFunc("/api/v1/status", func(w http.ResponseWriter, r *http.Request) {
+				WriteJSON(w, http.StatusOK, map[string]bool{"ok": true})
+			})
+			mux.HandleFunc("/api/v1/stream", func(w http.ResponseWriter, r *http.Request) {
+				_, _ = w.Write([]byte("{\"line\":1}\n"))
+			})
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewHost: %v", err)
+	}
+	if err := h.Start(); err != nil {
+		t.Fatalf("Host.Start: %v", err)
+	}
+	defer func() { _ = h.Close() }()
+
+	lease, err := AcquireRuntimeState(statePath, RuntimeState{
+		PID:         os.Getpid(),
+		AdminAddr:   h.Addr().String(),
+		AdminScheme: "https",
+		CertPin:     pin,
+		Token:       "pin-tok-1",
+		StartedAt:   time.Now().UTC(),
+	})
+	if err != nil {
+		t.Fatalf("AcquireRuntimeState: %v", err)
+	}
+	defer func() { _ = lease.Release() }()
+
+	// Custom HTTPClient and StreamClient specifying Timeout only (Transport == nil):
+	// ReloadState must install the pinned HTTPS transport on both clients and trim whitespace state tokens.
+	c, err := NewClient(ClientConfig{
+		StateFile:        statePath,
+		AllowStateReload: true,
+		HTTPClient:       &http.Client{Timeout: 5 * time.Second},
+		StreamClient:     &http.Client{Timeout: 5 * time.Second},
+	})
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+	defer c.Close()
+
+	if changed, err := c.ReloadState(); err != nil || !changed {
+		t.Fatalf("ReloadState = (%v, %v), want (true, nil)", changed, err)
+	}
+
+	var out map[string]bool
+	if err := c.DoJSON(context.Background(), http.MethodGet, "/api/v1/status", nil, &out); err != nil {
+		t.Fatalf("DoJSON with Timeout-only HTTPClient against TLS host: %v", err)
+	}
+	if !out["ok"] {
+		t.Fatalf("unexpected response: %+v", out)
+	}
+	var lines int
+	if err := c.PostNDJSON(context.Background(), "/api/v1/stream", struct{}{}, func([]byte) error {
+		lines++
+		return nil
+	}); err != nil || lines != 1 {
+		t.Fatalf("PostNDJSON with Timeout-only StreamClient = (%d, %v), want (1, nil)", lines, err)
 	}
 }

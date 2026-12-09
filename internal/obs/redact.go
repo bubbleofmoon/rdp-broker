@@ -11,6 +11,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"unicode"
 	"unicode/utf8"
 )
 
@@ -88,6 +89,8 @@ type Redactor struct {
 	exactSecrets map[string]struct{}
 	subSecrets   []string
 	subSeen      map[string]struct{}
+	shortSecrets []string
+	shortSeen    map[string]struct{}
 }
 
 // RegisterSecret registers raw, hex, and base64 representations of a secret
@@ -110,33 +113,57 @@ func (r *Redactor) RegisterSecret(secret []byte) {
 	if r.subSeen == nil {
 		r.subSeen = make(map[string]struct{})
 	}
-	changed := false
-	next := make([]string, len(r.subSecrets), len(r.subSecrets)+len(candidates))
-	copy(next, r.subSecrets)
+	if r.shortSeen == nil {
+		r.shortSeen = make(map[string]struct{})
+	}
+	nextSub := append([]string(nil), r.subSecrets...)
+	subChanged := false
+	nextShort := append([]string(nil), r.shortSecrets...)
+	shortChanged := false
 	for _, s := range candidates {
 		if s == "" {
 			continue
 		}
 		r.exactSecrets[s] = struct{}{}
-		// Only apply substring replacement to >=6-char forms so short test
-		// strings like "psk" do not corrupt unrelated words like "psk-file".
+		// Apply raw substring replacement to >=6-char forms; apply delimiter-aware
+		// replacement to shorter alphanumeric secrets so short values like "psk"
+		// still scrub token fields (e.g. psk=psk) without corrupting "psk-file".
 		if len(s) >= 6 {
-			if _, ok := r.subSeen[s]; !ok {
-				r.subSeen[s] = struct{}{}
-				next = append(next, s)
-				changed = true
+			if appendUniqueSecret(&nextSub, r.subSeen, s) {
+				subChanged = true
+			}
+		} else if utf8.ValidString(s) && hasSecretAlphaNum(s) {
+			if appendUniqueSecret(&nextShort, r.shortSeen, s) {
+				shortChanged = true
 			}
 		}
 	}
-	if changed {
-		sort.Slice(next, func(i, j int) bool {
-			if len(next[i]) != len(next[j]) {
-				return len(next[i]) > len(next[j])
-			}
-			return next[i] < next[j]
-		})
-		r.subSecrets = next
+	if subChanged {
+		sortSecretsDesc(nextSub)
+		r.subSecrets = nextSub
 	}
+	if shortChanged {
+		sortSecretsDesc(nextShort)
+		r.shortSecrets = nextShort
+	}
+}
+
+func appendUniqueSecret(dst *[]string, seen map[string]struct{}, s string) bool {
+	if _, ok := seen[s]; ok {
+		return false
+	}
+	seen[s] = struct{}{}
+	*dst = append(*dst, s)
+	return true
+}
+
+func sortSecretsDesc(items []string) {
+	sort.Slice(items, func(i, j int) bool {
+		if len(items[i]) != len(items[j]) {
+			return len(items[i]) > len(items[j])
+		}
+		return items[i] < items[j]
+	})
 }
 
 // RegisterSecretString registers a string secret (e.g. admin bearer token) for
@@ -162,25 +189,118 @@ func (r *Redactor) RegisterLink(rawLink string, psk []byte) {
 	r.RegisterSecretString(rawLink)
 }
 
-// StripSecrets replaces any connection-link URIs and registered secret
-// substrings in s with [REDACTED].
+// StripSecrets replaces connection-link URIs, registered secret substrings
+// (>=6 chars), and delimited short secrets (<6 chars) in s with [REDACTED].
 func (r *Redactor) StripSecrets(s string) string {
 	if s == "" {
 		return s
 	}
-	out := connectionLinkPattern.ReplaceAllString(s, RedactedPlaceholder)
+	out := s
+	if strings.Contains(out, "://") {
+		out = connectionLinkPattern.ReplaceAllString(out, RedactedPlaceholder)
+	}
 	if r == nil {
 		return out
 	}
 	r.mu.RLock()
 	subs := r.subSecrets
+	shorts := r.shortSecrets
 	r.mu.RUnlock()
 	for _, sec := range subs {
 		if strings.Contains(out, sec) {
 			out = strings.ReplaceAll(out, sec, RedactedPlaceholder)
 		}
 	}
+	for _, sec := range shorts {
+		if strings.Contains(out, sec) {
+			out = replaceDelimitedSecret(out, sec, RedactedPlaceholder)
+		}
+	}
 	return out
+}
+
+func hasSecretAlphaNum(s string) bool {
+	for _, r := range s {
+		if unicode.IsLetter(r) || unicode.IsDigit(r) {
+			return true
+		}
+	}
+	return false
+}
+
+func isSecretTokenASCII(b byte) bool {
+	return (b >= 'a' && b <= 'z') ||
+		(b >= 'A' && b <= 'Z') ||
+		(b >= '0' && b <= '9') ||
+		b == '_' || b == '-' || b == '.' || b == '/' || b == '\\'
+}
+
+func isSecretTokenRune(r rune) bool {
+	return unicode.IsLetter(r) || unicode.IsDigit(r) || unicode.IsMark(r) ||
+		r == '_' || r == '-' || r == '.' || r == '/' || r == '\\'
+}
+
+func hasSecretBoundaryLeft(s string, start int) bool {
+	if start <= 0 {
+		return true
+	}
+	prev := s[start-1]
+	if prev < utf8.RuneSelf {
+		return !isSecretTokenASCII(prev)
+	}
+	r, _ := utf8.DecodeLastRuneInString(s[:start])
+	return !isSecretTokenRune(r)
+}
+
+func hasSecretBoundaryRight(s string, end int) bool {
+	if end >= len(s) {
+		return true
+	}
+	next := s[end]
+	if next < utf8.RuneSelf {
+		return !isSecretTokenASCII(next)
+	}
+	r, _ := utf8.DecodeRuneInString(s[end:])
+	return !isSecretTokenRune(r)
+}
+
+func replaceDelimitedSecret(s, secret, repl string) string {
+	var b strings.Builder
+	written := 0
+	pos := 0
+	for pos < len(s) {
+		rel := strings.Index(s[pos:], secret)
+		if rel < 0 {
+			break
+		}
+		start := pos + rel
+		end := start + len(secret)
+		if hasSecretBoundaryLeft(s, start) && hasSecretBoundaryRight(s, end) {
+			if written == 0 {
+				b.Grow(len(s) + len(repl))
+			}
+			b.WriteString(s[written:start])
+			b.WriteString(repl)
+			written = end
+			pos = end
+			continue
+		}
+		pos = start + 1
+	}
+	if written == 0 {
+		return s
+	}
+	b.WriteString(s[written:])
+	return b.String()
+}
+
+// SanitizeError strips secrets from err and escapes unsafe terminal control
+// sequences. It is safe to call on a nil *Redactor and returns "" if err is nil.
+func (r *Redactor) SanitizeError(err error) string {
+	if err == nil {
+		return ""
+	}
+	return SanitizeTerminal(r.StripSecrets(err.Error()))
 }
 
 // StripAttrValue unconditionally masks secret attribute keys and registered
@@ -278,6 +398,9 @@ func (r *Redactor) PrivacyText(s string) string {
 	out := certPinPattern.ReplaceAllString(s, "sha256:<redacted>")
 	out = rawHexPinPattern.ReplaceAllString(out, "${1}<redacted>")
 	out = bracketIPv6Pattern.ReplaceAllStringFunc(out, func(m string) string {
+		if !isBracketedIPv6Token(m) {
+			return m
+		}
 		return r.MaskHost(m)
 	})
 	out = ipv4PortPattern.ReplaceAllStringFunc(out, func(m string) string {
@@ -300,6 +423,15 @@ func (r *Redactor) PrivacyText(s string) string {
 		return r.MaskHost(m)
 	})
 	return out
+}
+
+func isBracketedIPv6Token(m string) bool {
+	if strings.HasPrefix(m, "[") && strings.HasSuffix(m, "]") {
+		ip, err := netip.ParseAddr(m[1 : len(m)-1])
+		return err == nil && ip.Is6()
+	}
+	ap, err := netip.ParseAddrPort(m)
+	return err == nil && ap.Addr().Is6()
 }
 
 // SanitizeTerminal escapes ASCII C0/DEL control bytes, C1 control runes
@@ -376,17 +508,21 @@ func (r *Redactor) RedactEntry(e LogEntry, privacy bool) LogEntry {
 	out := e.Clone()
 	out.Level = SanitizeTerminal(out.Level)
 	out.Component = SanitizeTerminal(out.Component)
-	out.Message = SanitizeTerminal(r.StripSecrets(out.Message))
-	for i := range out.Attrs {
-		out.Attrs[i].Key = SanitizeTerminal(out.Attrs[i].Key)
-		out.Attrs[i].Value = SanitizeTerminal(r.StripAttrValue(out.Attrs[i].Key, out.Attrs[i].Value))
-	}
+	msg := r.StripSecrets(out.Message)
 	if !privacy {
+		out.Message = SanitizeTerminal(msg)
+		for i := range out.Attrs {
+			out.Attrs[i].Key = SanitizeTerminal(out.Attrs[i].Key)
+			out.Attrs[i].Value = SanitizeTerminal(r.StripAttrValue(out.Attrs[i].Key, out.Attrs[i].Value))
+		}
 		return out
 	}
-	out.Message = SanitizeTerminal(r.PrivacyText(out.Message))
+	out.Message = SanitizeTerminal(r.PrivacyText(msg))
 	for i := range out.Attrs {
-		if out.Attrs[i].Value == RedactedPlaceholder {
+		out.Attrs[i].Key = SanitizeTerminal(out.Attrs[i].Key)
+		stripped := r.StripAttrValue(out.Attrs[i].Key, out.Attrs[i].Value)
+		if stripped == RedactedPlaceholder {
+			out.Attrs[i].Value = stripped
 			continue
 		}
 		key := strings.ToLower(strings.TrimSpace(out.Attrs[i].Key))
@@ -394,14 +530,14 @@ func (r *Redactor) RedactEntry(e LogEntry, privacy bool) LogEntry {
 			key = key[idx+1:]
 		}
 		if _, isHost := hostAttrKeys[key]; isHost {
-			out.Attrs[i].Value = SanitizeTerminal(r.MaskHost(out.Attrs[i].Value))
+			out.Attrs[i].Value = SanitizeTerminal(r.MaskHost(stripped))
 			continue
 		}
 		if _, isPin := pinAttrKeys[key]; isPin {
-			out.Attrs[i].Value = SanitizeTerminal(r.MaskCertPin(out.Attrs[i].Value))
+			out.Attrs[i].Value = SanitizeTerminal(r.MaskCertPin(stripped))
 			continue
 		}
-		out.Attrs[i].Value = SanitizeTerminal(r.PrivacyText(out.Attrs[i].Value))
+		out.Attrs[i].Value = SanitizeTerminal(r.PrivacyText(stripped))
 	}
 	return out
 }

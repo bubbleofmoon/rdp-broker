@@ -112,3 +112,145 @@ func TestParseConnectionLinkAcceptsPrefixedPinAndRejectsInvalid(t *testing.T) {
 		}
 	}
 }
+
+func TestConnectionLinkEqual(t *testing.T) {
+	t.Parallel()
+
+	p1, err := ParseCertPin("sha256:ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+	if err != nil {
+		t.Fatal(err)
+	}
+	p2, err := ParseCertPin("2CF24DBA5FB0A30E26E83B2AC5B9E29E1B161E5C1FA7425E73043362938B9824")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	base := ConnectionLink{
+		ServerAddr: "203.0.113.10:3389",
+		PSK:        []byte("secret-psk"),
+		CertPins:   []CertPin{p1, p2},
+		SNI:        "rdp.example.com",
+		Label:      "prod",
+	}
+
+	// Same connection fields with a different display Label are equal.
+	sameDiffLabel := ConnectionLink{
+		ServerAddr: "203.0.113.10:3389",
+		PSK:        []byte("secret-psk"),
+		CertPins:   []CertPin{p1, p2},
+		SNI:        "rdp.example.com",
+		Label:      "other-label",
+	}
+	if !base.Equal(sameDiffLabel) {
+		t.Fatal("expected ConnectionLinks differing only in Label to be equal")
+	}
+
+	// Nil vs empty slices behave identically.
+	noSNINil := ConnectionLink{
+		ServerAddr: "203.0.113.10:3389",
+		PSK:        nil,
+		CertPins:   nil,
+	}
+	noSNIEmpty := ConnectionLink{
+		ServerAddr: "203.0.113.10:3389",
+		PSK:        []byte{},
+		CertPins:   []CertPin{},
+	}
+	if !noSNINil.Equal(noSNIEmpty) {
+		t.Fatal("expected nil and empty PSK/CertPins slices to be equal")
+	}
+
+	diffs := []struct {
+		name  string
+		other ConnectionLink
+	}{
+		{
+			name: "server_addr",
+			other: ConnectionLink{
+				ServerAddr: "203.0.113.11:3389",
+				PSK:        []byte("secret-psk"),
+				CertPins:   []CertPin{p1, p2},
+				SNI:        "rdp.example.com",
+			},
+		},
+		{
+			name: "psk",
+			other: ConnectionLink{
+				ServerAddr: "203.0.113.10:3389",
+				PSK:        []byte("different-psk"),
+				CertPins:   []CertPin{p1, p2},
+				SNI:        "rdp.example.com",
+			},
+		},
+		{
+			name: "sni",
+			other: ConnectionLink{
+				ServerAddr: "203.0.113.10:3389",
+				PSK:        []byte("secret-psk"),
+				CertPins:   []CertPin{p1, p2},
+				SNI:        "other.example.com",
+			},
+		},
+		{
+			name: "cert_pin_count",
+			other: ConnectionLink{
+				ServerAddr: "203.0.113.10:3389",
+				PSK:        []byte("secret-psk"),
+				CertPins:   []CertPin{p1},
+				SNI:        "rdp.example.com",
+			},
+		},
+		{
+			name: "cert_pin_order",
+			other: ConnectionLink{
+				ServerAddr: "203.0.113.10:3389",
+				PSK:        []byte("secret-psk"),
+				CertPins:   []CertPin{p2, p1},
+				SNI:        "rdp.example.com",
+			},
+		},
+	}
+
+	for _, tc := range diffs {
+		t.Run(tc.name, func(t *testing.T) {
+			if base.Equal(tc.other) {
+				t.Fatalf("expected ConnectionLinks differing in %s not to be equal", tc.name)
+			}
+		})
+	}
+}
+
+func TestParseConnectionLinkRejectsDuplicateParamsControlCharsAndNilHandshakeErr(t *testing.T) {
+	t.Parallel()
+
+	const pinHex = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+	badLinks := []string{
+		"rdpbroker://psk@203.0.113.10:3389?pin=" + pinHex + "&pin=" + pinHex,
+		"rdpbroker://psk@203.0.113.10:3389?pin=" + pinHex + "&sni=a.example&sni=b.example",
+		"rdpbroker://psk@203.0.113.10:3389?pin=" + pinHex + "\x00",
+		"rdpbroker://psk @203.0.113.10:3389?pin=" + pinHex,
+	}
+	for i, bad := range badLinks {
+		if _, err := ParseConnectionLink(bad); err == nil {
+			t.Fatalf("case %d ParseConnectionLink unexpectedly succeeded", i)
+		}
+	}
+
+	for i, leak := range []string{
+		"rdpbroker://my secret psk@203.0.113.10:3389?pin=" + pinHex,
+		"rdpbroker://secret\"psk@203.0.113.10:3389?pin=" + pinHex,
+	} {
+		_, err := ParseConnectionLink(leak)
+		if err == nil {
+			t.Fatalf("leak case %d ParseConnectionLink unexpectedly succeeded", i)
+		}
+		if strings.Contains(err.Error(), "secret") || strings.Contains(err.Error(), "203.0.113.10") {
+			t.Fatalf("leak case %d ParseConnectionLink error echoed raw link/PSK: %v", i, err)
+		}
+	}
+
+	var nilErr *HandshakeError
+	if got := nilErr.Error(); got != "" {
+		t.Fatalf("(*HandshakeError)(nil).Error() = %q, want empty", got)
+	}
+}

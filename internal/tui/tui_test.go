@@ -14,6 +14,7 @@ import (
 
 	"github.com/bubbleofmoon/rdp-broker/internal/client"
 	"github.com/bubbleofmoon/rdp-broker/internal/obs"
+	"github.com/bubbleofmoon/rdp-broker/internal/updater"
 	"github.com/bubbleofmoon/rdp-broker/internal/version"
 )
 
@@ -28,13 +29,14 @@ type fakeClient struct {
 	speedTestCalls   int
 	exportCalls      []client.DiagnosticBundleOptions
 
-	reconnectErr    error
-	setLogLevelErr  error
-	exportErr       error
-	exportPath      string
-	preflightReport client.PreflightReport
-	speedTestReport client.SpeedTestReport
-	speedTestBlock  chan struct{}
+	reconnectErr         error
+	setLogLevelErr       error
+	exportErr            error
+	exportPath           string
+	preflightReport      client.PreflightReport
+	speedTestReport      client.SpeedTestReport
+	speedTestBlock       chan struct{}
+	speedTestProgressMsg string
 }
 
 func newFakeClient(snap client.ClientStatusSnapshot) *fakeClient {
@@ -93,10 +95,14 @@ func (f *fakeClient) RunSpeedTest(ctx context.Context, _ client.SpeedTestOptions
 	f.speedTestCalls++
 	block := f.speedTestBlock
 	rep := f.speedTestReport
+	progMsg := f.speedTestProgressMsg
 	f.mu.Unlock()
+	if progMsg == "" {
+		progMsg = "Latency probe..."
+	}
 
 	if onProgress != nil {
-		onProgress(client.SpeedTestProgress{Phase: 1, Total: 4, Message: "Latency probe..."})
+		onProgress(client.SpeedTestProgress{Phase: 1, Total: 4, Message: progMsg})
 	}
 	if block != nil {
 		select {
@@ -778,16 +784,10 @@ func applyAttachTick(t *testing.T, m Model) Model {
 			if subCmd == nil {
 				continue
 			}
-			// Only execute remoteSyncCmd (do not block on tickCmd timer).
-			ch := make(chan tea.Msg, 1)
-			go func(c tea.Cmd) { ch <- c() }(subCmd)
-			select {
-			case subMsg := <-ch:
-				if _, isSync := subMsg.(remoteSyncMsg); isSync {
-					next2, _ := model.Update(subMsg)
-					model = next2.(Model)
-				}
-			case <-time.After(150 * time.Millisecond):
+			subMsg := subCmd()
+			if _, isSync := subMsg.(remoteSyncMsg); isSync {
+				next2, _ := model.Update(subMsg)
+				model = next2.(Model)
 			}
 		}
 	} else if _, isSync := msg.(remoteSyncMsg); isSync {
@@ -892,7 +892,7 @@ func TestTUIModelAttachModeDisconnectBannerReattachAndConflict(t *testing.T) {
 		ServerAddr: "198.51.100.10:3389",
 		SOCKSAddr:  "127.0.0.1:1080",
 	})
-	m := NewModel(fc, Options{})
+	m := NewModel(fc, Options{TickInterval: 10 * time.Millisecond})
 	next, _ := m.Update(tea.WindowSizeMsg{Width: 140, Height: 34})
 	m = next.(Model)
 
@@ -966,7 +966,8 @@ func TestClientAndServerTUISanitizeControlSequencesInLogsAndStatus(t *testing.T)
 	m := NewModel(fc, Options{NoUpdateCheck: true})
 	next, _ := m.Update(tea.WindowSizeMsg{Width: 120, Height: 32})
 	m = next.(Model)
-	m.setToast("toast \x1b]52;c;evil\x07", true)
+	next, _ = m.Update(shutdownResultMsg{err: errors.New("toast \x1b]52;c;evil\x07")})
+	m = next.(Model)
 	view := m.View()
 
 	for _, rawSeq := range []string{"\x1b]52", "\x1b]0", "\x1b[2J", "\x1b[31m", "\x07"} {
@@ -1019,11 +1020,14 @@ func TestClientTUIDrawersSanitizeControlSequences(t *testing.T) {
 	})
 
 	t.Run("speedtest_drawer", func(t *testing.T) {
+		block := make(chan struct{})
 		fc := newFakeClient(client.ClientStatusSnapshot{
 			ServerAddr: "203.0.113.10:3389",
 			SOCKSAddr:  "127.0.0.1:1080",
 			State:      client.StateConnected,
 		})
+		fc.speedTestBlock = block
+		fc.speedTestProgressMsg = "prog \x1b]52;c;evil\x07 msg"
 		fc.speedTestReport = client.SpeedTestReport{
 			ServerAddr: "203.0.113.10:3389\x1b[2J",
 			Latency:    client.LatencyResult{Error: "lat \x1b]52;c;evil\x07 fail"},
@@ -1034,9 +1038,21 @@ func TestClientTUIDrawersSanitizeControlSequences(t *testing.T) {
 		m := NewModel(fc, Options{NoUpdateCheck: true})
 		next, _ := m.Update(tea.WindowSizeMsg{Width: 120, Height: 36})
 		m = next.(Model)
-		m.showSpeedTest = true
-		m.speedRunning = true
-		m.speedProgress = client.SpeedTestProgress{Phase: 1, Total: 4, Message: "prog \x1b]52;c;evil\x07 msg"}
+		next, waitCmd := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'s'}})
+		m = next.(Model)
+		for waitCmd != nil {
+			ev := waitCmd()
+			if ev == nil {
+				break
+			}
+			if _, isProg := ev.(speedTestProgressMsg); isProg {
+				next, waitCmd = m.Update(ev)
+				m = next.(Model)
+				break
+			}
+			next, waitCmd = m.Update(ev)
+			m = next.(Model)
+		}
 		progView := m.View()
 		for _, seq := range rawBadSeqs {
 			if strings.Contains(progView, seq) {
@@ -1044,8 +1060,15 @@ func TestClientTUIDrawersSanitizeControlSequences(t *testing.T) {
 			}
 		}
 
-		m.speedRunning = false
-		m.speedReport = &fc.speedTestReport
+		close(block)
+		for waitCmd != nil {
+			ev := waitCmd()
+			if ev == nil {
+				break
+			}
+			next, waitCmd = m.Update(ev)
+			m = next.(Model)
+		}
 		repView := m.View()
 		for _, seq := range rawBadSeqs {
 			if strings.Contains(repView, seq) {
@@ -1062,19 +1085,21 @@ func TestClientTUIDaemonSyncErrRedactedInPrivacyMode(t *testing.T) {
 	t.Parallel()
 
 	const secretTok = "daemon-secret-bearer-token-99"
-	fc := newFakeClient(client.ClientStatusSnapshot{
+	fc := newFakeAttachClient(client.ClientStatusSnapshot{
 		ServerAddr: "203.0.113.55:3389",
 		SOCKSAddr:  "127.0.0.1:1080",
 		State:      client.StateConnected,
 	})
 	fc.LogStore().Redactor().RegisterSecretString(secretTok)
 
-	m := NewModel(fc, Options{NoUpdateCheck: true})
+	m := NewModel(fc, Options{NoUpdateCheck: true, TickInterval: 10 * time.Millisecond})
 	next, _ := m.Update(tea.WindowSizeMsg{Width: 120, Height: 36})
 	m = next.(Model)
 
-	m.daemonDisconnected = true
-	m.daemonSyncErr = "dial tcp 203.0.113.55:9090 secret.corp:443 bearer=" + secretTok + ": connection refused"
+	fc.mu.Lock()
+	fc.syncErr = errors.New("dial tcp 203.0.113.55:9090 secret.corp:443 bearer=" + secretTok + ": connection refused")
+	fc.mu.Unlock()
+	m = applyAttachTick(t, m)
 
 	nonPrivacy := m.View()
 	if strings.Contains(nonPrivacy, secretTok) {
@@ -1090,5 +1115,297 @@ func TestClientTUIDaemonSyncErrRedactedInPrivacyMode(t *testing.T) {
 		if strings.Contains(privacyView, sensitive) {
 			t.Fatalf("privacy view leaked %q in daemonSyncErr banner:\n%s", sensitive, privacyView)
 		}
+	}
+}
+
+func TestClientFilterEditingPrecedesPendingConfirmPrompts(t *testing.T) {
+	t.Parallel()
+
+	t.Run("update_prompt_while_filtering_proxy_then_enter_and_confirm", func(t *testing.T) {
+		fu := &fakeUpdateService{
+			checkRes: updater.CheckResult{
+				CurrentVersion:  "v1.0.0",
+				LatestVersion:   "v1.6.0",
+				UpdateAvailable: true,
+			},
+			updateRes: updater.UpdateResult{
+				CurrentVersion: "v1.0.0",
+				LatestVersion:  "v1.6.0",
+				Updated:        true,
+			},
+		}
+		fc := newFakeClient(client.ClientStatusSnapshot{
+			State:      client.StateConnected,
+			ServerAddr: "203.0.113.10:3389",
+			SOCKSAddr:  "127.0.0.1:1080",
+		})
+		fc.LogStore().Logger("client").Info("proxy tunnel ready")
+		fc.LogStore().Logger("client").Info("dns lookup ok")
+
+		m := NewModel(fc, Options{
+			Version:       "v1.0.0",
+			NoUpdateCheck: true,
+			Updater:       fu,
+		})
+		next, _ := m.Update(tea.WindowSizeMsg{Width: 110, Height: 34})
+		m = next.(Model)
+
+		// Press 'u' to start manual update check, then '/' to enter filter editing before check answers.
+		next, checkCmd := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'u'}})
+		m = next.(Model)
+		if checkCmd == nil {
+			t.Fatal("expected manual update check cmd on 'u'")
+		}
+		next, cmd := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'/'}})
+		m = next.(Model)
+		if cmd != nil {
+			t.Fatalf("expected nil cmd entering filter editing, got %v", cmd)
+		}
+
+		// Deliver update-available result while filter editing is active.
+		next, _ = m.Update(checkCmd())
+		m = next.(Model)
+		if !strings.Contains(footerToastLine(m.View()), "Update to v1.6.0? [y/N]") {
+			t.Fatalf("expected update confirm prompt in footer:\n%s", m.View())
+		}
+
+		// Typing "proxy" (including 'y') must update the filter, NOT trigger update install.
+		for _, r := range "proxy" {
+			next, cmd = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{r}})
+			m = next.(Model)
+			if cmd != nil {
+				t.Fatalf("typing %q during filter editing returned unexpected cmd", r)
+			}
+		}
+		if fu.updateCount() != 0 {
+			t.Fatalf("typing 'proxy' into filter triggered Update (%d calls)", fu.updateCount())
+		}
+		view := m.View()
+		if !strings.Contains(view, "filter: /proxy_") {
+			t.Fatalf("expected active filter query 'proxy' in view:\n%s", view)
+		}
+		if !strings.Contains(view, "proxy tunnel ready") || strings.Contains(view, "dns lookup ok") {
+			t.Fatalf("expected log list filtered to 'proxy':\n%s", view)
+		}
+		if !strings.Contains(footerToastLine(view), "Update to v1.6.0? [y/N]") {
+			t.Fatalf("expected update prompt to remain pending in footer:\n%s", view)
+		}
+
+		// Enter leaves filter editing with filter applied while keeping prompt pending.
+		next, cmd = m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+		m = next.(Model)
+		if cmd != nil {
+			t.Fatal("expected nil cmd pressing Enter in filter editing")
+		}
+		afterEnter := m.View()
+		if !strings.Contains(afterEnter, `filter="proxy"`) || strings.Contains(afterEnter, "filter: /proxy_") {
+			t.Fatalf("expected Enter to apply filter and leave edit mode:\n%s", afterEnter)
+		}
+		if !strings.Contains(footerToastLine(afterEnter), "Update to v1.6.0? [y/N]") {
+			t.Fatalf("expected update prompt to stay pending after Enter:\n%s", afterEnter)
+		}
+
+		// After leaving filter editing, 'y' answers the pending prompt.
+		next, updCmd := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'y'}})
+		m = next.(Model)
+		if updCmd == nil {
+			t.Fatal("expected update install cmd when pressing 'y' after leaving filter editing")
+		}
+		next, _ = m.Update(updCmd())
+		m = next.(Model)
+		if fu.updateCount() != 1 {
+			t.Fatalf("expected Update count 1 after confirming, got %d", fu.updateCount())
+		}
+	})
+
+	t.Run("autostart_save_link_prompt_while_filtering_y_then_esc_leaves_filter_prompt_pending", func(t *testing.T) {
+		svc := &fakeAutostartService{
+			info: AutostartInfo{
+				Supported:     true,
+				Enabled:       false,
+				Backend:       "systemd --user",
+				ConfigPath:    "/home/alice/.config/systemd/user/rdp-broker-client.service",
+				NeedsSaveLink: true,
+				SaveLinkPath:  "/home/alice/.config/rdp-broker/client.link",
+			},
+		}
+		fc := newFakeClient(client.ClientStatusSnapshot{
+			State:      client.StateConnected,
+			ServerAddr: "203.0.113.10:3389",
+			SOCKSAddr:  "127.0.0.1:1080",
+		})
+		fc.LogStore().Logger("client").Info("y-matched event")
+		fc.LogStore().Logger("client").Info("other event")
+
+		const wantPrompt = "Save link (0600) to /home/alice/.config/rdp-broker/client.link & enable start on boot? [y/N]"
+		openSavePromptWhileFiltering := func() Model {
+			t.Helper()
+			model := NewModel(fc, Options{
+				NoUpdateCheck: true,
+				Autostart:     svc,
+			})
+			next, _ := model.Update(tea.WindowSizeMsg{Width: 110, Height: 34})
+			model = next.(Model)
+
+			// Do NOT preload autostart status; press 'b' then '/' before Status check returns.
+			next, bootCmd := model.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'b'}})
+			model = next.(Model)
+			if bootCmd == nil {
+				t.Fatal("expected async autostart status cmd on 'b'")
+			}
+			next, cmd := model.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'/'}})
+			model = next.(Model)
+			if cmd != nil {
+				t.Fatalf("expected nil cmd entering filter editing, got %v", cmd)
+			}
+
+			// Deliver promptSave result while filter editing is active.
+			next, _ = model.Update(bootCmd())
+			model = next.(Model)
+			if !strings.Contains(footerToastLine(model.View()), wantPrompt) {
+				t.Fatalf("expected save-link confirm prompt in footer:\n%s", model.View())
+			}
+
+			// Typing 'y' must go into the filter and NOT call Enable.
+			next, cmd = model.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'y'}})
+			model = next.(Model)
+			if cmd != nil {
+				t.Fatalf("typing 'y' during filter editing returned unexpected cmd")
+			}
+			if len(svc.enableCalls) != 0 {
+				t.Fatalf("typing 'y' into filter must not call Enable, got %v", svc.enableCalls)
+			}
+			return model
+		}
+
+		m := openSavePromptWhileFiltering()
+		view := m.View()
+		if !strings.Contains(view, "filter: /y_") {
+			t.Fatalf("expected active filter '/y_' in view:\n%s", view)
+		}
+		if !strings.Contains(view, "y-matched event") || strings.Contains(view, "other event") {
+			t.Fatalf("expected log list filtered to 'y':\n%s", view)
+		}
+		if !strings.Contains(footerToastLine(view), wantPrompt) {
+			t.Fatalf("expected save-link prompt to stay pending in footer:\n%s", view)
+		}
+
+		// Esc leaves filter editing and clears filter while keeping save-link prompt pending.
+		next, cmd := m.Update(tea.KeyMsg{Type: tea.KeyEsc})
+		m = next.(Model)
+		if cmd != nil {
+			t.Fatal("expected nil cmd pressing Esc in filter editing")
+		}
+		afterEsc := m.View()
+		if strings.Contains(afterEsc, "filter: /") || strings.Contains(afterEsc, "filter=") {
+			t.Fatalf("expected Esc to leave filter editing and clear filter:\n%s", afterEsc)
+		}
+		if !strings.Contains(afterEsc, "other event") {
+			t.Fatalf("expected cleared filter to show all logs:\n%s", afterEsc)
+		}
+		if !strings.Contains(footerToastLine(afterEsc), wantPrompt) {
+			t.Fatalf("expected save-link prompt to remain pending after Esc:\n%s", afterEsc)
+		}
+		if len(svc.enableCalls) != 0 {
+			t.Fatalf("Enable must not be called on Esc, got %v", svc.enableCalls)
+		}
+
+		// After leaving filter editing, 'n' cancels the pending prompt.
+		next, cmd = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'n'}})
+		m = next.(Model)
+		if cmd != nil || len(svc.enableCalls) != 0 {
+			t.Fatalf("expected 'n' to cancel without Enable, got cmd=%v enableCalls=%v", cmd, svc.enableCalls)
+		}
+		if !strings.Contains(footerToastLine(m.View()), "✓ Start on boot cancelled") {
+			t.Fatalf("expected cancel toast after 'n':\n%s", m.View())
+		}
+
+		// Re-open save-link prompt while filtering, Esc to leave filter editing, then second Esc cancels prompt.
+		m2 := openSavePromptWhileFiltering()
+		// First Esc: leaves filter editing & clears filter; prompt remains pending.
+		next, _ = m2.Update(tea.KeyMsg{Type: tea.KeyEsc})
+		m2 = next.(Model)
+		if !strings.Contains(footerToastLine(m2.View()), wantPrompt) {
+			t.Fatalf("expected prompt pending after first Esc:\n%s", m2.View())
+		}
+		// Second Esc: cancels pending prompt.
+		next, _ = m2.Update(tea.KeyMsg{Type: tea.KeyEsc})
+		m2 = next.(Model)
+		if !strings.Contains(footerToastLine(m2.View()), "✓ Start on boot cancelled") {
+			t.Fatalf("expected second Esc to cancel pending prompt:\n%s", m2.View())
+		}
+
+		// After leaving filter editing via Esc, 'y' confirms and calls Enable(true).
+		m3 := openSavePromptWhileFiltering()
+		next, _ = m3.Update(tea.KeyMsg{Type: tea.KeyEsc})
+		m3 = next.(Model)
+		next, enableCmd := m3.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'y'}})
+		m3 = next.(Model)
+		if enableCmd == nil {
+			t.Fatal("expected Enable cmd when pressing 'y' after leaving filter editing")
+		}
+		next, _ = m3.Update(enableCmd())
+		m3 = next.(Model)
+		if len(svc.enableCalls) != 1 || !svc.enableCalls[0] {
+			t.Fatalf("expected Enable(true) after confirming, got %v", svc.enableCalls)
+		}
+	})
+}
+
+func TestClientTUISpeedTestDispatchedInCmdNotUpdate(t *testing.T) {
+	t.Parallel()
+
+	fc := newFakeClient(client.ClientStatusSnapshot{
+		State:      client.StateConnected,
+		ServerAddr: "203.0.113.55:3389",
+		SOCKSAddr:  "127.0.0.1:1080",
+	})
+	fc.speedTestReport = client.SpeedTestReport{
+		ServerAddr:     "203.0.113.55:3389",
+		SingleDownload: client.ThroughputResult{Bytes: 5 * 1024 * 1024, Duration: time.Second, MBps: 5.0, Mbps: 40.0},
+	}
+	m := NewModel(fc, Options{NoUpdateCheck: true})
+	next, _ := m.Update(tea.WindowSizeMsg{Width: 120, Height: 42})
+	m = next.(Model)
+
+	next, cmd := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'s'}})
+	m = next.(Model)
+	if fc.speedTestCalls != 0 {
+		t.Fatalf("RunSpeedTest ran inside Update() before returned tea.Cmd executed (calls=%d)", fc.speedTestCalls)
+	}
+	if cmd == nil {
+		t.Fatal("expected non-nil tea.Cmd on 's'")
+	}
+	for cmd != nil {
+		msg := cmd()
+		if msg == nil {
+			break
+		}
+		next, cmd = m.Update(msg)
+		m = next.(Model)
+	}
+	if fc.speedTestCalls != 1 {
+		t.Fatalf("RunSpeedTest calls = %d, want 1", fc.speedTestCalls)
+	}
+	if !strings.Contains(m.View(), "5.00 MB/s") {
+		t.Fatalf("expected speedtest result in view:\n%s", m.View())
+	}
+}
+
+func TestTruncateANSIInvalidUTF8AndEscapes(t *testing.T) {
+	t.Parallel()
+
+	// Invalid 1-byte UTF-8 sequence between valid ASCII/multibyte runes must step by 1 byte, not 3.
+	raw := "\x1b[31ma\xffébc\x1b[0m"
+	if got := visibleRuneLen(raw); got != 5 {
+		t.Fatalf("visibleRuneLen(%q) = %d, want 5", raw, got)
+	}
+	trunc := truncateANSI(raw, 4)
+	want := "\x1b[31ma\ufffdé…\x1b[0m"
+	if trunc != want {
+		t.Fatalf("truncateANSI(%q, 4) = %q, want %q", raw, trunc, want)
+	}
+	if got := truncateANSI("\x1b[32mhi\x1b[0m", 5); got != "\x1b[32mhi\x1b[0m" {
+		t.Fatalf("truncateANSI short string = %q", got)
 	}
 }

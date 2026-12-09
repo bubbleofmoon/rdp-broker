@@ -280,8 +280,8 @@ func TestServerPublicHostResolutionLogLevelAndBuildLink(t *testing.T) {
 			&net.IPNet{IP: net.ParseIP("127.0.0.1"), Mask: net.CIDRMask(8, 32)},
 			&net.IPNet{IP: net.ParseIP("192.168.1.50"), Mask: net.CIDRMask(24, 32)},
 			&net.IPNet{IP: net.ParseIP("100.64.0.5"), Mask: net.CIDRMask(10, 32)},
-			&net.IPNet{IP: net.ParseIP("2001:db8::10"), Mask: net.CIDRMask(64, 128)},
-			&net.IPNet{IP: net.ParseIP("203.0.113.42"), Mask: net.CIDRMask(24, 32)},
+			&net.IPNet{IP: net.ParseIP("2001:4860:4860::8888"), Mask: net.CIDRMask(64, 128)},
+			&net.IPNet{IP: net.ParseIP("93.184.216.34"), Mask: net.CIDRMask(24, 32)},
 		}, nil
 	}
 	fakePrivateOnlyAddrs := func() ([]net.Addr, error) {
@@ -294,36 +294,53 @@ func TestServerPublicHostResolutionLogLevelAndBuildLink(t *testing.T) {
 	fakeIPv6OnlyAddrs := func() ([]net.Addr, error) {
 		return []net.Addr{
 			&net.IPNet{IP: net.ParseIP("127.0.0.1"), Mask: net.CIDRMask(8, 32)},
-			&net.IPNet{IP: net.ParseIP("2001:db8::99"), Mask: net.CIDRMask(64, 128)},
+			&net.IPNet{IP: net.ParseIP("2606:4700:4700::1111"), Mask: net.CIDRMask(64, 128)},
 		}, nil
 	}
 
 	// 1. Precedence: -public-host > non-wildcard -listen > public IPv4 > public IPv6 > empty.
-	if got := resolvePublicHost("vpn.example.com:8443", "127.0.0.1:3389", fakePublicAndPrivateAddrs); got != "vpn.example.com:8443" {
-		t.Fatalf("resolvePublicHost(-public-host) = %q, want vpn.example.com:8443", got)
+	if got, ok := resolveExplicitOrListenHost("vpn.example.com:8443", "127.0.0.1:3389"); !ok || got != "vpn.example.com:8443" {
+		t.Fatalf("resolveExplicitOrListenHost(-public-host) = (%q, %v), want (vpn.example.com:8443, true)", got, ok)
 	}
-	if got := resolvePublicHost("", "198.51.100.7:3389", fakePublicAndPrivateAddrs); got != "198.51.100.7" {
-		t.Fatalf("resolvePublicHost(non-wildcard listen) = %q, want 198.51.100.7", got)
+	if got, ok := resolveExplicitOrListenHost("", "198.51.100.7:3389"); !ok || got != "198.51.100.7" {
+		t.Fatalf("resolveExplicitOrListenHost(non-wildcard listen) = (%q, %v), want (198.51.100.7, true)", got, ok)
 	}
-	if got := resolvePublicHost("", "[2001:db8::5]:4443", fakePublicAndPrivateAddrs); got != "2001:db8::5" {
-		t.Fatalf("resolvePublicHost(non-wildcard ipv6 listen) = %q, want 2001:db8::5", got)
+	if got, ok := resolveExplicitOrListenHost("", "[2001:db8::5]:4443"); !ok || got != "2001:db8::5" {
+		t.Fatalf("resolveExplicitOrListenHost(non-wildcard ipv6 listen) = (%q, %v), want (2001:db8::5, true)", got, ok)
 	}
 	for _, wildcard := range []string{":3389", "0.0.0.0:3389", "[::]:3389"} {
-		if got := resolvePublicHost("", wildcard, fakePublicAndPrivateAddrs); got != "203.0.113.42" {
-			t.Fatalf("resolvePublicHost(wildcard=%q, v4+v6 NICs) = %q, want 203.0.113.42", wildcard, got)
+		if got, ok := resolveExplicitOrListenHost("", wildcard); ok || got != "" {
+			t.Fatalf("resolveExplicitOrListenHost(wildcard=%q) = (%q, %v), want (\"\", false)", wildcard, got, ok)
 		}
-		if got := resolvePublicHost("", wildcard, fakeIPv6OnlyAddrs); got != "2001:db8::99" {
-			t.Fatalf("resolvePublicHost(wildcard=%q, v6-only NIC) = %q, want 2001:db8::99", wildcard, got)
+		srvWild, err := New(Config{
+			ListenAddr: wildcard,
+			PSK:        []byte("wildcard-status-psk-1"),
+			Logger:     log.New(io.Discard, "", 0),
+		})
+		if err != nil {
+			t.Fatalf("New(wildcard=%q): %v", wildcard, err)
 		}
-		if got := resolvePublicHost("", wildcard, fakePrivateOnlyAddrs); got != "" {
-			t.Fatalf("resolvePublicHost(wildcard=%q, private-only) = %q, want empty", wildcard, got)
+		srvWild.ifaceAddrs = fakePublicAndPrivateAddrs
+		if got := srvWild.Status().PublicHost; got != "93.184.216.34" {
+			_ = srvWild.Close()
+			t.Fatalf("Server.Status(wildcard=%q, v4+v6 NICs).PublicHost = %q, want 93.184.216.34", wildcard, got)
 		}
+		_ = srvWild.Close()
 	}
-	if got := resolvePublicHost("", ":3389", nil); got != "" {
-		t.Fatalf("resolvePublicHost(nil ifaceAddrs) = %q, want empty", got)
+	if got := resolveLocalNonPrivateIP(fakePublicAndPrivateAddrs); got != "93.184.216.34" {
+		t.Fatalf("resolveLocalNonPrivateIP(v4+v6 NICs) = %q, want 93.184.216.34", got)
 	}
-	if got := resolvePublicHost("", ":3389", func() ([]net.Addr, error) { return nil, errors.New("boom") }); got != "" {
-		t.Fatalf("resolvePublicHost(error ifaceAddrs) = %q, want empty", got)
+	if got := resolveLocalNonPrivateIP(fakeIPv6OnlyAddrs); got != "2606:4700:4700::1111" {
+		t.Fatalf("resolveLocalNonPrivateIP(v6-only NIC) = %q, want 2606:4700:4700::1111", got)
+	}
+	if got := resolveLocalNonPrivateIP(fakePrivateOnlyAddrs); got != "" {
+		t.Fatalf("resolveLocalNonPrivateIP(private-only) = %q, want empty", got)
+	}
+	if got := resolveLocalNonPrivateIP(nil); got != "" {
+		t.Fatalf("resolveLocalNonPrivateIP(nil) = %q, want empty", got)
+	}
+	if got := resolveLocalNonPrivateIP(func() ([]net.Addr, error) { return nil, errors.New("boom") }); got != "" {
+		t.Fatalf("resolveLocalNonPrivateIP(error) = %q, want empty", got)
 	}
 
 	// 2. Server with resolved host via PublicHost, SetLogLevel, and BuildConnectionLink.
@@ -428,5 +445,87 @@ func TestServerPublicHostResolutionLogLevelAndBuildLink(t *testing.T) {
 		if parsedManual.ServerAddr != "203.0.113.88:3389" {
 			t.Fatalf("manual ServerAddr = %q, want 203.0.113.88:3389", parsedManual.ServerAddr)
 		}
+	}
+}
+
+func TestServerStatusCachesWildcardPublicHostLookup(t *testing.T) {
+	t.Parallel()
+
+	curTime := time.Date(2026, 12, 4, 10, 0, 0, 0, time.UTC)
+	var timeMu sync.Mutex
+	fakeNow := func() time.Time {
+		timeMu.Lock()
+		defer timeMu.Unlock()
+		return curTime
+	}
+	advance := func(d time.Duration) {
+		timeMu.Lock()
+		curTime = curTime.Add(d)
+		timeMu.Unlock()
+	}
+
+	srv, err := New(Config{
+		ListenAddr: "0.0.0.0:3389",
+		PSK:        []byte("cache-test-psk-value"),
+		Logger:     log.New(io.Discard, "", 0),
+		Now:        fakeNow,
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	defer srv.Close()
+
+	var calls atomic.Int32
+	var addrMu sync.Mutex
+	currentIP := net.ParseIP("93.184.216.34")
+	srv.ifaceAddrs = func() ([]net.Addr, error) {
+		calls.Add(1)
+		addrMu.Lock()
+		ip := currentIP
+		addrMu.Unlock()
+		if ip == nil {
+			return []net.Addr{&net.IPNet{IP: net.ParseIP("10.0.0.5"), Mask: net.CIDRMask(24, 32)}}, nil
+		}
+		return []net.Addr{&net.IPNet{IP: ip, Mask: net.CIDRMask(24, 32)}}, nil
+	}
+
+	// Simulate 500 ms status polls across 5 seconds: only 1 OS interface lookup should occur.
+	for i := 0; i < 10; i++ {
+		st := srv.Status()
+		if st.PublicHost != "93.184.216.34" {
+			t.Fatalf("poll %d PublicHost = %q, want 93.184.216.34", i, st.PublicHost)
+		}
+		advance(500 * time.Millisecond)
+	}
+	if got := calls.Load(); got != 1 {
+		t.Fatalf("ifaceAddrs calls within TTL = %d, want 1", got)
+	}
+
+	// Advance past the 30s cache TTL and change the NIC IP: next poll refreshes.
+	addrMu.Lock()
+	currentIP = net.ParseIP("1.1.1.1")
+	addrMu.Unlock()
+	advance(26 * time.Second)
+	st := srv.Status()
+	if st.PublicHost != "1.1.1.1" {
+		t.Fatalf("refreshed PublicHost = %q, want 1.1.1.1", st.PublicHost)
+	}
+	if got := calls.Load(); got != 2 {
+		t.Fatalf("ifaceAddrs calls after TTL = %d, want 2", got)
+	}
+
+	// Empty (unresolved) results are also cached for the TTL window.
+	addrMu.Lock()
+	currentIP = nil
+	addrMu.Unlock()
+	advance(31 * time.Second)
+	for i := 0; i < 5; i++ {
+		if got := srv.Status().PublicHost; got != "" {
+			t.Fatalf("unresolved poll %d PublicHost = %q, want empty", i, got)
+		}
+		advance(500 * time.Millisecond)
+	}
+	if got := calls.Load(); got != 3 {
+		t.Fatalf("ifaceAddrs calls for cached empty result = %d, want 3", got)
 	}
 }

@@ -9,6 +9,7 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/aymanbagabas/go-osc52/v2"
@@ -69,6 +70,7 @@ func (s *syncWriter) Write(p []byte) (int, error) {
 }
 
 type linkDrawerMsg struct {
+	seq           uint64
 	submittedHost string
 	link          string
 	err           error
@@ -76,9 +78,22 @@ type linkDrawerMsg struct {
 }
 
 type linkCopyMsg struct {
+	seq       uint64
 	link      string
 	err       error
 	needsHost bool
+}
+
+type linkCopyWrittenMsg struct {
+	seq     uint64
+	err     error
+	skipped bool
+}
+
+type oscCopyGuard struct {
+	mu      sync.Mutex
+	privacy bool
+	seq     uint64
 }
 
 // ServerModel is the Bubble Tea state machine for the rdp-broker-server dashboard.
@@ -100,12 +115,13 @@ type ServerModel struct {
 	hostOverride   string
 	generatedLink  string
 	linkError      string
+	linkSeq        uint64
+	linkCopySeq    uint64
+	copyGuard      *oscCopyGuard
 
 	disconnected  bool
 	disconnectErr string
-	pollInFlight  bool
-
-	update updateState
+	pollInFlight  *atomic.Bool
 }
 
 // NewServerModel constructs an initialized server TUI state machine bound to backend.
@@ -117,7 +133,8 @@ func NewServerModel(backend ServerBackend, opts Options) ServerModel {
 		opts.Version = version.Version
 	}
 	snap := backend.Snapshot()
-	shell := newDashboardShell()
+	upd := newUpdateState(updater.RoleServer, backend.AttachMode(), nil, opts)
+	shell := newDashboardShell(opts.TickInterval, upd)
 	shell.refreshLogs(backend.LogStore())
 	disconnected, disconnectErr := backend.Disconnected()
 	m := ServerModel{
@@ -130,7 +147,8 @@ func NewServerModel(backend ServerBackend, opts Options) ServerModel {
 		sessionHist:    newSparkHistory(32),
 		disconnected:   disconnected,
 		disconnectErr:  disconnectErr,
-		update:         newUpdateState(updater.RoleServer, backend.AttachMode(), false, opts),
+		pollInFlight:   new(atomic.Bool),
+		copyGuard:      &oscCopyGuard{},
 	}
 	m.sessionHist.push(float64(snap.ActiveSessions))
 	return m
@@ -153,8 +171,11 @@ func RunServer(ctx context.Context, backend ServerBackend, opts Options) error {
 }
 
 func (m ServerModel) Init() tea.Cmd {
-	cmds := []tea.Cmd{tickCmdWithInterval(m.opts.TickInterval)}
+	cmds := []tea.Cmd{m.tickCmd()}
 	if m.backend.AttachMode() {
+		if m.pollInFlight != nil {
+			m.pollInFlight.Store(true)
+		}
 		cmds = append(cmds, pollServerCmd(m.ctx, m.backend))
 	}
 	if startup := m.update.startupCheckCmd(m.ctx, ""); startup != nil {
@@ -206,22 +227,21 @@ func (m ServerModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, nil
 
 	case tickMsg:
-		if m.quitting {
-			return m, nil
-		}
-		m.onTick(time.Time(msg))
-		if m.backend.AttachMode() {
-			if m.pollInFlight {
-				return m, tickCmdWithInterval(m.opts.TickInterval)
+		return m, m.handleTick(msg, func(time.Time) tea.Cmd {
+			if m.backend.AttachMode() {
+				if m.pollInFlight != nil && !m.pollInFlight.CompareAndSwap(false, true) {
+					return nil
+				}
+				return pollServerCmd(m.ctx, m.backend)
 			}
-			m.pollInFlight = true
-			return m, tea.Batch(tickCmdWithInterval(m.opts.TickInterval), pollServerCmd(m.ctx, m.backend))
-		}
-		m.refreshAll()
-		return m, tickCmdWithInterval(m.opts.TickInterval)
+			m.refreshAll()
+			return nil
+		})
 
 	case serverPollMsg:
-		m.pollInFlight = false
+		if m.pollInFlight != nil {
+			m.pollInFlight.Store(false)
+		}
 		m.disconnected = msg.disconnected
 		m.disconnectErr = msg.errMsg
 		if !msg.disconnected {
@@ -236,23 +256,29 @@ func (m ServerModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, nil
 
 	case actionResultMsg:
-		m.setToast(msg.toast, msg.isErr)
+		m.setToast(msg.kind, msg.toast)
 		if msg.refresh {
 			m.refreshAll()
 		}
 		return m, nil
 
 	case updateCheckResultMsg, updateInstallResultMsg:
-		if _, upd := m.update.handleMsg(msg); upd.set {
-			m.applyToast(upd)
+		otherConfirm := m.hostEditing
+		prevPhase := m.update.phase
+		m.handleUpdateMsg(msg)
+		if otherConfirm && prevPhase == updateChecking && m.update.phase == updateConfirming {
+			m.update.phase = updateIdle
 		}
 		return m, nil
 
 	case linkDrawerMsg:
+		if msg.seq != m.linkSeq || !m.showLinkDrawer {
+			return m, nil
+		}
 		if msg.submittedHost != "" {
 			if msg.err != nil {
 				m.linkError = obs.SanitizeTerminal(msg.err.Error())
-				m.setToast(msg.err.Error(), true)
+				m.setToast(toastError, msg.err.Error())
 				return m, nil
 			}
 			m.hostOverride = msg.submittedHost
@@ -260,11 +286,16 @@ func (m ServerModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.generatedLink = msg.link
 			m.linkRevealed = false
 			m.linkError = ""
-			m.setToast("Connection link ready (masked; press m to reveal, c to copy)", false)
+			m.setToast(toastInfo, "Connection link ready (masked; press m to reveal, c to copy)")
 			return m, nil
 		}
 		if msg.needsHost {
 			m.generatedLink = ""
+			if m.filterEditing || m.update.phase == updateConfirming {
+				m.hostEditing = false
+				m.linkError = "Public host unresolved — close prompt, then press h to enter host"
+				return m, nil
+			}
 			m.linkError = ""
 			m.hostEditing = true
 			m.hostInput = m.hostOverride
@@ -272,7 +303,7 @@ func (m ServerModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		if msg.err != nil {
 			m.linkError = obs.SanitizeTerminal(msg.err.Error())
-			m.setToast(msg.err.Error(), true)
+			m.setToast(toastError, msg.err.Error())
 			return m, nil
 		}
 		m.generatedLink = msg.link
@@ -281,22 +312,71 @@ func (m ServerModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, nil
 
 	case linkCopyMsg:
+		if msg.seq != m.linkCopySeq || m.privacy {
+			return m, nil
+		}
 		if msg.needsHost {
+			if m.hostEditing || m.filterEditing || m.update.phase == updateConfirming {
+				if !m.hostEditing {
+					m.setToast(toastError, "Public host unresolved — close prompt, then press c or v -> h")
+				}
+				return m, nil
+			}
+			m.linkSeq++
 			m.showLinkDrawer = true
 			m.linkRevealed = false
 			m.hostEditing = true
 			m.hostInput = m.hostOverride
 			m.linkError = ""
-			m.setToast("Public host unresolved — enter host[:port] and press Enter", true)
+			m.setToast(toastError, "Public host unresolved — enter host[:port] and press Enter")
 			return m, nil
 		}
 		if msg.err != nil {
-			m.setToast(fmt.Sprintf("Connection link failed: %v", msg.err), true)
+			m.setToast(toastError, fmt.Sprintf("Connection link failed: %v", msg.err))
 			return m, nil
 		}
 		m.generatedLink = msg.link
 		m.linkError = ""
-		m.setToast("Copied connection link to clipboard (OSC 52)", false)
+		if m.oscOut == nil {
+			m.setToast(toastInfo, "Copied connection link to clipboard (OSC 52)")
+			return m, nil
+		}
+		seq := msg.seq
+		link := msg.link
+		oscOut := m.oscOut
+		guard := m.copyGuard
+		return m, func() tea.Msg {
+			if guard != nil {
+				guard.mu.Lock()
+				blocked := guard.privacy || guard.seq != seq
+				if blocked {
+					guard.mu.Unlock()
+					return linkCopyWrittenMsg{seq: seq, skipped: true}
+				}
+				_, err := osc52.New(link).WriteTo(oscOut)
+				guard.mu.Unlock()
+				return linkCopyWrittenMsg{seq: seq, err: err}
+			}
+			_, err := osc52.New(link).WriteTo(oscOut)
+			return linkCopyWrittenMsg{seq: seq, err: err}
+		}
+
+	case linkCopyWrittenMsg:
+		if msg.seq != m.linkCopySeq || msg.skipped || m.privacy {
+			return m, nil
+		}
+		if msg.err != nil {
+			var redactor *obs.Redactor
+			if m.backend != nil {
+				if store := m.backend.LogStore(); store != nil {
+					redactor = store.Redactor()
+				}
+			}
+			errText := redactor.SanitizeError(msg.err)
+			m.setToast(toastError, fmt.Sprintf("Copy connection link failed: %s", errText))
+			return m, nil
+		}
+		m.setToast(toastInfo, "Copied connection link to clipboard (OSC 52)")
 		return m, nil
 
 	case tea.KeyMsg:
@@ -305,113 +385,107 @@ func (m ServerModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	return m, nil
 }
 
+func (m *ServerModel) handleHostEditIfActive(msg tea.KeyMsg) (bool, tea.Cmd) {
+	if !m.hostEditing {
+		return false, nil
+	}
+	return true, m.handleHostEditKey(msg)
+}
+
+func (m *ServerModel) closeOverlayOnEsc() bool {
+	if m.showLinkDrawer {
+		m.linkSeq++
+		m.showLinkDrawer = false
+		m.linkRevealed = false
+		m.hostEditing = false
+		return true
+	}
+	return false
+}
+
+func (m *ServerModel) syncCopyGuard() {
+	if m.copyGuard == nil {
+		return
+	}
+	m.copyGuard.mu.Lock()
+	m.copyGuard.privacy = m.privacy
+	m.copyGuard.seq = m.linkCopySeq
+	m.copyGuard.mu.Unlock()
+}
+
 func (m ServerModel) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
-	if msg.Type == tea.KeyCtrlC {
-		m.quitting = true
-		return m, tea.Quit
-	}
-
-	if m.hostEditing {
-		return m.handleHostEditKey(msg)
-	}
-	if m.filterEditing {
-		m.handleFilterEditKey(msg)
-		return m, nil
-	}
-	if handled, upd, cmd := m.update.handleConfirmKey(msg, m.ctx, "", m.clockNow()); handled {
-		m.applyToast(upd)
+	if handled, cmd := m.handleShellKey(msg, shellKeyHooks{
+		ctx:            m.ctx,
+		handleTextEdit: m.handleHostEditIfActive,
+		closeOverlay:   m.closeOverlayOnEsc,
+	}); handled {
 		return m, cmd
-	}
-	if m.handleLogScrollKey(msg) {
-		return m, nil
-	}
-
-	switch msg.Type {
-	case tea.KeyEsc:
-		if m.showHelp {
-			m.showHelp = false
-			return m, nil
-		}
-		if m.showLinkDrawer {
-			m.showLinkDrawer = false
-			m.linkRevealed = false
-			return m, nil
-		}
-		if m.filterQuery != "" {
-			m.clearFilter()
-			return m, nil
-		}
-		m.dismissErrorToast()
-		return m, nil
 	}
 
 	switch msg.String() {
-	case "q":
-		m.quitting = true
-		return m, tea.Quit
-
-	case "?":
-		m.showHelp = !m.showHelp
-		return m, nil
-
-	case "/":
-		m.filterEditing = true
-		m.showHelp = false
-		return m, nil
-
-	case "p":
-		m.togglePause()
-		return m, nil
-
 	case "x":
 		if m.togglePrivacy("Privacy redaction ON (hosts, cert pin masked)", "Privacy redaction OFF") {
 			m.linkRevealed = false
 		}
+		m.linkCopySeq++
+		m.syncCopyGuard()
 		return m, nil
 
 	case "l":
 		nextLevel := "debug"
-		if strings.EqualFold(m.snap.LogLevel, "debug") {
-			nextLevel = "info"
-		} else if store := m.backend.LogStore(); store != nil && store.Level() <= slog.LevelDebug {
+		if store := m.backend.LogStore(); store != nil {
+			if store.Level() <= slog.LevelDebug {
+				nextLevel = "info"
+			}
+		} else if strings.EqualFold(m.snap.LogLevel, "debug") {
 			nextLevel = "info"
 		}
 		b := m.backend
 		return m, func() tea.Msg {
 			if err := b.SetLogLevel(nextLevel); err != nil {
-				return actionResultMsg{toast: fmt.Sprintf("SetLogLevel failed: %v", err), isErr: true}
+				return actionResultMsg{kind: toastError, toast: fmt.Sprintf("SetLogLevel failed: %v", err)}
 			}
 			return actionResultMsg{
+				kind:    toastInfo,
 				toast:   fmt.Sprintf("Log level -> %s", nextLevel),
 				refresh: true,
 			}
 		}
 
 	case "c":
+		if m.privacy {
+			m.setToast(toastError, "Privacy mode ON — press x before copying link")
+			return m, nil
+		}
 		b := m.backend
 		override := m.hostOverride
-		oscOut := m.oscOut
+		m.linkCopySeq++
+		seq := m.linkCopySeq
+		m.syncCopyGuard()
 		return m, func() tea.Msg {
 			link, err := b.BuildConnectionLink(override)
 			if err != nil {
 				return linkCopyMsg{
+					seq:       seq,
 					err:       err,
 					needsHost: errors.Is(err, server.ErrPublicHostUnresolved),
 				}
 			}
-			if oscOut != nil {
-				_, _ = osc52.New(link).WriteTo(oscOut)
-			}
-			return linkCopyMsg{link: link}
+			return linkCopyMsg{seq: seq, link: link}
 		}
 
 	case "v":
 		if m.showLinkDrawer {
+			m.linkSeq++
 			m.showLinkDrawer = false
 			m.linkRevealed = false
 			m.hostEditing = false
 			return m, nil
 		}
+		m.linkSeq++
+		m.linkCopySeq++
+		m.syncCopyGuard()
+		seq := m.linkSeq
 		m.showLinkDrawer = true
 		m.linkRevealed = false
 		m.showHelp = false
@@ -420,6 +494,7 @@ func (m ServerModel) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		return m, func() tea.Msg {
 			link, err := b.BuildConnectionLink(override)
 			return linkDrawerMsg{
+				seq:       seq,
 				link:      link,
 				err:       err,
 				needsHost: errors.Is(err, server.ErrPublicHostUnresolved),
@@ -430,7 +505,7 @@ func (m ServerModel) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		if m.showLinkDrawer && m.generatedLink != "" {
 			if m.privacy {
 				m.linkRevealed = false
-				m.setToast("Privacy mode ON — press x before revealing link", true)
+				m.setToast(toastError, "Privacy mode ON — press x before revealing link")
 				return m, nil
 			}
 			m.linkRevealed = !m.linkRevealed
@@ -440,43 +515,45 @@ func (m ServerModel) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 
 	case "h":
 		if m.showLinkDrawer {
+			m.linkSeq++
 			m.hostEditing = true
 			m.hostInput = m.hostOverride
 			m.linkError = ""
 			return m, nil
 		}
 		return m, nil
-
-	case "u":
-		upd, cmd := m.update.trigger(m.ctx, "")
-		m.showHelp = false
-		m.applyToast(upd)
-		return m, cmd
 	}
 
 	return m, nil
 }
 
-func (m ServerModel) handleHostEditKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
+func (m *ServerModel) handleHostEditKey(msg tea.KeyMsg) tea.Cmd {
 	switch msg.Type {
 	case tea.KeyEsc:
+		m.linkSeq++
 		m.hostEditing = false
+		m.linkError = ""
 		if m.generatedLink == "" {
 			m.showLinkDrawer = false
 			m.linkRevealed = false
 		}
-		return m, nil
+		return nil
 	case tea.KeyEnter:
 		candidate := strings.TrimSpace(m.hostInput)
 		if candidate == "" {
 			m.linkError = "enter a non-empty host or host:port"
-			m.setToast("Public host cannot be empty", true)
-			return m, nil
+			m.setToast(toastError, "Public host cannot be empty")
+			return nil
 		}
+		m.linkSeq++
+		m.linkCopySeq++
+		m.syncCopyGuard()
+		seq := m.linkSeq
 		b := m.backend
-		return m, func() tea.Msg {
+		return func() tea.Msg {
 			link, err := b.BuildConnectionLink(candidate)
 			return linkDrawerMsg{
+				seq:           seq,
 				submittedHost: candidate,
 				link:          link,
 				err:           err,
@@ -488,12 +565,12 @@ func (m ServerModel) handleHostEditKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		if len(r) > 0 {
 			m.hostInput = string(r[:len(r)-1])
 		}
-		return m, nil
+		return nil
 	case tea.KeySpace:
-		return m, nil
+		return nil
 	case tea.KeyRunes:
 		m.hostInput += string(msg.Runes)
-		return m, nil
+		return nil
 	}
-	return m, nil
+	return nil
 }

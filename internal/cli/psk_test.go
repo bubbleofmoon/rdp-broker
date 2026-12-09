@@ -32,6 +32,30 @@ func TestResolvePSKPrecedenceAndFileErrors(t *testing.T) {
 		}
 	})
 
+	t.Run("whitespace_only_env_rejected", func(t *testing.T) {
+		for _, raw := range []string{"   ", "\t\n", " \r\n\t "} {
+			t.Setenv(EnvPSK, raw)
+			_, err := ResolvePSK("", "", false)
+			if err == nil {
+				t.Fatalf("expected error for whitespace-only %s=%q", EnvPSK, raw)
+			}
+			if !strings.Contains(err.Error(), "whitespace-only") || !strings.Contains(err.Error(), EnvPSK) {
+				t.Fatalf("unexpected error for %s=%q: %v", EnvPSK, raw, err)
+			}
+		}
+	})
+
+	t.Run("non_whitespace_env_preserves_surrounding_spaces", func(t *testing.T) {
+		t.Setenv(EnvPSK, " from-env ")
+		got, err := ResolvePSK("", "", false)
+		if err != nil {
+			t.Fatalf("ResolvePSK: %v", err)
+		}
+		if string(got) != " from-env " {
+			t.Fatalf("got %q, want %q", got, " from-env ")
+		}
+	})
+
 	t.Run("explicit_flag_overrides_env", func(t *testing.T) {
 		t.Setenv(EnvPSK, "from-env")
 		got, err := ResolvePSK("", "from-flag", true)
@@ -134,6 +158,14 @@ func TestResolvePSKFromFlagSet(t *testing.T) {
 		fs, file, psk := parse("-psk", "")
 		if _, err := ResolvePSKFromFlagSet(fs, file, psk); err == nil {
 			t.Fatal("expected error for explicit empty -psk")
+		}
+	})
+
+	t.Run("whitespace_only_env_fails_when_flags_omitted", func(t *testing.T) {
+		t.Setenv(EnvPSK, " \t\n")
+		fs, file, psk := parse()
+		if _, err := ResolvePSKFromFlagSet(fs, file, psk); err == nil {
+			t.Fatal("expected error for whitespace-only RDP_BROKER_PSK")
 		}
 	})
 }

@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/bubbleofmoon/rdp-broker/internal/securefile"
 	"github.com/bubbleofmoon/rdp-broker/internal/version"
 )
 
@@ -28,6 +29,11 @@ func CleanupOldBinary(execPath string) {
 	if resolved, err := filepath.EvalSymlinks(execPath); err == nil && strings.TrimSpace(resolved) != "" {
 		execPath = resolved
 	}
+	lock, err := securefile.AcquireFileLock(execPath + ".update.lock")
+	if err != nil {
+		return
+	}
+	defer func() { _ = lock.Release() }()
 	dir := filepath.Dir(execPath)
 	base := filepath.Base(execPath)
 	entries, err := os.ReadDir(dir)
@@ -59,6 +65,9 @@ func isMatchingBackupName(name, base string) bool {
 }
 
 func (u *Updater) verifyStagedBinary(ctx context.Context, tmpPath, expectedVersion string) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	if runtime.GOOS != "windows" {
 		if err := os.Chmod(tmpPath, 0o755); err != nil {
 			return fmt.Errorf("chmod staged binary: %w", err)
@@ -131,28 +140,31 @@ func verifyBinaryVersion(output, expectedBinary, expectedVersion string) error {
 }
 
 func swapBinary(tmpPath, targetPath string, isWindows bool) (string, error) {
-	return swapBinaryWithRename(tmpPath, targetPath, isWindows, os.Rename)
+	if isWindows {
+		return swapBinaryWithRename(tmpPath, targetPath, true, securefile.ReplaceFileDurable)
+	}
+	return swapBinaryWithRename(tmpPath, targetPath, false, os.Rename)
 }
 
 func swapBinaryWithRename(tmpPath, targetPath string, isWindows bool, renameFn func(oldPath, newPath string) error) (string, error) {
 	if !isWindows {
-		if err := os.Chmod(tmpPath, 0o755); err != nil {
-			return "", fmt.Errorf("chmod staged binary: %w", err)
-		}
 		if err := renameFn(tmpPath, targetPath); err != nil {
 			return "", fmt.Errorf("replace %s: %w", targetPath, err)
+		}
+		if err := securefile.SyncDir(filepath.Dir(targetPath)); err != nil {
+			return "", fmt.Errorf("sync target dir %s: %w", filepath.Dir(targetPath), err)
 		}
 		return "", nil
 	}
 
 	oldPath := fmt.Sprintf("%s.%d.old", targetPath, os.Getpid())
-	if _, err := os.Stat(oldPath); err == nil {
+	if _, err := os.Lstat(oldPath); err == nil {
 		if rerr := os.Remove(oldPath); rerr != nil {
 			oldPath = fmt.Sprintf("%s.%d.%d.old", targetPath, os.Getpid(), time.Now().UnixNano())
 		}
 	}
 	hadTarget := false
-	if _, err := os.Stat(targetPath); err == nil {
+	if _, err := os.Lstat(targetPath); err == nil {
 		hadTarget = true
 		if err := renameFn(targetPath, oldPath); err != nil {
 			return "", fmt.Errorf("move running binary to %s: %w", oldPath, err)

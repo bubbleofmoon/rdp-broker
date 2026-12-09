@@ -24,9 +24,8 @@ const (
 // RemoteClient adapts a running client daemon's loopback Admin API to the
 // unified tui.Client interface for attach sessions.
 type RemoteClient struct {
-	allowStateReload bool
-	api              *adminapi.Client
-	logStore         *obs.LogStore
+	api      *adminapi.Client
+	logStore *obs.LogStore
 
 	syncMu sync.Mutex
 
@@ -39,6 +38,9 @@ func NewRemoteClient(cfg adminapi.ClientConfig) (*RemoteClient, error) {
 	stateFile := strings.TrimSpace(cfg.StateFile)
 	adminAddr := strings.TrimSpace(cfg.AdminAddr)
 	token := strings.TrimSpace(cfg.Token)
+	if cfg.Token != "" && token == "" {
+		return nil, errors.New("remote client Token must not be whitespace-only")
+	}
 	if stateFile == "" && adminAddr == "" {
 		return nil, errors.New("remote client requires StateFile or AdminAddr")
 	}
@@ -72,9 +74,8 @@ func NewRemoteClient(cfg adminapi.ClientConfig) (*RemoteClient, error) {
 	}
 
 	return &RemoteClient{
-		allowStateReload: allowStateReload,
-		api:              api,
-		logStore:         store,
+		api:      api,
+		logStore: store,
 	}, nil
 }
 
@@ -115,11 +116,9 @@ func (r *RemoteClient) Sync(ctx context.Context) error {
 	r.syncMu.Lock()
 	defer r.syncMu.Unlock()
 
-	snap, err := syncRemoteStatusAndLogs[client.ClientStatusSnapshot](ctx, remoteSyncOptions[client.ClientStatusSnapshot]{
-		api:              r.api,
-		logStore:         r.logStore,
-		allowStateReload: r.allowStateReload,
-		failOnReloadErr:  true,
+	snap, err := adminapi.SyncStatusAndLogs[client.ClientStatusSnapshot](ctx, r.api, adminapi.SyncOptions[client.ClientStatusSnapshot]{
+		LogStore:        r.logStore,
+		FailOnReloadErr: true,
 	})
 	if err != nil {
 		return err
@@ -137,23 +136,41 @@ func (r *RemoteClient) Sync(ctx context.Context) error {
 
 // Reconnect triggers POST /api/v1/reconnect on the running client daemon.
 func (r *RemoteClient) Reconnect() error {
-	return r.api.DoJSON(context.Background(), http.MethodPost, "/api/v1/reconnect", struct{}{}, nil)
+	return r.api.DoJSONWithReload(context.Background(), http.MethodPost, "/api/v1/reconnect", struct{}{}, nil)
 }
 
 // SetLogLevel updates the daemon's log verbosity via POST /api/v1/log-level.
 func (r *RemoteClient) SetLogLevel(level string) error {
-	var resp struct {
-		LogLevel string `json:"log_level"`
-	}
-	if err := r.api.DoJSON(context.Background(), http.MethodPost, "/api/v1/log-level", map[string]string{"level": level}, &resp); err != nil {
+	resolved, err := setRemoteLogLevel(context.Background(), r.api, r.logStore, level)
+	if err != nil {
 		return err
 	}
-	if resp.LogLevel != "" {
-		_ = r.logStore.SetLevelString(resp.LogLevel)
-	} else {
-		_ = r.logStore.SetLevelString(level)
-	}
+
+	r.mu.Lock()
+	r.snap.LogLevel = resolved
+	r.mu.Unlock()
 	return nil
+}
+
+func setRemoteLogLevel(ctx context.Context, api *adminapi.Client, logStore *obs.LogStore, level string) (string, error) {
+	var resp struct {
+		Level    string `json:"level"`
+		LogLevel string `json:"log_level"`
+	}
+	if err := api.DoJSONWithReload(ctx, http.MethodPost, "/api/v1/log-level", map[string]string{"level": level}, &resp); err != nil {
+		return "", err
+	}
+	resolved := strings.ToLower(strings.TrimSpace(resp.LogLevel))
+	if resolved == "" {
+		resolved = strings.ToLower(strings.TrimSpace(resp.Level))
+	}
+	if resolved == "" {
+		return "", errors.New("admin /api/v1/log-level response missing level")
+	}
+	if err := logStore.SetLevelString(resolved); err != nil {
+		return "", fmt.Errorf("admin /api/v1/log-level returned invalid level %q: %w", resolved, err)
+	}
+	return resolved, nil
 }
 
 // RunPreflight executes POST /api/v1/preflight on the daemon and surfaces any
@@ -169,7 +186,7 @@ func (r *RemoteClient) RunPreflight(ctx context.Context, opts client.PreflightOp
 	}
 	serverAddr := r.Snapshot().ServerAddr
 	var rep client.PreflightReport
-	err := r.api.DoJSON(ctx, http.MethodPost, "/api/v1/preflight", opts, &rep)
+	err := r.api.DoJSONWithReload(ctx, http.MethodPost, "/api/v1/preflight", opts, &rep)
 	if err != nil {
 		if errors.Is(err, adminapi.ErrConflict) {
 			msg := statusErrorMessage(err, "preflight or speedtest already in progress")
@@ -196,7 +213,7 @@ func (r *RemoteClient) RunSpeedTest(ctx context.Context, opts client.SpeedTestOp
 	serverAddr := r.Snapshot().ServerAddr
 	var finalReport *client.SpeedTestReport
 
-	err := r.api.PostNDJSON(ctx, "/api/v1/speedtest", opts, func(line []byte) error {
+	err := r.api.PostNDJSONWithReload(ctx, "/api/v1/speedtest", opts, func(line []byte) error {
 		var ev client.SpeedTestStreamEvent
 		if err := json.Unmarshal(line, &ev); err != nil {
 			return fmt.Errorf("decode speedtest event: %w", err)
@@ -265,7 +282,7 @@ func (r *RemoteClient) RunSpeedTest(ctx context.Context, opts client.SpeedTestOp
 // POST /api/v1/diag-export and writes it locally with 0600 permissions.
 func (r *RemoteClient) ExportDiagnosticBundle(path string, opts client.DiagnosticBundleOptions) (string, error) {
 	var bundle client.DiagnosticBundle
-	if err := r.api.DoJSON(context.Background(), http.MethodPost, "/api/v1/diag-export", opts, &bundle); err != nil {
+	if err := r.api.DoJSONWithReload(context.Background(), http.MethodPost, "/api/v1/diag-export", opts, &bundle); err != nil {
 		return "", err
 	}
 	return client.WriteDiagnosticBundleFile(path, bundle)
@@ -288,7 +305,7 @@ func (r *RemoteClient) CanRestartDaemon() bool {
 // Shutdown requests a graceful stop (or supervisor restart when restart=true)
 // of the background client daemon via POST /api/v1/shutdown.
 func (r *RemoteClient) Shutdown(ctx context.Context, restart bool) error {
-	return r.api.DoJSON(ctx, http.MethodPost, "/api/v1/shutdown", map[string]bool{
+	return r.api.DoJSONWithReload(ctx, http.MethodPost, "/api/v1/shutdown", map[string]bool{
 		"restart": restart,
 	}, nil)
 }

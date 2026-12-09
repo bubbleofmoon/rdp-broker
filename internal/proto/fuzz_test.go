@@ -204,7 +204,7 @@ func FuzzAcceptSOCKS5(f *testing.F) {
 	f.Add([]byte{0x05, 0x01, 0x00, 0x05, 0x01, 0x00, 0x09})
 
 	f.Fuzz(func(t *testing.T, data []byte) {
-		_, _ = AcceptSOCKS5(&fuzzSOCKS5Conn{r: bytes.NewReader(data)})
+		_, _, _ = AcceptSOCKS5(&fuzzSOCKS5Conn{r: bytes.NewReader(data)})
 	})
 }
 

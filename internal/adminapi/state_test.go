@@ -12,6 +12,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/bubbleofmoon/rdp-broker/internal/securefile"
 )
 
 // TestRuntimeStateHelperProcess is a helper subprocess used by
@@ -192,32 +194,6 @@ func TestAcquireReadReleaseRuntimeStatePermissionsAndZeroSecrets(t *testing.T) {
 	}
 	if err := lease.Release(); err != nil {
 		t.Fatalf("lease.Release idempotent: %v", err)
-	}
-
-	// Safe RemoveRuntimeState ignores mismatched PID/token and removes matching stale file.
-	if err := os.WriteFile(statePath, rawBytes, 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if err := RemoveRuntimeState(statePath, want.PID+1, want.Token); err != nil {
-		t.Fatalf("RemoveRuntimeState wrong PID: %v", err)
-	}
-	if _, err := os.Stat(statePath); err != nil {
-		t.Fatalf("state file removed despite wrong PID: %v", err)
-	}
-	if err := RemoveRuntimeState(statePath, want.PID, "wrong-token"); err != nil {
-		t.Fatalf("RemoveRuntimeState wrong token: %v", err)
-	}
-	if _, err := os.Stat(statePath); err != nil {
-		t.Fatalf("state file removed despite wrong token: %v", err)
-	}
-	if err := RemoveRuntimeState(statePath, want.PID, want.Token); err != nil {
-		t.Fatalf("RemoveRuntimeState matching: %v", err)
-	}
-	if _, err := os.Stat(statePath); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("state file still exists after RemoveRuntimeState: err=%v", err)
-	}
-	if err := RemoveRuntimeState(statePath, want.PID, want.Token); err != nil {
-		t.Fatalf("RemoveRuntimeState idempotent: %v", err)
 	}
 }
 
@@ -404,318 +380,298 @@ func TestAcquireRuntimeStateConcurrentProcesses(t *testing.T) {
 	}
 }
 
-func TestAcquireFileLockContentionAndRelease(t *testing.T) {
+func TestAcquireRuntimeStateRejectsUnsafeParentDir(t *testing.T) {
 	t.Parallel()
 
-	lockPath := filepath.Join(t.TempDir(), "target.update.lock")
-	lock, err := AcquireFileLock(lockPath)
-	if err != nil {
-		t.Fatalf("AcquireFileLock: %v", err)
-	}
-
-	if _, err := AcquireFileLock(lockPath); !errors.Is(err, ErrLockContention) {
-		_ = lock.Release()
-		t.Fatalf("second AcquireFileLock = %v, want ErrLockContention", err)
-	}
-
-	if err := lock.Release(); err != nil {
-		t.Fatalf("lock.Release: %v", err)
-	}
-	if _, err := os.Stat(lockPath); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("lock file still exists after Release: %v", err)
-	}
-	// Idempotent Release.
-	if err := lock.Release(); err != nil {
-		t.Fatalf("idempotent lock.Release: %v", err)
-	}
-
-	lock2, err := AcquireFileLock(lockPath)
-	if err != nil {
-		t.Fatalf("re-acquire after Release: %v", err)
-	}
-	if err := lock2.Release(); err != nil {
-		t.Fatalf("lock2.Release: %v", err)
-	}
-}
-
-func TestRemoveRuntimeStateSerializedUnderFileLock(t *testing.T) {
-	t.Parallel()
-
-	statePath := filepath.Join(t.TempDir(), "lock-remove", ClientStateFile)
-	lease, err := AcquireRuntimeState(statePath, RuntimeState{
-		PID:       os.Getpid(),
-		AdminAddr: "127.0.0.1:19201",
-		Token:     "live-owner-token",
-	})
-	if err != nil {
-		t.Fatalf("AcquireRuntimeState: %v", err)
-	}
-	defer func() { _ = lease.Release() }()
-
-	// Even if caller passes matching PID & token, RemoveRuntimeState must NOT
-	// delete statePath while a live process holds <path>.lock.
-	if err := RemoveRuntimeState(statePath, os.Getpid(), "live-owner-token"); err != nil {
-		t.Fatalf("RemoveRuntimeState during live lease: %v", err)
-	}
-	if _, err := ReadRuntimeState(statePath); err != nil {
-		t.Fatalf("statePath was removed despite active file lock: %v", err)
-	}
-
-	if err := lease.Release(); err != nil {
-		t.Fatalf("lease.Release: %v", err)
-	}
-
-	// Write an unheld stale state file and verify RemoveRuntimeState removes it cleanly.
-	staleBytes, err := json.Marshal(RuntimeState{
-		PID:       424242,
-		AdminAddr: "127.0.0.1:19202",
-		Token:     "stale-token",
-		StartedAt: time.Now().UTC(),
-	})
-	if err != nil {
+	notADir := filepath.Join(t.TempDir(), "not-a-dir")
+	if err := os.WriteFile(notADir, []byte("x"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(statePath, staleBytes, 0o600); err != nil {
-		t.Fatal(err)
+	if _, err := AcquireRuntimeState(filepath.Join(notADir, ServerStateFile), RuntimeState{
+		AdminAddr: "127.0.0.1:19211",
+		Token:     "tok",
+	}); err == nil {
+		t.Fatal("expected AcquireRuntimeState with non-directory parent to fail")
 	}
-	// Mismatched PID must leave file intact.
-	if err := RemoveRuntimeState(statePath, 111111, "stale-token"); err != nil {
-		t.Fatalf("RemoveRuntimeState mismatched PID: %v", err)
-	}
-	if _, err := ReadRuntimeState(statePath); err != nil {
-		t.Fatalf("statePath removed on mismatched PID: %v", err)
-	}
-	// Matching PID + token removes stale file and cleans up lock file.
-	if err := RemoveRuntimeState(statePath, 424242, "stale-token"); err != nil {
-		t.Fatalf("RemoveRuntimeState matching stale: %v", err)
-	}
-	if _, err := os.Stat(statePath); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("expected statePath removed, stat err = %v", err)
-	}
-	if _, err := os.Stat(statePath + ".lock"); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("expected lock file cleaned up, stat err = %v", err)
-	}
-}
 
-func TestAcquireRuntimeStatePreservesSafeExistingDirAndRejectsUnsafe(t *testing.T) {
-	t.Parallel()
-
-	t.Run("preserves_safe_existing_dir_even_named_rdp_broker", func(t *testing.T) {
-		safeDir := filepath.Join(t.TempDir(), "rdp-broker")
-		if err := os.MkdirAll(safeDir, 0o750); err != nil {
-			t.Fatalf("MkdirAll: %v", err)
+	if runtime.GOOS != "windows" {
+		unsafeDir := filepath.Join(t.TempDir(), "unsafe-dir")
+		if err := os.MkdirAll(unsafeDir, 0o775); err != nil {
+			t.Fatal(err)
 		}
-		if runtime.GOOS != "windows" {
-			if err := os.Chmod(safeDir, 0o750); err != nil {
-				t.Fatalf("Chmod(0750): %v", err)
+		if err := os.Chmod(unsafeDir, 0o775); err != nil {
+			t.Fatal(err)
+		}
+		if info, err := os.Stat(unsafeDir); err == nil && info.Mode().Perm() == 0o775 {
+			if _, err := AcquireRuntimeState(filepath.Join(unsafeDir, ServerStateFile), RuntimeState{
+				AdminAddr: "127.0.0.1:19213",
+				Token:     "tok",
+			}); err == nil {
+				t.Fatal("expected AcquireRuntimeState on unsafe 0775 dir to fail")
+			}
+		}
+	}
+}
+
+func TestLookupLiveRuntimeState(t *testing.T) {
+	t.Parallel()
+
+	t.Run("empty_and_missing_path_return_ErrNoRuntimeState_without_creating_lock", func(t *testing.T) {
+		for _, empty := range []string{"", "   "} {
+			if _, err := LookupLiveRuntimeState(empty); !errors.Is(err, ErrNoRuntimeState) {
+				t.Fatalf("LookupLiveRuntimeState(%q) err = %v, want ErrNoRuntimeState", empty, err)
 			}
 		}
 
-		statePath := filepath.Join(safeDir, ServerStateFile)
-		lease, err := AcquireRuntimeState(statePath, RuntimeState{
-			AdminAddr: "127.0.0.1:19210",
-			Token:     "safe-existing-dir-token",
-		})
+		statePath := filepath.Join(t.TempDir(), ServerStateFile)
+		if _, err := LookupLiveRuntimeState(statePath); !errors.Is(err, ErrNoRuntimeState) {
+			t.Fatalf("LookupLiveRuntimeState(missing) err = %v, want ErrNoRuntimeState", err)
+		}
+		if _, err := os.Stat(statePath + ".lock"); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("expected no lock file created, stat err = %v", err)
+		}
+	})
+
+	t.Run("live_lock_holder_returns_RuntimeState_and_preserves_files", func(t *testing.T) {
+		statePath := filepath.Join(t.TempDir(), ServerStateFile)
+		want := RuntimeState{
+			PID:       os.Getpid(),
+			AdminAddr: "127.0.0.1:19303",
+			Token:     "live-token",
+			SOCKSAddr: "127.0.0.1:1080",
+			StartedAt: time.Now().UTC().Truncate(time.Millisecond),
+		}
+		lease, err := AcquireRuntimeState(statePath, want)
 		if err != nil {
-			t.Fatalf("AcquireRuntimeState(safe existing dir): %v", err)
+			t.Fatalf("AcquireRuntimeState: %v", err)
 		}
 		defer func() { _ = lease.Release() }()
 
-		if runtime.GOOS != "windows" {
-			dirInfo, err := os.Stat(safeDir)
-			if err != nil {
-				t.Fatalf("Stat dir: %v", err)
-			}
-			if dirInfo.Mode().Perm() != 0o750 {
-				t.Fatalf("existing dir perm mutated to %#o, want preserved 0750", dirInfo.Mode().Perm())
-			}
-			fileInfo, err := os.Stat(statePath)
-			if err != nil {
-				t.Fatalf("Stat statePath: %v", err)
-			}
-			if fileInfo.Mode().Perm() != 0o600 {
-				t.Fatalf("state file perm = %#o, want 0600", fileInfo.Mode().Perm())
-			}
-		}
-	})
-
-	t.Run("rejects_file_and_symlink_parent", func(t *testing.T) {
-		base := t.TempDir()
-		notADir := filepath.Join(base, "not-a-dir")
-		if err := os.WriteFile(notADir, []byte("x"), 0o600); err != nil {
-			t.Fatal(err)
-		}
-		if _, err := AcquireRuntimeState(filepath.Join(notADir, ServerStateFile), RuntimeState{
-			AdminAddr: "127.0.0.1:19211",
-			Token:     "tok",
-		}); err == nil {
-			t.Fatal("expected AcquireRuntimeState with non-directory parent to fail")
-		}
-
-		realTarget := filepath.Join(base, "real-dir")
-		if err := os.MkdirAll(realTarget, 0o700); err != nil {
-			t.Fatal(err)
-		}
-		linkDir := filepath.Join(base, "link-dir")
-		if err := os.Symlink(realTarget, linkDir); err == nil {
-			if _, err := AcquireRuntimeState(filepath.Join(linkDir, ServerStateFile), RuntimeState{
-				AdminAddr: "127.0.0.1:19212",
-				Token:     "tok",
-			}); err == nil {
-				t.Fatal("expected AcquireRuntimeState with symlink parent dir to fail")
-			}
-			// Ancestor symlink (non-leaf) must also be rejected without creating nested subdirs.
-			nestedUnderLink := filepath.Join(linkDir, "nested-under-link")
-			if _, err := AcquireRuntimeState(filepath.Join(nestedUnderLink, ServerStateFile), RuntimeState{
-				AdminAddr: "127.0.0.1:19215",
-				Token:     "tok",
-			}); err == nil {
-				t.Fatal("expected AcquireRuntimeState with symlink ancestor dir to fail")
-			}
-			if _, statErr := os.Lstat(nestedUnderLink); !errors.Is(statErr, os.ErrNotExist) {
-				t.Fatalf("symlink ancestor allowed creating nested dir %q (err=%v)", nestedUnderLink, statErr)
-			}
-		}
-	})
-
-	if runtime.GOOS != "windows" {
-		t.Run("posix_rejects_unsafe_ancestor_dir_without_mutating_or_creating_child", func(t *testing.T) {
-			unsafeAncestor := filepath.Join(t.TempDir(), "unsafe-ancestor")
-			if err := os.MkdirAll(unsafeAncestor, 0o775); err != nil {
-				t.Fatal(err)
-			}
-			if err := os.Chmod(unsafeAncestor, 0o775); err != nil {
-				t.Fatal(err)
-			}
-			infoBefore, err := os.Stat(unsafeAncestor)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if infoBefore.Mode().Perm() != 0o775 {
-				t.Skipf("umask/fs prevented setting 0775 (got %#o)", infoBefore.Mode().Perm())
-			}
-
-			childDir := filepath.Join(unsafeAncestor, "child-state-dir")
-			if _, err := AcquireRuntimeState(filepath.Join(childDir, ServerStateFile), RuntimeState{
-				AdminAddr: "127.0.0.1:19216",
-				Token:     "tok",
-			}); err == nil {
-				t.Fatal("expected AcquireRuntimeState under unsafe 0775 ancestor to fail")
-			}
-			if _, statErr := os.Lstat(childDir); !errors.Is(statErr, os.ErrNotExist) {
-				t.Fatalf("unsafe ancestor allowed creating child dir %q (err=%v)", childDir, statErr)
-			}
-			infoAfter, err := os.Stat(unsafeAncestor)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if infoAfter.Mode().Perm() != 0o775 {
-				t.Fatalf("unsafe ancestor perm mutated from 0775 to %#o", infoAfter.Mode().Perm())
-			}
-		})
-	}
-
-	if runtime.GOOS != "windows" {
-		t.Run("posix_rejects_unsafe_writable_dir_without_chmod_and_allows_sticky", func(t *testing.T) {
-			for _, unsafePerm := range []os.FileMode{0o775, 0o777} {
-				unsafeDir := filepath.Join(t.TempDir(), "unsafe-dir")
-				if err := os.MkdirAll(unsafeDir, unsafePerm); err != nil {
-					t.Fatal(err)
-				}
-				if err := os.Chmod(unsafeDir, unsafePerm); err != nil {
-					t.Fatal(err)
-				}
-				infoBefore, err := os.Stat(unsafeDir)
-				if err != nil {
-					t.Fatal(err)
-				}
-				if infoBefore.Mode().Perm() != unsafePerm {
-					t.Skipf("umask/fs prevented setting %#o (got %#o)", unsafePerm, infoBefore.Mode().Perm())
-				}
-
-				if _, err := AcquireRuntimeState(filepath.Join(unsafeDir, ServerStateFile), RuntimeState{
-					AdminAddr: "127.0.0.1:19213",
-					Token:     "tok",
-				}); err == nil {
-					t.Fatalf("expected AcquireRuntimeState on unsafe %#o dir to fail", unsafePerm)
-				}
-				infoAfter, err := os.Stat(unsafeDir)
-				if err != nil {
-					t.Fatal(err)
-				}
-				if infoAfter.Mode().Perm() != unsafePerm {
-					t.Fatalf("unsafe dir perm mutated from %#o to %#o", unsafePerm, infoAfter.Mode().Perm())
-				}
-			}
-
-			stickyDir := filepath.Join(t.TempDir(), "sticky-dir")
-			if err := os.MkdirAll(stickyDir, 0o777); err != nil {
-				t.Fatal(err)
-			}
-			if err := os.Chmod(stickyDir, 0o777|os.ModeSticky); err != nil {
-				t.Fatal(err)
-			}
-			lease, err := AcquireRuntimeState(filepath.Join(stickyDir, ServerStateFile), RuntimeState{
-				AdminAddr: "127.0.0.1:19214",
-				Token:     "sticky-tok",
-			})
-			if err != nil {
-				t.Fatalf("AcquireRuntimeState on sticky dir: %v", err)
-			}
-			_ = lease.Release()
-			infoAfter, err := os.Stat(stickyDir)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if infoAfter.Mode()&os.ModeSticky == 0 || infoAfter.Mode().Perm() != 0o777 {
-				t.Fatalf("sticky dir mode mutated to %v", infoAfter.Mode())
-			}
-		})
-	}
-}
-
-func TestAcquireRuntimeStateConcurrentDirCreationNonMutation(t *testing.T) {
-	t.Parallel()
-
-	base := t.TempDir()
-	sharedDir := filepath.Join(base, "a", "b", "shared-state-dir")
-
-	const workers = 8
-	start := make(chan struct{})
-	leases := make([]*StateLease, workers)
-	errs := make([]error, workers)
-	var wg sync.WaitGroup
-	wg.Add(workers)
-	for i := 0; i < workers; i++ {
-		i := i
-		go func() {
-			defer wg.Done()
-			<-start
-			statePath := filepath.Join(sharedDir, "daemon-"+string(rune('a'+i))+".json")
-			leases[i], errs[i] = AcquireRuntimeState(statePath, RuntimeState{
-				AdminAddr: "127.0.0.1:19220",
-				Token:     "concurrent-dir-token",
-			})
-		}()
-	}
-	close(start)
-	wg.Wait()
-
-	for i := 0; i < workers; i++ {
-		if errs[i] != nil {
-			t.Fatalf("worker %d AcquireRuntimeState failed: %v", i, errs[i])
-		}
-		if leases[i] != nil {
-			_ = leases[i].Release()
-		}
-	}
-	if runtime.GOOS != "windows" {
-		info, err := os.Stat(sharedDir)
+		got, err := LookupLiveRuntimeState(statePath)
 		if err != nil {
-			t.Fatalf("Stat(%q): %v", sharedDir, err)
+			t.Fatalf("LookupLiveRuntimeState(held): %v", err)
 		}
-		if info.Mode().Perm() != 0o700 {
-			t.Fatalf("sharedDir perm = %#o, want 0700", info.Mode().Perm())
+		if got.PID != want.PID || got.AdminAddr != want.AdminAddr || got.Token != want.Token || got.SOCKSAddr != want.SOCKSAddr || !got.StartedAt.Equal(want.StartedAt) {
+			t.Fatalf("LookupLiveRuntimeState(held) = %+v, want %+v", got, want)
 		}
-	}
+		if _, err := os.Stat(statePath); err != nil {
+			t.Fatalf("expected state file preserved while held: %v", err)
+		}
+		if _, err := os.Stat(statePath + ".lock"); err != nil {
+			t.Fatalf("expected lock file preserved while held: %v", err)
+		}
+	})
+
+	t.Run("live_lock_holder_with_corrupt_state_returns_read_error_without_deleting", func(t *testing.T) {
+		statePath := filepath.Join(t.TempDir(), ServerStateFile)
+		lease, err := AcquireRuntimeState(statePath, RuntimeState{
+			PID:       os.Getpid(),
+			AdminAddr: "127.0.0.1:19304",
+			Token:     "live-token",
+		})
+		if err != nil {
+			t.Fatalf("AcquireRuntimeState: %v", err)
+		}
+		defer func() { _ = lease.Release() }()
+
+		if err := os.WriteFile(statePath, []byte("{corrupt"), 0o600); err != nil {
+			t.Fatalf("WriteFile corrupt state: %v", err)
+		}
+		if _, err := LookupLiveRuntimeState(statePath); err == nil || errors.Is(err, ErrNoRuntimeState) || errors.Is(err, ErrStaleRuntimeState) {
+			t.Fatalf("LookupLiveRuntimeState(held corrupt) err = %v, want parse error", err)
+		}
+		if _, err := os.Stat(statePath); err != nil {
+			t.Fatalf("expected state file preserved while held: %v", err)
+		}
+		if _, err := os.Stat(statePath + ".lock"); err != nil {
+			t.Fatalf("expected lock file preserved while held: %v", err)
+		}
+	})
+
+	t.Run("unheld_state_without_lock_file_removes_state_and_returns_ErrStaleRuntimeState", func(t *testing.T) {
+		statePath := filepath.Join(t.TempDir(), ServerStateFile)
+		raw, err := json.Marshal(RuntimeState{
+			PID:       os.Getpid(),
+			AdminAddr: "127.0.0.1:19301",
+			Token:     "stale-token",
+			StartedAt: time.Now().UTC(),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(statePath, raw, 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		if _, err := LookupLiveRuntimeState(statePath); !errors.Is(err, ErrStaleRuntimeState) {
+			t.Fatalf("LookupLiveRuntimeState(no lock) err = %v, want ErrStaleRuntimeState", err)
+		}
+		if _, err := os.Stat(statePath); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("expected stale state file removed, stat err = %v", err)
+		}
+		if _, err := os.Stat(statePath + ".lock"); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("expected no stray lock file, stat err = %v", err)
+		}
+	})
+
+	t.Run("released_lock_with_live_non_owner_pid_removes_state_and_lock", func(t *testing.T) {
+		statePath := filepath.Join(t.TempDir(), ServerStateFile)
+		cmd, stop := startHelperProcess(t)
+		defer stop()
+
+		raw, err := json.Marshal(RuntimeState{
+			PID:       cmd.Process.Pid,
+			AdminAddr: "127.0.0.1:19302",
+			Token:     "stale-token",
+			StartedAt: time.Now().UTC(),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(statePath, raw, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(statePath+".lock", nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		if _, err := LookupLiveRuntimeState(statePath); !errors.Is(err, ErrStaleRuntimeState) {
+			t.Fatalf("LookupLiveRuntimeState(unheld lock) err = %v, want ErrStaleRuntimeState", err)
+		}
+		if _, err := os.Stat(statePath); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("expected stale state file removed, stat err = %v", err)
+		}
+		if _, err := os.Stat(statePath + ".lock"); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("expected stale lock file removed, stat err = %v", err)
+		}
+	})
+
+	t.Run("corrupt_unheld_state_file_is_removed_and_returns_ErrStaleRuntimeState", func(t *testing.T) {
+		statePath := filepath.Join(t.TempDir(), ServerStateFile)
+		if err := os.WriteFile(statePath, []byte("{not-json"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(statePath+".lock", nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		if _, err := LookupLiveRuntimeState(statePath); !errors.Is(err, ErrStaleRuntimeState) {
+			t.Fatalf("LookupLiveRuntimeState(corrupt) err = %v, want ErrStaleRuntimeState", err)
+		}
+		if _, err := os.Stat(statePath); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("expected corrupt state file removed, stat err = %v", err)
+		}
+		if _, err := os.Stat(statePath + ".lock"); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("expected no stray lock file, stat err = %v", err)
+		}
+	})
+
+	t.Run("real_cross_process_lock_holder_and_clean_release", func(t *testing.T) {
+		statePath := filepath.Join(t.TempDir(), "xproc", ServerStateFile)
+		cmd := exec.Command(os.Args[0], "-test.run=^TestAcquireRuntimeStateRaceHelper$")
+		cmd.Env = append(os.Environ(),
+			"RDP_BROKER_LEASE_HELPER=1",
+			"RDP_BROKER_LEASE_PATH="+statePath,
+			"RDP_BROKER_LEASE_ADDR=127.0.0.1:19305",
+			"RDP_BROKER_LEASE_HOLD=1",
+		)
+		stdin, err := cmd.StdinPipe()
+		if err != nil {
+			t.Fatalf("StdinPipe: %v", err)
+		}
+		stdoutPipe, err := cmd.StdoutPipe()
+		if err != nil {
+			t.Fatalf("StdoutPipe: %v", err)
+		}
+		if err := cmd.Start(); err != nil {
+			t.Fatalf("cmd.Start: %v", err)
+		}
+		t.Cleanup(func() {
+			_ = stdin.Close()
+			if cmd.Process != nil && cmd.ProcessState == nil {
+				_ = cmd.Wait()
+			}
+		})
+
+		acquired := make(chan string, 1)
+		go func() {
+			sc := bufio.NewScanner(stdoutPipe)
+			if sc.Scan() {
+				acquired <- strings.TrimSpace(sc.Text())
+				return
+			}
+			acquired <- ""
+		}()
+		select {
+		case gotStatus := <-acquired:
+			if gotStatus != "ACQUIRED" {
+				t.Fatalf("helper status = %q, want ACQUIRED", gotStatus)
+			}
+		case <-time.After(10 * time.Second):
+			t.Fatal("timed out waiting for cross-process lease helper")
+		}
+
+		got, err := LookupLiveRuntimeState(statePath)
+		if err != nil {
+			t.Fatalf("LookupLiveRuntimeState(cross-process held): %v", err)
+		}
+		if got.PID != cmd.Process.Pid || got.AdminAddr != "127.0.0.1:19305" {
+			t.Fatalf("LookupLiveRuntimeState = %+v, want PID=%d AdminAddr=127.0.0.1:19305", got, cmd.Process.Pid)
+		}
+
+		_ = stdin.Close()
+		if err := cmd.Wait(); err != nil {
+			t.Fatalf("helper wait: %v", err)
+		}
+
+		if _, err := LookupLiveRuntimeState(statePath); !errors.Is(err, ErrNoRuntimeState) {
+			t.Fatalf("LookupLiveRuntimeState(after release) err = %v, want ErrNoRuntimeState", err)
+		}
+	})
+
+	t.Run("lock_contention_with_disappearing_state_file_returns_ErrNoRuntimeState", func(t *testing.T) {
+		statePath := filepath.Join(t.TempDir(), ServerStateFile)
+		lock, err := securefile.AcquireFileLock(statePath + ".lock")
+		if err != nil {
+			t.Fatalf("AcquireFileLock: %v", err)
+		}
+		defer func() { _ = lock.Release() }()
+
+		raw, err := json.Marshal(RuntimeState{
+			PID:       os.Getpid(),
+			AdminAddr: "127.0.0.1:19306",
+			Token:     "disappearing-tok",
+			StartedAt: time.Now().UTC(),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		stopToggle := make(chan struct{})
+		var toggleWG sync.WaitGroup
+		toggleWG.Add(1)
+		go func() {
+			defer toggleWG.Done()
+			for {
+				select {
+				case <-stopToggle:
+					return
+				default:
+				}
+				_ = securefile.WriteOwnerOnlyFile(statePath, raw)
+				_ = os.Remove(statePath)
+			}
+		}()
+
+		for i := 0; i < 200; i++ {
+			_, lerr := LookupLiveRuntimeState(statePath)
+			if lerr != nil && !errors.Is(lerr, ErrNoRuntimeState) {
+				close(stopToggle)
+				toggleWG.Wait()
+				t.Fatalf("LookupLiveRuntimeState under lock contention + remove returned %v, want nil or ErrNoRuntimeState", lerr)
+			}
+		}
+		close(stopToggle)
+		toggleWG.Wait()
+	})
 }

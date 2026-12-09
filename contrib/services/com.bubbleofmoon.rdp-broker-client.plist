@@ -20,9 +20,11 @@
     <key>SuccessfulExit</key>
     <false/>
   </dict>
+  <key>Umask</key>
+  <integer>63</integer>
   <key>StandardOutPath</key>
-  <string>/tmp/rdp-broker-client.out.log</string>
+  <string>/Users/REPLACE_WITH_USERNAME/Library/Logs/rdp-broker-client.out.log</string>
   <key>StandardErrorPath</key>
-  <string>/tmp/rdp-broker-client.err.log</string>
+  <string>/Users/REPLACE_WITH_USERNAME/Library/Logs/rdp-broker-client.err.log</string>
 </dict>
 </plist>

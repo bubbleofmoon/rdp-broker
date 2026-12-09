@@ -362,7 +362,18 @@ func (p *PrefixConn) Read(b []byte) (int, error) {
 	if len(p.prefix) > 0 {
 		n := copy(b, p.prefix)
 		p.prefix = p.prefix[n:]
+		if len(p.prefix) == 0 {
+			p.prefix = nil
+		}
 		return n, nil
 	}
 	return p.Conn.Read(b)
+}
+
+// CloseWrite forwards half-close to the underlying connection when supported.
+func (p *PrefixConn) CloseWrite() error {
+	if cw, ok := p.Conn.(interface{ CloseWrite() error }); ok {
+		return cw.CloseWrite()
+	}
+	return errors.ErrUnsupported
 }

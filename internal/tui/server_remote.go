@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"sync"
@@ -27,6 +28,7 @@ func IsRemoteAuthError(err error) bool {
 
 // RemoteServerBackend implements ServerBackend against a remote server Admin API.
 type RemoteServerBackend struct {
+	syncMu    sync.Mutex
 	mu        sync.Mutex
 	stateFile string
 	timeout   time.Duration
@@ -38,10 +40,32 @@ type RemoteServerBackend struct {
 	hasAttached     bool
 }
 
+func isLoopbackAdminEndpoint(raw string) bool {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return false
+	}
+	if strings.Contains(s, "://") {
+		u, err := url.Parse(s)
+		if err != nil || u.Host == "" || u.User != nil ||
+			u.RawQuery != "" || u.ForceQuery || u.Fragment != "" || strings.Contains(s, "#") {
+			return false
+		}
+		if !strings.EqualFold(u.Scheme, "http") && !strings.EqualFold(u.Scheme, "https") {
+			return false
+		}
+		return adminapi.IsLoopbackRequestHost(u.Host)
+	}
+	return adminapi.ValidateLoopbackAdminConfig(s) == nil
+}
+
 // NewRemoteServerBackend validates cfg and constructs a RemoteServerBackend.
 func NewRemoteServerBackend(cfg adminapi.ClientConfig) (*RemoteServerBackend, error) {
 	if strings.TrimSpace(cfg.AdminAddr) == "" {
 		return nil, errors.New("empty admin address")
+	}
+	if cfg.Token != "" && strings.TrimSpace(cfg.Token) == "" {
+		return nil, errors.New("admin token must not be whitespace-only")
 	}
 	store := obs.NewLogStore(obs.LogStoreOptions{
 		LevelString: "info",
@@ -58,6 +82,12 @@ func NewRemoteServerBackend(cfg adminapi.ClientConfig) (*RemoteServerBackend, er
 	api, err := adminapi.NewClient(apiCfg)
 	if err != nil {
 		return nil, err
+	}
+	if strings.TrimSpace(cfg.StateFile) == "" &&
+		!isLoopbackAdminEndpoint(cfg.AdminAddr) &&
+		strings.TrimSpace(cfg.Token) == "" {
+		api.Close()
+		return nil, errors.New("non-loopback remote server attach requires Token or StateFile")
 	}
 	return &RemoteServerBackend{
 		stateFile: strings.TrimSpace(cfg.StateFile),
@@ -97,35 +127,15 @@ func (b *RemoteServerBackend) Disconnected() (bool, string) {
 	return b.api.Disconnected(), b.api.LastError()
 }
 
-func (b *RemoteServerBackend) doJSONWithReload(ctx context.Context, method, path string, reqBody, dst any) error {
-	err := b.api.DoJSON(ctx, method, path, reqBody, dst)
-	if err != nil && errors.Is(err, adminapi.ErrUnauthorized) && b.stateFile != "" {
-		if changed, rerr := b.api.ReloadState(); rerr == nil && changed {
-			err = b.api.DoJSON(ctx, method, path, reqBody, dst)
-		}
-	}
-	return err
-}
-
 // SetLogLevel updates the remote server's log level via POST /api/v1/log-level.
 func (b *RemoteServerBackend) SetLogLevel(level string) error {
 	ctx, cancel := context.WithTimeout(context.Background(), b.timeout)
 	defer cancel()
 
-	var resp struct {
-		Level string `json:"level"`
-	}
-	err := b.doJSONWithReload(ctx, http.MethodPost, "/api/v1/log-level", map[string]string{
-		"level": level,
-	}, &resp)
+	normalized, err := setRemoteLogLevel(ctx, b.api, b.logStore, level)
 	if err != nil {
 		return mapRemoteServerError(err)
 	}
-	normalized := strings.ToLower(strings.TrimSpace(resp.Level))
-	if normalized == "" {
-		normalized = strings.ToLower(strings.TrimSpace(level))
-	}
-	_ = b.logStore.SetLevelString(normalized)
 
 	b.mu.Lock()
 	b.snap.LogLevel = normalized
@@ -142,7 +152,7 @@ func (b *RemoteServerBackend) BuildConnectionLink(hostOverride string) (string, 
 		Link       string `json:"link"`
 		PublicHost string `json:"public_host"`
 	}
-	err := b.doJSONWithReload(ctx, http.MethodPost, "/api/v1/link", map[string]string{
+	err := b.api.DoJSONWithReload(ctx, http.MethodPost, "/api/v1/link", map[string]string{
 		"host": strings.TrimSpace(hostOverride),
 	}, &resp)
 	if err != nil {
@@ -161,6 +171,8 @@ func (b *RemoteServerBackend) Sync(ctx context.Context) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	b.syncMu.Lock()
+	defer b.syncMu.Unlock()
 
 	b.mu.Lock()
 	prevStartedAt := b.serverStartedAt
@@ -170,12 +182,10 @@ func (b *RemoteServerBackend) Sync(ctx context.Context) error {
 	reqCtx, cancel := context.WithTimeout(ctx, b.timeout)
 	defer cancel()
 
-	snap, err := syncRemoteStatusAndLogs[server.ServerStatusSnapshot](reqCtx, remoteSyncOptions[server.ServerStatusSnapshot]{
-		api:              b.api,
-		logStore:         b.logStore,
-		allowStateReload: b.stateFile != "",
-		mapErr:           mapRemoteServerError,
-		onStatus: func(s server.ServerStatusSnapshot) {
+	snap, err := adminapi.SyncStatusAndLogs[server.ServerStatusSnapshot](reqCtx, b.api, adminapi.SyncOptions[server.ServerStatusSnapshot]{
+		LogStore: b.logStore,
+		MapErr:   mapRemoteServerError,
+		OnStatus: func(s server.ServerStatusSnapshot) {
 			if hasAttached && !s.StartedAt.IsZero() && !prevStartedAt.IsZero() && !s.StartedAt.Equal(prevStartedAt) {
 				b.api.ResetLogCursor()
 				if b.stateFile != "" {

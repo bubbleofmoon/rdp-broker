@@ -2,7 +2,6 @@ package client
 
 import (
 	"context"
-	"errors"
 	"io"
 	"log"
 	"log/slog"
@@ -10,6 +9,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unsafe"
 
 	"github.com/bubbleofmoon/rdp-broker/internal/obs"
 	"github.com/bubbleofmoon/rdp-broker/internal/proto"
@@ -198,24 +198,32 @@ func TestClientSnapshotCertPinsAndRunPreflight(t *testing.T) {
 	}
 }
 
-func TestClassifyHandshakeErrorTypedCategories(t *testing.T) {
+func TestClientCountersCacheLineSeparated(t *testing.T) {
 	t.Parallel()
 
-	cases := []struct {
-		name string
-		err  error
-		want proto.ErrorCategory
-	}{
-		{name: "pin_mismatch", err: &proto.CertPinMismatchError{}, want: proto.ErrCatCertPin},
-		{name: "decoy_rdp", err: proto.ErrDecoyProtocolRDP, want: proto.ErrCatX224},
-		{name: "wrapped_x224", err: &proto.HandshakeError{Category: proto.ErrCatX224, Err: errors.New("bad cc")}, want: proto.ErrCatX224},
-		{name: "wrapped_tls", err: &proto.HandshakeError{Category: proto.ErrCatTLS, Err: errors.New("eof")}, want: proto.ErrCatTLS},
-		{name: "wrapped_grant", err: &proto.HandshakeError{Category: proto.ErrCatSessionGrant, Err: errors.New("eof")}, want: proto.ErrCatSessionGrant},
-		{name: "generic", err: errors.New("unknown"), want: proto.ErrCatTransport},
+	var c Client
+	cTX := unsafe.Offsetof(c.bytesTX)
+	cRX := unsafe.Offsetof(c.bytesRX)
+	var cDiff uintptr
+	if cRX >= cTX {
+		cDiff = cRX - cTX
+	} else {
+		cDiff = cTX - cRX
 	}
-	for _, tc := range cases {
-		if got := classifyHandshakeError(tc.err); got != tc.want {
-			t.Errorf("%s: classifyHandshakeError = %q, want %q", tc.name, got, tc.want)
-		}
+	if cDiff < 64 {
+		t.Fatalf("Client.bytesTX (%d) and Client.bytesRX (%d) separated by %d bytes, want >= 64", cTX, cRX, cDiff)
+	}
+
+	var st activeStream
+	sTX := unsafe.Offsetof(st.bytesTX)
+	sRX := unsafe.Offsetof(st.bytesRX)
+	var sDiff uintptr
+	if sRX >= sTX {
+		sDiff = sRX - sTX
+	} else {
+		sDiff = sTX - sRX
+	}
+	if sDiff < 64 {
+		t.Fatalf("activeStream.bytesTX (%d) and activeStream.bytesRX (%d) separated by %d bytes, want >= 64", sTX, sRX, sDiff)
 	}
 }

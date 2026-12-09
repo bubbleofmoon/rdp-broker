@@ -15,6 +15,7 @@ import (
 
 	"github.com/bubbleofmoon/rdp-broker/internal/adminapi"
 	"github.com/bubbleofmoon/rdp-broker/internal/cli"
+	"github.com/bubbleofmoon/rdp-broker/internal/obs"
 	"github.com/bubbleofmoon/rdp-broker/internal/proto"
 	"github.com/bubbleofmoon/rdp-broker/internal/server"
 	"github.com/bubbleofmoon/rdp-broker/internal/tui"
@@ -66,21 +67,15 @@ type serverCLIOptions struct {
 }
 
 func liveRunningServerState(statePath string) (adminapi.RuntimeState, bool) {
-	if strings.TrimSpace(statePath) == "" {
-		return adminapi.RuntimeState{}, false
-	}
-	st, err := adminapi.ReadRuntimeState(statePath)
+	st, err := adminapi.LookupLiveRuntimeState(statePath)
 	if err != nil {
-		return adminapi.RuntimeState{}, false
-	}
-	if st.PID <= 0 || st.PID == os.Getpid() || !adminapi.IsProcessAlive(st.PID) {
 		return adminapi.RuntimeState{}, false
 	}
 	return st, true
 }
 
 func formatAlreadyRunningHint(st adminapi.RuntimeState) string {
-	return fmt.Sprintf("server already running (pid=%d, admin_addr=%s); run `rdp-broker-server -attach` to attach to its TUI", st.PID, st.AdminAddr)
+	return fmt.Sprintf("server already running (pid=%d, admin_addr=%s); run `rdp-broker-server -attach` to attach to its TUI", st.PID, obs.SanitizeTerminal(st.AdminAddr))
 }
 
 func parseServerArgs(args []string, errOut io.Writer) (server.Config, error) {
@@ -133,13 +128,31 @@ func parseServerCLI(args []string, errOut io.Writer) (serverCLIOptions, error) {
 	})
 
 	if *doUpdate {
-		if *attach {
-			return serverCLIOptions{}, errors.New("-update cannot be combined with -attach")
-		}
-		if strings.TrimSpace(*printLink) != "" {
-			return serverCLIOptions{}, errors.New("-update cannot be combined with -print-link")
+		for _, incompatible := range []string{
+			"attach", "print-link", "listen", "public-host", "fallback",
+			"psk", "psk-file", "cert", "key",
+			"allow-private", "replay-file", "admin", "admin-token", "admin-token-file",
+			"admin-cert-pin", "state-file", "pprof", "tui", "log-level", "no-update-check",
+		} {
+			if visited[incompatible] {
+				return serverCLIOptions{}, fmt.Errorf("-update cannot be combined with -%s", incompatible)
+			}
 		}
 		return serverCLIOptions{Update: true}, nil
+	}
+	if visited["print-link"] && strings.TrimSpace(*printLink) == "" {
+		return serverCLIOptions{}, errors.New("-print-link requires a non-empty host[:port]")
+	}
+	if visited["print-link"] {
+		for _, incompatible := range []string{
+			"tui", "admin", "admin-token", "admin-token-file", "pprof",
+			"state-file", "replay-file", "fallback", "allow-private",
+			"public-host", "no-update-check", "log-level",
+		} {
+			if visited[incompatible] {
+				return serverCLIOptions{}, fmt.Errorf("-print-link cannot be combined with -%s", incompatible)
+			}
+		}
 	}
 
 	tuiMode, err := tui.ParseMode(*tuiFlag)
@@ -302,7 +315,7 @@ func runServerUpdate(stdout, stderr io.Writer, sigCh <-chan os.Signal, deps serv
 		Role:           updater.RoleServer,
 		CurrentVersion: version.Version,
 	}, stdout, "Restart the service manually when ready: sudo systemctl restart rdp-broker-server"); err != nil {
-		fmt.Fprintf(stderr, "update: %v\n", err)
+		fmt.Fprintf(stderr, "update: %s\n", cli.SanitizeError(nil, "", err))
 		return 1
 	}
 	return 0
@@ -319,7 +332,7 @@ func runServerWithDeps(args []string, stdout, stderr io.Writer, sigCh <-chan os.
 		if errors.Is(err, flag.ErrHelp) {
 			return 0
 		}
-		fmt.Fprintf(stderr, "init: %v\n", err)
+		fmt.Fprintf(stderr, "init: %s\n", cli.SanitizeError(nil, "", err))
 		return 1
 	}
 	if opts.Version {
@@ -337,15 +350,25 @@ func runServerWithDeps(args []string, stdout, stderr io.Writer, sigCh <-chan os.
 		return 1
 	}
 
+	sanitizeServerErr := func(store *obs.LogStore, err error) string {
+		if store != nil {
+			return cli.SanitizeError(store, opts.Config.AdminToken, err)
+		}
+		var r obs.Redactor
+		r.RegisterSecret(opts.Config.PSK)
+		r.RegisterSecretString(opts.Config.AdminToken)
+		return r.SanitizeError(err)
+	}
+
 	if opts.PrintLink != "" {
 		pin, err := server.ResolveCertPin(opts.Config)
 		if err != nil {
-			fmt.Fprintf(stderr, "print-link: %v\n", err)
+			fmt.Fprintf(stderr, "print-link: %s\n", sanitizeServerErr(nil, err))
 			return 1
 		}
 		serverAddr, err := proto.ResolvePublicServerAddr(opts.PrintLink, opts.Config.ListenAddr)
 		if err != nil {
-			fmt.Fprintf(stderr, "print-link: %v\n", err)
+			fmt.Fprintf(stderr, "print-link: %s\n", sanitizeServerErr(nil, err))
 			return 1
 		}
 		uri, err := proto.FormatConnectionLink(proto.ConnectionLink{
@@ -354,7 +377,7 @@ func runServerWithDeps(args []string, stdout, stderr io.Writer, sigCh <-chan os.
 			CertPins:   []proto.CertPin{pin},
 		})
 		if err != nil {
-			fmt.Fprintf(stderr, "print-link: %v\n", err)
+			fmt.Fprintf(stderr, "print-link: %s\n", sanitizeServerErr(nil, err))
 			return 1
 		}
 		fmt.Fprintln(stdout, uri)
@@ -373,7 +396,7 @@ func runServerWithDeps(args []string, stdout, stderr io.Writer, sigCh <-chan os.
 	}
 	store, err := cli.NewLogStore(opts.Config.LogLevel, plainOut)
 	if err != nil {
-		fmt.Fprintf(stderr, "init: %v\n", err)
+		fmt.Fprintf(stderr, "init: %s\n", sanitizeServerErr(nil, err))
 		return 1
 	}
 	store.Redactor().RegisterSecret(opts.Config.PSK)
@@ -382,11 +405,12 @@ func runServerWithDeps(args []string, stdout, stderr io.Writer, sigCh <-chan os.
 
 	srv, err := server.New(opts.Config)
 	if err != nil {
-		fmt.Fprintf(stderr, "init: %v\n", err)
+		fmt.Fprintf(stderr, "init: %s\n", sanitizeServerErr(store, err))
 		return 1
 	}
 	if err := srv.Start(); err != nil {
-		fmt.Fprintf(stderr, "start: %v\n", err)
+		fmt.Fprintf(stderr, "start: %s\n", sanitizeServerErr(store, err))
+		_ = srv.Close()
 		return 1
 	}
 
@@ -398,7 +422,7 @@ func runServerWithDeps(args []string, stdout, stderr io.Writer, sigCh <-chan os.
 			Version:       version.Version,
 			NoUpdateCheck: opts.NoUpdateCheck,
 		}); err != nil && ctx.Err() == nil {
-			fmt.Fprintf(stderr, "tui: %v\n", err)
+			fmt.Fprintf(stderr, "tui: %s\n", sanitizeServerErr(store, err))
 			exitCode = 1
 		}
 		cancel()
@@ -457,8 +481,8 @@ func resolveAttachRemoteConfig(opts serverCLIOptions) (adminapi.ClientConfig, er
 			ExplicitToken:   opts.AttachTokenExplicit,
 		}
 		if !opts.AttachStateDisabled && opts.AttachStatePath != "" {
-			if st, err := adminapi.ReadRuntimeState(opts.AttachStatePath); err == nil &&
-				st.PID > 0 && adminapi.IsProcessAlive(st.PID) && adminapi.SameAdminAddr(st.AdminAddr, cfg.AdminAddr) {
+			if st, err := adminapi.LookupLiveRuntimeState(opts.AttachStatePath); err == nil &&
+				adminapi.SameAdminAddr(st.AdminAddr, cfg.AdminAddr) {
 				if cfg.Token == "" && !cfg.ExplicitToken {
 					cfg.Token = st.Token
 				}
@@ -478,12 +502,16 @@ func resolveAttachRemoteConfig(opts serverCLIOptions) (adminapi.ClientConfig, er
 	if statePath == "" {
 		return adminapi.ClientConfig{}, errors.New("no running server state file path configured")
 	}
-	st, err := adminapi.ReadRuntimeState(statePath)
+	st, err := adminapi.LookupLiveRuntimeState(statePath)
 	if err != nil {
-		return adminapi.ClientConfig{}, fmt.Errorf("no running server found at %q: %w (start server with -admin or pass -admin <addr>)", statePath, err)
-	}
-	if st.PID <= 0 || !adminapi.IsProcessAlive(st.PID) {
-		return adminapi.ClientConfig{}, fmt.Errorf("server recorded in %q (pid=%d, admin_addr=%s) is not running (stale runtime state file)", statePath, st.PID, st.AdminAddr)
+		switch {
+		case errors.Is(err, adminapi.ErrNoRuntimeState):
+			return adminapi.ClientConfig{}, fmt.Errorf("no running server found at %q (start server with -admin or pass -admin <addr>)", statePath)
+		case errors.Is(err, adminapi.ErrStaleRuntimeState):
+			return adminapi.ClientConfig{}, fmt.Errorf("no running daemon / removed stale runtime state file %q (start server with -admin or pass -admin <addr>)", statePath)
+		default:
+			return adminapi.ClientConfig{}, fmt.Errorf("check runtime state %q: %w", statePath, err)
+		}
 	}
 	token := st.Token
 	if opts.AttachTokenExplicit {

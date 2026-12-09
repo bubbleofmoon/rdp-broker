@@ -235,6 +235,14 @@ func TestClientAdminCoreEndpointsAuthStateFileAndShutdown(t *testing.T) {
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("POST log-level debug = %d, want 200; body=%s", resp.StatusCode, body)
 	}
+	var lvlResp struct {
+		OK       bool   `json:"ok"`
+		Level    string `json:"level"`
+		LogLevel string `json:"log_level"`
+	}
+	if err := json.Unmarshal([]byte(body), &lvlResp); err != nil || !lvlResp.OK || lvlResp.Level != "debug" || lvlResp.LogLevel != "debug" {
+		t.Fatalf("unexpected POST /api/v1/log-level response: %q err=%v", body, err)
+	}
 	resp, body = doClientAdminReq(t, http.MethodGet, base+"/api/v1/status", "", auth, "", "")
 	if err := json.Unmarshal([]byte(body), &snap); err != nil {
 		t.Fatal(err)
@@ -441,7 +449,11 @@ func TestClientAdminLoopbackHostAndBearerAuthViaHTTPTest(t *testing.T) {
 	})
 	defer cl.Close()
 
-	handler := cl.newAdminHTTPServer().Handler
+	host, err := cl.newAdminHost("")
+	if err != nil {
+		t.Fatalf("newAdminHost: %v", err)
+	}
+	handler := host.Handler()
 
 	// Foreign Host header is rejected with 403 Forbidden (DNS rebinding protection).
 	reqHost := httptest.NewRequest(http.MethodGet, "http://client-host.example:9090/api/v1/status", nil)

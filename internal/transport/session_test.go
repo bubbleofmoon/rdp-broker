@@ -5,14 +5,16 @@ import (
 	"context"
 	"errors"
 	"io"
-	"log"
+	"log/slog"
 	"net"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/bubbleofmoon/rdp-broker/internal/obs"
 	"github.com/bubbleofmoon/rdp-broker/internal/proto"
 )
 
@@ -28,10 +30,11 @@ func TestOpenServerAndDialClientSessionWithRelay(t *testing.T) {
 		SessionID: 0x11223344,
 	}
 
+	var srvLogBuf bytes.Buffer
 	srvDone := make(chan struct{})
 	go func() {
 		defer close(srvDone)
-		ss, err := OpenServerSession(sSide, grant, log.New(io.Discard, "", 0))
+		ss, err := OpenServerSession(sSide, grant, slog.New(slog.NewTextHandler(&srvLogBuf, nil)))
 		if err != nil {
 			t.Errorf("OpenServerSession: %v", err)
 			return
@@ -73,11 +76,11 @@ func TestOpenServerAndDialClientSessionWithRelay(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ReadSessionGrant: %v", err)
 	}
-	var logBuf bytes.Buffer
+	clientStore := obs.NewLogStore(obs.LogStoreOptions{Level: slog.LevelInfo})
 	cs, err := DialClientSession(cSide, gotGrant, ClientSessionOptions{
 		ServerAddr: "127.0.0.1:3389",
 		TCPRTT:     15 * time.Millisecond,
-		Logger:     log.New(&logBuf, "", 0),
+		Logger:     clientStore.Logger("client"),
 	})
 	if err != nil {
 		t.Fatalf("DialClientSession: %v", err)
@@ -93,8 +96,12 @@ func TestOpenServerAndDialClientSessionWithRelay(t *testing.T) {
 	if cs.IsClosed() {
 		t.Fatal("IsClosed() = true immediately after dial")
 	}
-	if !strings.Contains(logBuf.String(), "transport=TCP") {
-		t.Fatalf("dial log = %q, want transport=TCP", logBuf.String())
+	entries := clientStore.Entries()
+	if len(entries) != 1 {
+		t.Fatalf("client log entries = %d, want 1: %+v", len(entries), entries)
+	}
+	if plain := entries[0].FormatPlain(); !strings.Contains(plain, "transport=TCP") || !strings.Contains(plain, "connected to") {
+		t.Fatalf("dial log = %q, want connected to + transport=TCP", plain)
 	}
 
 	// 1. Target unreachable returns ErrTargetUnreachable without closing the session.
@@ -127,6 +134,9 @@ func TestOpenServerAndDialClientSessionWithRelay(t *testing.T) {
 	_ = cSide.Close()
 	_ = sSide.Close()
 	<-srvDone
+	if !strings.Contains(srvLogBuf.String(), "authenticated") || !strings.Contains(srvLogBuf.String(), "11223344") {
+		t.Fatalf("server log = %q, want authenticated + sessionID", srvLogBuf.String())
+	}
 }
 
 func TestOpenProxyStreamContextCancellationAndTimeout(t *testing.T) {
@@ -142,7 +152,7 @@ func TestOpenProxyStreamContextCancellationAndTimeout(t *testing.T) {
 	srvDone := make(chan struct{})
 	go func() {
 		defer close(srvDone)
-		ss, err := OpenServerSession(sSide, grant, log.New(io.Discard, "", 0))
+		ss, err := OpenServerSession(sSide, grant, slog.New(slog.DiscardHandler))
 		if err != nil {
 			return
 		}
@@ -160,7 +170,7 @@ func TestOpenProxyStreamContextCancellationAndTimeout(t *testing.T) {
 	}
 	cs, err := DialClientSession(cSide, gotGrant, ClientSessionOptions{
 		ServerAddr: "127.0.0.1:3389",
-		Logger:     log.New(io.Discard, "", 0),
+		Logger:     slog.New(slog.DiscardHandler),
 	})
 	if err != nil {
 		t.Fatalf("DialClientSession: %v", err)
@@ -214,7 +224,7 @@ func TestServerSessionEnforcesMaxConcurrentStreams(t *testing.T) {
 	srvDone := make(chan struct{})
 	go func() {
 		defer close(srvDone)
-		ss, err := OpenServerSession(sSide, grant, log.New(io.Discard, "", 0))
+		ss, err := OpenServerSession(sSide, grant, slog.New(slog.DiscardHandler))
 		if err != nil {
 			return
 		}
@@ -235,7 +245,7 @@ func TestServerSessionEnforcesMaxConcurrentStreams(t *testing.T) {
 	}
 	cs, err := DialClientSession(cSide, gotGrant, ClientSessionOptions{
 		ServerAddr: "127.0.0.1:3389",
-		Logger:     log.New(io.Discard, "", 0),
+		Logger:     slog.New(slog.DiscardHandler),
 	})
 	if err != nil {
 		t.Fatalf("DialClientSession: %v", err)
@@ -307,7 +317,7 @@ func TestOpenProxyStreamAbortsStalledOpenStreamAndClosesOrphan(t *testing.T) {
 	srvDone := make(chan struct{})
 	go func() {
 		defer close(srvDone)
-		ss, err := OpenServerSession(sSide, grant, log.New(io.Discard, "", 0))
+		ss, err := OpenServerSession(sSide, grant, slog.New(slog.DiscardHandler))
 		if err != nil {
 			return
 		}
@@ -324,7 +334,7 @@ func TestOpenProxyStreamAbortsStalledOpenStreamAndClosesOrphan(t *testing.T) {
 	}
 	cs, err := DialClientSession(cSide, gotGrant, ClientSessionOptions{
 		ServerAddr: "127.0.0.1:3389",
-		Logger:     log.New(io.Discard, "", 0),
+		Logger:     slog.New(slog.DiscardHandler),
 	})
 	if err != nil {
 		t.Fatalf("DialClientSession: %v", err)
@@ -396,7 +406,7 @@ func TestOpenProxyStreamCleanupDoesNotStallPastDeadline(t *testing.T) {
 	srvDone := make(chan struct{})
 	go func() {
 		defer close(srvDone)
-		ss, err := OpenServerSession(sSide, grant, log.New(io.Discard, "", 0))
+		ss, err := OpenServerSession(sSide, grant, slog.New(slog.DiscardHandler))
 		if err != nil {
 			return
 		}
@@ -417,7 +427,7 @@ func TestOpenProxyStreamCleanupDoesNotStallPastDeadline(t *testing.T) {
 	}
 	cs, err := DialClientSession(cSide, gotGrant, ClientSessionOptions{
 		ServerAddr: "127.0.0.1:3389",
-		Logger:     log.New(io.Discard, "", 0),
+		Logger:     slog.New(slog.DiscardHandler),
 	})
 	if err != nil {
 		t.Fatalf("DialClientSession: %v", err)
@@ -454,5 +464,284 @@ func TestOpenProxyStreamCleanupDoesNotStallPastDeadline(t *testing.T) {
 	_ = cs.Close()
 	_ = cRaw.Close()
 	_ = sSide.Close()
+	<-srvDone
+}
+
+func TestServerSessionServeBufferedReadAndPipelinedPayload(t *testing.T) {
+	t.Parallel()
+
+	cSide, sSide := net.Pipe()
+	defer cSide.Close()
+	defer sSide.Close()
+
+	grant := proto.SessionGrant{Version: proto.GrantVersion, SessionID: 0x33445566}
+	gotTypeCh := make(chan bool, 2)
+	gotPayloadCh := make(chan string, 2)
+
+	srvDone := make(chan struct{})
+	go func() {
+		defer close(srvDone)
+		ss, err := OpenServerSession(sSide, grant, slog.New(slog.DiscardHandler))
+		if err != nil {
+			return
+		}
+		defer ss.Close()
+		ss.Serve(func(stream net.Conn, target string) {
+			defer stream.Close()
+			_, isPrefix := stream.(*proto.PrefixConn)
+			gotTypeCh <- isPrefix
+			if err := proto.WriteProxyDialStatus(stream, true); err != nil {
+				return
+			}
+			// Wait for client payload + half-close.
+			data, _ := io.ReadAll(stream)
+			gotPayloadCh <- string(data)
+			_, _ = stream.Write([]byte("ACK"))
+			if cw, ok := stream.(interface{ CloseWrite() error }); ok {
+				_ = cw.CloseWrite()
+			}
+		})
+	}()
+
+	gotGrant, err := proto.ReadSessionGrant(cSide)
+	if err != nil {
+		t.Fatalf("ReadSessionGrant: %v", err)
+	}
+	cs, err := DialClientSession(cSide, gotGrant, ClientSessionOptions{
+		ServerAddr: "127.0.0.1:3389",
+		Logger:     slog.New(slog.DiscardHandler),
+	})
+	if err != nil {
+		t.Fatalf("DialClientSession: %v", err)
+	}
+	defer cs.Close()
+
+	rawAddr := []byte{0x01, 10, 0, 0, 1, 0x00, 0x50}
+
+	// 1. Normal stream (no pipelined payload): handleProxy receives bare *smux.Stream (not *PrefixConn).
+	s1, err := cs.OpenProxyStream(context.Background(), rawAddr)
+	if err != nil {
+		t.Fatalf("OpenProxyStream: %v", err)
+	}
+	_, _ = s1.Write([]byte("ping1"))
+	if cw, ok := s1.(interface{ CloseWrite() error }); ok {
+		_ = cw.CloseWrite()
+	}
+	ack1, _ := io.ReadAll(s1)
+	_ = s1.Close()
+	if string(ack1) != "ACK" {
+		t.Fatalf("ack1 = %q, want ACK", ack1)
+	}
+	if isPrefix := <-gotTypeCh; isPrefix {
+		t.Fatal("expected bare stream without PrefixConn when br.Buffered() == 0")
+	}
+	if p := <-gotPayloadCh; p != "ping1" {
+		t.Fatalf("payload1 = %q, want ping1", p)
+	}
+
+	// 2. Pipelined stream: header + payload written in a single Write before server parses header.
+	s2, err := cs.tcpMux.OpenStream()
+	if err != nil {
+		t.Fatalf("OpenStream: %v", err)
+	}
+	var hdrBuf bytes.Buffer
+	if err := proto.WriteProxyHeader(&hdrBuf, rawAddr); err != nil {
+		t.Fatal(err)
+	}
+	const pipelined = "GET /pipelined HTTP/1.1\r\n"
+	hdrBuf.WriteString(pipelined)
+	if _, err := s2.Write(hdrBuf.Bytes()); err != nil {
+		t.Fatalf("write pipelined header+payload: %v", err)
+	}
+	if err := s2.CloseWrite(); err != nil {
+		t.Fatalf("s2.CloseWrite: %v", err)
+	}
+	if err := proto.ReadProxyDialStatus(s2); err != nil {
+		t.Fatalf("ReadProxyDialStatus: %v", err)
+	}
+	ack2, _ := io.ReadAll(s2)
+	_ = s2.Close()
+	if string(ack2) != "ACK" {
+		t.Fatalf("ack2 = %q, want ACK", ack2)
+	}
+	if isPrefix := <-gotTypeCh; !isPrefix {
+		t.Fatal("expected *proto.PrefixConn when pipelined bytes were buffered during header read")
+	}
+	if p := <-gotPayloadCh; p != pipelined {
+		t.Fatalf("pipelined payload = %q, want %q", p, pipelined)
+	}
+
+	_ = cs.Close()
+	_ = cSide.Close()
+	_ = sSide.Close()
+	<-srvDone
+}
+
+func TestOpenProxyStreamZeroSteadyPathGoroutines(t *testing.T) {
+	// Not parallel so runtime.NumGoroutine() stays deterministic.
+	cSide, sSide := net.Pipe()
+	defer cSide.Close()
+	defer sSide.Close()
+
+	grant := proto.SessionGrant{Version: proto.GrantVersion, SessionID: 0x2468ace0}
+	preSessionBaseline := runtime.NumGoroutine()
+
+	handlerDone := make(chan struct{}, 8)
+	var midGoroutines atomic.Int32
+	var measureNext atomic.Bool
+
+	srvDone := make(chan struct{})
+	go func() {
+		defer close(srvDone)
+		ss, err := OpenServerSession(sSide, grant, slog.New(slog.DiscardHandler))
+		if err != nil {
+			return
+		}
+		defer ss.Close()
+		ss.Serve(func(stream net.Conn, _ string) {
+			defer func() {
+				_ = stream.Close()
+				handlerDone <- struct{}{}
+			}()
+			if measureNext.Load() {
+				// Record goroutine count while OpenProxyStream is blocked in ReadProxyDialStatus.
+				midGoroutines.Store(int32(runtime.NumGoroutine()))
+			}
+			_ = proto.WriteProxyDialStatus(stream, true)
+		})
+	}()
+
+	gotGrant, err := proto.ReadSessionGrant(cSide)
+	if err != nil {
+		t.Fatalf("ReadSessionGrant: %v", err)
+	}
+	cs, err := DialClientSession(cSide, gotGrant, ClientSessionOptions{
+		ServerAddr: "127.0.0.1:3389",
+		Logger:     slog.New(slog.DiscardHandler),
+	})
+	if err != nil {
+		t.Fatalf("DialClientSession: %v", err)
+	}
+	defer cs.Close()
+
+	rawAddr := []byte{0x01, 10, 0, 0, 1, 0x00, 0x50}
+
+	// Warm up pool / smux / openLoop goroutines and wait for warm-up handler exit.
+	warm, err := cs.OpenProxyStream(context.Background(), rawAddr)
+	if err != nil {
+		t.Fatalf("warmup OpenProxyStream: %v", err)
+	}
+	_ = warm.Close()
+	<-handlerDone
+	time.Sleep(100 * time.Millisecond)
+
+	steadyBaseline := runtime.NumGoroutine()
+	measureNext.Store(true)
+	s, err := cs.OpenProxyStream(context.Background(), rawAddr)
+	if err != nil {
+		t.Fatalf("measured OpenProxyStream: %v", err)
+	}
+	_ = s.Close()
+	<-handlerDone
+
+	// Only the single ServerSession.Serve stream handler (+1) should exist mid-call;
+	// OpenProxyStream must spawn 0 per-stream goroutines on the steady path.
+	if got := int(midGoroutines.Load()); got > steadyBaseline+1 {
+		t.Fatalf("mid-OpenProxyStream goroutines = %d, steadyBaseline = %d (want <= %d; spawned %d per-stream goroutines)",
+			got, steadyBaseline, steadyBaseline+1, got-(steadyBaseline+1))
+	}
+
+	_ = cs.Close()
+	_ = cSide.Close()
+	_ = sSide.Close()
+	<-srvDone
+
+	deadline := time.Now().Add(2 * time.Second)
+	for runtime.NumGoroutine() > preSessionBaseline && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if got := runtime.NumGoroutine(); got > preSessionBaseline {
+		t.Fatalf("goroutine leak after ClientSession.Close: got %d, baseline %d", got, preSessionBaseline)
+	}
+}
+
+func TestSmuxConfigBuffersAndClientSessionStreamCount(t *testing.T) {
+	t.Parallel()
+
+	cfg := newSmuxConfig()
+	if cfg.Version != 2 {
+		t.Fatalf("smux Version = %d, want 2", cfg.Version)
+	}
+	if cfg.MaxStreamBuffer != 4*1024*1024 {
+		t.Fatalf("MaxStreamBuffer = %d, want %d (4 MiB)", cfg.MaxStreamBuffer, 4*1024*1024)
+	}
+	if cfg.MaxReceiveBuffer != 16*1024*1024 {
+		t.Fatalf("MaxReceiveBuffer = %d, want %d (16 MiB)", cfg.MaxReceiveBuffer, 16*1024*1024)
+	}
+
+	cSide, sSide := net.Pipe()
+	defer cSide.Close()
+	defer sSide.Close()
+
+	grant := proto.SessionGrant{Version: proto.GrantVersion, SessionID: 0x0a0b0c0d}
+	release := make(chan struct{})
+	srvDone := make(chan struct{})
+	go func() {
+		defer close(srvDone)
+		ss, err := OpenServerSession(sSide, grant, slog.New(slog.DiscardHandler))
+		if err != nil {
+			return
+		}
+		defer ss.Close()
+		ss.Serve(func(stream net.Conn, _ string) {
+			defer stream.Close()
+			_ = proto.WriteProxyDialStatus(stream, true)
+			<-release
+		})
+	}()
+
+	gotGrant, err := proto.ReadSessionGrant(cSide)
+	if err != nil {
+		t.Fatalf("ReadSessionGrant: %v", err)
+	}
+	cs, err := DialClientSession(cSide, gotGrant, ClientSessionOptions{
+		ServerAddr: "127.0.0.1:3389",
+		Logger:     slog.New(slog.DiscardHandler),
+	})
+	if err != nil {
+		t.Fatalf("DialClientSession: %v", err)
+	}
+	defer cs.Close()
+
+	if got := cs.numStreams(); got != 0 {
+		t.Fatalf("initial numStreams = %d, want 0", got)
+	}
+
+	s1, err := cs.OpenProxyStream(context.Background(), []byte{0x01, 10, 0, 0, 1, 0x00, 0x50})
+	if err != nil {
+		t.Fatalf("OpenProxyStream: %v", err)
+	}
+	if got := cs.numStreams(); got != 1 {
+		t.Fatalf("active numStreams = %d, want 1", got)
+	}
+
+	_ = s1.Close()
+	if got := cs.numStreams(); got != 0 {
+		t.Fatalf("after stream Close numStreams = %d, want 0", got)
+	}
+
+	// Closing the underlying server connection marks ClientSession closed.
+	close(release)
+	_ = sSide.Close()
+	deadline := time.Now().Add(2 * time.Second)
+	for !cs.IsClosed() && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if !cs.IsClosed() {
+		t.Fatal("IsClosed() = false after underlying peer connection closed")
+	}
+
+	_ = cs.Close()
+	_ = cSide.Close()
 	<-srvDone
 }

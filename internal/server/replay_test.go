@@ -10,12 +10,46 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/bubbleofmoon/rdp-broker/internal/proto"
+	"github.com/bubbleofmoon/rdp-broker/internal/securefile"
 	utls "github.com/refraction-networking/utls"
 )
+
+type syncLogBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *syncLogBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *syncLogBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+func waitReplayCondition(t *testing.T, desc string, cond func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if cond() {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if !cond() {
+		t.Fatalf("timed out waiting for %s", desc)
+	}
+}
 
 func testClientHelloHandshake(t *testing.T, sni string) []byte {
 	t.Helper()
@@ -333,10 +367,12 @@ func TestReplayGuardRuntimeCompactionBoundsDiskGrowth(t *testing.T) {
 	}
 
 	// Compaction must have pruned the expired entry from disk while retaining h1 and h2.
-	data, err := os.ReadFile(replayPath)
-	if err != nil {
-		t.Fatal(err)
-	}
+	var data []byte
+	waitReplayCondition(t, "runtime compaction to prune expired entry", func() bool {
+		var rerr error
+		data, rerr = os.ReadFile(replayPath)
+		return rerr == nil && !strings.Contains(string(data), expiringNonce)
+	})
 	if strings.Contains(string(data), expiringNonce) {
 		t.Fatalf("expired entry %s was not pruned during runtime compaction:\n%s", expiringNonce, string(data))
 	}
@@ -365,18 +401,18 @@ func TestReplayGuardCompactionFailureResilience(t *testing.T) {
 	dir := t.TempDir()
 	replayPath := filepath.Join(dir, "replay.log")
 
-	var logBuf bytes.Buffer
+	var logBuf syncLogBuffer
 	slogger := slog.New(slog.NewTextHandler(&logBuf, nil))
 
-	var compactCalls int
+	var compactCalls atomic.Int32
 	failFirstCompact := true
 	rg, err := newReplayGuard(psk, replayGuardOptions{
 		ReplayFile:       replayPath,
 		CompactThreshold: 2,
 		Slog:             slogger,
 		compactFn: func(path string) error {
-			compactCalls++
-			if failFirstCompact && compactCalls == 1 {
+			call := compactCalls.Add(1)
+			if failFirstCompact && call == 1 {
 				return errors.New("simulated rename failure")
 			}
 			var buf bytes.Buffer
@@ -411,8 +447,11 @@ func TestReplayGuardCompactionFailureResilience(t *testing.T) {
 	if got := rg.VerifyDetailed(h2); got != knockOK {
 		t.Fatalf("knock 2 = %v, want knockOK", got)
 	}
-	if compactCalls != 1 {
-		t.Fatalf("compactCalls after knock 2 = %d, want 1", compactCalls)
+	waitReplayCondition(t, "first compaction attempt and warning log", func() bool {
+		return compactCalls.Load() == 1 && strings.Contains(logBuf.String(), "compaction failed")
+	})
+	if compactCalls.Load() != 1 {
+		t.Fatalf("compactCalls after knock 2 = %d, want 1", compactCalls.Load())
 	}
 	if !strings.Contains(logBuf.String(), "compaction failed") {
 		t.Fatalf("expected compaction failure warning in log, got %q", logBuf.String())
@@ -423,8 +462,8 @@ func TestReplayGuardCompactionFailureResilience(t *testing.T) {
 	if got := rg.VerifyDetailed(h3); got != knockOK {
 		t.Fatalf("knock 3 = %v, want knockOK", got)
 	}
-	if compactCalls != 1 {
-		t.Fatalf("compactCalls after knock 3 = %d, want 1 (must wait for next threshold)", compactCalls)
+	if compactCalls.Load() != 1 {
+		t.Fatalf("compactCalls after knock 3 = %d, want 1 (must wait for next threshold)", compactCalls.Load())
 	}
 
 	// Knock 4: reaches CompactThreshold=2 again -> compaction retries and succeeds.
@@ -432,8 +471,11 @@ func TestReplayGuardCompactionFailureResilience(t *testing.T) {
 	if got := rg.VerifyDetailed(h4); got != knockOK {
 		t.Fatalf("knock 4 = %v, want knockOK", got)
 	}
-	if compactCalls != 2 {
-		t.Fatalf("compactCalls after knock 4 = %d, want 2", compactCalls)
+	waitReplayCondition(t, "second compaction attempt", func() bool {
+		return compactCalls.Load() == 2
+	})
+	if compactCalls.Load() != 2 {
+		t.Fatalf("compactCalls after knock 4 = %d, want 2", compactCalls.Load())
 	}
 
 	// Reopen via lifecycle seams and verify previously persisted knocks remain
@@ -535,12 +577,12 @@ func TestReplayGuardReplaceFileDurableAndCompactionFailureHandling(t *testing.T)
 	if err := os.WriteFile(dstPath, []byte("old-data"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	tmpPath, err := writeTempFile(dir, ".tmp-durable-*", []byte("new-data"), 0o600)
+	tmpPath, err := securefile.StageFile(dir, ".tmp-durable-*", []byte("new-data"), 0o600)
 	if err != nil {
-		t.Fatalf("writeTempFile: %v", err)
+		t.Fatalf("StageFile: %v", err)
 	}
-	if err := replaceFileDurable(tmpPath, dstPath); err != nil {
-		t.Fatalf("replaceFileDurable: %v", err)
+	if err := securefile.ReplaceFileDurable(tmpPath, dstPath); err != nil {
+		t.Fatalf("ReplaceFileDurable: %v", err)
 	}
 	gotBytes, err := os.ReadFile(dstPath)
 	if err != nil {
@@ -550,7 +592,7 @@ func TestReplayGuardReplaceFileDurableAndCompactionFailureHandling(t *testing.T)
 		t.Fatalf("dst content = %q, want %q", string(gotBytes), "new-data")
 	}
 	if _, err := os.Stat(tmpPath); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("temp file %q still exists after replaceFileDurable: err=%v", tmpPath, err)
+		t.Fatalf("temp file %q still exists after ReplaceFileDurable: err=%v", tmpPath, err)
 	}
 
 	// Long-path replacement (>= 260 chars) must also succeed on Windows and Unix.
@@ -565,12 +607,12 @@ func TestReplayGuardReplaceFileDurableAndCompactionFailureHandling(t *testing.T)
 	if err := os.WriteFile(longDst, []byte("old-long"), 0o600); err != nil {
 		t.Fatalf("WriteFile(longDst): %v", err)
 	}
-	longTmp, err := writeTempFile(longDir, ".tmp-long-*", []byte("new-long"), 0o600)
+	longTmp, err := securefile.StageFile(longDir, ".tmp-long-*", []byte("new-long"), 0o600)
 	if err != nil {
-		t.Fatalf("writeTempFile(longDir): %v", err)
+		t.Fatalf("StageFile(longDir): %v", err)
 	}
-	if err := replaceFileDurable(longTmp, longDst); err != nil {
-		t.Fatalf("replaceFileDurable(long path len=%d): %v", len(longDst), err)
+	if err := securefile.ReplaceFileDurable(longTmp, longDst); err != nil {
+		t.Fatalf("ReplaceFileDurable(long path len=%d): %v", len(longDst), err)
 	}
 	gotLong, err := os.ReadFile(longDst)
 	if err != nil {
@@ -592,7 +634,7 @@ func TestReplayGuardReplaceFileDurableAndCompactionFailureHandling(t *testing.T)
 			t.Fatal(err)
 		}
 		replayPath := filepath.Join(roDir, "replay.log")
-		var logBuf bytes.Buffer
+		var logBuf syncLogBuffer
 		slogger := slog.New(slog.NewTextHandler(&logBuf, nil))
 		rg, err := newReplayGuard(psk, replayGuardOptions{
 			ReplayFile:       replayPath,
@@ -631,9 +673,9 @@ func TestReplayGuardReplaceFileDurableAndCompactionFailureHandling(t *testing.T)
 		if got := rg.VerifyDetailed(h2); got != knockOK {
 			t.Fatalf("knock 2 = %v, want knockOK", got)
 		}
-		if !strings.Contains(logBuf.String(), "compaction failed") {
-			t.Fatalf("expected compaction failed warning, got %q", logBuf.String())
-		}
+		waitReplayCondition(t, "compaction failed warning", func() bool {
+			return strings.Contains(logBuf.String(), "compaction failed")
+		})
 		// Because writeTempFile failed before closing rg.file, Knock 3 must still persist and replay-reject
 		// even though replayPath itself is 0400 (reopening would have failed!).
 		h3 := makeKnock()
@@ -769,5 +811,988 @@ func TestReplayGuardSymlinkDotDotUsesOSParentDir(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(linkDir, "replay.log")); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("unexpected replay ledger in lexical parent %s: err=%v", filepath.Join(linkDir, "replay.log"), err)
+	}
+}
+
+func makeValidKnock(t *testing.T, psk []byte) []byte {
+	t.Helper()
+	h := testClientHelloHandshake(t, "")
+	tok, err := proto.GenerateKnock(psk, h)
+	if err != nil {
+		t.Fatalf("GenerateKnock: %v", err)
+	}
+	copy(h[6:38], tok)
+	return h
+}
+
+func TestReplayGuardConcurrentBurstBatchesSyncCalls(t *testing.T) {
+	psk := []byte("burst-batch-psk")
+	dir := t.TempDir()
+	replayPath := filepath.Join(dir, "replay.log")
+
+	var syncCalls atomic.Int32
+	firstSyncStarted := make(chan struct{})
+	releaseFirstSync := make(chan struct{})
+	var firstOnce sync.Once
+
+	rg, err := newReplayGuard(psk, replayGuardOptions{
+		ReplayFile: replayPath,
+		syncFn: func(f *os.File) error {
+			syncCalls.Add(1)
+			firstOnce.Do(func() {
+				close(firstSyncStarted)
+				<-releaseFirstSync
+			})
+			return f.Sync()
+		},
+	})
+	if err != nil {
+		t.Fatalf("newReplayGuard: %v", err)
+	}
+	defer rg.Close()
+
+	const totalKnocks = 24
+	knocks := make([][]byte, totalKnocks)
+	for i := range knocks {
+		knocks[i] = makeValidKnock(t, psk)
+	}
+
+	results := make([]knockOutcome, totalKnocks)
+	var wg sync.WaitGroup
+
+	// Knock 0 enters Sync() and pauses so knocks 1..N-1 arrive concurrently.
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		results[0] = rg.VerifyDetailed(knocks[0])
+	}()
+
+	select {
+	case <-firstSyncStarted:
+	case <-time.After(5 * time.Second):
+		close(releaseFirstSync)
+		t.Fatal("timed out waiting for first Sync()")
+	}
+
+	var launched sync.WaitGroup
+	for i := 1; i < totalKnocks; i++ {
+		launched.Add(1)
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			launched.Done()
+			results[idx] = rg.VerifyDetailed(knocks[idx])
+		}(i)
+	}
+	launched.Wait()
+	// Give concurrent callers time to enter rg.batch while Sync() is blocked.
+	time.Sleep(50 * time.Millisecond)
+	close(releaseFirstSync)
+	wg.Wait()
+
+	for i, got := range results {
+		if got != knockOK {
+			t.Fatalf("knock %d = %v, want knockOK", i, got)
+		}
+	}
+	if got := syncCalls.Load(); got >= totalKnocks || got < 1 {
+		t.Fatalf("Sync() call count = %d for %d concurrent knocks, want 1 <= calls < %d", got, totalKnocks, totalKnocks)
+	}
+
+	// Verify every accepted knock survived simulated process restart.
+	rg.Close()
+	rgRestart, err := newReplayGuard(psk, replayGuardOptions{
+		ReplayFile: replayPath,
+	})
+	if err != nil {
+		t.Fatalf("newReplayGuard(restart): %v", err)
+	}
+	defer rgRestart.Close()
+	for i, h := range knocks {
+		if got := rgRestart.VerifyDetailed(h); got != knockReplay {
+			t.Fatalf("restarted replay check for knock %d = %v, want knockReplay", i, got)
+		}
+	}
+}
+
+func TestReplayGuardConcurrentDuplicateNonceYieldsOneOKAndRestReplay(t *testing.T) {
+	psk := []byte("dup-nonce-psk")
+	dir := t.TempDir()
+	replayPath := filepath.Join(dir, "replay.log")
+
+	rg, err := newReplayGuard(psk, replayGuardOptions{
+		ReplayFile: replayPath,
+		syncFn: func(f *os.File) error {
+			// Hold first sync briefly so all duplicate callers contend while key is inFlight.
+			time.Sleep(30 * time.Millisecond)
+			return f.Sync()
+		},
+	})
+	if err != nil {
+		t.Fatalf("newReplayGuard: %v", err)
+	}
+	defer rg.Close()
+
+	hello := makeValidKnock(t, psk)
+	const callers = 16
+	outcomes := make([]knockOutcome, callers)
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	for i := 0; i < callers; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			<-start
+			outcomes[idx] = rg.VerifyDetailed(hello)
+		}(i)
+	}
+	close(start)
+	wg.Wait()
+
+	var okCount, replayCount int
+	for i, got := range outcomes {
+		switch got {
+		case knockOK:
+			okCount++
+		case knockReplay:
+			replayCount++
+		default:
+			t.Fatalf("caller %d outcome = %v, want knockOK or knockReplay", i, got)
+		}
+	}
+	if okCount != 1 || replayCount != callers-1 {
+		t.Fatalf("duplicate outcomes: ok=%d replay=%d, want ok=1 replay=%d", okCount, replayCount, callers-1)
+	}
+
+	rg.Close()
+	rgRestart, err := newReplayGuard(psk, replayGuardOptions{ReplayFile: replayPath})
+	if err != nil {
+		t.Fatalf("newReplayGuard(restart): %v", err)
+	}
+	defer rgRestart.Close()
+	if got := rgRestart.VerifyDetailed(hello); got != knockReplay {
+		t.Fatalf("restarted replay check = %v, want knockReplay", got)
+	}
+}
+
+func TestReplayGuardSlowCompactionPersistsConcurrentKnocksAcrossRestart(t *testing.T) {
+	psk := []byte("slow-compact-psk")
+	dir := t.TempDir()
+	replayPath := filepath.Join(dir, "replay.log")
+
+	compactionStarted := make(chan struct{})
+	releaseCompaction := make(chan struct{})
+	var compactOnce sync.Once
+
+	rg, err := newReplayGuard(psk, replayGuardOptions{
+		ReplayFile:       replayPath,
+		CompactThreshold: 2,
+		replaceFn: func(tmpPath, dstPath string) error {
+			compactOnce.Do(func() {
+				close(compactionStarted)
+				<-releaseCompaction
+			})
+			return securefile.ReplaceFileDurable(tmpPath, dstPath)
+		},
+	})
+	if err != nil {
+		t.Fatalf("newReplayGuard: %v", err)
+	}
+	defer rg.Close()
+
+	const totalKnocks = 14
+	knocks := make([][]byte, totalKnocks)
+	for i := range knocks {
+		knocks[i] = makeValidKnock(t, psk)
+	}
+
+	// Knock 0 increments appendedCount to 1.
+	if got := rg.VerifyDetailed(knocks[0]); got != knockOK {
+		t.Fatalf("knock 0 = %v, want knockOK", got)
+	}
+
+	// Knock 1 triggers compaction and pauses inside ReplaceFileDurable.
+	results := make([]knockOutcome, totalKnocks)
+	results[0] = knockOK
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		results[1] = rg.VerifyDetailed(knocks[1])
+	}()
+
+	select {
+	case <-compactionStarted:
+	case <-time.After(5 * time.Second):
+		close(releaseCompaction)
+		t.Fatal("timed out waiting for compaction to start")
+	}
+
+	// Concurrent knocks 2..totalKnocks-1 arrive while compaction is blocked.
+	var launched sync.WaitGroup
+	for i := 2; i < totalKnocks; i++ {
+		launched.Add(1)
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			launched.Done()
+			results[idx] = rg.VerifyDetailed(knocks[idx])
+		}(i)
+	}
+	launched.Wait()
+	time.Sleep(50 * time.Millisecond)
+	close(releaseCompaction)
+	wg.Wait()
+
+	for i, got := range results {
+		if got != knockOK {
+			t.Fatalf("knock %d = %v, want knockOK", i, got)
+		}
+	}
+
+	rg.Close()
+
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatalf("ReadDir(%q): %v", dir, err)
+	}
+	for _, ent := range entries {
+		if ent.Name() != "replay.log" {
+			t.Fatalf("unexpected leftover file %q after compaction", ent.Name())
+		}
+	}
+
+	rgRestart, err := newReplayGuard(psk, replayGuardOptions{
+		ReplayFile:       replayPath,
+		CompactThreshold: 2,
+	})
+	if err != nil {
+		t.Fatalf("newReplayGuard(restart): %v", err)
+	}
+	defer rgRestart.Close()
+	for i, h := range knocks {
+		if got := rgRestart.VerifyDetailed(h); got != knockReplay {
+			t.Fatalf("restarted replay check for knock %d = %v, want knockReplay", i, got)
+		}
+	}
+}
+
+func TestReplayGuardFailedCompactionLeaksNoTempFilesAndSyncFailureClearsInFlight(t *testing.T) {
+	psk := []byte("failed-compact-cleanup-psk")
+	dir := t.TempDir()
+	replayPath := filepath.Join(dir, "replay.log")
+
+	var logBuf syncLogBuffer
+	slogger := slog.New(slog.NewTextHandler(&logBuf, nil))
+
+	var replaceCalls atomic.Int32
+	var failNextSync atomic.Bool
+	rg, err := newReplayGuard(psk, replayGuardOptions{
+		ReplayFile:       replayPath,
+		CompactThreshold: 2,
+		Slog:             slogger,
+		syncFn: func(f *os.File) error {
+			if failNextSync.Swap(false) {
+				return errors.New("simulated sync error")
+			}
+			return f.Sync()
+		},
+		replaceFn: func(tmpPath, dstPath string) error {
+			if replaceCalls.Add(1) == 1 {
+				return errors.New("simulated replace failure")
+			}
+			return securefile.ReplaceFileDurable(tmpPath, dstPath)
+		},
+	})
+	if err != nil {
+		t.Fatalf("newReplayGuard: %v", err)
+	}
+	defer rg.Close()
+
+	// Sync error fails closed and removes nonce from inFlight so retry succeeds.
+	hRetry := makeValidKnock(t, psk)
+	failNextSync.Store(true)
+	if got := rg.VerifyDetailed(hRetry); got != knockPersistError {
+		t.Fatalf("knock on sync failure = %v, want knockPersistError", got)
+	}
+	if got := rg.VerifyDetailed(hRetry); got != knockOK {
+		t.Fatalf("retry of previously failed knock = %v, want knockOK", got)
+	}
+
+	// Second knock hits CompactThreshold=2; staged replace fails and must clean up temp file.
+	h2 := makeValidKnock(t, psk)
+	if got := rg.VerifyDetailed(h2); got != knockOK {
+		t.Fatalf("knock 2 = %v, want knockOK", got)
+	}
+	waitReplayCondition(t, "failed compaction warning and temp cleanup", func() bool {
+		return replaceCalls.Load() == 1 && strings.Contains(logBuf.String(), "compaction failed")
+	})
+	if replaceCalls.Load() != 1 {
+		t.Fatalf("replaceCalls = %d, want 1", replaceCalls.Load())
+	}
+	if !strings.Contains(logBuf.String(), "compaction failed") {
+		t.Fatalf("expected compaction failed warning in log, got %q", logBuf.String())
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatalf("ReadDir(%q): %v", dir, err)
+	}
+	for _, ent := range entries {
+		if ent.Name() != "replay.log" {
+			t.Fatalf("leaked temp file %q after failed compaction", ent.Name())
+		}
+	}
+
+	// Subsequent knocks succeed, trigger healthy compaction, and persist across restart.
+	h3 := makeValidKnock(t, psk)
+	h4 := makeValidKnock(t, psk)
+	if got := rg.VerifyDetailed(h3); got != knockOK {
+		t.Fatalf("knock 3 = %v, want knockOK", got)
+	}
+	if got := rg.VerifyDetailed(h4); got != knockOK {
+		t.Fatalf("knock 4 = %v, want knockOK", got)
+	}
+	waitReplayCondition(t, "healthy compaction replace", func() bool {
+		return replaceCalls.Load() == 2
+	})
+	if replaceCalls.Load() != 2 {
+		t.Fatalf("replaceCalls after knock 4 = %d, want 2", replaceCalls.Load())
+	}
+
+	rg.Close()
+	rgRestart, err := newReplayGuard(psk, replayGuardOptions{ReplayFile: replayPath})
+	if err != nil {
+		t.Fatalf("newReplayGuard(restart): %v", err)
+	}
+	defer rgRestart.Close()
+	for i, h := range [][]byte{hRetry, h2, h3, h4} {
+		if got := rgRestart.VerifyDetailed(h); got != knockReplay {
+			t.Fatalf("restarted replay check %d = %v, want knockReplay", i, got)
+		}
+	}
+}
+
+func TestReplayGuardCloseJoinsPersistAndCleanupLoops(t *testing.T) {
+	hasGoroutine := func(substr string) bool {
+		buf := make([]byte, 1<<20)
+		n := runtime.Stack(buf, true)
+		return strings.Contains(string(buf[:n]), substr)
+	}
+
+	psk := []byte("close-join-persist-psk")
+	replayPath := filepath.Join(t.TempDir(), "replay.log")
+	rg, err := newReplayGuard(psk, replayGuardOptions{ReplayFile: replayPath})
+	if err != nil {
+		t.Fatalf("newReplayGuard: %v", err)
+	}
+
+	deadline := time.Now().Add(2 * time.Second)
+	for !hasGoroutine("replayGuard).persistLoop") || !hasGoroutine("replayGuard).cleanupLoop") {
+		if time.Now().After(deadline) {
+			rg.Close()
+			t.Fatal("replayGuard background goroutines never started")
+		}
+		runtime.Gosched()
+	}
+
+	if got := rg.VerifyDetailed(makeValidKnock(t, psk)); got != knockOK {
+		rg.Close()
+		t.Fatalf("VerifyDetailed = %v, want knockOK", got)
+	}
+
+	rg.Close()
+	rg.Close() // Idempotent Close().
+
+	if hasGoroutine("replayGuard).persistLoop") {
+		t.Fatal("replayGuard.Close() returned while persistLoop goroutine was still running")
+	}
+	if hasGoroutine("replayGuard).cleanupLoop") {
+		t.Fatal("replayGuard.Close() returned while cleanupLoop goroutine was still running")
+	}
+}
+
+func TestReplayGuardCloseFailsQueuedBatchRequests(t *testing.T) {
+	psk := []byte("close-fails-queued-psk")
+	replayPath := filepath.Join(t.TempDir(), "replay.log")
+
+	firstSyncStarted := make(chan struct{})
+	releaseFirstSync := make(chan struct{})
+	var firstOnce sync.Once
+
+	rg, err := newReplayGuard(psk, replayGuardOptions{
+		ReplayFile: replayPath,
+		syncFn: func(f *os.File) error {
+			firstOnce.Do(func() {
+				close(firstSyncStarted)
+				<-releaseFirstSync
+			})
+			return f.Sync()
+		},
+	})
+	if err != nil {
+		t.Fatalf("newReplayGuard: %v", err)
+	}
+
+	firstDone := make(chan knockOutcome, 1)
+	go func() {
+		firstDone <- rg.VerifyDetailed(makeValidKnock(t, psk))
+	}()
+
+	select {
+	case <-firstSyncStarted:
+	case <-time.After(5 * time.Second):
+		close(releaseFirstSync)
+		rg.Close()
+		t.Fatal("timed out waiting for first Sync()")
+	}
+
+	const queuedCount = 4
+	queuedDone := make(chan knockOutcome, queuedCount)
+	var launched sync.WaitGroup
+	for i := 0; i < queuedCount; i++ {
+		launched.Add(1)
+		h := makeValidKnock(t, psk)
+		go func(hello []byte) {
+			launched.Done()
+			queuedDone <- rg.VerifyDetailed(hello)
+		}(h)
+	}
+	launched.Wait()
+	time.Sleep(50 * time.Millisecond)
+
+	closeDone := make(chan struct{})
+	go func() {
+		rg.Close()
+		close(closeDone)
+	}()
+
+	for i := 0; i < queuedCount; i++ {
+		select {
+		case got := <-queuedDone:
+			if got != knockPersistError {
+				close(releaseFirstSync)
+				<-closeDone
+				t.Fatalf("queued knock %d after Close() = %v, want knockPersistError", i, got)
+			}
+		case <-time.After(5 * time.Second):
+			close(releaseFirstSync)
+			<-closeDone
+			t.Fatalf("timed out waiting for queued knock %d to fail on Close()", i)
+		}
+	}
+
+	close(releaseFirstSync)
+	if got := <-firstDone; got != knockOK {
+		<-closeDone
+		t.Fatalf("in-flight first knock = %v, want knockOK", got)
+	}
+	select {
+	case <-closeDone:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for Close() to finish")
+	}
+}
+
+func TestReplayGuardPartialWriteTruncatesAndRecovers(t *testing.T) {
+	psk := []byte("partial-write-recover-psk")
+	replayPath := filepath.Join(t.TempDir(), "replay.log")
+
+	var writeCalls int
+	rg, err := newReplayGuard(psk, replayGuardOptions{
+		ReplayFile: replayPath,
+		writeFn: func(f *os.File, b []byte) (int, error) {
+			writeCalls++
+			if writeCalls == 2 {
+				half := len(b) / 2
+				if half == 0 {
+					half = 1
+				}
+				n, _ := f.Write(b[:half])
+				return n, errors.New("simulated disk full mid-line")
+			}
+			return f.Write(b)
+		},
+	})
+	if err != nil {
+		t.Fatalf("newReplayGuard: %v", err)
+	}
+
+	h1 := makeValidKnock(t, psk)
+	if got := rg.VerifyDetailed(h1); got != knockOK {
+		rg.Close()
+		t.Fatalf("knock 1 = %v, want knockOK", got)
+	}
+
+	// Second knock suffers partial write + error; partial bytes must be truncated back.
+	h2 := makeValidKnock(t, psk)
+	if got := rg.VerifyDetailed(h2); got != knockPersistError {
+		rg.Close()
+		t.Fatalf("knock 2 partial write = %v, want knockPersistError", got)
+	}
+
+	// Third knock succeeds cleanly on its own line without concatenating onto h2's partial write.
+	h3 := makeValidKnock(t, psk)
+	if got := rg.VerifyDetailed(h3); got != knockOK {
+		rg.Close()
+		t.Fatalf("knock 3 after partial write = %v, want knockOK", got)
+	}
+	rg.Close()
+
+	// Verify file contents have exactly 2 clean newline-terminated lines (h1 and h3) and restart loads cleanly.
+	raw, err := os.ReadFile(replayPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lines := strings.Split(strings.TrimSuffix(string(raw), "\n"), "\n")
+	if len(lines) != 2 {
+		t.Fatalf("replay.log lines = %d (%q), want 2", len(lines), string(raw))
+	}
+
+	rgReopened, err := newReplayGuard(psk, replayGuardOptions{ReplayFile: replayPath})
+	if err != nil {
+		t.Fatalf("newReplayGuard(reopen): %v", err)
+	}
+	defer rgReopened.Close()
+	if got := rgReopened.VerifyDetailed(h1); got != knockReplay {
+		t.Fatalf("reopened h1 = %v, want knockReplay", got)
+	}
+	if got := rgReopened.VerifyDetailed(h3); got != knockReplay {
+		t.Fatalf("reopened h3 = %v, want knockReplay", got)
+	}
+	if got := rgReopened.VerifyDetailed(h2); got != knockOK {
+		t.Fatalf("reopened h2 (never committed) = %v, want knockOK", got)
+	}
+}
+
+func TestReplayGuardTriggeringBatchReturnsBeforeSlowCompaction(t *testing.T) {
+	psk := []byte("non-blocking-compaction-psk")
+	replayPath := filepath.Join(t.TempDir(), "replay.log")
+
+	compactionStarted := make(chan struct{})
+	releaseCompaction := make(chan struct{})
+	var releaseOnce sync.Once
+	t.Cleanup(func() {
+		releaseOnce.Do(func() { close(releaseCompaction) })
+	})
+
+	var compactOnce sync.Once
+	rg, err := newReplayGuard(psk, replayGuardOptions{
+		ReplayFile:       replayPath,
+		CompactThreshold: 2,
+		replaceFn: func(tmpPath, dstPath string) error {
+			compactOnce.Do(func() {
+				close(compactionStarted)
+				<-releaseCompaction
+			})
+			return securefile.ReplaceFileDurable(tmpPath, dstPath)
+		},
+	})
+	if err != nil {
+		t.Fatalf("newReplayGuard: %v", err)
+	}
+
+	h1 := makeValidKnock(t, psk)
+	if got := rg.VerifyDetailed(h1); got != knockOK {
+		rg.Close()
+		t.Fatalf("knock 1 = %v, want knockOK", got)
+	}
+
+	h2 := makeValidKnock(t, psk)
+	outcomeCh := make(chan knockOutcome, 1)
+	go func() {
+		outcomeCh <- rg.VerifyDetailed(h2)
+	}()
+
+	select {
+	case <-compactionStarted:
+	case <-time.After(5 * time.Second):
+		releaseOnce.Do(func() { close(releaseCompaction) })
+		rg.Close()
+		t.Fatal("timed out waiting for compaction to start")
+	}
+
+	// Triggering batch must already have received knockOK even while replaceFn is blocked.
+	select {
+	case got := <-outcomeCh:
+		if got != knockOK {
+			releaseOnce.Do(func() { close(releaseCompaction) })
+			rg.Close()
+			t.Fatalf("knock 2 = %v, want knockOK", got)
+		}
+	case <-time.After(1 * time.Second):
+		releaseOnce.Do(func() { close(releaseCompaction) })
+		rg.Close()
+		t.Fatal("triggering knock stalled behind blocked compaction")
+	}
+
+	// Releasing compaction and calling Close() joins persistLoop cleanly.
+	releaseOnce.Do(func() { close(releaseCompaction) })
+	rg.Close()
+
+	rgRestart, err := newReplayGuard(psk, replayGuardOptions{ReplayFile: replayPath})
+	if err != nil {
+		t.Fatalf("newReplayGuard(restart): %v", err)
+	}
+	defer rgRestart.Close()
+	if got := rgRestart.VerifyDetailed(h1); got != knockReplay {
+		t.Fatalf("reopened h1 = %v, want knockReplay", got)
+	}
+	if got := rgRestart.VerifyDetailed(h2); got != knockReplay {
+		t.Fatalf("reopened h2 = %v, want knockReplay", got)
+	}
+}
+
+func TestReplayGuardUnrecoverablePartialWriteCompactsAndSurvivesRestart(t *testing.T) {
+	psk := []byte("torn-line-compact-psk")
+	replayPath := filepath.Join(t.TempDir(), "replay.log")
+
+	var writeCalls int
+	rg, err := newReplayGuard(psk, replayGuardOptions{
+		ReplayFile: replayPath,
+		writeFn: func(f *os.File, b []byte) (int, error) {
+			writeCalls++
+			if writeCalls == 2 {
+				half := len(b) / 2
+				if half == 0 {
+					half = 1
+				}
+				n, _ := f.Write(b[:half])
+				// Force fd Truncate to fail as well, exercising unrecoverable partial-write fallback.
+				_ = f.Close()
+				return n, errors.New("simulated partial write with closed handle")
+			}
+			return f.Write(b)
+		},
+		truncatePathFn: func(string, int64) error {
+			return errors.New("simulated path truncate failure")
+		},
+	})
+	if err != nil {
+		t.Fatalf("newReplayGuard: %v", err)
+	}
+
+	h1 := makeValidKnock(t, psk)
+	if got := rg.VerifyDetailed(h1); got != knockOK {
+		rg.Close()
+		t.Fatalf("knock 1 = %v, want knockOK", got)
+	}
+
+	// Knock 2 writes a torn line without trailing newline and both Truncate attempts fail;
+	// recovery compaction must rewrite the file cleanly so subsequent appends and restart succeed.
+	h2 := makeValidKnock(t, psk)
+	if got := rg.VerifyDetailed(h2); got != knockPersistError {
+		rg.Close()
+		t.Fatalf("knock 2 = %v, want knockPersistError", got)
+	}
+
+	h3 := makeValidKnock(t, psk)
+	if got := rg.VerifyDetailed(h3); got != knockOK {
+		rg.Close()
+		t.Fatalf("knock 3 = %v, want knockOK", got)
+	}
+	rg.Close()
+
+	raw, err := os.ReadFile(replayPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lines := strings.Split(strings.TrimSuffix(string(raw), "\n"), "\n")
+	if len(lines) != 2 {
+		t.Fatalf("replay.log lines = %d (%q), want 2 clean lines", len(lines), string(raw))
+	}
+
+	rgReopened, err := newReplayGuard(psk, replayGuardOptions{ReplayFile: replayPath})
+	if err != nil {
+		t.Fatalf("newReplayGuard(reopen): %v", err)
+	}
+	defer rgReopened.Close()
+	if got := rgReopened.VerifyDetailed(h1); got != knockReplay {
+		t.Fatalf("reopened h1 = %v, want knockReplay", got)
+	}
+	if got := rgReopened.VerifyDetailed(h3); got != knockReplay {
+		t.Fatalf("reopened h3 = %v, want knockReplay", got)
+	}
+	if got := rgReopened.VerifyDetailed(h2); got != knockOK {
+		t.Fatalf("reopened h2 (never committed) = %v, want knockOK", got)
+	}
+}
+
+func TestReplayGuardSyncFailureTruncatesAndRecovers(t *testing.T) {
+	t.Run("truncate_rollback", func(t *testing.T) {
+		psk := []byte("sync-fail-truncate-psk")
+		replayPath := filepath.Join(t.TempDir(), "replay.log")
+
+		var syncCalls atomic.Int32
+		var replaceCalls atomic.Int32
+		rg, err := newReplayGuard(psk, replayGuardOptions{
+			ReplayFile:       replayPath,
+			CompactThreshold: 2,
+			syncFn: func(f *os.File) error {
+				if syncCalls.Add(1) == 2 {
+					return errors.New("simulated sync failure")
+				}
+				return f.Sync()
+			},
+			replaceFn: func(tmpPath, dstPath string) error {
+				replaceCalls.Add(1)
+				return securefile.ReplaceFileDurable(tmpPath, dstPath)
+			},
+		})
+		if err != nil {
+			t.Fatalf("newReplayGuard: %v", err)
+		}
+
+		h1 := makeValidKnock(t, psk)
+		if got := rg.VerifyDetailed(h1); got != knockOK {
+			rg.Close()
+			t.Fatalf("knock 1 = %v, want knockOK", got)
+		}
+		rawBeforeH2, err := os.ReadFile(replayPath)
+		if err != nil {
+			rg.Close()
+			t.Fatal(err)
+		}
+
+		// Knock 2 writes to the file, then fails syncFn; preOffset truncation must remove it.
+		h2 := makeValidKnock(t, psk)
+		if got := rg.VerifyDetailed(h2); got != knockPersistError {
+			rg.Close()
+			t.Fatalf("knock 2 on sync failure = %v, want knockPersistError", got)
+		}
+		rawAfterH2, err := os.ReadFile(replayPath)
+		if err != nil {
+			rg.Close()
+			t.Fatal(err)
+		}
+		if !bytes.Equal(rawAfterH2, rawBeforeH2) {
+			rg.Close()
+			t.Fatalf("replay.log after sync failure = %q, want rollback to %q", string(rawAfterH2), string(rawBeforeH2))
+		}
+
+		// Knock 3 succeeds and reaches CompactThreshold=2, triggering healthy compaction.
+		h3 := makeValidKnock(t, psk)
+		if got := rg.VerifyDetailed(h3); got != knockOK {
+			rg.Close()
+			t.Fatalf("knock 3 = %v, want knockOK", got)
+		}
+		rg.Close()
+
+		if replaceCalls.Load() != 1 {
+			t.Fatalf("replaceCalls = %d, want 1", replaceCalls.Load())
+		}
+		raw, err := os.ReadFile(replayPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		lines := strings.Split(strings.TrimSuffix(string(raw), "\n"), "\n")
+		if len(lines) != 2 {
+			t.Fatalf("replay.log lines = %d (%q), want 2", len(lines), string(raw))
+		}
+
+		rgReopened, err := newReplayGuard(psk, replayGuardOptions{ReplayFile: replayPath})
+		if err != nil {
+			t.Fatalf("newReplayGuard(reopen): %v", err)
+		}
+		defer rgReopened.Close()
+		if got := rgReopened.VerifyDetailed(h1); got != knockReplay {
+			t.Fatalf("reopened h1 = %v, want knockReplay", got)
+		}
+		if got := rgReopened.VerifyDetailed(h3); got != knockReplay {
+			t.Fatalf("reopened h3 = %v, want knockReplay", got)
+		}
+		if got := rgReopened.VerifyDetailed(h2); got != knockOK {
+			t.Fatalf("reopened h2 (never committed) = %v, want knockOK", got)
+		}
+	})
+
+	t.Run("compaction_fallback", func(t *testing.T) {
+		psk := []byte("sync-fail-compact-psk")
+		replayPath := filepath.Join(t.TempDir(), "replay.log")
+
+		var syncCalls atomic.Int32
+		var replaceCalls atomic.Int32
+		rg, err := newReplayGuard(psk, replayGuardOptions{
+			ReplayFile: replayPath,
+			syncFn: func(f *os.File) error {
+				if syncCalls.Add(1) == 2 {
+					_ = f.Close()
+					return errors.New("simulated sync failure with closed handle")
+				}
+				return f.Sync()
+			},
+			truncatePathFn: func(string, int64) error {
+				return errors.New("simulated path truncate failure")
+			},
+			replaceFn: func(tmpPath, dstPath string) error {
+				replaceCalls.Add(1)
+				return securefile.ReplaceFileDurable(tmpPath, dstPath)
+			},
+		})
+		if err != nil {
+			t.Fatalf("newReplayGuard: %v", err)
+		}
+
+		h1 := makeValidKnock(t, psk)
+		if got := rg.VerifyDetailed(h1); got != knockOK {
+			rg.Close()
+			t.Fatalf("knock 1 = %v, want knockOK", got)
+		}
+
+		h2 := makeValidKnock(t, psk)
+		if got := rg.VerifyDetailed(h2); got != knockPersistError {
+			rg.Close()
+			t.Fatalf("knock 2 = %v, want knockPersistError", got)
+		}
+		if replaceCalls.Load() != 1 {
+			rg.Close()
+			t.Fatalf("replaceCalls after sync fallback = %d, want 1", replaceCalls.Load())
+		}
+
+		h3 := makeValidKnock(t, psk)
+		if got := rg.VerifyDetailed(h3); got != knockOK {
+			rg.Close()
+			t.Fatalf("knock 3 = %v, want knockOK", got)
+		}
+		rg.Close()
+
+		rgReopened, err := newReplayGuard(psk, replayGuardOptions{ReplayFile: replayPath})
+		if err != nil {
+			t.Fatalf("newReplayGuard(reopen): %v", err)
+		}
+		defer rgReopened.Close()
+		if got := rgReopened.VerifyDetailed(h1); got != knockReplay {
+			t.Fatalf("reopened h1 = %v, want knockReplay", got)
+		}
+		if got := rgReopened.VerifyDetailed(h3); got != knockReplay {
+			t.Fatalf("reopened h3 = %v, want knockReplay", got)
+		}
+		if got := rgReopened.VerifyDetailed(h2); got != knockOK {
+			t.Fatalf("reopened h2 (never committed) = %v, want knockOK", got)
+		}
+	})
+}
+
+func TestReplayGuardNeedsRecoveryCompactsBeforeNextAppend(t *testing.T) {
+	psk := []byte("needs-recovery-compact-psk")
+	replayPath := filepath.Join(t.TempDir(), "replay.log")
+
+	var writeCalls atomic.Int32
+	var replaceCalls atomic.Int32
+	rg, err := newReplayGuard(psk, replayGuardOptions{
+		ReplayFile: replayPath,
+		writeFn: func(f *os.File, b []byte) (int, error) {
+			if writeCalls.Add(1) == 2 {
+				half := len(b) / 2
+				if half == 0 {
+					half = 1
+				}
+				n, _ := f.Write(b[:half])
+				_ = f.Close()
+				return n, errors.New("simulated partial write with closed handle")
+			}
+			return f.Write(b)
+		},
+		truncatePathFn: func(string, int64) error {
+			return errors.New("simulated path truncate failure")
+		},
+		replaceFn: func(tmpPath, dstPath string) error {
+			if replaceCalls.Add(1) <= 2 {
+				return errors.New("simulated recovery replace failure")
+			}
+			return securefile.ReplaceFileDurable(tmpPath, dstPath)
+		},
+	})
+	if err != nil {
+		t.Fatalf("newReplayGuard: %v", err)
+	}
+
+	h1 := makeValidKnock(t, psk)
+	if got := rg.VerifyDetailed(h1); got != knockOK {
+		rg.Close()
+		t.Fatalf("knock 1 = %v, want knockOK", got)
+	}
+
+	// Knock 2 writes a torn line, fails both Truncate paths, and fails recovery compaction once.
+	h2 := makeValidKnock(t, psk)
+	if got := rg.VerifyDetailed(h2); got != knockPersistError {
+		rg.Close()
+		t.Fatalf("knock 2 = %v, want knockPersistError", got)
+	}
+	if replaceCalls.Load() != 1 {
+		rg.Close()
+		t.Fatalf("replaceCalls after knock 2 = %d, want 1", replaceCalls.Load())
+	}
+	rawTorn, err := os.ReadFile(replayPath)
+	if err != nil {
+		rg.Close()
+		t.Fatal(err)
+	}
+	if strings.HasSuffix(string(rawTorn), "\n") {
+		rg.Close()
+		t.Fatalf("expected unterminated torn line on disk after failed recovery, got %q", string(rawTorn))
+	}
+
+	// Knock 3 hits ensureAppendFile with needsRecovery=true; recovery compaction fails again
+	// and must abort BEFORE opening O_APPEND or calling writeFn.
+	h3 := makeValidKnock(t, psk)
+	if got := rg.VerifyDetailed(h3); got != knockPersistError {
+		rg.Close()
+		t.Fatalf("knock 3 = %v, want knockPersistError", got)
+	}
+	if replaceCalls.Load() != 2 {
+		rg.Close()
+		t.Fatalf("replaceCalls after knock 3 = %d, want 2", replaceCalls.Load())
+	}
+	if writeCalls.Load() != 2 {
+		rg.Close()
+		t.Fatalf("writeCalls after failed recovery = %d, want 2 (no append before recovery)", writeCalls.Load())
+	}
+
+	// Knock 4 triggers recovery compaction in ensureAppendFile, succeeds, and appends cleanly.
+	h4 := makeValidKnock(t, psk)
+	if got := rg.VerifyDetailed(h4); got != knockOK {
+		rg.Close()
+		t.Fatalf("knock 4 = %v, want knockOK", got)
+	}
+	if replaceCalls.Load() != 3 {
+		rg.Close()
+		t.Fatalf("replaceCalls after knock 4 = %d, want 3", replaceCalls.Load())
+	}
+
+	// Knock 5 appends a subsequent line so h4 is not the trailing line on restart.
+	h5 := makeValidKnock(t, psk)
+	if got := rg.VerifyDetailed(h5); got != knockOK {
+		rg.Close()
+		t.Fatalf("knock 5 = %v, want knockOK", got)
+	}
+	if replaceCalls.Load() != 3 {
+		rg.Close()
+		t.Fatalf("replaceCalls after knock 5 = %d, want 3 (needsRecovery cleared)", replaceCalls.Load())
+	}
+	rg.Close()
+
+	raw, err := os.ReadFile(replayPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lines := strings.Split(strings.TrimSuffix(string(raw), "\n"), "\n")
+	if len(lines) != 3 {
+		t.Fatalf("replay.log lines = %d (%q), want 3 clean lines", len(lines), string(raw))
+	}
+
+	rgReopened, err := newReplayGuard(psk, replayGuardOptions{ReplayFile: replayPath})
+	if err != nil {
+		t.Fatalf("newReplayGuard(reopen): %v", err)
+	}
+	defer rgReopened.Close()
+	for i, h := range [][]byte{h1, h4, h5} {
+		if got := rgReopened.VerifyDetailed(h); got != knockReplay {
+			t.Fatalf("reopened committed knock %d = %v, want knockReplay", i, got)
+		}
+	}
+	for i, h := range [][]byte{h2, h3} {
+		if got := rgReopened.VerifyDetailed(h); got != knockOK {
+			t.Fatalf("reopened uncommitted knock %d = %v, want knockOK", i, got)
+		}
 	}
 }

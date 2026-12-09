@@ -1,10 +1,16 @@
 package cli
 
 import (
+	"errors"
 	"flag"
 	"os"
 	"path/filepath"
+	"runtime"
+	"strings"
 	"testing"
+
+	"github.com/bubbleofmoon/rdp-broker/internal/proto"
+	"github.com/bubbleofmoon/rdp-broker/internal/securefile"
 )
 
 func TestResolveLinkPrecedenceAndErrors(t *testing.T) {
@@ -35,7 +41,7 @@ func TestResolveLinkPrecedenceAndErrors(t *testing.T) {
 		}
 
 		p := filepath.Join(t.TempDir(), "broker.link")
-		if err := os.WriteFile(p, []byte("  rdpbroker://file@1.2.3.4:3389?pin=0123\r\n"), 0o600); err != nil {
+		if err := securefile.WriteOwnerOnlyFile(p, []byte("  rdpbroker://file@1.2.3.4:3389?pin=0123\r\n")); err != nil {
 			t.Fatal(err)
 		}
 		got, src, err = ResolveLink(p, "rdpbroker://flag@1.2.3.4:3389?pin=0123", true)
@@ -49,7 +55,7 @@ func TestResolveLinkPrecedenceAndErrors(t *testing.T) {
 			t.Fatal("expected error for missing link file")
 		}
 		empty := filepath.Join(t.TempDir(), "empty.link")
-		if err := os.WriteFile(empty, []byte(" \r\n "), 0o600); err != nil {
+		if err := securefile.WriteOwnerOnlyFile(empty, []byte(" \r\n ")); err != nil {
 			t.Fatal(err)
 		}
 		if _, _, err := ResolveLink(empty, "", false); err == nil {
@@ -57,6 +63,48 @@ func TestResolveLinkPrecedenceAndErrors(t *testing.T) {
 		}
 		if _, _, err := ResolveLink("", "  ", true); err == nil {
 			t.Fatal("expected error for explicit empty -link")
+		}
+	})
+
+	t.Run("rejects_insecure_oversized_or_symlink_link_file", func(t *testing.T) {
+		dir := t.TempDir()
+		badPerms := filepath.Join(dir, "bad-perms.link")
+		if err := os.WriteFile(badPerms, []byte("rdpbroker://file@1.2.3.4:3389?pin=0123\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		checkPerms := true
+		if runtime.GOOS != "windows" {
+			if err := os.Chmod(badPerms, 0o644); err != nil {
+				t.Fatal(err)
+			}
+			if info, err := os.Stat(badPerms); err != nil || info.Mode().Perm()&0o077 == 0 {
+				checkPerms = false
+			}
+		}
+		if checkPerms {
+			if _, _, err := ResolveLink(badPerms, "", false); !errors.Is(err, securefile.ErrInsecurePermissions) {
+				t.Fatalf("ResolveLink(insecure) err = %v, want ErrInsecurePermissions", err)
+			}
+		}
+
+		oversized := filepath.Join(dir, "oversized.link")
+		payload := "rdpbroker://file@1.2.3.4:3389?pin=0123#" + strings.Repeat("a", proto.MaxLinkFileBytes) + "\n"
+		if err := securefile.WriteOwnerOnlyFile(oversized, []byte(payload)); err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := ResolveLink(oversized, "", false); !errors.Is(err, securefile.ErrFileTooLarge) {
+			t.Fatalf("ResolveLink(oversized) err = %v, want ErrFileTooLarge", err)
+		}
+
+		realFile := filepath.Join(dir, "real.link")
+		if err := securefile.WriteOwnerOnlyFile(realFile, []byte("rdpbroker://file@1.2.3.4:3389?pin=0123\n")); err != nil {
+			t.Fatal(err)
+		}
+		sym := filepath.Join(dir, "sym.link")
+		if err := os.Symlink(realFile, sym); err == nil {
+			if _, _, err := ResolveLink(sym, "", false); !errors.Is(err, securefile.ErrSymlink) {
+				t.Fatalf("ResolveLink(symlink) err = %v, want ErrSymlink", err)
+			}
 		}
 	})
 }

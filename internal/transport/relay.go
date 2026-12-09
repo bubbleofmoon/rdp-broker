@@ -4,6 +4,7 @@ import (
 	"io"
 	"net"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -43,12 +44,39 @@ func RelayWithIdleTimeout(a, b net.Conn, idle time.Duration) {
 func (o RelayOptions) Relay(a, b net.Conn) {
 	bump := func() {}
 	if o.IdleTimeout > 0 {
-		bump = func() {
-			dl := time.Now().Add(o.IdleTimeout)
-			_ = a.SetDeadline(dl)
-			_ = b.SetDeadline(dl)
+		refreshInterval := min(o.IdleTimeout/4, time.Second)
+		if refreshInterval < time.Millisecond {
+			refreshInterval = time.Millisecond
 		}
-		bump()
+		intervalNs := refreshInterval.Nanoseconds()
+		var lastBump atomic.Int64
+		var dlMu sync.Mutex
+		var lastDeadline time.Time
+
+		applyDeadline := func() {
+			dlMu.Lock()
+			dl := time.Now().Add(o.IdleTimeout)
+			if dl.After(lastDeadline) {
+				lastDeadline = dl
+				_ = a.SetDeadline(dl)
+				_ = b.SetDeadline(dl)
+			}
+			dlMu.Unlock()
+		}
+		lastBump.Store(time.Now().UnixNano())
+		applyDeadline()
+
+		bump = func() {
+			nowNs := time.Now().UnixNano()
+			prev := lastBump.Load()
+			if nowNs-prev < intervalNs {
+				return
+			}
+			if !lastBump.CompareAndSwap(prev, nowNs) {
+				return
+			}
+			applyDeadline()
+		}
 	}
 
 	var wg sync.WaitGroup
@@ -91,7 +119,9 @@ func relayHalf(dst, src net.Conn, bump func(), onBytes func(int64)) {
 				return
 			}
 			if cw, ok := dst.(interface{ CloseWrite() error }); ok {
-				_ = cw.CloseWrite()
+				if err := cw.CloseWrite(); err != nil {
+					_ = dst.Close()
+				}
 			} else {
 				_ = dst.Close()
 			}

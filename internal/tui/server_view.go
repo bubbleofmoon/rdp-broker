@@ -24,7 +24,7 @@ func (m ServerModel) View() string {
 	if m.disconnected {
 		sections = append(sections, m.renderDisconnectedBanner(redactor, innerW))
 	}
-	if updBanner := m.update.renderBanner(innerW, m.spinFrame, m.clockNow()); updBanner != "" {
+	if updBanner := m.renderUpdateBanner(innerW); updBanner != "" {
 		sections = append(sections, updBanner)
 	}
 	sections = append(sections, m.renderTelemetry(snap, innerW))
@@ -35,13 +35,7 @@ func (m ServerModel) View() string {
 		sections = append(sections, m.renderHelpOverlay(innerW))
 	}
 
-	usedLines := 0
-	for _, s := range sections {
-		usedLines += strings.Count(s, "\n") + 1
-	}
-	// Reserve 2 lines for footer + toast.
-	logBoxLines := max(4, m.effectiveHeight()-usedLines-2)
-	sections = append(sections, m.renderLogPanel(redactor, innerW, logBoxLines))
+	sections = append(sections, m.renderLogPanel(redactor, innerW, m.logBoxLines(sections)))
 	sections = append(sections, m.renderFooter(redactor, innerW))
 
 	return strings.Join(sections, "\n")
@@ -88,7 +82,7 @@ func (m ServerModel) renderHeader(snap server.ServerStatusSnapshot, innerW int) 
 	}
 	sub := fmt.Sprintf("pin=%s  expires=%s", obs.SanitizeTerminal(emptyDash(snap.CertPin)), expiry)
 
-	return truncateRunes(top, innerW+2) + "\n" + truncateRunes(sub, innerW+2)
+	return truncateANSI(top, innerW+2) + "\n" + truncateRunes(sub, innerW+2)
 }
 
 func (m ServerModel) renderDisconnectedBanner(redactor *obs.Redactor, innerW int) string {
@@ -101,7 +95,7 @@ func (m ServerModel) renderDisconnectedBanner(redactor *obs.Redactor, innerW int
 				msg = redactor.PrivacyText(msg)
 			}
 		}
-		lines = append(lines, wrapLines("Last error: ", obs.SanitizeTerminal(msg), innerW, 4)...)
+		lines = append(lines, wrapLines("Last error: ", obs.SanitizeTerminal(msg), innerW, maxWrapLines)...)
 	}
 	return boxStyle.BorderForeground(colorDanger).Width(innerW + 2).Render(strings.Join(lines, "\n"))
 }
@@ -138,7 +132,7 @@ func (m ServerModel) renderTelemetry(snap server.ServerStatusSnapshot, innerW in
 	)
 
 	content := strings.Join([]string{
-		truncateRunes(line1, innerW+8),
+		truncateANSI(line1, innerW),
 		truncateRunes(line2, innerW),
 		truncateRunes(line3, innerW),
 	}, "\n")
@@ -156,13 +150,13 @@ func (m ServerModel) renderLinkDrawer(redactor *obs.Redactor, innerW int) string
 	if m.hostEditing {
 		lines = append(lines, fmt.Sprintf("Public host[:port]: %s_", obs.SanitizeTerminal(m.hostInput)))
 		if m.linkError != "" {
-			lines = append(lines, wrapStyledLines("Error: ", obs.SanitizeTerminal(m.linkError), innerW, 4, lipgloss.NewStyle().Foreground(colorDanger))...)
+			lines = append(lines, formatDrawerError(m.linkError, redactor, m.privacy, innerW)...)
 		}
 		return boxStyle.BorderForeground(colorBrand).Width(innerW + 2).Render(strings.Join(lines, "\n"))
 	}
 
 	if m.linkError != "" {
-		lines = append(lines, wrapStyledLines("Error: ", obs.SanitizeTerminal(m.linkError), innerW, 4, lipgloss.NewStyle().Foreground(colorDanger))...)
+		lines = append(lines, formatDrawerError(m.linkError, redactor, m.privacy, innerW)...)
 		return boxStyle.BorderForeground(colorDanger).Width(innerW + 2).Render(strings.Join(lines, "\n"))
 	}
 
@@ -180,6 +174,13 @@ func (m ServerModel) renderLinkDrawer(redactor *obs.Redactor, innerW int) string
 	}
 
 	return boxStyle.BorderForeground(colorBrand).Width(innerW + 2).Render(strings.Join(lines, "\n"))
+}
+
+func formatDrawerError(errText string, redactor *obs.Redactor, privacy bool, innerW int) []string {
+	if redactor != nil {
+		errText = redactor.RedactText(errText, privacy)
+	}
+	return wrapStyledLines("Error: ", obs.SanitizeTerminal(errText), innerW, maxWrapLines, lipgloss.NewStyle().Foreground(colorDanger))
 }
 
 func maskConnectionLink(raw string, redactor *obs.Redactor, privacy bool) string {
