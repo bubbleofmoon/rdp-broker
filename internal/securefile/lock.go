@@ -9,11 +9,10 @@ import (
 	"time"
 )
 
-// ErrLockContention is returned by AcquireFileLock when another process or
-// open handle already holds the exclusive OS file lock.
+// ErrLockContention is returned when a conflicting OS file lock is held.
 var ErrLockContention = errors.New("file lock already held")
 
-// FileLock represents an active exclusive non-blocking OS file lock.
+// FileLock represents an active OS file lock.
 type FileLock struct {
 	mu       sync.Mutex
 	lockPath string
@@ -25,6 +24,16 @@ type FileLock struct {
 // and acquires an exclusive non-blocking OS file lock. It fails fast with
 // ErrLockContention when another handle holds the lock.
 func AcquireFileLock(lockPath string) (*FileLock, error) {
+	return acquireFileLock(lockPath, false)
+}
+
+// AcquireSharedFileLock acquires a non-blocking shared lock on an existing
+// regular lock file. Releasing this lock leaves the lock file in place.
+func AcquireSharedFileLock(lockPath string) (*FileLock, error) {
+	return acquireFileLock(lockPath, true)
+}
+
+func acquireFileLock(lockPath string, shared bool) (*FileLock, error) {
 	cleanPath := strings.TrimSpace(lockPath)
 	if cleanPath == "" {
 		return nil, errors.New("empty lock file path")
@@ -32,7 +41,7 @@ func AcquireFileLock(lockPath string) (*FileLock, error) {
 
 	const maxAttempts = 8
 	for attempt := 0; attempt < maxAttempts; attempt++ {
-		f, err := openLockFile(cleanPath)
+		f, err := openLockFile(cleanPath, shared)
 		if err != nil {
 			if isLockOpenContention(err) {
 				if attempt+1 < maxAttempts {
@@ -47,7 +56,7 @@ func AcquireFileLock(lockPath string) (*FileLock, error) {
 			}
 			return nil, fmt.Errorf("open lock file %q: %w", cleanPath, err)
 		}
-		if err := tryLockFile(f); err != nil {
+		if err := tryLockFile(f, shared); err != nil {
 			_ = f.Close()
 			if isLockContention(err) {
 				return nil, ErrLockContention
@@ -55,10 +64,11 @@ func AcquireFileLock(lockPath string) (*FileLock, error) {
 			return nil, fmt.Errorf("lock file %q: %w", cleanPath, err)
 		}
 		if verifyLockFileIdentity(f, cleanPath) {
-			return &FileLock{
-				lockPath: f.Name(),
-				file:     f,
-			}, nil
+			lock := &FileLock{file: f}
+			if !shared {
+				lock.lockPath = f.Name()
+			}
+			return lock, nil
 		}
 		_ = unlockFile(f)
 		_ = f.Close()
@@ -93,9 +103,42 @@ func AcquireFileLockWait(lockPath string, timeout, retryInterval time.Duration, 
 	}
 }
 
+// SameTarget reports whether the open held lock descriptor refers to the same
+// filesystem object as targetPath (checked without following a symlink at targetPath).
+func (l *FileLock) SameTarget(targetPath string) (bool, error) {
+	if l == nil || l.file == nil {
+		return false, nil
+	}
+	lockInfo, err := l.file.Stat()
+	if err != nil {
+		return false, err
+	}
+	targetInfo, targetExists, err := StatRegularFileNoFollow(targetPath)
+	if err != nil {
+		if errors.Is(err, ErrSymlink) {
+			return false, nil
+		}
+		return false, err
+	}
+	if !targetExists {
+		return false, nil
+	}
+	return os.SameFile(lockInfo, targetInfo), nil
+}
+
 // Release unlocks, closes, and removes the lock file. Release is safe on a nil
 // receiver and idempotent.
 func (l *FileLock) Release() error {
+	return l.release(true)
+}
+
+// ReleaseWithoutRemove unlocks and closes the lock file without deleting its
+// pathname, preventing cleanup from unlinking an aliased or pre-existing target.
+func (l *FileLock) ReleaseWithoutRemove() error {
+	return l.release(false)
+}
+
+func (l *FileLock) release(removePath bool) error {
 	if l == nil {
 		return nil
 	}
@@ -107,7 +150,7 @@ func (l *FileLock) Release() error {
 	l.released = true
 
 	var firstErr error
-	if deleteLockBeforeUnlock && l.lockPath != "" {
+	if removePath && deleteLockBeforeUnlock && l.lockPath != "" {
 		if err := os.Remove(l.lockPath); err != nil && !errors.Is(err, os.ErrNotExist) {
 			firstErr = err
 		}
@@ -121,7 +164,7 @@ func (l *FileLock) Release() error {
 		}
 		l.file = nil
 	}
-	if !deleteLockBeforeUnlock && l.lockPath != "" {
+	if removePath && !deleteLockBeforeUnlock && l.lockPath != "" {
 		if err := os.Remove(l.lockPath); err != nil && !errors.Is(err, os.ErrNotExist) && !isLockFileInUseOnRemove(err) && firstErr == nil {
 			firstErr = err
 		}

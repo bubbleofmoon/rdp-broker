@@ -59,6 +59,8 @@ type Config struct {
 	// StateFile optionally specifies the 0600 runtime state file path written
 	// when AdminAddr is enabled and removed on clean Close().
 	StateFile string
+	// ListenTCP optionally overrides net.Listen for the SOCKS5 listener.
+	ListenTCP func(network, address string) (net.Listener, error)
 }
 
 // ValidateSOCKSAddr validates a SOCKS5 listen address (non-empty host:port) and
@@ -142,6 +144,7 @@ type Client struct {
 	socksSem    chan struct{}
 	started     atomic.Bool
 	connMu      sync.Mutex
+	fatalErr    error // guarded by connMu
 	conns       map[net.Conn]struct{}
 	closed      chan struct{}
 	once        sync.Once
@@ -317,9 +320,19 @@ func (c *Client) Start() error {
 		return c.adminTokenErr
 	}
 	trimmedSOCKS := strings.TrimSpace(cfg.SOCKSAddr)
-	ln, err := net.Listen("tcp", trimmedSOCKS)
+	listen := cfg.ListenTCP
+	if listen == nil {
+		listen = net.Listen
+	}
+	ln, err := listen("tcp", trimmedSOCKS)
 	if err != nil {
 		return err
+	}
+	if !cfg.AllowNonLoopbackSOCKS {
+		if lerr := adminapi.VerifyLoopbackListenerAddr(ln.Addr()); lerr != nil {
+			_ = ln.Close()
+			return fmt.Errorf("SOCKS5 listener bound non-loopback address without -socks-allow-non-loopback: %w", lerr)
+		}
 	}
 	var adminHost *adminapi.Host
 	if strings.TrimSpace(cfg.AdminAddr) != "" {
@@ -346,6 +359,13 @@ func (c *Client) Start() error {
 		)
 	}
 	c.slog.Info(fmt.Sprintf("[client] SOCKS5 proxy listening on %s", ln.Addr()))
+	const minRecommendedPSKBytes = 16
+	if len(cfg.PSK) < minRecommendedPSKBytes {
+		c.slog.Warn("[client] configured PSK is shorter than recommended minimum; offline brute-force risk",
+			"psk_bytes", len(cfg.PSK),
+			"recommended_min_bytes", minRecommendedPSKBytes,
+		)
+	}
 	c.slog.Debug("client configuration active",
 		"server_addr", cfg.ServerAddr,
 		"socks_addr", ln.Addr().String(),
@@ -390,10 +410,28 @@ func (c *Client) Done() <-chan struct{} {
 	return c.closed
 }
 
+// Err returns the fatal error that caused shutdown, if any.
+func (c *Client) Err() error {
+	c.connMu.Lock()
+	defer c.connMu.Unlock()
+	return c.fatalErr
+}
+
+func (c *Client) signalFatal(err error) {
+	c.connMu.Lock()
+	defer c.connMu.Unlock()
+	if !c.isClosed() && c.fatalErr == nil {
+		c.fatalErr = err
+		go func() { _ = c.Close() }()
+	}
+}
+
 func (c *Client) Close() error {
 	var err error
 	c.once.Do(func() {
+		c.connMu.Lock()
 		close(c.closed)
+		c.connMu.Unlock()
 		c.tunnel.Close()
 		c.lifecycleMu.Lock()
 		ln := c.ln
@@ -435,6 +473,12 @@ func (c *Client) untrackConn(conn net.Conn) {
 }
 
 func (c *Client) acceptLoop(ln net.Listener) {
+	const (
+		acceptRetryInitialDelay = 5 * time.Millisecond
+		acceptRetryMaxDelay     = time.Second
+	)
+	var retryDelay time.Duration
+	var consecutiveErrs int
 	for {
 		conn, err := ln.Accept()
 		if err != nil {
@@ -443,12 +487,36 @@ func (c *Client) acceptLoop(ln net.Listener) {
 				return
 			default:
 			}
+			if transport.IsTerminalAcceptError(err) {
+				c.signalFatal(fmt.Errorf("SOCKS5 listener failed: %w", err))
+				return
+			}
 			var ne net.Error
 			if errors.As(err, &ne) && ne.Timeout() {
+				retryDelay = 0
+				consecutiveErrs = 0
 				continue
 			}
-			return
+			consecutiveErrs++
+			if retryDelay == 0 {
+				retryDelay = acceptRetryInitialDelay
+			} else {
+				retryDelay = min(retryDelay*2, acceptRetryMaxDelay)
+			}
+			if retryDelay < acceptRetryMaxDelay || consecutiveErrs%10 == 0 {
+				c.slog.Warn("[client] SOCKS5 Accept error; retrying", "retry_in", retryDelay.String(), "consecutive_errors", consecutiveErrs, "err", err.Error())
+			}
+			timer := time.NewTimer(retryDelay)
+			select {
+			case <-c.closed:
+				timer.Stop()
+				return
+			case <-timer.C:
+			}
+			continue
 		}
+		retryDelay = 0
+		consecutiveErrs = 0
 		select {
 		case c.socksSem <- struct{}{}:
 		default:

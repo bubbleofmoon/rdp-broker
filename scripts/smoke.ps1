@@ -155,6 +155,97 @@ function Assert-OwnerOnlyWindowsAcl {
     }
 }
 
+function Set-OwnerOnlyWinFileAcl {
+    param([string]$Path)
+    $sec = New-Object System.Security.AccessControl.FileSecurity
+    $sec.SetAccessRuleProtection($true, $false)
+    $sec.SetAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule(
+        [System.Security.Principal.WindowsIdentity]::GetCurrent().User,
+        [System.Security.AccessControl.FileSystemRights]::FullControl,
+        [System.Security.AccessControl.AccessControlType]::Allow
+    )))
+    [System.IO.File]::SetAccessControl($Path, $sec)
+}
+
+function Set-OwnerOnlyWinDirAcl {
+    param([string]$Path)
+    $sec = New-Object System.Security.AccessControl.DirectorySecurity
+    $sec.SetAccessRuleProtection($true, $false)
+    $sec.SetAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule(
+        [System.Security.Principal.WindowsIdentity]::GetCurrent().User,
+        [System.Security.AccessControl.FileSystemRights]::FullControl,
+        ([System.Security.AccessControl.InheritanceFlags]::ContainerInherit -bor [System.Security.AccessControl.InheritanceFlags]::ObjectInherit),
+        [System.Security.AccessControl.PropagationFlags]::None,
+        [System.Security.AccessControl.AccessControlType]::Allow
+    )))
+    [System.IO.Directory]::SetAccessControl($Path, $sec)
+}
+
+function Invoke-SmokeAdminRequest {
+    param(
+        [string]$Uri,
+        [string]$Token,
+        [string]$Method = "GET",
+        [string]$Body = ""
+    )
+    $req = [System.Net.HttpWebRequest]::Create($Uri)
+    $req.Method = $Method
+    $req.Timeout = 5000
+    $req.ReadWriteTimeout = 5000
+    if (-not [string]::IsNullOrWhiteSpace($Token)) {
+        $req.Headers["Authorization"] = "Bearer $Token"
+    }
+    if (-not [string]::IsNullOrEmpty($Body)) {
+        $bytes = [System.Text.Encoding]::UTF8.GetBytes($Body)
+        $req.ContentType = "application/json"
+        $req.ContentLength = $bytes.Length
+        $reqStream = $req.GetRequestStream()
+        try {
+            $reqStream.Write($bytes, 0, $bytes.Length)
+        }
+        finally {
+            $reqStream.Dispose()
+        }
+    }
+    $resp = $null
+    try {
+        try {
+            $resp = [System.Net.HttpWebResponse]$req.GetResponse()
+        }
+        catch [System.Net.WebException] {
+            if ($null -eq $_.Exception.Response) {
+                throw
+            }
+            $resp = [System.Net.HttpWebResponse]$_.Exception.Response
+        }
+        $respBody = ""
+        $stream = $resp.GetResponseStream()
+        if ($null -ne $stream) {
+            try {
+                $reader = New-Object System.IO.StreamReader($stream, [System.Text.Encoding]::UTF8)
+                try {
+                    $respBody = $reader.ReadToEnd()
+                }
+                finally {
+                    $reader.Dispose()
+                }
+            }
+            finally {
+                $stream.Dispose()
+            }
+        }
+        return @{
+            Status = [string]([int]$resp.StatusCode)
+            Body   = $respBody
+        }
+    }
+    finally {
+        if ($null -ne $resp) {
+            $resp.Close()
+        }
+    }
+}
+
 Resolve-GoBin
 
 $repoRoot = Split-Path -Parent $PSScriptRoot
@@ -690,6 +781,7 @@ func runSchtasksShim() {
     if ($LASTEXITCODE -ne 0 -or $sharedPin -notmatch '^sha256:[0-9a-f]{64}$') {
         throw "gen-cert failed: $sharedPin"
     }
+    Set-OwnerOnlyWinFileAcl -Path $sharedKey
 
     $decoyOut = Join-Path $tmp "decoy.out"
     $decoyErr = Join-Path $tmp "decoy.err"
@@ -699,6 +791,7 @@ func runSchtasksShim() {
 
     $pskFile = Join-Path $tmp "smoke.psk"
     Set-Content -Path $pskFile -Value "smoke-v3-secret-psk" -Encoding ASCII
+    Set-OwnerOnlyWinFileAcl -Path $pskFile
     $replayFile = Join-Path $tmp "rdp-broker-replay.log"
 
     $srv1Out = Join-Path $tmp "srv1.out"
@@ -909,21 +1002,25 @@ func runSchtasksShim() {
     if ($LASTEXITCODE -ne 0 -or $linkUnauthStatus -ne "401") {
         throw "Expected HTTP 401 for unauthenticated POST /api/v1/link, got status=$linkUnauthStatus (exit=$LASTEXITCODE)"
     }
-    $linkAuthBody = Join-Path $tmp "link-auth.body"
-    $linkAuthStatus = (& curl.exe -s -o $linkAuthBody -w "%{http_code}" --max-time 5 -X POST -H "Authorization: Bearer $($srv3State.token)" -H "Content-Type: application/json" -d "{}" "http://127.0.0.1:$admin3Port/api/v1/link").Trim()
-    if ($LASTEXITCODE -ne 0 -or $linkAuthStatus -ne "200") {
-        $errBody = if (Test-Path $linkAuthBody) { Get-Content -Raw $linkAuthBody } else { "" }
-        throw "Expected HTTP 200 for authenticated POST /api/v1/link, got status=$linkAuthStatus (exit=$LASTEXITCODE): $errBody"
+    $linkAuthResp = Invoke-SmokeAdminRequest -Uri "http://127.0.0.1:$admin3Port/api/v1/link" -Token $srv3State.token -Method "POST" -Body "{}"
+    $linkAuthStatus = $linkAuthResp.Status
+    if ($linkAuthStatus -ne "200") {
+        throw "Expected HTTP 200 for authenticated POST /api/v1/link, got status=$($linkAuthStatus): $($linkAuthResp.Body)"
     }
-    $linkAuthJson = (Get-Content -Raw $linkAuthBody) | ConvertFrom-Json
+    $linkAuthJson = $linkAuthResp.Body | ConvertFrom-Json
     if ($linkAuthJson.link -ne $printedLink) {
         throw "POST /api/v1/link returned '$($linkAuthJson.link)', expected '$printedLink'"
     }
 
-    $adminStatusRaw = (& curl.exe -sS --max-time 5 "http://127.0.0.1:$admin3Port/api/v1/status" | Out-String)
-    if ($LASTEXITCODE -ne 0) {
-        throw "GET /api/v1/status failed with exit $LASTEXITCODE"
+    $statusUnauthCode = (& curl.exe -s -o $linkUnauthBody -w "%{http_code}" --max-time 5 "http://127.0.0.1:$admin3Port/api/v1/status").Trim()
+    if ($LASTEXITCODE -ne 0 -or $statusUnauthCode -ne "401") {
+        throw "Expected HTTP 401 for unauthenticated GET /api/v1/status, got status=$statusUnauthCode (exit=$LASTEXITCODE)"
     }
+    $adminStatusResp = Invoke-SmokeAdminRequest -Uri "http://127.0.0.1:$admin3Port/api/v1/status" -Token $srv3State.token
+    if ($adminStatusResp.Status -ne "200") {
+        throw "GET /api/v1/status failed with status $($adminStatusResp.Status)"
+    }
+    $adminStatusRaw = $adminStatusResp.Body
     $adminStatus = $adminStatusRaw | ConvertFrom-Json
     if ($adminStatus.cert_pin -ne $autoPin) {
         throw "Admin /api/v1/status cert_pin=$($adminStatus.cert_pin), expected $autoPin"
@@ -934,18 +1031,19 @@ func runSchtasksShim() {
     if ($adminStatusRaw -match 'smoke-v3-acl-psk|rdpbroker://' -or ($adminStatus.PSObject.Properties.Name -contains 'psk')) {
         throw "Admin /api/v1/status leaked secret: $adminStatusRaw"
     }
-    $adminLogsRaw = (& curl.exe -sS --max-time 5 "http://127.0.0.1:$admin3Port/api/v1/logs?limit=50" | Out-String)
-    if ($LASTEXITCODE -ne 0 -or $adminLogsRaw -match 'smoke-v3-acl-psk|rdpbroker://') {
-        throw "Admin /api/v1/logs failed or leaked secret (exit=$LASTEXITCODE)"
+    $adminLogsResp = Invoke-SmokeAdminRequest -Uri "http://127.0.0.1:$admin3Port/api/v1/logs?limit=50" -Token $srv3State.token
+    $adminLogsRaw = $adminLogsResp.Body
+    if ($adminLogsResp.Status -ne "200" -or $adminLogsRaw -match 'smoke-v3-acl-psk|rdpbroker://') {
+        throw "Admin /api/v1/logs failed or leaked secret (status=$($adminLogsResp.Status))"
     }
     $pprofDiscard = Join-Path $tmp "pprof.body"
     $pprofNoFlagUnauthStatus = (& curl.exe -s -o $pprofDiscard -w "%{http_code}" --max-time 5 "http://127.0.0.1:$admin3Port/debug/pprof/").Trim()
     if ($LASTEXITCODE -ne 0 -or $pprofNoFlagUnauthStatus -ne "401") {
         throw "Expected HTTP 401 for unauthenticated /debug/pprof/ without -pprof, got status=$pprofNoFlagUnauthStatus (exit=$LASTEXITCODE)"
     }
-    $pprofStatus = (& curl.exe -s -o $pprofDiscard -w "%{http_code}" --max-time 5 -H "Authorization: Bearer $($srv3State.token)" "http://127.0.0.1:$admin3Port/debug/pprof/").Trim()
-    if ($LASTEXITCODE -ne 0 -or $pprofStatus -ne "404") {
-        throw "Expected HTTP 404 for authenticated /debug/pprof/ without -pprof, got status=$pprofStatus (exit=$LASTEXITCODE)"
+    $pprofStatus = (Invoke-SmokeAdminRequest -Uri "http://127.0.0.1:$admin3Port/debug/pprof/" -Token $srv3State.token).Status
+    if ($pprofStatus -ne "404") {
+        throw "Expected HTTP 404 for authenticated /debug/pprof/ without -pprof, got status=$pprofStatus"
     }
 
     # Verify -admin + -pprof: unauthenticated /debug/pprof/ returns 401, authenticated returns 200, and /debug/pprof/cmdline returns 404.
@@ -963,13 +1061,13 @@ func runSchtasksShim() {
     if ($LASTEXITCODE -ne 0 -or $pprofUnauthStatus -ne "401") {
         throw "Expected HTTP 401 for unauthenticated /debug/pprof/, got status=$pprofUnauthStatus (exit=$LASTEXITCODE)"
     }
-    $pprofAuthStatus = (& curl.exe -s -o $pprofDiscard -w "%{http_code}" --max-time 5 -H "Authorization: Bearer $($pprofState.token)" "http://127.0.0.1:$adminPprofPort/debug/pprof/").Trim()
-    if ($LASTEXITCODE -ne 0 -or $pprofAuthStatus -ne "200") {
-        throw "Expected HTTP 200 for authenticated /debug/pprof/, got status=$pprofAuthStatus (exit=$LASTEXITCODE)"
+    $pprofAuthStatus = (Invoke-SmokeAdminRequest -Uri "http://127.0.0.1:$adminPprofPort/debug/pprof/" -Token $pprofState.token).Status
+    if ($pprofAuthStatus -ne "200") {
+        throw "Expected HTTP 200 for authenticated /debug/pprof/, got status=$pprofAuthStatus"
     }
-    $pprofCmdlineStatus = (& curl.exe -s -o $pprofDiscard -w "%{http_code}" --max-time 5 -H "Authorization: Bearer $($pprofState.token)" "http://127.0.0.1:$adminPprofPort/debug/pprof/cmdline").Trim()
-    if ($LASTEXITCODE -ne 0 -or $pprofCmdlineStatus -ne "404") {
-        throw "Expected HTTP 404 for /debug/pprof/cmdline, got status=$pprofCmdlineStatus (exit=$LASTEXITCODE)"
+    $pprofCmdlineStatus = (Invoke-SmokeAdminRequest -Uri "http://127.0.0.1:$adminPprofPort/debug/pprof/cmdline" -Token $pprofState.token).Status
+    if ($pprofCmdlineStatus -ne "404") {
+        throw "Expected HTTP 404 for /debug/pprof/cmdline, got status=$pprofCmdlineStatus"
     }
     Stop-TrackedProcess $pSrvPprof
 
@@ -1007,9 +1105,10 @@ func runSchtasksShim() {
     if ($LASTEXITCODE -ne 0 -or $cliAdminUnauthStatus -ne "401") {
         throw "Expected HTTP 401 for unauthenticated client daemon /api/v1/status, got $cliAdminUnauthStatus"
     }
-    $cliAdminStatusRaw = (& curl.exe -sS --max-time 5 -H "Authorization: Bearer $($cliDaemonState.token)" "http://$($cliDaemonState.admin_addr)/api/v1/status" | Out-String)
-    if ($LASTEXITCODE -ne 0 -or $cliAdminStatusRaw -match 'smoke-v3-acl-psk|rdpbroker://') {
-        throw "Client daemon GET /api/v1/status failed or leaked secrets (exit=$LASTEXITCODE)"
+    $cliStatusResp = Invoke-SmokeAdminRequest -Uri "http://$($cliDaemonState.admin_addr)/api/v1/status" -Token $cliDaemonState.token
+    $cliAdminStatusRaw = $cliStatusResp.Body
+    if ($cliStatusResp.Status -ne "200" -or $cliAdminStatusRaw -match 'smoke-v3-acl-psk|rdpbroker://') {
+        throw "Client daemon GET /api/v1/status failed or leaked secrets (status=$($cliStatusResp.Status))"
     }
 
     $rDaemon = & curl.exe -sS --max-time 8 --socks5-hostname "127.0.0.1:$socksDaemonPort" "http://127.0.0.1:$targetPort/daemon-smoke"
@@ -1058,10 +1157,17 @@ func runSchtasksShim() {
     $instAppData = Join-Path $instRoot "appdata"
     $instLocalAppData = Join-Path $instRoot "localappdata"
     $instDir = Join-Path $instLocalAppData "rdp-broker"
+    $smokeSrcDir = Join-Path $instRoot "src"
+    $smokeSafeBin = Join-Path $smokeSrcDir "rdp-broker-client.exe"
     $shimDir = Join-Path $instRoot "shim"
     $schLog = Join-Path $instRoot "schtasks.log"
     $schState = Join-Path $instRoot "schtasks.xml"
-    New-Item -ItemType Directory -Force -Path $instAppData, $instLocalAppData, $shimDir | Out-Null
+    New-Item -ItemType Directory -Force -Path $instRoot | Out-Null
+    Set-OwnerOnlyWinDirAcl -Path $instRoot
+    New-Item -ItemType Directory -Force -Path $instAppData, $instLocalAppData, $shimDir, $smokeSrcDir | Out-Null
+    Set-OwnerOnlyWinDirAcl -Path $smokeSrcDir
+    Copy-Item -LiteralPath $clientExe -Destination $smokeSafeBin
+    Set-OwnerOnlyWinFileAcl -Path $smokeSafeBin
     Copy-Item -Force $helperExe (Join-Path $shimDir "schtasks.exe")
 
     $helpText = (Get-Help $installScript -Full | Out-String)
@@ -1076,8 +1182,44 @@ func runSchtasksShim() {
     $env:SMOKE_SCHTASKS_STATE = $schState
     $env:RDP_BROKER_LINK = $printedLink
     try {
+        # Exercise the real Program Files ACL without installing or removing anything there.
+        if ($env:ProgramFiles -and (Test-Path -LiteralPath $env:ProgramFiles -PathType Container)) {
+            $absentSharedInstall = Join-Path $env:ProgramFiles ("rdp-broker-smoke-" + [guid]::NewGuid().ToString("N"))
+            if (Test-Path -LiteralPath $absentSharedInstall) { throw "Shared install smoke path already exists" }
+            & $installScript -Uninstall -InstallDir $absentSharedInstall | Out-Null
+            if ($LASTEXITCODE -ne 0 -or (Test-Path -LiteralPath $absentSharedInstall)) {
+                throw "Read-only uninstall check under Program Files failed"
+            }
+        }
+
+        $unsafeSrcDir = Join-Path $instRoot "unsafe-src"
+        New-Item -ItemType Directory -Path $unsafeSrcDir | Out-Null
+        $unsafeSmokeBin = Join-Path $unsafeSrcDir "rdp-broker-client.exe"
+        Copy-Item -LiteralPath $helperExe -Destination $unsafeSmokeBin
+        Set-OwnerOnlyWinFileAcl -Path $unsafeSmokeBin
+        & icacls.exe $unsafeSmokeBin /grant '*S-1-1-0:(M)' | Out-Null
+        if ($LASTEXITCODE -ne 0) { throw "Could not set writable local binary smoke ACL" }
+        $unsafeSrcMarker = Join-Path $instRoot "unsafe-src-executed"
+        $savedDecoyMarker = $env:SMOKE_DECOY_MARKER
+        $env:SMOKE_DECOY_MARKER = $unsafeSrcMarker
+        $unsafeSrcRejected = $false
+        try {
+            & $installScript -Binary $unsafeSmokeBin -InstallDir $instDir | Out-Null
+        }
+        catch {
+            if ($_.Exception.Message -notmatch 'Unsafe local client binary DACL') { throw }
+            $unsafeSrcRejected = $true
+        }
+        finally {
+            $env:SMOKE_DECOY_MARKER = $savedDecoyMarker
+            $global:LASTEXITCODE = 0
+        }
+        if (-not $unsafeSrcRejected -or (Test-Path -LiteralPath $unsafeSrcMarker) -or (Test-Path -LiteralPath $instDir)) {
+            throw "install-client.ps1 failed to reject a writable local executable before fresh install"
+        }
+
         # Ambient RDP_BROKER_LINK without -Autostart/-Start/-LinkStdin must NOT silently persist client.link (ADR-0009).
-        & $installScript -Binary $clientExe -InstallDir $instDir | Out-Null
+        & $installScript -Binary $smokeSafeBin -InstallDir $instDir | Out-Null
         if ($LASTEXITCODE -ne 0) {
             throw "install-client.ps1 (no-autostart) failed with exit $LASTEXITCODE"
         }
@@ -1089,7 +1231,7 @@ func runSchtasksShim() {
         # -LinkStdin must reject unpinned links before persisting.
         $unpinnedRejected = $false
         try {
-            "rdpbroker://smoke-v3-acl-psk@127.0.0.1:$srv3Port" | & $installScript -Binary $clientExe -InstallDir $instDir -LinkStdin -LinkFile (Join-Path $instRoot "unpinned.link") | Out-Null
+            "rdpbroker://smoke-v3-acl-psk@127.0.0.1:$srv3Port" | & $installScript -Binary $smokeSafeBin -InstallDir $instDir -LinkStdin -LinkFile (Join-Path $instRoot "unpinned.link") | Out-Null
             if ($LASTEXITCODE -ne 0) { $unpinnedRejected = $true }
         }
         catch {
@@ -1104,7 +1246,7 @@ func runSchtasksShim() {
         New-Item -ItemType Directory -Force -Path $customLinkDir | Out-Null
         $beforeCustomAcl = Get-Acl -LiteralPath $customLinkDir
         $customLinkFile = Join-Path $customLinkDir "custom.link"
-        $printedLink | & $installScript -Binary $clientExe -InstallDir $instDir -LinkStdin -LinkFile $customLinkFile | Out-Null
+        $printedLink | & $installScript -Binary $smokeSafeBin -InstallDir $instDir -LinkStdin -LinkFile $customLinkFile | Out-Null
         if ($LASTEXITCODE -ne 0 -or -not (Test-Path $customLinkFile)) {
             throw "install-client.ps1 -LinkStdin -LinkFile failed (exit=$LASTEXITCODE)"
         }
@@ -1117,7 +1259,7 @@ func runSchtasksShim() {
         # -LinkStdin with newly created custom -LinkFile subdir applies protected owner-only ACLs on new dir + file.
         $newCustomLinkDir = Join-Path $instRoot "custom-created"
         $newCustomLinkFile = Join-Path $newCustomLinkDir "new.link"
-        $printedLink | & $installScript -Binary $clientExe -InstallDir $instDir -LinkStdin -LinkFile $newCustomLinkFile | Out-Null
+        $printedLink | & $installScript -Binary $smokeSafeBin -InstallDir $instDir -LinkStdin -LinkFile $newCustomLinkFile | Out-Null
         if ($LASTEXITCODE -ne 0 -or -not (Test-Path $newCustomLinkFile)) {
             throw "install-client.ps1 -LinkStdin -LinkFile (new dir) failed (exit=$LASTEXITCODE)"
         }
@@ -1150,7 +1292,7 @@ func runSchtasksShim() {
             $savedOutputEncoding = $global:OutputEncoding
             $global:OutputEncoding = New-Object System.Text.UTF8Encoding($false)
             try {
-                ("$([char]0xFEFF)$printedLink") | & $pwshCmd.Source -NoProfile -ExecutionPolicy Bypass -File $installScript -Binary $clientExe -InstallDir $instDir -LinkStdin -LinkFile $pwshNestedLinkFile | Out-Null
+                ("$([char]0xFEFF)$printedLink") | & $pwshCmd.Source -NoProfile -ExecutionPolicy Bypass -File $installScript -Binary $smokeSafeBin -InstallDir $instDir -LinkStdin -LinkFile $pwshNestedLinkFile | Out-Null
             }
             finally {
                 $global:OutputEncoding = $savedOutputEncoding
@@ -1170,7 +1312,7 @@ func runSchtasksShim() {
         }
 
         # -Start (implies -Autostart) delegates default client.link creation to rdp-broker-client -autostart=on and invokes schtasks /Run.
-        & $installScript -Binary $clientExe -InstallDir $instDir -Start | Out-Null
+        & $installScript -Binary $smokeSafeBin -InstallDir $instDir -Start | Out-Null
         if ($LASTEXITCODE -ne 0) {
             throw "install-client.ps1 -Start failed with exit $LASTEXITCODE"
         }
@@ -1208,7 +1350,7 @@ func runSchtasksShim() {
     $missingFailed = $false
     $env:RDP_BROKER_LINK = $printedLink
     try {
-        & $installScript -Binary $clientExe -InstallDir $instDir -Autostart -LinkFile $missingCustomLink *>$null
+        & $installScript -Binary $smokeSafeBin -InstallDir $instDir -Autostart -LinkFile $missingCustomLink *>$null
     }
     catch {
         $missingFailed = $true
@@ -1225,7 +1367,7 @@ func runSchtasksShim() {
     $blankLinkFailed = $false
     $env:RDP_BROKER_LINK = "$([char]0xFEFF)   "
     try {
-        & $installScript -Binary $clientExe -InstallDir $instDir -Autostart *>$null
+        & $installScript -Binary $smokeSafeBin -InstallDir $instDir -Autostart *>$null
     }
     catch {
         $blankLinkFailed = $true
@@ -1266,7 +1408,7 @@ func runSchtasksShim() {
     # Relative -InstallDir must fail closed.
     $relInstallRejected = $false
     try {
-        & $installScript -Binary $clientExe -InstallDir ".\relbin" | Out-Null
+        & $installScript -Binary $smokeSafeBin -InstallDir ".\relbin" | Out-Null
         if ($LASTEXITCODE -ne 0) { $relInstallRejected = $true }
     }
     catch {
@@ -1275,6 +1417,129 @@ func runSchtasksShim() {
     $global:LASTEXITCODE = 0
     if (-not $relInstallRejected) {
         throw "install-client.ps1 unexpectedly accepted relative -InstallDir '.\relbin'"
+    }
+
+    # F-02: Unsafe junction $env:TEMP must fail closed before staging.
+    $junctionTarget = Join-Path $tmp "temp-junction-target"
+    $junctionTemp = Join-Path $tmp "temp-junction-link"
+    New-Item -ItemType Directory -Force -Path $junctionTarget | Out-Null
+    & cmd /c mklink /J "`"$junctionTemp`"" "`"$junctionTarget`"" *> $null
+    $global:LASTEXITCODE = 0
+    if (Test-Path -LiteralPath $junctionTemp) {
+        $prevTempEnv = $env:TEMP
+        $unsafeTempRejected = $false
+        try {
+            $env:TEMP = $junctionTemp
+            & $installScript -Binary $smokeSafeBin -InstallDir (Join-Path $tmp "junc-inst") *> $null
+            if ($LASTEXITCODE -ne 0) { $unsafeTempRejected = $true }
+        }
+        catch {
+            $unsafeTempRejected = $true
+        }
+        finally {
+            $env:TEMP = $prevTempEnv
+            $global:LASTEXITCODE = 0
+            & cmd /c rmdir "`"$junctionTemp`"" *> $null
+            Remove-Item -LiteralPath $junctionTarget -Force -ErrorAction SilentlyContinue
+        }
+        if (-not $unsafeTempRejected) {
+            throw "install-client.ps1 accepted junction `$env:TEMP"
+        }
+    }
+
+    # F-04: -Uninstall -Purge must unlink child junctions as leaf entries without traversing target, and refuse root junction.
+    $purgeFakeAppData = Join-Path $tmp "purge-appdata"
+    New-Item -ItemType Directory -Force -Path $purgeFakeAppData | Out-Null
+    Set-OwnerOnlyWinDirAcl -Path $purgeFakeAppData
+    $purgeCfgDir = Join-Path $purgeFakeAppData "rdp-broker"
+    $purgeSubJunc = Join-Path $purgeCfgDir "linked-sub"
+    $purgeVictimDir = Join-Path $tmp "purge-victim-dir"
+    $purgeVictimFile = Join-Path $purgeVictimDir "keep.txt"
+    $purgeChildDir = Join-Path $purgeCfgDir "writable-child"
+    $purgeChildMarker = Join-Path $purgeChildDir "keep.txt"
+    New-Item -ItemType Directory -Force -Path $purgeChildDir, $purgeVictimDir | Out-Null
+    Set-OwnerOnlyWinDirAcl -Path $purgeCfgDir
+    Set-Content -LiteralPath $purgeChildMarker -Value "keep"
+    Set-Content -LiteralPath $purgeVictimFile -Value "keep"
+
+    # Neither the purge root nor its children may use the temp ancestor allowance.
+    $purgeAclCases = @(
+        @{ Path = $purgeCfgDir; Error = 'Unsafe directory DACL on' }
+        @{ Path = $purgeChildDir; Error = 'Refusing to purge writable directory' }
+    )
+    foreach ($purgeAclCase in $purgeAclCases) {
+        $writableDir = $purgeAclCase.Path
+        & icacls.exe $writableDir /grant '*S-1-1-0:(M)' | Out-Null
+        if ($LASTEXITCODE -ne 0) { throw "Could not set writable purge smoke ACL on $writableDir" }
+        $prevAppData = $env:APPDATA
+        $writablePurgeRejected = $false
+        try {
+            $env:APPDATA = $purgeFakeAppData
+            & $installScript -InstallDir (Join-Path $instRoot "nonexistent-inst") -Uninstall -Purge | Out-Null
+        }
+        catch {
+            $message = $_.Exception.Message
+            if ($message -notmatch $purgeAclCase.Error -or $message -notmatch [regex]::Escape((Split-Path -Leaf $writableDir))) {
+                throw
+            }
+            $writablePurgeRejected = $true
+        }
+        finally {
+            $env:APPDATA = $prevAppData
+            $global:LASTEXITCODE = 0
+            if (Test-Path -LiteralPath $writableDir) { Set-OwnerOnlyWinDirAcl -Path $writableDir }
+        }
+        if (-not $writablePurgeRejected -or -not (Test-Path -LiteralPath $purgeChildMarker)) {
+            throw "install-client.ps1 -Uninstall -Purge did not preserve the writable directory $writableDir"
+        }
+    }
+
+    & cmd /c mklink /J "`"$purgeSubJunc`"" "`"$purgeVictimDir`"" *> $null
+    $global:LASTEXITCODE = 0
+    if (Test-Path -LiteralPath $purgeSubJunc) {
+        $prevAppData = $env:APPDATA
+        try {
+            $env:APPDATA = $purgeFakeAppData
+            & $installScript -InstallDir (Join-Path $instRoot "nonexistent-inst") -Uninstall -Purge *> $null
+            if ($LASTEXITCODE -ne 0) {
+                throw "install-client.ps1 -Uninstall -Purge failed with exit $LASTEXITCODE on child junction"
+            }
+        }
+        finally {
+            $env:APPDATA = $prevAppData
+            $global:LASTEXITCODE = 0
+        }
+        if (Test-Path -LiteralPath $purgeCfgDir) {
+            throw "install-client.ps1 -Uninstall -Purge left $purgeCfgDir behind after unlinking child junction"
+        }
+        if (-not (Test-Path -LiteralPath $purgeVictimFile)) {
+            throw "install-client.ps1 -Uninstall -Purge deleted target through child junction"
+        }
+
+        # Root config dir as a junction must be refused without touching target.
+        & cmd /c mklink /J "`"$purgeCfgDir`"" "`"$purgeVictimDir`"" *> $null
+        $global:LASTEXITCODE = 0
+        $rootJuncRejected = $false
+        try {
+            $env:APPDATA = $purgeFakeAppData
+            & $installScript -InstallDir (Join-Path $instRoot "nonexistent-inst") -Uninstall -Purge *> $null
+            if ($LASTEXITCODE -ne 0) { $rootJuncRejected = $true }
+        }
+        catch {
+            $rootJuncRejected = $true
+        }
+        finally {
+            $env:APPDATA = $prevAppData
+            $global:LASTEXITCODE = 0
+        }
+        if (-not $rootJuncRejected) {
+            throw "install-client.ps1 -Uninstall -Purge unexpectedly accepted root junction config dir"
+        }
+        if (-not (Test-Path -LiteralPath $purgeVictimFile)) {
+            throw "install-client.ps1 -Uninstall -Purge deleted target through root junction"
+        }
+        & cmd /c rmdir "`"$purgeCfgDir`"" *> $null
+        Remove-Item -LiteralPath $purgeFakeAppData, $purgeVictimDir -Recurse -Force -ErrorAction SilentlyContinue
     }
 
     # 5. Isolated install-client.sh smoke via WSL (when WSL and Linux client binary are available).
@@ -1305,7 +1570,9 @@ LINUX_BIN="$2"
 LINK_VAL="$3"
 
 WORK="$(mktemp -d)"
-cleanup() { rm -rf "$WORK"; }
+cleanup() {
+  rm -rf "$WORK"
+}
 trap cleanup EXIT INT TERM
 
 export HOME="$WORK/home"
@@ -1314,6 +1581,41 @@ BIN_DIR="$WORK/bin"
 SHIM_DIR="$WORK/shim"
 export SMOKE_SYSTEMCTL_LOG="$WORK/systemctl.log"
 mkdir -p "$HOME" "$XDG_CONFIG_HOME" "$SHIM_DIR"
+mkdir -m 0700 "$WORK/src"
+cp "$LINUX_BIN" "$WORK/src/rdp-broker-client"
+LINUX_BIN="$WORK/src/rdp-broker-client"
+chmod 0755 "$LINUX_BIN"
+
+UNSAFE_BIN="$WORK/src/writable-client"
+UNSAFE_MARKER="$WORK/writable-client-executed"
+cat > "$UNSAFE_BIN" <<'EOS'
+#!/bin/sh
+: > "$SMOKE_UNSAFE_MARKER"
+exit 1
+EOS
+chmod 0775 "$UNSAFE_BIN"
+if SMOKE_UNSAFE_MARKER="$UNSAFE_MARKER" sh "$INSTALL_SH" --binary "$UNSAFE_BIN" --install-dir "$BIN_DIR" > "$WORK/unsafe-install.log" 2>&1; then
+  echo "install-client.sh accepted a writable local executable" >&2
+  exit 1
+fi
+grep -q 'group/world-writable local client binary' "$WORK/unsafe-install.log"
+[ ! -e "$UNSAFE_MARKER" ] && [ ! -e "$BIN_DIR" ] || {
+  echo "install-client.sh failed to reject a writable local executable before fresh install" >&2
+  exit 1
+}
+
+UNSAFE_TMPDIR="$WORK/unsafe-tmp"
+mkdir "$UNSAFE_TMPDIR"
+chmod 0777 "$UNSAFE_TMPDIR"
+if TMPDIR="$UNSAFE_TMPDIR" sh "$INSTALL_SH" --binary "$LINUX_BIN" --install-dir "$BIN_DIR" > "$WORK/unsafe-tmp.log" 2>&1; then
+  echo "install-client.sh accepted an unsafe TMPDIR" >&2
+  exit 1
+fi
+grep -q 'unsafe group/world-writable directory without sticky bit:' "$WORK/unsafe-tmp.log"
+[ ! -e "$BIN_DIR" ] && [ -z "$(ls -A "$UNSAFE_TMPDIR")" ] || {
+  echo "install-client.sh created staging or install files under an unsafe TMPDIR" >&2
+  exit 1
+}
 
 cat > "$SHIM_DIR/systemctl" <<'EOS'
 #!/bin/sh
@@ -1432,6 +1734,33 @@ chmod 0755 "$SHIM_DIR/rdp-broker-client"
 SMOKE_DECOY_MARKER="$DECOY_MARKER" sh "$INSTALL_SH" --install-dir "$BIN_DIR" --uninstall >/dev/null
 [ ! -e "$DECOY_MARKER" ] || { echo "install-client.sh --uninstall executed decoy rdp-broker-client on PATH" >&2; exit 1; }
 rm -f "$SHIM_DIR/rdp-broker-client" "$DECOY_MARKER"
+
+# F-03: --uninstall must reject symlinked --install-dir and --purge must reject symlinked config dir.
+REAL_SYM_BIN="$WORK/real-bin-target"
+mkdir -p "$REAL_SYM_BIN"
+ln -s "$REAL_SYM_BIN" "$WORK/sym-install-dir"
+if sh "$INSTALL_SH" --install-dir "$WORK/sym-install-dir" --uninstall >/dev/null 2>&1; then
+  echo "install-client.sh --uninstall unexpectedly accepted symlinked --install-dir" >&2
+  exit 1
+fi
+REAL_SYM_CFG="$WORK/real-cfg-target"
+mkdir -p "$REAL_SYM_CFG"
+: > "$REAL_SYM_CFG/keep.txt"
+ln -s "$REAL_SYM_CFG" "$XDG_CONFIG_HOME/rdp-broker"
+if sh "$INSTALL_SH" --install-dir "$BIN_DIR" --uninstall --purge >/dev/null 2>&1; then
+  echo "install-client.sh --uninstall --purge unexpectedly accepted symlinked config dir" >&2
+  exit 1
+fi
+[ -f "$REAL_SYM_CFG/keep.txt" ] || { echo "install-client.sh deleted symlinked config target" >&2; exit 1; }
+rm -f "$WORK/sym-install-dir" "$XDG_CONFIG_HOME/rdp-broker"
+
+# F-15 / check install-server.sh syntax & --print-link option surface.
+INSTALL_SERVER_SH="$(dirname "$INSTALL_SH")/install-server.sh"
+sh -n "$INSTALL_SERVER_SH"
+sh "$INSTALL_SERVER_SH" --help | grep -q -- '--print-link' || {
+  echo "install-server.sh --help missing --print-link flag" >&2
+  exit 1
+}
 '@
             $wslScriptWin = Join-Path $tmp "wsl-smoke.sh"
             [System.IO.File]::WriteAllText($wslScriptWin, ($wslSmokeScript -replace "`r`n", "`n"), (New-Object System.Text.UTF8Encoding($false)))

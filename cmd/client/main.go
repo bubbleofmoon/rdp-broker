@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"flag"
@@ -30,6 +31,7 @@ type clientRunnerDeps struct {
 	runTUI       func(context.Context, tui.Client, tui.Options) error
 	runUpdater   func(context.Context, updater.Options, io.Writer, string) error
 	newAutostart func() *autostart.Manager
+	listenTCP    func(network, address string) (net.Listener, error)
 }
 
 func (d clientRunnerDeps) tuiRunner() func(context.Context, tui.Client, tui.Options) error {
@@ -102,9 +104,8 @@ func parseClientArgs(args []string, errOut io.Writer) (client.Config, error) {
 
 func parseClientCLI(args []string, errOut io.Writer) (clientCLIOptions, error) {
 	fs := flag.NewFlagSet("rdp-broker-client", flag.ContinueOnError)
-	if errOut != nil {
-		fs.SetOutput(errOut)
-	}
+	var flagOut bytes.Buffer
+	fs.SetOutput(&flagOut)
 	linkStr := fs.String("link", "", "Single-line rdpbroker:// share link (prefer -link-file or RDP_BROKER_LINK)")
 	linkFile := fs.String("link-file", "", "Path to file containing rdpbroker:// share link")
 	serverAddr := fs.String("server", "127.0.0.1:3389", "Server TCP address")
@@ -139,7 +140,7 @@ func parseClientCLI(args []string, errOut io.Writer) (clientCLIOptions, error) {
 	noUpdateCheck := fs.Bool("no-update-check", false, "Disable automatic GitHub release check on interactive TUI startup")
 	autostartFlag := fs.String("autostart", "", "Manage OS start-on-boot client daemon: on, off, status, start, or save-link")
 	if err := fs.Parse(args); err != nil {
-		return clientCLIOptions{}, err
+		return clientCLIOptions{}, cli.SanitizeFlagSetOutput(err, flagOut.String(), errOut, *pskStr, *adminToken, *linkStr)
 	}
 	if *showVersion {
 		return clientCLIOptions{Version: true}, nil
@@ -517,7 +518,7 @@ func runDoctor(ctx context.Context, opts clientCLIOptions, out io.Writer) int {
 		Target: opts.DoctorTarget,
 	})
 	redactor := newClientCLIErrorRedactor(opts)
-	_, _ = io.WriteString(out, redactor.StripSecrets(report.Format()))
+	_, _ = io.WriteString(out, report.Redacted(redactor, false).Format())
 	if !report.Passed() {
 		return 1
 	}
@@ -529,7 +530,7 @@ func runSpeedTest(ctx context.Context, opts clientCLIOptions, out io.Writer) int
 	report := client.RunSpeedTest(ctx, opts.Config, opts.SpeedTestOpts, func(p client.SpeedTestProgress) {
 		fmt.Fprintf(out, "[speedtest %d/%d] %s\n", p.Phase, p.Total, obs.SanitizeTerminal(redactor.StripSecrets(p.Message)))
 	})
-	_, _ = io.WriteString(out, redactor.StripSecrets(report.Format()))
+	_, _ = io.WriteString(out, report.Redacted(redactor, false).Format())
 	if !report.Passed() {
 		return 1
 	}
@@ -557,19 +558,19 @@ func runClient(args []string, stdout, stderr io.Writer, sigCh <-chan os.Signal) 
 }
 
 func runClientWithDeps(args []string, stdout, stderr io.Writer, sigCh <-chan os.Signal, deps clientRunnerDeps) int {
-	updater.CleanupOldBinary("")
 	opts, err := parseClientCLI(args, stderr)
 	if err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return 0
 		}
-		fmt.Fprintf(stderr, "init: %s\n", cli.SanitizeError(nil, "", err))
+		fmt.Fprintf(stderr, "init: %s\n", cli.SanitizeStartupError(err))
 		return 1
 	}
 	if opts.Version {
 		fmt.Fprintln(stdout, version.Format("rdp-broker-client"))
 		return 0
 	}
+	updater.CleanupOldBinary("")
 	if opts.Stop {
 		return runStop(opts, stdout, stderr)
 	}
@@ -609,6 +610,7 @@ func runClientWithDeps(args []string, stdout, stderr io.Writer, sigCh <-chan os.
 	store.Redactor().RegisterLink(opts.CanonicalLink, opts.Config.PSK)
 	store.Redactor().RegisterSecretString(opts.Config.AdminToken)
 	opts.Config.LogStore = store
+	opts.Config.ListenTCP = deps.listenTCP
 
 	if opts.LinkFromCLIFlag {
 		store.Logger("client").Warn(linkCLIWarning)
@@ -628,7 +630,7 @@ func runClientWithDeps(args []string, stdout, stderr io.Writer, sigCh <-chan os.
 
 	exitCode := 0
 	if useTUI {
-		ctx, cancel := cli.SignalContext(sigCh)
+		ctx, cancel := cli.SignalOrDoneContext(sigCh, c.Done())
 		if err := deps.tuiRunner()(ctx, tui.NewLocalClient(c), tui.Options{
 			Output:        stdout,
 			Version:       version.Version,
@@ -667,7 +669,11 @@ func runClientWithDeps(args []string, stdout, stderr io.Writer, sigCh <-chan os.
 	store.Logger("client").Info("[client] shutting down")
 	_ = c.Close()
 	if c.RestartRequested() {
-		exitCode = client.RestartExitCode
+		return client.RestartExitCode
+	}
+	if err := c.Err(); err != nil {
+		fmt.Fprintf(stderr, "client: %s\n", cli.SanitizeError(store, opts.Config.AdminToken, err))
+		return 1
 	}
 	return exitCode
 }
@@ -711,7 +717,7 @@ func runAttach(opts clientCLIOptions, stdout, stderr io.Writer, sigCh <-chan os.
 
 	rc, err := tui.NewRemoteClient(hydrated)
 	if err != nil {
-		fmt.Fprintf(stderr, "attach: %s\n", cli.SanitizeError(nil, opts.Config.AdminToken, err))
+		fmt.Fprintf(stderr, "attach: %s\n", cli.SanitizeError(nil, hydrated.Token, err))
 		return 1
 	}
 	defer rc.Close()
@@ -724,7 +730,7 @@ func runAttach(opts clientCLIOptions, stdout, stderr io.Writer, sigCh <-chan os.
 		if target == "" {
 			target = opts.Config.StateFile
 		}
-		fmt.Fprintf(stderr, "attach: failed to connect to client daemon (%s): %s\n", obs.SanitizeTerminal(target), cli.SanitizeError(rc.LogStore(), opts.Config.AdminToken, err))
+		fmt.Fprintf(stderr, "attach: failed to connect to client daemon (%s): %s\n", obs.SanitizeTerminal(target), cli.SanitizeError(rc.LogStore(), hydrated.Token, err))
 		return 1
 	}
 
@@ -852,11 +858,11 @@ func runAutostart(opts clientCLIOptions, stdout, stderr io.Writer, deps clientRu
 		if st.Enabled {
 			stateText = "enabled"
 		}
-		fmt.Fprintf(stdout, "autostart: %s (backend=%s, config=%s)\n", stateText, st.Backend, obs.SanitizeTerminal(st.ConfigPath))
+		fmt.Fprintf(stdout, "autostart: %s (backend=%s, config=%s)\n", stateText, obs.SanitizeTerminal(st.Backend), obs.SanitizeTerminal(st.ConfigPath))
 		return 0
 
 	case autostart.ModeOff:
-		fmt.Fprintf(stdout, "autostart disabled (backend=%s, config=%s)\n", st.Backend, obs.SanitizeTerminal(st.ConfigPath))
+		fmt.Fprintf(stdout, "autostart disabled (backend=%s, config=%s)\n", obs.SanitizeTerminal(st.Backend), obs.SanitizeTerminal(st.ConfigPath))
 		return 0
 
 	case autostart.ModeSaveLink:
@@ -864,11 +870,11 @@ func runAutostart(opts clientCLIOptions, stdout, stderr io.Writer, deps clientRu
 		return 0
 
 	case autostart.ModeOn:
-		fmt.Fprintf(stdout, "autostart enabled (backend=%s, config=%s, link_file=%s)\n", st.Backend, obs.SanitizeTerminal(st.ConfigPath), obs.SanitizeTerminal(st.LinkFile))
+		fmt.Fprintf(stdout, "autostart enabled (backend=%s, config=%s, link_file=%s)\n", obs.SanitizeTerminal(st.Backend), obs.SanitizeTerminal(st.ConfigPath), obs.SanitizeTerminal(st.LinkFile))
 		return 0
 
 	case autostart.ModeStart:
-		fmt.Fprintf(stdout, "autostart enabled and started (backend=%s, config=%s, link_file=%s)\n", st.Backend, obs.SanitizeTerminal(st.ConfigPath), obs.SanitizeTerminal(st.LinkFile))
+		fmt.Fprintf(stdout, "autostart enabled and started (backend=%s, config=%s, link_file=%s)\n", obs.SanitizeTerminal(st.Backend), obs.SanitizeTerminal(st.ConfigPath), obs.SanitizeTerminal(st.LinkFile))
 		return 0
 	}
 	return 0

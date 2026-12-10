@@ -28,6 +28,18 @@ import (
 	"github.com/bubbleofmoon/rdp-broker/internal/securefile"
 )
 
+func writeTestTargetBinary(t *testing.T, path string, data []byte) {
+	t.Helper()
+	if err := os.WriteFile(path, data, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if runtime.GOOS == "windows" {
+		if err := securefile.EnsureOwnerOnlyFile(path); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
 func newMockTLSServer(t *testing.T, handler http.Handler) (*httptest.Server, *tls.Config) {
 	t.Helper()
 	ts := httptest.NewTLSServer(handler)
@@ -621,9 +633,7 @@ func TestUpdateVerificationAndSwap(t *testing.T) {
 	t.Run("checksum_mismatch_aborts_without_touching_target", func(t *testing.T) {
 		targetDir := t.TempDir()
 		targetPath := filepath.Join(targetDir, "rdp-broker-client"+ext)
-		if err := os.WriteFile(targetPath, oldBinBytes, 0o755); err != nil {
-			t.Fatal(err)
-		}
+		writeTestTargetBinary(t, targetPath, oldBinBytes)
 
 		mux := http.NewServeMux()
 		var baseURL string
@@ -677,9 +687,7 @@ func TestUpdateVerificationAndSwap(t *testing.T) {
 	t.Run("sanity_check_failure_aborts_without_touching_target", func(t *testing.T) {
 		targetDir := t.TempDir()
 		targetPath := filepath.Join(targetDir, "rdp-broker-client"+ext)
-		if err := os.WriteFile(targetPath, oldBinBytes, 0o755); err != nil {
-			t.Fatal(err)
-		}
+		writeTestTargetBinary(t, targetPath, oldBinBytes)
 
 		mux := http.NewServeMux()
 		var baseURL string
@@ -763,9 +771,7 @@ func TestUpdateVerificationAndSwap(t *testing.T) {
 	t.Run("successful_verified_swap_via_socks5_and_cleanup_old", func(t *testing.T) {
 		targetDir := t.TempDir()
 		targetPath := filepath.Join(targetDir, "rdp-broker-client"+ext)
-		if err := os.WriteFile(targetPath, oldBinBytes, 0o755); err != nil {
-			t.Fatal(err)
-		}
+		writeTestTargetBinary(t, targetPath, oldBinBytes)
 
 		mux := http.NewServeMux()
 		var baseURL string
@@ -863,7 +869,11 @@ func TestUpdateVerificationAndSwap(t *testing.T) {
 				t.Fatal(err)
 			}
 		}
-		CleanupOldBinary(exe)
+		if runtime.GOOS == "windows" {
+			CleanupOldBinary(exe)
+		} else {
+			cleanupOldBinaryForOS(exe, "windows")
+		}
 		for _, p := range []string{oldLegacy, oldPID, oldAttempt} {
 			if _, err := os.Stat(p); !os.IsNotExist(err) {
 				t.Fatalf("expected %s to be swept", p)
@@ -880,9 +890,7 @@ func TestUpdateVerificationAndSwap(t *testing.T) {
 	t.Run("update_via_429_fallback_and_already_up_to_date", func(t *testing.T) {
 		targetDir := t.TempDir()
 		targetPath := filepath.Join(targetDir, "rdp-broker-client"+ext)
-		if err := os.WriteFile(targetPath, oldBinBytes, 0o755); err != nil {
-			t.Fatal(err)
-		}
+		writeTestTargetBinary(t, targetPath, oldBinBytes)
 
 		mux := http.NewServeMux()
 		mux.HandleFunc("/repos/bubbleofmoon/rdp-broker/releases/latest", func(w http.ResponseWriter, r *http.Request) {
@@ -974,6 +982,11 @@ func main() {
 		if _, ok := writeUnixScriptIfNoGo(t, targetPath, holdScript); !ok {
 			if out, err := exec.Command("go", "build", "-o", targetPath, holdMain).CombinedOutput(); err != nil {
 				t.Fatalf("build hold binary: %v\n%s", err, out)
+			}
+		}
+		if runtime.GOOS == "windows" {
+			if err := securefile.EnsureOwnerOnlyFile(targetPath); err != nil {
+				t.Fatal(err)
 			}
 		}
 
@@ -1389,9 +1402,7 @@ func TestUpdateVersionBindingAndNoDowngradeUnderLock(t *testing.T) {
 
 	// 1. Mismatched expectedVersion fails without modifying target.
 	targetPath := filepath.Join(t.TempDir(), "rdp-broker-client"+ext)
-	if err := os.WriteFile(targetPath, installedNewerBytes, 0o755); err != nil {
-		t.Fatal(err)
-	}
+	writeTestTargetBinary(t, targetPath, installedNewerBytes)
 	uMismatch := New(Options{
 		Role:           RoleClient,
 		CurrentVersion: "v1.0.0",
@@ -1466,9 +1477,7 @@ func TestUpdateFailsClosedOnUnreadableInstalledVersion(t *testing.T) {
 	t.Run("corrupt_existing_target_fails_closed_before_download", func(t *testing.T) {
 		downloadHits.Store(0)
 		targetPath := filepath.Join(t.TempDir(), "rdp-broker-client"+ext)
-		if err := os.WriteFile(targetPath, []byte("not-an-executable-binary"), 0o755); err != nil {
-			t.Fatal(err)
-		}
+		writeTestTargetBinary(t, targetPath, []byte("not-an-executable-binary"))
 		u := New(Options{
 			Role:           RoleClient,
 			CurrentVersion: "v1.0.0",
@@ -1514,9 +1523,7 @@ func TestUpdateFailsClosedOnUnreadableInstalledVersion(t *testing.T) {
 
 	t.Run("allow_unknown_installed_version_opt_in", func(t *testing.T) {
 		targetPath := filepath.Join(t.TempDir(), "rdp-broker-client"+ext)
-		if err := os.WriteFile(targetPath, []byte("not-an-executable-binary"), 0o755); err != nil {
-			t.Fatal(err)
-		}
+		writeTestTargetBinary(t, targetPath, []byte("not-an-executable-binary"))
 		u := New(Options{
 			Role:                         RoleClient,
 			CurrentVersion:               "v1.0.0",
@@ -1620,9 +1627,7 @@ func TestUpdateVersionProbesIgnoreStderrDiagnostics(t *testing.T) {
 	baseURL = ts.URL
 
 	targetPath := filepath.Join(t.TempDir(), "rdp-broker-client"+ext)
-	if err := os.WriteFile(targetPath, installedBytes, 0o755); err != nil {
-		t.Fatal(err)
-	}
+	writeTestTargetBinary(t, targetPath, installedBytes)
 	u := New(Options{
 		Role:           RoleClient,
 		CurrentVersion: "v1.0.0",
@@ -1716,9 +1721,7 @@ func TestUpdateRejectsOversizedAsset(t *testing.T) {
 			writtenBytes.Store(0)
 			targetDir := t.TempDir()
 			targetPath := filepath.Join(targetDir, "rdp-broker-client"+ext)
-			if err := os.WriteFile(targetPath, []byte("original-binary"), 0o755); err != nil {
-				t.Fatal(err)
-			}
+			writeTestTargetBinary(t, targetPath, []byte("original-binary"))
 			u := New(Options{
 				Role:                         RoleClient,
 				CurrentVersion:               "v1.0.0",
@@ -1780,7 +1783,7 @@ func TestCleanupOldBinaryResolvesSymlink(t *testing.T) {
 		t.Fatalf("os.Symlink: %v", err)
 	}
 
-	CleanupOldBinary(symlinkPath)
+	cleanupOldBinaryForOS(symlinkPath, "windows")
 	if _, err := os.Stat(oldBackup); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("expected resolved backup %q to be removed, stat err = %v", oldBackup, err)
 	}
@@ -1811,7 +1814,7 @@ func TestCleanupOldBinarySkipsWhenUpdateLockHeld(t *testing.T) {
 		}
 	}()
 
-	CleanupOldBinary(target)
+	cleanupOldBinaryForOS(target, "windows")
 	for _, p := range []string{oldLegacy, oldPID} {
 		if _, err := os.Stat(p); err != nil {
 			t.Fatalf("expected %q to remain intact while update lock held: %v", p, err)
@@ -1823,7 +1826,7 @@ func TestCleanupOldBinarySkipsWhenUpdateLockHeld(t *testing.T) {
 	}
 	released = true
 
-	CleanupOldBinary(target)
+	cleanupOldBinaryForOS(target, "windows")
 	for _, p := range []string{oldLegacy, oldPID} {
 		if _, err := os.Stat(p); !errors.Is(err, os.ErrNotExist) {
 			t.Fatalf("expected %q to be removed after lock release, stat err = %v", p, err)
@@ -2047,5 +2050,319 @@ func TestUpdaterRejectsFutureCacheAndMalformedChecksumLines(t *testing.T) {
 	}
 	if _, err := parseSHA256SUMS(strings.NewReader(strings.Repeat("a", 64) + "  bin extra\n")); err == nil {
 		t.Fatal("parseSHA256SUMS accepted line with >2 fields, want error")
+	}
+}
+
+func TestUpdaterRejectsNonLoopbackAndInvalidSOCKSAddr(t *testing.T) {
+	t.Parallel()
+
+	ts, tlsCfg := newMockTLSServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, "unexpected request reached mock server", http.StatusInternalServerError)
+	}))
+	defer ts.Close()
+
+	for _, badSOCKS := range []string{"0.0.0.0:1080", "127.0.0.1:0", "198.51.100.5:1080", "proxy.example:1080", "not-a-host-port", "127.0.0.1:99999"} {
+		u := New(Options{
+			Role:           RoleClient,
+			CurrentVersion: "v1.0.0",
+			CachePath:      filepath.Join(t.TempDir(), "cache.json"),
+			SOCKSAddr:      badSOCKS,
+			apiBaseURL:     ts.URL,
+			webBaseURL:     ts.URL,
+			tlsConfig:      tlsCfg,
+			allowedHosts:   []string{"127.0.0.1"},
+		})
+		if _, err := u.Check(context.Background(), "", true); err == nil {
+			t.Fatalf("Check(%q) succeeded, want error rejecting non-loopback/invalid SOCKS", badSOCKS)
+		}
+		if _, err := u.Check(context.Background(), badSOCKS, true); err == nil {
+			t.Fatalf("Check override %q succeeded, want error rejecting non-loopback/invalid SOCKS", badSOCKS)
+		}
+	}
+}
+
+func TestUpdaterRejectsSymlinkAndWorldWritableTargetDir(t *testing.T) {
+	t.Parallel()
+
+	binBytes := []byte("fake-binary-payload")
+	assetName, err := New(Options{Role: RoleClient}).assetName()
+	if err != nil {
+		t.Fatal(err)
+	}
+	sumLine := fmt.Sprintf("%s  %s\n", sha256Hex(binBytes), assetName)
+	var hits atomic.Int32
+	mux := http.NewServeMux()
+	var baseURL string
+	mux.HandleFunc("/repos/bubbleofmoon/rdp-broker/releases/latest", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"tag_name": "v2.0.0",
+			"assets": []map[string]any{
+				{"name": "SHA256SUMS.txt", "browser_download_url": baseURL + "/download/SHA256SUMS.txt"},
+				{"name": assetName, "browser_download_url": baseURL + "/download/" + assetName},
+			},
+		})
+	})
+	mux.HandleFunc("/download/SHA256SUMS.txt", func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		_, _ = io.WriteString(w, sumLine)
+	})
+	mux.HandleFunc("/download/"+assetName, func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		_, _ = w.Write(binBytes)
+	})
+	ts, tlsCfg := newMockTLSServer(t, mux)
+	baseURL = ts.URL
+
+	// 1. Symlink parent dir must be rejected before any lock/download/probe.
+	root := t.TempDir()
+	realDir := filepath.Join(root, "real")
+	if err := os.MkdirAll(realDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	symDir := filepath.Join(root, "symdir")
+	if err := os.Symlink(realDir, symDir); err == nil {
+		uSym := New(Options{
+			Role:           RoleClient,
+			CurrentVersion: "v1.0.0",
+			TargetPath:     filepath.Join(symDir, "rdp-broker-client"),
+			CachePath:      filepath.Join(root, "cache1.json"),
+			apiBaseURL:     ts.URL,
+			webBaseURL:     ts.URL,
+			tlsConfig:      tlsCfg,
+			allowedHosts:   []string{"127.0.0.1"},
+		})
+		if _, err := uSym.Update(context.Background(), "", ""); err == nil {
+			t.Fatal("Update accepted symlinked target directory, want rejection")
+		}
+	}
+
+	// 2. Symlink TargetPath leaf must be rejected with ErrSymlink before lock/probe.
+	realTarget := filepath.Join(realDir, "real-bin")
+	if err := os.WriteFile(realTarget, []byte("keep"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	symTarget := filepath.Join(realDir, "sym-bin")
+	if err := os.Symlink(realTarget, symTarget); err == nil {
+		uLeaf := New(Options{
+			Role:           RoleClient,
+			CurrentVersion: "v1.0.0",
+			TargetPath:     symTarget,
+			CachePath:      filepath.Join(root, "cache2.json"),
+			apiBaseURL:     ts.URL,
+			webBaseURL:     ts.URL,
+			tlsConfig:      tlsCfg,
+			allowedHosts:   []string{"127.0.0.1"},
+		})
+		if _, err := uLeaf.Update(context.Background(), "", ""); !errors.Is(err, securefile.ErrSymlink) {
+			t.Fatalf("Update(symlink leaf) err = %v, want ErrSymlink", err)
+		}
+	}
+
+	// 3. On Unix, world/group-writable targetDir and writable installed target fail closed.
+	if runtime.GOOS != "windows" {
+		writableDir := filepath.Join(root, "worldwritable")
+		if err := os.MkdirAll(writableDir, 0o777); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(writableDir, 0o777); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(writableDir, 0o700) })
+
+		uDir := New(Options{
+			Role:           RoleClient,
+			CurrentVersion: "v1.0.0",
+			TargetPath:     filepath.Join(writableDir, "rdp-broker-client"),
+			CachePath:      filepath.Join(root, "cache3.json"),
+			apiBaseURL:     ts.URL,
+			webBaseURL:     ts.URL,
+			tlsConfig:      tlsCfg,
+			allowedHosts:   []string{"127.0.0.1"},
+		})
+		if _, err := uDir.Update(context.Background(), "", ""); err == nil || (!errors.Is(err, securefile.ErrInsecurePermissions) && !strings.Contains(err.Error(), "unsafe permissions")) {
+			t.Fatalf("Update(0777 targetDir) err = %v, want unsafe permissions / ErrInsecurePermissions", err)
+		}
+
+		safeDir := filepath.Join(root, "safe")
+		if err := os.MkdirAll(safeDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		wwTarget := filepath.Join(safeDir, "rdp-broker-client")
+		if err := os.WriteFile(wwTarget, binBytes, 0o777); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(wwTarget, 0o777); err != nil {
+			t.Fatal(err)
+		}
+		uFile := New(Options{
+			Role:                         RoleClient,
+			CurrentVersion:               "v1.0.0",
+			TargetPath:                   wwTarget,
+			AllowUnknownInstalledVersion: true,
+			CachePath:                    filepath.Join(root, "cache4.json"),
+			apiBaseURL:                   ts.URL,
+			webBaseURL:                   ts.URL,
+			tlsConfig:                    tlsCfg,
+			allowedHosts:                 []string{"127.0.0.1"},
+		})
+		if _, err := uFile.Update(context.Background(), "", ""); !errors.Is(err, securefile.ErrInsecurePermissions) {
+			t.Fatalf("Update(0777 installed target) err = %v, want ErrInsecurePermissions", err)
+		}
+	}
+	if hits.Load() != 0 {
+		t.Fatalf("download endpoints hit %d times on rejected targets, want 0", hits.Load())
+	}
+}
+
+func TestUpdaterValidateURLRejectsPortAndUserinfo(t *testing.T) {
+	t.Parallel()
+
+	u := New(Options{Role: RoleClient, CurrentVersion: "v1.0.0"})
+	for _, bad := range []string{
+		"https://user:pass@github.com/bubbleofmoon/rdp-broker/releases/latest",
+		"https://token@api.github.com/repos/bubbleofmoon/rdp-broker/releases/latest",
+		"https://github.com:8443/bubbleofmoon/rdp-broker/releases/latest",
+		"https://objects.githubusercontent.com:8080/asset",
+	} {
+		if err := u.validateURLString(bad); err == nil {
+			t.Fatalf("validateURLString(%q) succeeded, want error", bad)
+		}
+	}
+	if err := u.validateURLString("https://github.com:443/bubbleofmoon/rdp-broker/releases/latest"); err != nil {
+		t.Fatalf("explicit :443 production URL failed: %v", err)
+	}
+
+	// Web fallback redirect checks host, repo prefix, query, and fragment.
+	for _, tc := range []struct {
+		name     string
+		location string
+	}{
+		{"wrong_host", "https://objects.githubusercontent.com/bubbleofmoon/rdp-broker/releases/tag/v2.0.0"},
+		{"wrong_repo", "/otherowner/otherrepo/releases/tag/v2.0.0"},
+		{"extra_query", "/bubbleofmoon/rdp-broker/releases/tag/v2.0.0?foo=bar"},
+		{"extra_fragment", "/bubbleofmoon/rdp-broker/releases/tag/v2.0.0#top"},
+	} {
+		t.Run("fallback_"+tc.name, func(t *testing.T) {
+			mux := http.NewServeMux()
+			mux.HandleFunc("/repos/bubbleofmoon/rdp-broker/releases/latest", func(w http.ResponseWriter, r *http.Request) {
+				w.WriteHeader(http.StatusTooManyRequests)
+			})
+			mux.HandleFunc("/bubbleofmoon/rdp-broker/releases/latest", func(w http.ResponseWriter, r *http.Request) {
+				http.Redirect(w, r, tc.location, http.StatusFound)
+			})
+			ts, tlsCfg := newMockTLSServer(t, mux)
+			ut := New(Options{
+				Role:           RoleClient,
+				CurrentVersion: "v1.0.0",
+				CachePath:      filepath.Join(t.TempDir(), "cache.json"),
+				apiBaseURL:     ts.URL,
+				webBaseURL:     ts.URL,
+				tlsConfig:      tlsCfg,
+				allowedHosts:   []string{"127.0.0.1"},
+			})
+			if _, err := ut.Check(context.Background(), "", true); err == nil {
+				t.Fatalf("fallback Check accepted %s (%q)", tc.name, tc.location)
+			}
+		})
+	}
+
+	// Semver precedence checks.
+	v2 := semver{major: 2, minor: 0, patch: 0}
+	v19 := semver{major: 1, minor: 9, patch: 9}
+	if !isNewerStable("v2.0.0-rc.1", v2) {
+		t.Fatal("v2.0.0-rc.1 should upgrade to v2.0.0")
+	}
+	if isNewerStable("v2.0.0-rc.1", v19) {
+		t.Fatal("v2.0.0-rc.1 must NOT downgrade to v1.9.9")
+	}
+	if isNewerStable("not-a-version", v2) {
+		t.Fatal("unparseable non-dev current version must fail closed (false)")
+	}
+	if !isNewerStable("dev", v2) {
+		t.Fatal("dev build should remain upgradable to v2.0.0")
+	}
+
+	// probeTargetVersion must accept prerelease versions just like isNewerStable.
+	ext := ""
+	if runtime.GOOS == "windows" {
+		ext = ".exe"
+	}
+	preBin := compileTestVersionBinary(t, filepath.Join(t.TempDir(), "pre"+ext), "rdp-broker-client v1.2.0-rc.1 (commit pre, built 2026-12-01)", 0)
+	preTarget := filepath.Join(t.TempDir(), "rdp-broker-client"+ext)
+	writeTestTargetBinary(t, preTarget, preBin)
+	uProbe := New(Options{Role: RoleClient, CurrentVersion: "v1.2.0-rc.1"})
+	probed, hasInstalled, err := uProbe.probeTargetVersion(context.Background(), preTarget)
+	if err != nil || !hasInstalled || probed != "v1.2.0-rc.1" {
+		t.Fatalf("probeTargetVersion(prerelease) = (%q, %v, %v), want (v1.2.0-rc.1, true, nil)", probed, hasInstalled, err)
+	}
+	if !isNewerStable(probed, semver{major: 1, minor: 2, patch: 0}) {
+		t.Fatalf("probed prerelease %q must be considered older than v1.2.0", probed)
+	}
+}
+
+func TestResolveLoopbackSOCKSAddrPinsLoopback(t *testing.T) {
+	t.Parallel()
+
+	pinned, err := resolveLoopbackSOCKSAddr(context.Background(), "localhost:1080")
+	if err != nil {
+		t.Fatalf("resolveLoopbackSOCKSAddr(localhost:1080): %v", err)
+	}
+	host, port, err := net.SplitHostPort(pinned)
+	if err != nil || port != "1080" {
+		t.Fatalf("SplitHostPort(%q) = (%q, %q, %v)", pinned, host, port, err)
+	}
+	ip := net.ParseIP(host)
+	if ip == nil || !ip.IsLoopback() {
+		t.Fatalf("pinned host %q is not a loopback IP", pinned)
+	}
+}
+
+func TestCleanupOldBinaryPreservesUnrelatedDotOldFiles(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	exe := filepath.Join(dir, "rdp-broker-client.exe")
+	if err := os.WriteFile(exe, []byte("bin"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	keepFiles := []string{
+		exe + ".keep.old",
+		exe + ".backup.old",
+		exe + ".12.34.56.old",
+		exe + "..old",
+		filepath.Join(dir, "other.exe.old"),
+	}
+	sweepFiles := []string{
+		exe + ".old",
+		exe + ".4242.old",
+		exe + ".4242.987654.old",
+	}
+	for _, p := range append(append([]string{}, keepFiles...), sweepFiles...) {
+		if err := os.WriteFile(p, []byte("x"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	if runtime.GOOS != "windows" {
+		// On POSIX CleanupOldBinary must be a no-op and remove nothing.
+		CleanupOldBinary(exe)
+		for _, p := range sweepFiles {
+			if _, err := os.Stat(p); err != nil {
+				t.Fatalf("POSIX CleanupOldBinary unexpectedly removed %s: %v", p, err)
+			}
+		}
+	}
+
+	cleanupOldBinaryForOS(exe, "windows")
+	for _, p := range sweepFiles {
+		if _, err := os.Stat(p); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("expected backup pattern %s to be removed, err=%v", p, err)
+		}
+	}
+	for _, p := range keepFiles {
+		if _, err := os.Stat(p); err != nil {
+			t.Fatalf("unrelated .old file %s was unexpectedly removed: %v", p, err)
+		}
 	}
 }

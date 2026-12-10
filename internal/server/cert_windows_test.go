@@ -729,6 +729,7 @@ func TestAutoPersistedKeyWindowsRejectsSymlinkAndNonOwner(t *testing.T) {
 }
 
 func TestOperatorSuppliedKeyWindowsDACLUntouched(t *testing.T) {
+	// 1. Key inheriting BUILTIN\Users:(R) must be rejected without mutating its DACL.
 	dir, _, usersSID := newParentDirWithUsersRead(t)
 	certPath := filepath.Join(dir, "operator-cert.pem")
 	keyPath := filepath.Join(dir, "operator-key.pem")
@@ -737,35 +738,145 @@ func TestOperatorSuppliedKeyWindowsDACLUntouched(t *testing.T) {
 	if !daclContainsSID(t, keyPath, usersSID) {
 		t.Fatalf("precondition failed: %q did not inherit BUILTIN\\Users", keyPath)
 	}
-
-	gotPin, err := ResolveCertPin(Config{
+	if _, err := ResolveCertPin(Config{
 		PSK:      []byte("psk"),
 		CertFile: certPath,
 		KeyFile:  keyPath,
-	})
-	if err != nil {
-		t.Fatalf("ResolveCertPin(operator key): %v", err)
-	}
-	if gotPin != wantPin {
-		t.Fatalf("pin = %s, want %s", gotPin, wantPin)
+	}); !errors.Is(err, securefile.ErrInsecurePermissions) {
+		t.Fatalf("ResolveCertPin(operator key with BUILTIN\\Users:(R)) err = %v, want ErrInsecurePermissions", err)
 	}
 	if !daclContainsSID(t, keyPath, usersSID) {
-		t.Fatalf("operator-supplied key %q had its BUILTIN\\Users ACE removed", keyPath)
+		t.Fatalf("rejected operator key %q had its BUILTIN\\Users ACE removed", keyPath)
 	}
-	winKey, err := securefile.ToWinLongPath(keyPath)
+
+	// 2. Operator key with a safe unprotected DACL (current user + SYSTEM + Administrators,
+	// no broad SIDs) must succeed and preserve SE_DACL_PROTECTED == 0 untouched.
+	safeDir := t.TempDir()
+	ownerSID := currentProcessUserSID(t)
+	systemSID, err := windows.CreateWellKnownSid(windows.WinLocalSystemSid)
 	if err != nil {
-		t.Fatalf("ToWinLongPath(%q): %v", keyPath, err)
+		t.Fatal(err)
+	}
+	adminsSID, err := windows.CreateWellKnownSid(windows.WinBuiltinAdministratorsSid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	setDirOwnerProtectedDACL(t, safeDir, ownerSID, windows.GENERIC_ALL)
+	ea := []windows.EXPLICIT_ACCESS{
+		{
+			AccessPermissions: windows.GENERIC_ALL,
+			AccessMode:        windows.SET_ACCESS,
+			Inheritance:       windows.OBJECT_INHERIT_ACE | windows.CONTAINER_INHERIT_ACE,
+			Trustee: windows.TRUSTEE{
+				TrusteeForm:  windows.TRUSTEE_IS_SID,
+				TrusteeType:  windows.TRUSTEE_IS_USER,
+				TrusteeValue: windows.TrusteeValueFromSID(ownerSID),
+			},
+		},
+		{
+			AccessPermissions: windows.GENERIC_ALL,
+			AccessMode:        windows.SET_ACCESS,
+			Inheritance:       windows.OBJECT_INHERIT_ACE | windows.CONTAINER_INHERIT_ACE,
+			Trustee: windows.TRUSTEE{
+				TrusteeForm:  windows.TRUSTEE_IS_SID,
+				TrusteeType:  windows.TRUSTEE_IS_WELL_KNOWN_GROUP,
+				TrusteeValue: windows.TrusteeValueFromSID(systemSID),
+			},
+		},
+		{
+			AccessPermissions: windows.GENERIC_ALL,
+			AccessMode:        windows.SET_ACCESS,
+			Inheritance:       windows.OBJECT_INHERIT_ACE | windows.CONTAINER_INHERIT_ACE,
+			Trustee: windows.TRUSTEE{
+				TrusteeForm:  windows.TRUSTEE_IS_SID,
+				TrusteeType:  windows.TRUSTEE_IS_ALIAS,
+				TrusteeValue: windows.TrusteeValueFromSID(adminsSID),
+			},
+		},
+	}
+	dirDACL, err := windows.ACLFromEntries(ea, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := windows.SetNamedSecurityInfo(safeDir, windows.SE_FILE_OBJECT, windows.DACL_SECURITY_INFORMATION|windows.PROTECTED_DACL_SECURITY_INFORMATION, nil, nil, dirDACL, nil); err != nil {
+		t.Fatal(err)
+	}
+	safeCert := filepath.Join(safeDir, "safe-cert.pem")
+	safeKey := filepath.Join(safeDir, "safe-key.pem")
+	wantSafePin := writeTestCertPairPEM(t, safeCert, safeKey)
+	_ = wantPin
+
+	gotPin, err := ResolveCertPin(Config{
+		PSK:      []byte("psk"),
+		CertFile: safeCert,
+		KeyFile:  safeKey,
+	})
+	if err != nil {
+		t.Fatalf("ResolveCertPin(safe unprotected operator key): %v", err)
+	}
+	if gotPin != wantSafePin {
+		t.Fatalf("pin = %s, want %s", gotPin, wantSafePin)
+	}
+	winKey, err := securefile.ToWinLongPath(safeKey)
+	if err != nil {
+		t.Fatalf("ToWinLongPath(%q): %v", safeKey, err)
 	}
 	sd, err := windows.GetNamedSecurityInfo(winKey, windows.SE_FILE_OBJECT, windows.DACL_SECURITY_INFORMATION)
 	if err != nil {
-		t.Fatalf("GetNamedSecurityInfo(%q): %v", keyPath, err)
+		t.Fatalf("GetNamedSecurityInfo(%q): %v", safeKey, err)
 	}
 	defer runtime.KeepAlive(sd)
 	control, _, err := sd.Control()
 	if err != nil {
-		t.Fatalf("sd.Control(%q): %v", keyPath, err)
+		t.Fatalf("sd.Control(%q): %v", safeKey, err)
 	}
 	if control&windows.SE_DACL_PROTECTED != 0 {
-		t.Fatalf("operator-supplied key %q unexpectedly had SE_DACL_PROTECTED set (control=%#x)", keyPath, control)
+		t.Fatalf("operator-supplied key %q unexpectedly had SE_DACL_PROTECTED set (control=%#x)", safeKey, control)
+	}
+
+	// 3. Explicit key inheriting a non-broad write ACE in %TEMP% must be rejected (no temp exemption for keys).
+	extraSID, err := windows.StringToSid("S-1-5-21-999999999-888888888-777777777-1234")
+	if err != nil {
+		t.Fatal(err)
+	}
+	tempParent := t.TempDir()
+	tempEA := []windows.EXPLICIT_ACCESS{
+		{
+			AccessPermissions: windows.GENERIC_ALL,
+			AccessMode:        windows.SET_ACCESS,
+			Inheritance:       windows.OBJECT_INHERIT_ACE | windows.CONTAINER_INHERIT_ACE,
+			Trustee: windows.TRUSTEE{
+				TrusteeForm:  windows.TRUSTEE_IS_SID,
+				TrusteeType:  windows.TRUSTEE_IS_USER,
+				TrusteeValue: windows.TrusteeValueFromSID(ownerSID),
+			},
+		},
+		{
+			AccessPermissions: windows.FILE_GENERIC_READ | windows.FILE_GENERIC_WRITE | windows.DELETE,
+			AccessMode:        windows.SET_ACCESS,
+			Inheritance:       windows.OBJECT_INHERIT_ACE | windows.CONTAINER_INHERIT_ACE,
+			Trustee: windows.TRUSTEE{
+				TrusteeForm:  windows.TRUSTEE_IS_SID,
+				TrusteeType:  windows.TRUSTEE_IS_USER,
+				TrusteeValue: windows.TrusteeValueFromSID(extraSID),
+			},
+		},
+	}
+	tempParentDACL, err := windows.ACLFromEntries(tempEA, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := windows.SetNamedSecurityInfo(tempParent, windows.SE_FILE_OBJECT, windows.DACL_SECURITY_INFORMATION, nil, nil, tempParentDACL, nil); err != nil {
+		t.Fatalf("SetNamedSecurityInfo(%q): %v", tempParent, err)
+	}
+	tempWriteCert := filepath.Join(tempParent, "temp-write-cert.pem")
+	tempInheritKey := filepath.Join(tempParent, "inherited-key.pem")
+	_ = writeTestCertPairPEM(t, tempWriteCert, tempInheritKey)
+	if _, err := ResolveCertPin(Config{
+		PSK:      []byte("psk"),
+		CertFile: tempWriteCert,
+		KeyFile:  tempInheritKey,
+	}); !errors.Is(err, securefile.ErrInsecurePermissions) {
+		t.Fatalf("ResolveCertPin(key with inherited write ACE in %%TEMP%%) err = %v, want ErrInsecurePermissions", err)
 	}
 }

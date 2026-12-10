@@ -47,8 +47,10 @@ func (m Model) View() string {
 
 func (m Model) renderHeader(snap client.ClientStatusSnapshot, innerW int) string {
 	lvl := "info"
+	var redactor *obs.Redactor
 	if store := m.client.LogStore(); store != nil {
 		lvl = strings.ToLower(store.Level().String())
+		redactor = store.Redactor()
 	}
 	pins := "none"
 	if snap.Insecure {
@@ -74,6 +76,7 @@ func (m Model) renderHeader(snap client.ClientStatusSnapshot, innerW int) string
 	if ver == "" {
 		ver = version.Version
 	}
+	ver = redactor.StripSecrets(ver)
 	top := titleStyle.Render(fmt.Sprintf("rdp-broker-client (%s)", obs.SanitizeTerminal(ver)))
 	if attach {
 		top += " " + badgeAttachStyle.Render("ATTACH")
@@ -285,6 +288,9 @@ func (m Model) renderSpeedTestDrawer(redactor *obs.Redactor, innerW int) string 
 		msg := m.speedProgress.Message
 		if msg == "" {
 			msg = "Running built-in speed & latency test..."
+		}
+		if redactor != nil {
+			msg = redactor.RedactText(msg, m.privacy)
 		}
 		elapsed := formatWaitElapsed(m.speedStartedAt, m.clockNow())
 		line := fmt.Sprintf("%s %s  Phase %d/%d: %s%s",

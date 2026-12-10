@@ -29,6 +29,8 @@ const (
 	maxLogSyncPages       = 10
 	maxJSONResponseBytes  = 8 << 20
 	maxStreamLineBytes    = 4 << 20
+	maxStreamTotalBytes   = 16 << 20
+	maxStreamEvents       = 4096
 	maxDrainResponseBytes = 64 << 10
 )
 
@@ -37,6 +39,9 @@ var (
 	ErrUnauthorized = errors.New("admin API unauthorized")
 	// ErrForbidden indicates an HTTP 403 Forbidden Admin API response.
 	ErrForbidden = errors.New("admin API forbidden")
+	// ErrStopStream may be returned by a PostNDJSON line callback to stop
+	// consuming the NDJSON response cleanly without error.
+	ErrStopStream = errors.New("stop NDJSON stream")
 )
 
 // StatusError captures a non-2xx HTTP response from an Admin API server.
@@ -809,21 +814,33 @@ func (c *Client) postNDJSON(ctx context.Context, reqPath string, reqBody any, on
 		return snap, c.formatStatusError(resp.StatusCode, body)
 	}
 
-	scanner := bufio.NewScanner(resp.Body)
+	lr := &io.LimitedReader{R: resp.Body, N: maxStreamTotalBytes + 1}
+	scanner := bufio.NewScanner(lr)
 	scanner.Buffer(make([]byte, 0, 64*1024), maxStreamLineBytes)
+	events := 0
 	for scanner.Scan() {
 		line := bytes.TrimSpace(scanner.Bytes())
 		if len(line) == 0 {
 			continue
 		}
+		events++
+		if events > maxStreamEvents {
+			return snap, fmt.Errorf("NDJSON stream exceeded %d events", maxStreamEvents)
+		}
 		if onLine != nil {
 			if err := onLine(line); err != nil {
+				if errors.Is(err, ErrStopStream) {
+					return snap, nil
+				}
 				return snap, err
 			}
 		}
 	}
 	if err := scanner.Err(); err != nil {
 		return snap, c.redactErr(err)
+	}
+	if lr.N <= 0 {
+		return snap, fmt.Errorf("NDJSON stream exceeded %d bytes", maxStreamTotalBytes)
 	}
 	drain = true
 	return snap, nil

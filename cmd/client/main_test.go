@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -28,6 +29,41 @@ import (
 	"github.com/bubbleofmoon/rdp-broker/internal/updater"
 	"github.com/bubbleofmoon/rdp-broker/internal/version"
 )
+
+func TestRunClientExitsOnUnexpectedListenerClose(t *testing.T) {
+	for _, mode := range []string{"off", "on"} {
+		t.Run(mode, func(t *testing.T) {
+			deps := clientRunnerDeps{
+				listenTCP: func(network, address string) (net.Listener, error) {
+					ln, err := net.Listen(network, address)
+					if err != nil {
+						return nil, err
+					}
+					return ln, ln.Close()
+				},
+				runTUI: func(ctx context.Context, _ tui.Client, _ tui.Options) error {
+					<-ctx.Done()
+					return ctx.Err()
+				},
+			}
+			var stderr bytes.Buffer
+			sigCh := make(chan os.Signal, 1)
+			done := make(chan int, 1)
+			args := []string{"-server", "127.0.0.1:1", "-socks", "127.0.0.1:0", "-psk", "test-client-psk", "-insecure", "-tui", mode}
+			go func() { done <- runClientWithDeps(args, io.Discard, &stderr, sigCh, deps) }()
+			select {
+			case code := <-done:
+				if code != 1 || !strings.Contains(stderr.String(), "SOCKS5 listener failed") {
+					t.Fatalf("exit code = %d, stderr = %q", code, stderr.String())
+				}
+			case <-time.After(5 * time.Second):
+				sigCh <- os.Interrupt
+				<-done
+				t.Fatal("client did not exit without an OS signal")
+			}
+		})
+	}
+}
 
 func TestClientCLIFailClosedAndFlags(t *testing.T) {
 	const p1 = "sha256:ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
@@ -121,7 +157,7 @@ func TestClientCLIPSKPrecedenceAndErrors(t *testing.T) {
 	t.Run("psk_file_precedence_and_errors", func(t *testing.T) {
 		t.Setenv("RDP_BROKER_PSK", "env-client-psk")
 		pskPath := filepath.Join(t.TempDir(), "client.psk")
-		if err := os.WriteFile(pskPath, []byte("file-client-psk\n"), 0o600); err != nil {
+		if err := securefile.WriteOwnerOnlyFile(pskPath, []byte("file-client-psk\n")); err != nil {
 			t.Fatal(err)
 		}
 		cfg, err := parseClientArgs([]string{"-insecure", "-psk", "flag-client-psk", "-psk-file", pskPath}, io.Discard)
@@ -136,7 +172,7 @@ func TestClientCLIPSKPrecedenceAndErrors(t *testing.T) {
 			t.Fatal("expected error for missing -psk-file")
 		}
 		emptyPath := filepath.Join(t.TempDir(), "empty.psk")
-		if err := os.WriteFile(emptyPath, []byte("\r\n"), 0o600); err != nil {
+		if err := securefile.WriteOwnerOnlyFile(emptyPath, []byte("\r\n")); err != nil {
 			t.Fatal(err)
 		}
 		if _, err := parseClientArgs([]string{"-insecure", "-psk-file", emptyPath}, io.Discard); err == nil {
@@ -590,7 +626,7 @@ func TestClientCLIDaemonAndStopFlagValidation(t *testing.T) {
 		}
 
 		tokPath := filepath.Join(t.TempDir(), "admin.tok")
-		if err := os.WriteFile(tokPath, []byte("file-admin-tok\n"), 0o600); err != nil {
+		if err := securefile.WriteOwnerOnlyFile(tokPath, []byte("file-admin-tok\n")); err != nil {
 			t.Fatal(err)
 		}
 		optsFile, err := parseClientCLI([]string{"-insecure", "-psk", "daemon-test-psk", "-daemon", "-admin-token", "flag-admin-tok", "-admin-token-file", tokPath}, io.Discard)
@@ -959,7 +995,7 @@ func TestClientCLIAttachFlagsAndErrors(t *testing.T) {
 		}
 
 		tokPath := filepath.Join(t.TempDir(), "attach.tok")
-		if err := os.WriteFile(tokPath, []byte("file-attach-tok\n"), 0o600); err != nil {
+		if err := securefile.WriteOwnerOnlyFile(tokPath, []byte("file-attach-tok\n")); err != nil {
 			t.Fatal(err)
 		}
 		optsFile, err := parseClientCLI([]string{"-attach", "-admin", "127.0.0.1:9191", "-admin-token-file", tokPath}, io.Discard)
@@ -1778,41 +1814,51 @@ func TestClientCLIAutostartAndAdapter(t *testing.T) {
 	if _, err := mgrAttach.SaveLinkFile("", sampleLink); err != nil {
 		t.Fatal(err)
 	}
-	driveAutostartPressB := func(ctx context.Context, tc tui.Client, opts tui.Options) error {
-		// Drive real tui.Model in attach mode to verify SOCKSAddr / AllowNonLoopbackSOCKS flow end-to-end.
-		opts.TickInterval = time.Hour
-		opts.NoUpdateCheck = true
-		m := tui.NewModel(tc, opts)
-		var drive func(tea.Cmd)
-		drive = func(c tea.Cmd) {
-			if c == nil {
-				return
-			}
-			msg := c()
-			if msg == nil {
-				return
-			}
-			if batch, ok := msg.(tea.BatchMsg); ok {
-				for _, sub := range batch {
-					drive(sub)
+	driveAutostartPressB := func(confirm bool) func(context.Context, tui.Client, tui.Options) error {
+		return func(ctx context.Context, tc tui.Client, opts tui.Options) error {
+			// Drive real tui.Model in attach mode to verify SOCKSAddr / AllowNonLoopbackSOCKS flow end-to-end.
+			opts.TickInterval = time.Hour
+			opts.NoUpdateCheck = true
+			m := tui.NewModel(tc, opts)
+			var drive func(tea.Cmd)
+			drive = func(c tea.Cmd) {
+				if c == nil {
+					return
 				}
-				return
+				msg := c()
+				if msg == nil {
+					return
+				}
+				if batch, ok := msg.(tea.BatchMsg); ok {
+					for _, sub := range batch {
+						drive(sub)
+					}
+					return
+				}
+				next, nextCmd := m.Update(msg)
+				m = next.(tui.Model)
+				drive(nextCmd)
 			}
-			next, nextCmd := m.Update(msg)
+			next, cmd := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'b'}})
 			m = next.(tui.Model)
-			drive(nextCmd)
+			drive(cmd)
+			if confirm {
+				if !strings.Contains(m.View(), "0.0.0.0:1080") {
+					return fmt.Errorf("expected non-loopback confirmation prompt mentioning 0.0.0.0:1080, got view:\n%s", m.View())
+				}
+				next, cmd = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'y'}})
+				m = next.(tui.Model)
+				drive(cmd)
+			}
+			return nil
 		}
-		next, cmd := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'b'}})
-		m = next.(tui.Model)
-		drive(cmd)
-		return nil
 	}
 
 	out.Reset()
 	errBuf.Reset()
 	if code := runClientWithDeps([]string{"-attach", "-state-file=", "-admin", adminAddr, "-admin-token", attachTok}, &out, &errBuf, nil, clientRunnerDeps{
 		newAutostart: func() *autostart.Manager { return mgrAttach },
-		runTUI:       driveAutostartPressB,
+		runTUI:       driveAutostartPressB(false),
 	}); code != 0 {
 		t.Fatalf("attach non-loopback fail-closed TUI flow exited %d; stderr=%s", code, errBuf.String())
 	}
@@ -1821,9 +1867,21 @@ func TestClientCLIAutostartAndAdapter(t *testing.T) {
 	}
 
 	daemonAllowNonLoopback.Store(true)
+	out.Reset()
+	errBuf.Reset()
+	if code := runClientWithDeps([]string{"-attach", "-state-file=", "-admin", adminAddr, "-admin-token", attachTok}, &out, &errBuf, nil, clientRunnerDeps{
+		newAutostart: func() *autostart.Manager { return mgrAttach },
+		runTUI:       driveAutostartPressB(false),
+	}); code != 0 {
+		t.Fatalf("attach non-loopback unconfirmed TUI flow exited %d; stderr=%s", code, errBuf.String())
+	}
+	if runnerAttachNonLoop.lastTaskXML != "" {
+		t.Fatalf("expected unconfirmed non-loopback attach not to register task before y confirmation:\n%s", runnerAttachNonLoop.lastTaskXML)
+	}
+
 	depsAttachNonLoop := clientRunnerDeps{
 		newAutostart: func() *autostart.Manager { return mgrAttach },
-		runTUI:       driveAutostartPressB,
+		runTUI:       driveAutostartPressB(true),
 	}
 	out.Reset()
 	errBuf.Reset()
@@ -1990,10 +2048,10 @@ func TestClientStaleStateFileWithLiveNonOwnerPID(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if err := os.WriteFile(statePath, raw, 0o600); err != nil {
+			if err := securefile.WriteOwnerOnlyFile(statePath, raw); err != nil {
 				t.Fatal(err)
 			}
-			if err := os.WriteFile(statePath+".lock", nil, 0o600); err != nil {
+			if err := securefile.WriteOwnerOnlyFile(statePath+".lock", nil); err != nil {
 				t.Fatal(err)
 			}
 
@@ -2154,5 +2212,29 @@ func TestClientCLIAutostartSaveLinkAndStartModes(t *testing.T) {
 	}
 	if !strings.Contains(out.String(), "autostart link saved (link_file="+cliLink+")") {
 		t.Fatalf("unexpected -autostart=save-link -link stdout: %q", out.String())
+	}
+}
+
+func TestClientCLISanitizesFlagAndStartupSecrets(t *testing.T) {
+	const leakLink = "rdpbroker://flag-secret-psk@203.0.113.10:3389?pin=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+	const leakTok = "flag-secret-admin-tok"
+	t.Setenv("RDP_BROKER_LINK", "")
+	t.Setenv("RDP_BROKER_PSK", "")
+	t.Setenv("RDP_BROKER_ADMIN_TOKEN", "")
+
+	var flagOut bytes.Buffer
+	if _, err := parseClientCLI([]string{"-link", leakLink, "-admin-token", leakTok, "-unknown-flag"}, &flagOut); err == nil {
+		t.Fatal("expected parse error for -unknown-flag")
+	}
+	if strings.Contains(flagOut.String(), "flag-secret-psk") || strings.Contains(flagOut.String(), leakTok) {
+		t.Fatalf("flag output leaked secrets:\n%s", flagOut.String())
+	}
+
+	var out, errBuf bytes.Buffer
+	if code := runClient([]string{"-attach", "-state-file=", "-admin", "127.0.0.1:1", "-admin-token", leakTok, "-tui=off"}, &out, &errBuf, nil); code == 0 {
+		t.Fatal("expected attach failure for -tui=off or unreachable admin")
+	}
+	if strings.Contains(errBuf.String(), leakTok) {
+		t.Fatalf("startup stderr leaked admin token:\n%s", errBuf.String())
 	}
 }

@@ -292,3 +292,51 @@ func TestClientSnapshotAllowNonLoopbackSOCKS(t *testing.T) {
 		t.Fatal("decoded.AllowNonLoopbackSOCKS = false, want true")
 	}
 }
+
+func TestClientSnapshotRedactedNormalizesUnknownEnums(t *testing.T) {
+	t.Parallel()
+	snap := ClientStatusSnapshot{
+		State:             "connecting to internal.example:3389",
+		LastErrorCategory: "dial failed at 192.0.2.15",
+	}
+	for _, privacy := range []bool{false, true} {
+		got := snap.Redacted(nil, privacy)
+		if got.State != "unknown" || got.LastErrorCategory != "unknown" {
+			t.Fatalf("privacy=%t: state=%q category=%q, want unknown", privacy, got.State, got.LastErrorCategory)
+		}
+	}
+}
+
+func TestClientSnapshotRedactedUnconditionallyStripsSecrets(t *testing.T) {
+	t.Parallel()
+
+	const secret = "super-secret-telemetry-psk"
+	r := &obs.Redactor{}
+	r.RegisterSecretString(secret)
+
+	snap := ClientStatusSnapshot{
+		Version:      "v1.0.0+" + secret,
+		LogLevel:     "debug-" + secret,
+		SessionIDHex: "deadbeef-" + secret,
+		Streams: []StreamSnapshot{
+			{ID: 1, Target: "target-" + secret + ".example:443"},
+		},
+		RecentStreams: []RecentStreamSnapshot{
+			{ID: 2, Target: "recent-" + secret + ".example:80", Outcome: "err=" + secret},
+		},
+	}
+
+	got := snap.Redacted(r, false)
+	for _, field := range []string{
+		got.Version,
+		got.LogLevel,
+		got.SessionIDHex,
+		got.Streams[0].Target,
+		got.RecentStreams[0].Target,
+		got.RecentStreams[0].Outcome,
+	} {
+		if strings.Contains(field, secret) {
+			t.Fatalf("Redacted(r, false) leaked secret in %q", field)
+		}
+	}
+}

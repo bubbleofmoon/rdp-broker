@@ -15,8 +15,14 @@ import (
 // Calling the returned CancelFunc cancels the context and waits for the signal
 // watcher goroutine (if any) to exit so callers do not leak goroutines.
 func SignalContext(sigCh <-chan os.Signal) (context.Context, context.CancelFunc) {
+	return SignalOrDoneContext(sigCh, nil)
+}
+
+// SignalOrDoneContext cancels on a signal or when shutdown starts. Its cancel
+// function waits for the watcher to exit.
+func SignalOrDoneContext(sigCh <-chan os.Signal, doneCh <-chan struct{}) (context.Context, context.CancelFunc) {
 	ctx, cancel := context.WithCancel(context.Background())
-	if sigCh == nil {
+	if sigCh == nil && doneCh == nil {
 		return ctx, cancel
 	}
 	done := make(chan struct{})
@@ -24,6 +30,8 @@ func SignalContext(sigCh <-chan os.Signal) (context.Context, context.CancelFunc)
 		defer close(done)
 		select {
 		case <-sigCh:
+			cancel()
+		case <-doneCh:
 			cancel()
 		case <-ctx.Done():
 		}

@@ -150,7 +150,7 @@ func TestReplayGuardPersistenceCompactionAndCrashTail(t *testing.T) {
 	boundaryLine := "112233445566778899aabbcc 1759999940\n" // 60s before curNow (retained)
 	corruptTail := "deadbeef1234"                           // truncated mid-write without newline
 	combined := liveLine + expiredLine + boundaryLine + corruptTail
-	if err := os.WriteFile(replayPath, []byte(combined), 0o600); err != nil {
+	if err := securefile.WriteOwnerOnlyFile(replayPath, []byte(combined)); err != nil {
 		t.Fatal(err)
 	}
 
@@ -327,7 +327,7 @@ func TestReplayGuardRuntimeCompactionBoundsDiskGrowth(t *testing.T) {
 	// so it loads and survives initial compaction).
 	expiringTS := baseNow.Add(-45 * time.Second).Unix()
 	const expiringNonce = "abcdef0123456789abcdef01"
-	if err := os.WriteFile(replayPath, []byte(fmt.Sprintf("%s %d\n", expiringNonce, expiringTS)), 0o600); err != nil {
+	if err := securefile.WriteOwnerOnlyFile(replayPath, []byte(fmt.Sprintf("%s %d\n", expiringNonce, expiringTS))); err != nil {
 		t.Fatal(err)
 	}
 
@@ -410,16 +410,12 @@ func TestReplayGuardCompactionFailureResilience(t *testing.T) {
 		ReplayFile:       replayPath,
 		CompactThreshold: 2,
 		Slog:             slogger,
-		compactFn: func(path string) error {
+		replaceFn: func(tmpPath, path string) error {
 			call := compactCalls.Add(1)
 			if failFirstCompact && call == 1 {
 				return errors.New("simulated rename failure")
 			}
-			var buf bytes.Buffer
-			if data, rerr := os.ReadFile(path); rerr == nil {
-				buf.Write(data)
-			}
-			return os.WriteFile(path, buf.Bytes(), 0o600)
+			return securefile.ReplaceFileDurable(tmpPath, path)
 		},
 	})
 	if err != nil {
@@ -550,7 +546,7 @@ func TestReplayGuardCompactionPersistsAcrossRestartAndLeavesNoTempFiles(t *testi
 		t.Fatalf("ReadDir(%q): %v", dir, err)
 	}
 	for _, ent := range entries {
-		if ent.Name() != "replay.log" {
+		if ent.Name() != "replay.log" && ent.Name() != "replay.log.lock" {
 			t.Fatalf("unexpected leftover file %q after durable compaction", ent.Name())
 		}
 	}
@@ -755,9 +751,9 @@ func TestReplayGuardReplaceFileDurableAndCompactionFailureHandling(t *testing.T)
 	}
 }
 
-func TestReplayGuardSymlinkDotDotUsesOSParentDir(t *testing.T) {
+func TestReplayGuardRejectsSymlinkDotDotParentDir(t *testing.T) {
 	if runtime.GOOS == "windows" {
-		t.Skip("POSIX symlink/.. OS-parent resolution applies to non-Windows kernels")
+		t.Skip("POSIX symlink/.. parent test applies to non-Windows kernels")
 	}
 	base := t.TempDir()
 	realDir := filepath.Join(base, "real")
@@ -774,43 +770,19 @@ func TestReplayGuardSymlinkDotDotUsesOSParentDir(t *testing.T) {
 		t.Skipf("os.Symlink unavailable: %v", err)
 	}
 
-	// Make linkDir read-only on non-Windows so lexical filepath.Dir(replayPath)
-	// would fail to create temp files in linkDir, whereas OS-order rawParentDir
-	// resolves to realDir.
-	if runtime.GOOS != "windows" {
-		if err := os.Chmod(linkDir, 0o500); err != nil {
-			t.Fatal(err)
-		}
-		t.Cleanup(func() { _ = os.Chmod(linkDir, 0o700) })
-	}
-
 	rawReplayPath := sym + string(filepath.Separator) + ".." + string(filepath.Separator) + "replay.log"
 	psk := []byte("symlink-dotdot-replay-psk")
-	rg, err := newReplayGuard(psk, replayGuardOptions{
+	if _, err := newReplayGuard(psk, replayGuardOptions{
 		ReplayFile:       rawReplayPath,
 		CompactThreshold: 1,
-	})
-	if err != nil {
-		t.Fatalf("newReplayGuard(%q): %v", rawReplayPath, err)
+	}); err == nil {
+		t.Fatalf("newReplayGuard(%q) succeeded across symlinked ancestor, want rejection", rawReplayPath)
 	}
-	defer rg.Close()
-
-	h := testClientHelloHandshake(t, "")
-	tok, err := proto.GenerateKnock(psk, h)
-	if err != nil {
-		t.Fatal(err)
-	}
-	copy(h[6:38], tok)
-	if got := rg.VerifyDetailed(h); got != knockOK {
-		t.Fatalf("VerifyDetailed = %v, want knockOK", got)
-	}
-	rg.Close()
-
-	if _, err := os.Stat(filepath.Join(realDir, "replay.log")); err != nil {
-		t.Fatalf("expected replay ledger at OS parent %s: %v", filepath.Join(realDir, "replay.log"), err)
+	if _, err := os.Stat(filepath.Join(realDir, "replay.log")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("unexpected replay ledger in realDir: err=%v", err)
 	}
 	if _, err := os.Stat(filepath.Join(linkDir, "replay.log")); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("unexpected replay ledger in lexical parent %s: err=%v", filepath.Join(linkDir, "replay.log"), err)
+		t.Fatalf("unexpected replay ledger in linkDir: err=%v", err)
 	}
 }
 
@@ -1057,7 +1029,7 @@ func TestReplayGuardSlowCompactionPersistsConcurrentKnocksAcrossRestart(t *testi
 		t.Fatalf("ReadDir(%q): %v", dir, err)
 	}
 	for _, ent := range entries {
-		if ent.Name() != "replay.log" {
+		if ent.Name() != "replay.log" && ent.Name() != "replay.log.lock" {
 			t.Fatalf("unexpected leftover file %q after compaction", ent.Name())
 		}
 	}
@@ -1138,7 +1110,7 @@ func TestReplayGuardFailedCompactionLeaksNoTempFilesAndSyncFailureClearsInFlight
 		t.Fatalf("ReadDir(%q): %v", dir, err)
 	}
 	for _, ent := range entries {
-		if ent.Name() != "replay.log" {
+		if ent.Name() != "replay.log" && ent.Name() != "replay.log.lock" {
 			t.Fatalf("leaked temp file %q after failed compaction", ent.Name())
 		}
 	}
@@ -1463,7 +1435,7 @@ func TestReplayGuardUnrecoverablePartialWriteCompactsAndSurvivesRestart(t *testi
 			}
 			return f.Write(b)
 		},
-		truncatePathFn: func(string, int64) error {
+		truncatePathFn: func(*os.File, string, int64) error {
 			return errors.New("simulated path truncate failure")
 		},
 	})
@@ -1620,7 +1592,7 @@ func TestReplayGuardSyncFailureTruncatesAndRecovers(t *testing.T) {
 				}
 				return f.Sync()
 			},
-			truncatePathFn: func(string, int64) error {
+			truncatePathFn: func(*os.File, string, int64) error {
 				return errors.New("simulated path truncate failure")
 			},
 			replaceFn: func(tmpPath, dstPath string) error {
@@ -1692,7 +1664,7 @@ func TestReplayGuardNeedsRecoveryCompactsBeforeNextAppend(t *testing.T) {
 			}
 			return f.Write(b)
 		},
-		truncatePathFn: func(string, int64) error {
+		truncatePathFn: func(*os.File, string, int64) error {
 			return errors.New("simulated path truncate failure")
 		},
 		replaceFn: func(tmpPath, dstPath string) error {
@@ -1793,6 +1765,206 @@ func TestReplayGuardNeedsRecoveryCompactsBeforeNextAppend(t *testing.T) {
 	for i, h := range [][]byte{h2, h3} {
 		if got := rgReopened.VerifyDetailed(h); got != knockOK {
 			t.Fatalf("reopened uncommitted knock %d = %v, want knockOK", i, got)
+		}
+	}
+}
+
+func TestReplayGuardSecondInstanceFailsClosedWhileFirstActive(t *testing.T) {
+	psk := []byte("replay-lock-contention-psk")
+	replayPath := filepath.Join(t.TempDir(), "replay.log")
+
+	rg1, err := newReplayGuard(psk, replayGuardOptions{ReplayFile: replayPath})
+	if err != nil {
+		t.Fatalf("newReplayGuard(first): %v", err)
+	}
+	if _, err := newReplayGuard(psk, replayGuardOptions{ReplayFile: replayPath}); !errors.Is(err, securefile.ErrLockContention) {
+		rg1.Close()
+		t.Fatalf("newReplayGuard(second while first open) = %v, want ErrLockContention", err)
+	}
+	rg1.Close()
+
+	rg2, err := newReplayGuard(psk, replayGuardOptions{ReplayFile: replayPath})
+	if err != nil {
+		t.Fatalf("newReplayGuard(after Close): %v", err)
+	}
+	rg2.Close()
+}
+
+func TestLoadReplayLinesRejectsMalformedNewlineTerminatedLastLine(t *testing.T) {
+	t.Parallel()
+
+	now := time.Unix(1700000000, 0)
+	rg := &replayGuard{seen: make(map[[12]byte]int64)}
+	validLine := fmt.Sprintf("%024x %d\n", 1, now.Unix())
+
+	if err := rg.loadReplayLines([]byte(validLine+"bad\n"), now.Unix()-60); err == nil {
+		t.Fatal("loadReplayLines(bad\\n) = nil, want error for newline-terminated malformed line")
+	}
+	if err := rg.loadReplayLines([]byte(validLine+"bad\n\r"), now.Unix()-60); err == nil {
+		t.Fatal("loadReplayLines(bad\\n\\r) = nil, want error for newline-terminated malformed line before \\r")
+	}
+	rg2 := &replayGuard{seen: make(map[[12]byte]int64)}
+	if err := rg2.loadReplayLines([]byte(validLine+"partial"), now.Unix()-60); err != nil {
+		t.Fatalf("loadReplayLines(unterminated torn tail) = %v, want nil", err)
+	}
+	if len(rg2.seen) != 1 {
+		t.Fatalf("seen count = %d, want 1", len(rg2.seen))
+	}
+	// Blank newline-terminated records must be rejected rather than silently accepted.
+	for _, blankCase := range []string{"\n", "\r\n", validLine + "\n", validLine + "\r\n\n"} {
+		rgBlank := &replayGuard{seen: make(map[[12]byte]int64)}
+		if err := rgBlank.loadReplayLines([]byte(blankCase), now.Unix()-60); err == nil {
+			t.Fatalf("loadReplayLines(%q) = nil, want error for blank terminated line", blankCase)
+		}
+	}
+}
+
+func TestReplayGuardPreservesReplacementOnIdentityMismatch(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	replayPath := filepath.Join(dir, "replay.log")
+	if err := securefile.WriteOwnerOnlyFile(replayPath, []byte("original replay file")); err != nil {
+		t.Fatal(err)
+	}
+
+	// Recreate the identities seen by recovery after the log path is replaced.
+	originalPath := filepath.Join(dir, "original.log")
+	if err := os.Rename(replayPath, originalPath); err != nil {
+		t.Fatal(err)
+	}
+	openOriginal, err := os.Open(originalPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer openOriginal.Close()
+	sentinel := []byte("unrelated read-only replacement\n")
+	if err := os.WriteFile(replayPath, sentinel, 0o400); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(replayPath, 0o600) })
+	rg := &replayGuard{
+		file:           openOriginal,
+		filePath:       replayPath,
+		truncatePathFn: securefile.TruncateOpenFileNoFollow,
+		replaceFn:      securefile.ReplaceFileDurable,
+	}
+	rg.recoverFailedBatchWrite(true, 0, "write")
+	if !errors.Is(rg.persistFatalErr, securefile.ErrFileIdentityChanged) {
+		t.Fatalf("persistence error = %v, want ErrFileIdentityChanged", rg.persistFatalErr)
+	}
+	if err := rg.ensureAppendFile(); !errors.Is(err, securefile.ErrFileIdentityChanged) {
+		t.Fatalf("reopening append file = %v, want ErrFileIdentityChanged", err)
+	}
+	gotBytes, err := os.ReadFile(replayPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(gotBytes, sentinel) {
+		t.Fatalf("replacement file at %q was modified/overwritten: got=%q want=%q", replayPath, gotBytes, sentinel)
+	}
+}
+
+func TestReplayGuardCompactionPreservesReplacedLedger(t *testing.T) {
+	t.Parallel()
+	const sentinel = "replacement ledger"
+	for _, threshold := range []bool{true, false} {
+		name := "missing_offset_recovery"
+		if threshold {
+			name = "threshold"
+		}
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			path, original := filepath.Join(dir, "replay.log"), filepath.Join(dir, "original.log")
+			psk := []byte("compaction-identity-test")
+			var replacements atomic.Int32
+			replaceFn := func(staged, target string) error {
+				replacements.Add(1)
+				return securefile.ReplaceFileDurable(staged, target)
+			}
+			var rg *replayGuard
+			if threshold {
+				var err error
+				rg, err = newReplayGuard(psk, replayGuardOptions{ReplayFile: path, CompactThreshold: 1, replaceFn: replaceFn})
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer rg.Close()
+			} else if err := securefile.WriteOwnerOnlyFile(path, []byte("original ledger")); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Rename(path, original); err != nil {
+				t.Fatal(err)
+			}
+			if err := securefile.WriteOwnerOnlyFile(path, []byte(sentinel)); err != nil {
+				t.Fatal(err)
+			}
+			if threshold {
+				// The first knock reaches threshold compaction. The next batch
+				// synchronizes with completion and must fail closed.
+				_ = rg.VerifyDetailed(makeValidKnock(t, psk))
+				if got := rg.VerifyDetailed(makeValidKnock(t, psk)); got != knockPersistError {
+					t.Fatalf("knock after replacement = %v, want persistence error", got)
+				}
+			} else {
+				f, err := os.Open(original)
+				if err != nil {
+					t.Fatal(err)
+				}
+				info, statErr := f.Stat()
+				if err := errors.Join(statErr, f.Close()); err != nil {
+					t.Fatal(err)
+				}
+				rg = &replayGuard{file: f, fileInfo: info, filePath: path, replaceFn: replaceFn}
+				rg.recoverFailedBatchWrite(false, 0, "write")
+				if err := rg.ensureAppendFile(); !errors.Is(err, securefile.ErrFileIdentityChanged) {
+					t.Fatalf("append after missing-offset recovery = %v, want identity error", err)
+				}
+			}
+			if !errors.Is(rg.persistFatalErr, securefile.ErrFileIdentityChanged) || replacements.Load() != 0 {
+				t.Fatalf("fatal error = %v, replace calls = %d", rg.persistFatalErr, replacements.Load())
+			}
+			if got, err := os.ReadFile(path); err != nil || string(got) != sentinel {
+				t.Fatalf("replacement modified: %q, %v", got, err)
+			}
+			if staged, err := filepath.Glob(filepath.Join(dir, ".rdp-broker-replay-*")); err != nil || len(staged) != 0 {
+				t.Fatalf("staged replay files after refusal: %v, %v", staged, err)
+			}
+		})
+	}
+}
+
+func TestReplayGuardRejectsInsecureExistingFile(t *testing.T) {
+	t.Parallel()
+	path := filepath.Join(t.TempDir(), "replay.log")
+	original := []byte("untrusted data")
+	if err := os.WriteFile(path, original, 0o666); err != nil {
+		t.Fatal(err)
+	}
+	if runtime.GOOS != "windows" {
+		if err := os.Chmod(path, 0o666); err != nil {
+			t.Fatal(err)
+		}
+	}
+	rg, err := newReplayGuard([]byte("test-psk"), replayGuardOptions{ReplayFile: path})
+	if rg != nil {
+		rg.Close()
+	}
+	if !errors.Is(err, securefile.ErrInsecurePermissions) {
+		t.Fatalf("newReplayGuard error = %v, want ErrInsecurePermissions", err)
+	}
+	if got, err := os.ReadFile(path); err != nil || !bytes.Equal(got, original) {
+		t.Fatalf("insecure file changed: %q, %v", got, err)
+	}
+}
+
+func TestLoadReplayLinesRejectsOversizedRecord(t *testing.T) {
+	t.Parallel()
+	for _, ending := range []string{"", "\n"} {
+		line := strings.Repeat("a", maxReplayLineBytes+1) + ending
+		rg := &replayGuard{seen: make(map[[12]byte]int64)}
+		if err := rg.loadReplayLines([]byte(line), 0); err == nil || !strings.Contains(err.Error(), "line 1: replay entry exceeds max length") {
+			t.Fatalf("loadReplayLines error = %v, want oversized record error", err)
 		}
 	}
 }

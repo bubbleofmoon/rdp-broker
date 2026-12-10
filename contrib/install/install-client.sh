@@ -15,6 +15,10 @@ UNINSTALL=0
 PURGE=0
 TMP_DIR=""
 STAGE_BIN=""
+SAVED_STTY=""
+SAVED_TTY=""
+PROMPTED_LINK=""
+UNINST_BIN=""
 
 usage() {
   cat <<'EOF'
@@ -232,22 +236,85 @@ verify_wget_support() {
   case "$vws_help" in *--server-response*) ;; *) die "wget does not support --server-response; please install curl or GNU wget" ;; esac
 }
 
+run_wget_with_deadline() {
+  (
+    rwd_seconds="$1"
+    shift
+    rwd_child=""
+    rwd_watchdog=""
+    trap '
+      if [ -n "$rwd_watchdog" ]; then
+        kill "$rwd_watchdog" 2>/dev/null || true
+        wait "$rwd_watchdog" 2>/dev/null || true
+      fi
+      if [ -n "$rwd_child" ]; then
+        kill -KILL "$rwd_child" 2>/dev/null || true
+        wait "$rwd_child" 2>/dev/null || true
+      fi
+    ' EXIT
+    trap 'exit 1' HUP INT TERM
+
+    wget -q --https-only --max-redirect=0 --timeout=30 --tries=1 --server-response "$@" &
+    rwd_child=$!
+    (
+      rwd_sleep=""
+      trap '
+        if [ -n "$rwd_sleep" ]; then
+          kill "$rwd_sleep" 2>/dev/null || true
+          wait "$rwd_sleep" 2>/dev/null || true
+        fi
+        exit 0
+      ' HUP INT TERM
+      sleep "$rwd_seconds" &
+      rwd_sleep=$!
+      if wait "$rwd_sleep"; then
+        kill -KILL "$rwd_child" 2>/dev/null || true
+      fi
+    ) </dev/null >/dev/null 2>&1 &
+    rwd_watchdog=$!
+    rwd_rc=0
+    wait "$rwd_child" || rwd_rc=$?
+    rwd_child=""
+    exit "$rwd_rc"
+  )
+}
+
 http_hop_request() {
   hhr_mode="$1"
   hhr_url="$2"
   hhr_dest="$3"
   hhr_hdr="$4"
+  hhr_max_bytes="${5:-134217728}"
+  hhr_max_time="${6:-300}"
   HTTP_HOP_STATUS=""
   rm -f "$hhr_hdr"
   if has_cmd curl; then
     hhr_rc=0
     if [ "$hhr_mode" = "head" ]; then
-      HTTP_HOP_STATUS="$(curl -q --proto =https -fsSI --retry 3 --connect-timeout 15 -D "$hhr_hdr" -o /dev/null -w '%{http_code}' "$hhr_url")" || hhr_rc=$?
+      HTTP_HOP_STATUS="$(curl -q --proto =https -fsSI --connect-timeout 15 --max-time "$hhr_max_time" -D "$hhr_hdr" -o /dev/null -w '%{http_code}' "$hhr_url")" || hhr_rc=$?
     else
-      HTTP_HOP_STATUS="$(curl -q --proto =https -fsS --retry 3 --connect-timeout 15 -D "$hhr_hdr" -o "$hhr_dest" -w '%{http_code}' "$hhr_url")" || hhr_rc=$?
+      hhr_limit=$((hhr_max_bytes + 1))
+      hhr_rc_file="$(mktemp "${TMP_DIR:-/tmp}/.http.rc.XXXXXX")"
+      {
+        if curl -q --proto =https -fsS --connect-timeout 15 --max-time "$hhr_max_time" --max-filesize "$hhr_max_bytes" -D "$hhr_hdr" -o - "$hhr_url"; then
+          hhr_sub_rc=0
+        else
+          hhr_sub_rc=$?
+        fi
+        printf '%s\n' "$hhr_sub_rc" > "$hhr_rc_file"
+      } | head -c "$hhr_limit" > "$hhr_dest"
+      hhr_rc="$(cat "$hhr_rc_file" 2>/dev/null || printf '1')"
+      rm -f "$hhr_rc_file"
     fi
     if [ -z "$HTTP_HOP_STATUS" ] || [ "$HTTP_HOP_STATUS" = "000" ]; then
       HTTP_HOP_STATUS="$(extract_http_status "$hhr_hdr")"
+    fi
+    if [ "$hhr_mode" = "get" ] && [ -f "$hhr_dest" ]; then
+      hhr_got_bytes="$(wc -c < "$hhr_dest" | tr -d '[:space:]')"
+      if [ -n "$hhr_got_bytes" ] && [ "$hhr_got_bytes" -gt "$hhr_max_bytes" ]; then
+        rm -f "$hhr_dest"
+        die "downloaded file exceeds size limit (>${hhr_max_bytes} bytes) from $hhr_url"
+      fi
     fi
     if [ "$hhr_rc" -ne 0 ]; then
       [ "$hhr_mode" = "get" ] && rm -f "$hhr_dest"
@@ -259,11 +326,29 @@ http_hop_request() {
     verify_wget_support
     hhr_rc=0
     if [ "$hhr_mode" = "head" ]; then
-      wget -q --https-only --max-redirect=0 --server-response --spider "$hhr_url" 2>"$hhr_hdr" || hhr_rc=$?
+      run_wget_with_deadline "$hhr_max_time" --spider "$hhr_url" 2>"$hhr_hdr" || hhr_rc=$?
     else
-      wget -q --https-only --max-redirect=0 --server-response -O "$hhr_dest" "$hhr_url" 2>"$hhr_hdr" || hhr_rc=$?
+      hhr_limit=$((hhr_max_bytes + 1))
+      hhr_rc_file="$(mktemp "${TMP_DIR:-/tmp}/.http.rc.XXXXXX")"
+      {
+        if run_wget_with_deadline "$hhr_max_time" -O - "$hhr_url" 2>"$hhr_hdr"; then
+          hhr_sub_rc=0
+        else
+          hhr_sub_rc=$?
+        fi
+        printf '%s\n' "$hhr_sub_rc" > "$hhr_rc_file"
+      } | head -c "$hhr_limit" > "$hhr_dest"
+      hhr_rc="$(cat "$hhr_rc_file" 2>/dev/null || printf '1')"
+      rm -f "$hhr_rc_file"
     fi
     HTTP_HOP_STATUS="$(extract_http_status "$hhr_hdr")"
+    if [ "$hhr_mode" = "get" ] && [ -f "$hhr_dest" ]; then
+      hhr_got_bytes="$(wc -c < "$hhr_dest" | tr -d '[:space:]')"
+      if [ -n "$hhr_got_bytes" ] && [ "$hhr_got_bytes" -gt "$hhr_max_bytes" ]; then
+        rm -f "$hhr_dest"
+        die "downloaded file exceeds size limit (>${hhr_max_bytes} bytes) from $hhr_url"
+      fi
+    fi
     case "$HTTP_HOP_STATUS" in
       200|201|202|203|204|206)
         if [ "$hhr_rc" -ne 0 ]; then
@@ -292,6 +377,9 @@ http_hop_request() {
 fetch_url() {
   url="$1"
   dest="$2"
+  max_bytes="${3:-134217728}"
+  max_time="${4:-300}"
+  fetch_deadline=$(( $(date +%s) + max_time ))
   hdr_file="$(mktemp "${TMP_DIR:-/tmp}/.http.hdr.XXXXXX")"
   hop=0
   max_hops=10
@@ -301,12 +389,22 @@ fetch_url() {
       rm -f "$dest" "$hdr_file"
       exit 1
     fi
-    if ! http_hop_request "get" "$cur_url" "$dest" "$hdr_file"; then
+    rem=$(( fetch_deadline - $(date +%s) ))
+    if [ "$rem" -le 0 ]; then
+      rm -f "$dest" "$hdr_file"
+      die "download deadline exceeded for $url"
+    fi
+    if ! http_hop_request "get" "$cur_url" "$dest" "$hdr_file" "$max_bytes" "$rem"; then
       rm -f "$dest" "$hdr_file"
       die "failed to download $cur_url"
     fi
     case "$HTTP_HOP_STATUS" in
       200|201|202|203|204|206)
+        dl_size="$(wc -c < "$dest" | tr -d '[:space:]')"
+        if [ -z "$dl_size" ] || [ "$dl_size" -gt "$max_bytes" ]; then
+          rm -f "$dest" "$hdr_file"
+          die "downloaded file exceeds size limit (${dl_size:-unknown} > $max_bytes bytes) from $cur_url"
+        fi
         rm -f "$hdr_file"
         return 0
         ;;
@@ -333,6 +431,7 @@ fetch_url() {
 
 resolve_latest_tag() {
   latest_url="https://github.com/$REPO/releases/latest"
+  fetch_deadline=$(( $(date +%s) + 60 ))
   expected_prefix="https://github.com/$REPO/releases/tag/"
   hdr_file="$(mktemp "${TMP_DIR:-/tmp}/.http.hdr.XXXXXX")"
   hop=0
@@ -344,7 +443,12 @@ resolve_latest_tag() {
       rm -f "$hdr_file"
       exit 1
     fi
-    if ! http_hop_request "head" "$cur_url" "" "$hdr_file"; then
+    rem=$(( fetch_deadline - $(date +%s) ))
+    if [ "$rem" -le 0 ]; then
+      rm -f "$hdr_file"
+      die "release tag resolution deadline exceeded for $latest_url"
+    fi
+    if ! http_hop_request "head" "$cur_url" "" "$hdr_file" 0 "$rem"; then
       rm -f "$hdr_file"
       die "failed to resolve latest release tag from $latest_url"
     fi
@@ -458,16 +562,101 @@ default_config_dir() {
 }
 
 cleanup() {
+  if [ -n "${SAVED_STTY:-}" ] && [ -n "${SAVED_TTY:-}" ]; then
+    stty "$SAVED_STTY" < "$SAVED_TTY" 2>/dev/null || true
+    SAVED_STTY=""
+    SAVED_TTY=""
+  fi
   rm -rf "$TMP_DIR" "$STAGE_BIN"
 }
 
+check_unix_acl_safety() {
+  cuas_path="$1"
+  cuas_uid="$(id -u)" || return 1
+  if [ "$GOOS" = "darwin" ]; then
+    cuas_user="$(id -un)" || return 1
+    cuas_acl="$(LC_ALL=C ls -ledb "$cuas_path")" || return 1
+    printf '%s\n' "$cuas_acl" | awk -v user="$cuas_user" '
+      NR == 1 { next }
+      {
+        if ($0 !~ /^[[:blank:]]*[0-9]+:[[:blank:]]+/ || NF < 4 ||
+            ($(NF-1) != "allow" && $(NF-1) != "deny") || $NF !~ /^[a-z_,]+$/) exit 1
+        entries++
+        if ($(NF-1) == "deny") next
+        principal = $0
+        sub(/^[[:blank:]]*[0-9]+:[[:blank:]]+/, "", principal)
+        sub(/[[:blank:]]+(inherited[[:blank:]]+)?allow[[:blank:]]+[a-z_,]+[[:blank:]]*$/, "", principal)
+        if (principal == "user:root" || principal == "user:" user) next
+        count = split($NF, rights, ",")
+        for (i = 1; i <= count; i++)
+          if (rights[i] ~ /^(write|append|delete|add|security|chown|change)/) exit 1
+      }
+      END { if (!entries) exit 1 }
+    '
+  else
+    has_cmd getfacl || return 1
+    cuas_acl="$(LC_ALL=C getfacl -cpn -- "$cuas_path")" || return 1
+    printf '%s\n' "$cuas_acl" | awk -F: -v uid="$cuas_uid" '
+      /^[[:blank:]]*$/ || /^#/ || /^default:/ { next }
+      {
+        perm = $3
+        sub(/[[:blank:]].*$/, "", perm)
+        if ($0 ~ /#effective:/) perm = $4
+        if (perm !~ /^[r-][w-][x-]$/) exit 1
+        entries++
+        if ($1 == "user" && ($2 == "" || $2 == "0" || $2 == uid)) next
+        if ($1 != "mask" && perm ~ /w/) exit 1
+      }
+      END { if (!entries) exit 1 }
+    '
+  fi
+}
+
+validate_safe_unix_executable() {
+  vsue_path="$1"
+  vsue_label="${2:-executable}"
+  [ ! -L "$vsue_path" ] && [ -f "$vsue_path" ] && [ -x "$vsue_path" ] || die "refusing non-regular, symlink, or non-executable $vsue_label: $vsue_path"
+  vsue_uid="$(stat -c '%u' "$vsue_path" 2>/dev/null || stat -f '%u' "$vsue_path" 2>/dev/null || true)"
+  vsue_euid="$(id -u)"
+  if [ "$vsue_uid" != "0" ] && [ "$vsue_uid" != "$vsue_euid" ]; then
+    die "unsafe owner (uid=${vsue_uid:-unknown}) on $vsue_label: $vsue_path"
+  fi
+  vsue_perm="$(ls -ld "$vsue_path" | awk '{print $1}')"
+  case "$vsue_perm" in
+    *+*) check_unix_acl_safety "$vsue_path" || die "unsafe or unverifiable ACL on $vsue_label: $vsue_path" ;;
+  esac
+  vsue_perm10="$(printf '%.10s' "$vsue_perm")"
+  if [ "${#vsue_perm10}" -ne 10 ]; then
+    die "failed to inspect permissions on $vsue_label: $vsue_path"
+  fi
+  case "$vsue_perm10" in
+    ???[sS]*|??????[sS]*)
+      die "refusing setuid/setgid $vsue_label: $vsue_path ($vsue_perm)" ;;
+    ?????w????|????????w?)
+      die "refusing group/world-writable $vsue_label: $vsue_path ($vsue_perm)" ;;
+  esac
+}
+
 find_installed_client_bin() {
-  if [ ! -L "$BIN_PATH" ] && [ -f "$BIN_PATH" ] && [ -x "$BIN_PATH" ]; then
-    printf '%s' "$BIN_PATH"
-  elif [ -n "$LOCAL_BIN" ] && [ -f "$LOCAL_BIN" ] && [ -x "$LOCAL_BIN" ]; then
+  UNINST_BIN=""
+  if [ -e "$BIN_PATH" ] || [ -L "$BIN_PATH" ]; then
+    validate_safe_unix_executable "$BIN_PATH" "installed client binary"
+    UNINST_BIN="$BIN_PATH"
+    return 0
+  fi
+  if [ -n "$LOCAL_BIN" ]; then
+    [ ! -L "$LOCAL_BIN" ] || die "refusing symlink --binary during uninstall: $LOCAL_BIN"
+    [ -f "$LOCAL_BIN" ] && [ -x "$LOCAL_BIN" ] || die "executable --binary not found: $LOCAL_BIN"
     case "$LOCAL_BIN" in
-      */*) printf '%s' "$LOCAL_BIN" ;;
-      *) printf './%s' "$LOCAL_BIN" ;;
+      */*) ficb_cand="$LOCAL_BIN" ;;
+      *) ficb_cand="./$LOCAL_BIN" ;;
+    esac
+    validate_existing_safe_dir "$(dirname "$ficb_cand")" >/dev/null
+    validate_safe_unix_executable "$ficb_cand" "local --binary"
+    ficb_ver="$("$ficb_cand" -version 2>/dev/null || true)"
+    case "$ficb_ver" in
+      "rdp-broker-client "*) UNINST_BIN="$ficb_cand" ;;
+      *) die "refusing --binary that failed -version check: $LOCAL_BIN" ;;
     esac
   fi
 }
@@ -489,6 +678,7 @@ read_link_from_stdin() {
 }
 
 prompt_link_tty() {
+  PROMPTED_LINK=""
   tty_dev=""
   if [ -t 0 ]; then
     tty_dev="/dev/stdin"
@@ -498,23 +688,23 @@ prompt_link_tty() {
     return 0
   fi
 
-  printf 'Paste rdpbroker:// connection link (input hidden, Enter to skip): ' >&2
-  old_stty=""
-  if has_cmd stty; then
-    old_stty="$(stty -g < "$tty_dev" 2>/dev/null || true)"
-    if [ -n "$old_stty" ]; then
-      stty -echo < "$tty_dev" 2>/dev/null || true
-    fi
+  has_cmd stty || die "cannot disable terminal echo (stty unavailable); supply link via RDP_BROKER_LINK or --link-stdin"
+  SAVED_STTY="$(stty -g < "$tty_dev" 2>/dev/null || true)"
+  [ -n "$SAVED_STTY" ] || die "cannot query terminal settings for hidden input; supply link via RDP_BROKER_LINK or --link-stdin"
+  SAVED_TTY="$tty_dev"
+  if ! stty -echo < "$tty_dev" 2>/dev/null; then
+    die "cannot disable terminal echo; supply link via RDP_BROKER_LINK or --link-stdin"
   fi
+  printf 'Paste rdpbroker:// connection link (input hidden, Enter to skip): ' >&2
   raw_link=""
   if ! IFS= read -r raw_link < "$tty_dev"; then
     raw_link="${raw_link:-}"
   fi
-  if [ -n "$old_stty" ]; then
-    stty "$old_stty" < "$tty_dev" 2>/dev/null || true
-  fi
+  stty "$SAVED_STTY" < "$SAVED_TTY" 2>/dev/null || true
+  SAVED_STTY=""
+  SAVED_TTY=""
   printf '\n' >&2
-  trim_link_value "$raw_link"
+  PROMPTED_LINK="$(trim_link_value "$raw_link")"
 }
 
 is_allowed_system_symlink() {
@@ -557,6 +747,14 @@ check_unix_dir_safety() {
     return 1
   fi
   cuds_perm="$(ls -ld "$cuds_dir" | awk '{print $1}')"
+  case "$cuds_perm" in
+    *+*)
+      if ! check_unix_acl_safety "$cuds_dir"; then
+        SAFE_DIR_ERR="unsafe or unverifiable ACL on directory: $cuds_dir"
+        return 1
+      fi
+      ;;
+  esac
   cuds_perm10="$(printf '%.10s' "$cuds_perm")"
   if [ "${#cuds_perm10}" -ne 10 ]; then
     SAFE_DIR_ERR="failed to inspect permissions of directory: $cuds_dir ($cuds_perm)"
@@ -584,8 +782,10 @@ check_safe_unix_dir() {
   check_unix_dir_safety "$1" "${2:-0}" "${3:-0}" || die "$SAFE_DIR_ERR"
 }
 
-ensure_safe_install_dir() {
+walk_safe_unix_dir() {
   walk_raw_dir="$1"
+  walk_create="${2:-0}"
+  walk_leaf_must_be_private="${3:-1}"
   case "$walk_raw_dir" in
     /*) ;;
     .) walk_raw_dir="$(pwd -P)" ;;
@@ -638,14 +838,20 @@ ensure_safe_install_dir() {
       walk_is_leaf=1
     fi
     if [ ! -L "$walk_next" ] && [ ! -e "$walk_next" ]; then
-      if (umask 022 && mkdir "$walk_next" 2>/dev/null); then
-        chmod 0755 "$walk_next" || die "failed to chmod directory: $walk_next"
-        walk_cur="$walk_next"
-        continue
+      if [ "$walk_create" -eq 1 ]; then
+        if (umask 022 && mkdir "$walk_next" 2>/dev/null); then
+          chmod 0755 "$walk_next" || die "failed to chmod directory: $walk_next"
+          walk_cur="$walk_next"
+          continue
+        fi
+      else
+        check_safe_unix_dir "$walk_cur" 0 0
+        printf '%s' "$walk_raw_dir"
+        return 0
       fi
     fi
     if [ -L "$walk_next" ]; then
-      if [ "$walk_is_leaf" -eq 1 ]; then
+      if [ "$walk_is_leaf" -eq 1 ] && [ "$walk_leaf_must_be_private" -eq 1 ]; then
         die "refusing symlink leaf directory: $walk_next"
       fi
       is_allowed_system_symlink "$walk_next" || die "refusing symlink in ancestor path: $walk_next"
@@ -653,7 +859,7 @@ ensure_safe_install_dir() {
       check_safe_unix_dir "$walk_cur" 0 0
     elif [ -e "$walk_next" ]; then
       if [ "$walk_is_leaf" -eq 1 ]; then
-        check_safe_unix_dir "$walk_next" 1 1
+        check_safe_unix_dir "$walk_next" "$walk_leaf_must_be_private" 1
       else
         check_safe_unix_dir "$walk_next" 0 0
       fi
@@ -663,8 +869,29 @@ ensure_safe_install_dir() {
     fi
   done
   [ ! -L "$walk_cur" ] && [ -d "$walk_cur" ] || die "refusing non-directory or symlink: $walk_cur"
-  check_safe_unix_dir "$walk_cur" 1 1
+  check_safe_unix_dir "$walk_cur" "$walk_leaf_must_be_private" 1
   printf '%s' "$walk_cur"
+}
+
+ensure_safe_install_dir() {
+  walk_safe_unix_dir "$1" 1
+}
+
+validate_existing_safe_dir() {
+  walk_safe_unix_dir "$1" 0 "${2:-1}"
+}
+
+create_safe_temp_dir() {
+  # A trusted sticky TMPDIR can contain other users' entries. mktemp creates
+  # our staging directory exclusively with mode 0700.
+  cstd_parent="$(validate_existing_safe_dir "${TMPDIR:-/tmp}" 0)" || exit 1
+  [ ! -L "$cstd_parent" ] && [ -d "$cstd_parent" ] || die "unsafe temporary parent: $cstd_parent"
+  TMP_DIR="$(umask 077 && mktemp -d "$cstd_parent/rdp-broker-install.XXXXXX")" ||
+    die "failed to create private staging directory in $cstd_parent"
+  check_safe_unix_dir "$TMP_DIR" 1 0
+  cstd_mode="$(stat -c '%a' "$TMP_DIR" 2>/dev/null || stat -f '%Lp' "$TMP_DIR" 2>/dev/null)" ||
+    die "cannot inspect temporary staging mode: $TMP_DIR"
+  [ "$cstd_mode" = "700" ] || die "unsafe temporary staging mode: $TMP_DIR"
 }
 
 while [ "$#" -gt 0 ]; do
@@ -721,30 +948,49 @@ if [ -z "$LINK_FILE" ]; then
   LINK_FILE="$CONF_DIR/client.link"
 fi
 
+trap cleanup EXIT INT TERM
+
 if [ "$UNINSTALL" -eq 1 ]; then
-  UNINST_BIN="$(find_installed_client_bin || true)"
+  if [ -e "$INSTALL_DIR" ] || [ -L "$INSTALL_DIR" ]; then
+    INSTALL_DIR="$(validate_existing_safe_dir "$INSTALL_DIR")"
+    BIN_PATH="$INSTALL_DIR/rdp-broker-client"
+  fi
+  if [ "$PURGE" -eq 1 ] && { [ -e "$CONF_DIR" ] || [ -L "$CONF_DIR" ]; }; then
+    CONF_DIR="$(validate_existing_safe_dir "$CONF_DIR")"
+  fi
+  find_installed_client_bin
   if [ -n "$UNINST_BIN" ]; then
     "$UNINST_BIN" -stop >/dev/null 2>&1 || true
     "$UNINST_BIN" -autostart=off
   else
     log "rdp-broker-client binary not found; skipping daemon stop and autostart removal"
   fi
-  if [ -e "$BIN_PATH" ] || [ -L "$BIN_PATH" ]; then
+  if [ -L "$BIN_PATH" ]; then
+    die "refusing to remove symlink binary path: $BIN_PATH"
+  fi
+  if [ -e "$BIN_PATH" ]; then
     rm -f "$BIN_PATH"
     log "Removed $BIN_PATH"
   fi
   if [ "$PURGE" -eq 1 ]; then
+    if [ -L "$CONF_DIR" ]; then
+      die "refusing to purge symlink config directory: $CONF_DIR"
+    fi
     rm -rf "$CONF_DIR"
     log "Purged $CONF_DIR"
   fi
   exit 0
 fi
 
-TMP_DIR="$(mktemp -d)"
-trap cleanup EXIT INT TERM
+create_safe_temp_dir
 
 if [ -n "$LOCAL_BIN" ]; then
-  [ -f "$LOCAL_BIN" ] || die "local binary not found: $LOCAL_BIN"
+  case "$LOCAL_BIN" in
+    /*) ;;
+    *) LOCAL_BIN="./$LOCAL_BIN" ;;
+  esac
+  validate_existing_safe_dir "$(dirname "$LOCAL_BIN")" >/dev/null
+  validate_safe_unix_executable "$LOCAL_BIN" "local client binary"
   cp "$LOCAL_BIN" "$TMP_DIR/rdp-broker-client"
 else
   TAG="$VERSION"
@@ -756,8 +1002,8 @@ else
   ASSET="rdp-broker-client-${GOOS}-${GOARCH}"
   BASE_URL="https://github.com/$REPO/releases/download/$TAG"
   log "Downloading $ASSET ($TAG)..."
-  fetch_url "$BASE_URL/$ASSET" "$TMP_DIR/rdp-broker-client"
-  fetch_url "$BASE_URL/SHA256SUMS.txt" "$TMP_DIR/SHA256SUMS.txt"
+  fetch_url "$BASE_URL/$ASSET" "$TMP_DIR/rdp-broker-client" 134217728 300
+  fetch_url "$BASE_URL/SHA256SUMS.txt" "$TMP_DIR/SHA256SUMS.txt" 1048576 60
   verify_checksum "$TMP_DIR/SHA256SUMS.txt" "$ASSET" "$TMP_DIR/rdp-broker-client"
 fi
 
@@ -803,7 +1049,8 @@ elif [ "$ENABLE_AUTOSTART" -eq 1 ] && [ "$EXPLICIT_LINK_FILE" -eq 0 ] && [ -n "$
   LINK_VALUE="$(trim_link_value "$RDP_BROKER_LINK")"
   [ -n "$LINK_VALUE" ] || die "RDP_BROKER_LINK must not be whitespace-only"
 elif [ "$ENABLE_AUTOSTART" -eq 1 ] && [ "$EXPLICIT_LINK_FILE" -eq 0 ] && [ ! -s "$LINK_FILE" ]; then
-  LINK_VALUE="$(prompt_link_tty)"
+  prompt_link_tty
+  LINK_VALUE="$PROMPTED_LINK"
 fi
 
 TARGET_MODE=""

@@ -22,11 +22,64 @@ import (
 	"github.com/bubbleofmoon/rdp-broker/internal/adminapi"
 	"github.com/bubbleofmoon/rdp-broker/internal/obs"
 	"github.com/bubbleofmoon/rdp-broker/internal/proto"
+	"github.com/bubbleofmoon/rdp-broker/internal/securefile"
 	"github.com/bubbleofmoon/rdp-broker/internal/server"
 	"github.com/bubbleofmoon/rdp-broker/internal/tui"
 	"github.com/bubbleofmoon/rdp-broker/internal/updater"
 	"github.com/bubbleofmoon/rdp-broker/internal/version"
 )
+
+func TestRunServerExitsOnUnexpectedListenerClose(t *testing.T) {
+	for _, mode := range []string{"off", "on"} {
+		t.Run(mode, func(t *testing.T) {
+			t.Chdir(t.TempDir())
+			deps := serverRunnerDeps{
+				listenTCP: func(network, address string) (net.Listener, error) {
+					ln, err := net.Listen(network, address)
+					if err != nil {
+						return nil, err
+					}
+					return ln, ln.Close()
+				},
+				runTUI: func(ctx context.Context, _ tui.ServerBackend, _ tui.Options) error {
+					<-ctx.Done()
+					return ctx.Err()
+				},
+			}
+			var stderr bytes.Buffer
+			sigCh := make(chan os.Signal, 1)
+			done := make(chan int, 1)
+			args := []string{"-listen", "127.0.0.1:0", "-psk", "test-server-psk", "-replay-file=", "-state-file=", "-tui", mode}
+			go func() { done <- runServerWithDeps(args, io.Discard, &stderr, sigCh, deps) }()
+			select {
+			case code := <-done:
+				if code != 1 || !strings.Contains(stderr.String(), "TCP listener failed") {
+					t.Fatalf("exit code = %d, stderr = %q", code, stderr.String())
+				}
+			case <-time.After(5 * time.Second):
+				sigCh <- os.Interrupt
+				<-done
+				t.Fatal("server did not exit without an OS signal")
+			}
+		})
+	}
+}
+
+func TestRunServerRefusesUnrelatedStateFile(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "unrelated.json")
+	const data = `{"note":"started_at",`
+	if err := securefile.WriteOwnerOnlyFile(path, []byte(data)); err != nil {
+		t.Fatal(err)
+	}
+	var stderr bytes.Buffer
+	args := []string{"-listen", "127.0.0.1:0", "-psk", "test-server-psk", "-state-file", path, "-tui", "off"}
+	if code := runServer(args, io.Discard, &stderr, nil); code != 1 || !strings.Contains(stderr.String(), "non-state file") {
+		t.Fatalf("exit code = %d, stderr = %q", code, stderr.String())
+	}
+	if got, err := os.ReadFile(path); err != nil || string(got) != data {
+		t.Fatalf("unrelated file changed: %q, %v", got, err)
+	}
+}
 
 func TestServerCLIAutoCertPersistenceAndRestartReuse(t *testing.T) {
 	dir := t.TempDir()
@@ -191,7 +244,7 @@ func TestServerCLIPSKPrecedenceAndAllowPrivateFlag(t *testing.T) {
 	t.Run("psk_file_precedence_and_errors", func(t *testing.T) {
 		t.Setenv("RDP_BROKER_PSK", "env-server-psk")
 		pskPath := filepath.Join(t.TempDir(), "server.psk")
-		if err := os.WriteFile(pskPath, []byte("file-server-psk\r\n"), 0o600); err != nil {
+		if err := securefile.WriteOwnerOnlyFile(pskPath, []byte("file-server-psk\r\n")); err != nil {
 			t.Fatal(err)
 		}
 		cfg, err := parseServerArgs([]string{"-psk", "flag-server-psk", "-psk-file", pskPath}, io.Discard)
@@ -206,7 +259,7 @@ func TestServerCLIPSKPrecedenceAndAllowPrivateFlag(t *testing.T) {
 			t.Fatal("expected error for missing -psk-file")
 		}
 		emptyPath := filepath.Join(t.TempDir(), "empty.psk")
-		if err := os.WriteFile(emptyPath, []byte("  \n"), 0o600); err != nil {
+		if err := securefile.WriteOwnerOnlyFile(emptyPath, []byte("  \n")); err != nil {
 			t.Fatal(err)
 		}
 		if _, err := parseServerArgs([]string{"-psk-file", emptyPath}, io.Discard); err == nil {
@@ -494,8 +547,20 @@ func TestServerCLIAdminAndPprofFlags(t *testing.T) {
 			t.Fatalf("generated boot token length = %d, want 64", len(st.Token))
 		}
 
-		// Backward-compatible unauthenticated loopback GET /api/v1/status & /api/v1/logs?since_seq=0
-		resp, err := (&http.Client{Timeout: 2 * time.Second}).Get("http://" + st.AdminAddr + "/api/v1/status")
+		// Loopback GET /api/v1/status & /api/v1/logs require per-boot Bearer token.
+		hc := &http.Client{Timeout: 2 * time.Second}
+		if respUnauth, uerr := hc.Get("http://" + st.AdminAddr + "/api/v1/status"); uerr != nil {
+			t.Fatalf("unauthenticated GET status: %v", uerr)
+		} else {
+			_ = respUnauth.Body.Close()
+			if respUnauth.StatusCode != http.StatusUnauthorized {
+				t.Fatalf("unauthenticated GET /api/v1/status = %d, want 401", respUnauth.StatusCode)
+			}
+		}
+
+		reqStatus, _ := http.NewRequest(http.MethodGet, "http://"+st.AdminAddr+"/api/v1/status", nil)
+		reqStatus.Header.Set("Authorization", "Bearer "+st.Token)
+		resp, err := hc.Do(reqStatus)
 		if err != nil {
 			t.Fatalf("GET status: %v", err)
 		}
@@ -504,7 +569,9 @@ func TestServerCLIAdminAndPprofFlags(t *testing.T) {
 			t.Fatalf("GET /api/v1/status = %d, want 200", resp.StatusCode)
 		}
 
-		respLogs, err := (&http.Client{Timeout: 2 * time.Second}).Get("http://" + st.AdminAddr + "/api/v1/logs?since_seq=0")
+		reqLogs, _ := http.NewRequest(http.MethodGet, "http://"+st.AdminAddr+"/api/v1/logs?since_seq=0", nil)
+		reqLogs.Header.Set("Authorization", "Bearer "+st.Token)
+		respLogs, err := hc.Do(reqLogs)
 		if err != nil {
 			t.Fatalf("GET logs: %v", err)
 		}
@@ -537,7 +604,7 @@ func TestServerCLIPrintLink(t *testing.T) {
 	t.Chdir(dir)
 
 	pskPath := filepath.Join(dir, "psk")
-	if err := os.WriteFile(pskPath, []byte("print-link-secret\n"), 0o600); err != nil {
+	if err := securefile.WriteOwnerOnlyFile(pskPath, []byte("print-link-secret\n")); err != nil {
 		t.Fatal(err)
 	}
 
@@ -1000,7 +1067,7 @@ func TestServerCLIAttachValidationAndAdminTokenPrecedence(t *testing.T) {
 		}
 
 		tokPath := filepath.Join(t.TempDir(), "admin.token")
-		if err := os.WriteFile(tokPath, []byte("file-admin-token\r\n"), 0o600); err != nil {
+		if err := securefile.WriteOwnerOnlyFile(tokPath, []byte("file-admin-token\r\n")); err != nil {
 			t.Fatal(err)
 		}
 		cfgFile, err := parseServerArgs([]string{
@@ -1019,7 +1086,7 @@ func TestServerCLIAttachValidationAndAdminTokenPrecedence(t *testing.T) {
 			t.Fatal("expected error for missing -admin-token-file")
 		}
 		emptyTok := filepath.Join(t.TempDir(), "empty.token")
-		if err := os.WriteFile(emptyTok, []byte("  \n"), 0o600); err != nil {
+		if err := securefile.WriteOwnerOnlyFile(emptyTok, []byte("  \n")); err != nil {
 			t.Fatal(err)
 		}
 		if _, err := parseServerArgs([]string{"-psk", "tok-test-psk", "-admin-token-file", emptyTok}, io.Discard); err == nil {
@@ -1128,7 +1195,7 @@ func TestServerCLIAttachDiscoveryOverridesAndLifecycle(t *testing.T) {
 		defer srv.Close()
 
 		tokPath := filepath.Join(t.TempDir(), "tok.txt")
-		if err := os.WriteFile(tokPath, []byte(explicitTok+"\n"), 0o600); err != nil {
+		if err := securefile.WriteOwnerOnlyFile(tokPath, []byte(explicitTok+"\n")); err != nil {
 			t.Fatal(err)
 		}
 
@@ -1525,10 +1592,10 @@ func TestServerStaleStateFileWithLiveNonOwnerPID(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(statePath, staleBytes, 0o600); err != nil {
+	if err := securefile.WriteOwnerOnlyFile(statePath, staleBytes); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(statePath+".lock", nil, 0o600); err != nil {
+	if err := securefile.WriteOwnerOnlyFile(statePath+".lock", nil); err != nil {
 		t.Fatal(err)
 	}
 
@@ -1568,7 +1635,7 @@ func TestServerStaleStateFileWithLiveNonOwnerPID(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(statePath, selfStaleBytes, 0o600); err != nil {
+	if err := securefile.WriteOwnerOnlyFile(statePath, selfStaleBytes); err != nil {
 		t.Fatal(err)
 	}
 	optsExplicit, err := parseServerCLI([]string{"-attach", "-admin", dummyAddr}, io.Discard)
@@ -1584,7 +1651,7 @@ func TestServerStaleStateFileWithLiveNonOwnerPID(t *testing.T) {
 	}
 
 	// 3. Bare start must NOT print the -attach hint when no process holds the lock.
-	if err := os.WriteFile(statePath, staleBytes, 0o600); err != nil {
+	if err := securefile.WriteOwnerOnlyFile(statePath, staleBytes); err != nil {
 		t.Fatal(err)
 	}
 	stdout.Reset()
@@ -1685,5 +1752,28 @@ func TestServerCLIStartFailureClosesReplayFile(t *testing.T) {
 	// On Windows an unclosed replay file handle rejects os.Remove with sharing violation.
 	if err := os.Remove(replayPath); err != nil && !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("expected replay file handle to be closed on failed Start(), os.Remove(%q) = %v", replayPath, err)
+	}
+}
+
+func TestServerCLISanitizesFlagAndStartupSecrets(t *testing.T) {
+	const leakPSK = "server-flag-secret-psk"
+	const leakTok = "server-flag-secret-tok"
+	t.Setenv("RDP_BROKER_PSK", "")
+	t.Setenv("RDP_BROKER_ADMIN_TOKEN", "")
+
+	var flagOut bytes.Buffer
+	if _, err := parseServerCLI([]string{"-psk", leakPSK, "-admin-token", leakTok, "-unknown-flag"}, &flagOut); err == nil {
+		t.Fatal("expected parse error for -unknown-flag")
+	}
+	if strings.Contains(flagOut.String(), leakPSK) || strings.Contains(flagOut.String(), leakTok) {
+		t.Fatalf("server flag output leaked secrets:\n%s", flagOut.String())
+	}
+
+	var out, errBuf bytes.Buffer
+	if code := runServer([]string{"-psk", leakPSK, "-admin", "http://198.51.100.10:9090", "-admin-token", leakTok, "-tui=off"}, &out, &errBuf, nil); code == 0 {
+		t.Fatal("expected startup error")
+	}
+	if strings.Contains(errBuf.String(), leakPSK) || strings.Contains(errBuf.String(), leakTok) {
+		t.Fatalf("server startup stderr leaked secrets:\n%s", errBuf.String())
 	}
 }

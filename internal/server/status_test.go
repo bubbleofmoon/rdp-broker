@@ -529,3 +529,161 @@ func TestServerStatusCachesWildcardPublicHostLookup(t *testing.T) {
 		t.Fatalf("ifaceAddrs calls for cached empty result = %d, want 3", got)
 	}
 }
+
+type transientAcceptListener struct {
+	net.Listener
+	errsRemaining atomic.Int32
+	acceptedOnce  sync.Once
+	acceptedCh    chan struct{}
+}
+
+func (l *transientAcceptListener) Accept() (net.Conn, error) {
+	if l.errsRemaining.Add(-1) >= 0 {
+		return nil, errors.New("simulated EMFILE transient accept failure")
+	}
+	conn, err := l.Listener.Accept()
+	if err == nil && l.acceptedCh != nil {
+		l.acceptedOnce.Do(func() { close(l.acceptedCh) })
+	}
+	return conn, err
+}
+
+func TestServerStartWarnsOnShortPSK(t *testing.T) {
+	t.Parallel()
+
+	const shortPSK = "short-psk"
+	var logBuf bytes.Buffer
+	srv, err := New(Config{
+		ListenAddr: "127.0.0.1:0",
+		PSK:        []byte(shortPSK),
+		Logger:     log.New(&logBuf, "", 0),
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	if err := srv.Start(); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	_ = srv.Close()
+
+	logs := logBuf.String()
+	if !strings.Contains(logs, "shorter than recommended minimum") {
+		t.Fatalf("expected short-PSK warning in logs, got:\n%s", logs)
+	}
+	if strings.Contains(logs, shortPSK) {
+		t.Fatalf("short PSK value leaked in warning logs:\n%s", logs)
+	}
+}
+
+type terminalAcceptListener struct {
+	net.Listener
+	err   error
+	calls atomic.Int32
+}
+
+func (l *terminalAcceptListener) Accept() (net.Conn, error) {
+	l.calls.Add(1)
+	return nil, l.err
+}
+
+func testTerminalAcceptError(t *testing.T, acceptErr error) {
+	t.Parallel()
+	ln := &terminalAcceptListener{err: &net.OpError{Op: "accept", Net: "tcp", Err: acceptErr}}
+	srv, err := New(Config{ListenAddr: "127.0.0.1:0", PSK: []byte("terminal-accept-test")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = srv.Close() })
+	srv.wg.Add(1)
+	go func() {
+		defer srv.wg.Done()
+		srv.acceptLoop(ln)
+	}()
+	select {
+	case <-srv.Done():
+	case <-time.After(3 * time.Second):
+		t.Fatal("terminal Accept error did not signal shutdown")
+	}
+	if err := srv.Err(); !errors.Is(err, acceptErr) {
+		t.Fatalf("Err() = %v, want %v", err, acceptErr)
+	}
+	if calls := ln.calls.Load(); calls != 1 {
+		t.Fatalf("Accept called %d times, want 1", calls)
+	}
+}
+
+func TestServerDoneReportsUnexpectedListenerClose(t *testing.T) {
+	t.Parallel()
+	s, err := New(Config{ListenAddr: "127.0.0.1:0", PSK: []byte("test-psk")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = s.Close() })
+	if err := s.Start(); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.tcpLn.Close(); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-s.Done():
+	case <-time.After(3 * time.Second):
+		t.Fatal("server did not stop after its listener closed")
+	}
+	if err := s.Err(); !errors.Is(err, net.ErrClosed) {
+		t.Fatalf("Server.Err() = %v, want net.ErrClosed", err)
+	}
+}
+
+func TestServerAcceptLoopRetriesTransientNonTimeoutError(t *testing.T) {
+	t.Parallel()
+
+	rawLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	wrapped := &transientAcceptListener{
+		Listener:   rawLn,
+		acceptedCh: make(chan struct{}),
+	}
+	wrapped.errsRemaining.Store(13)
+
+	var logBuf bytes.Buffer
+	srv, err := New(Config{
+		ListenAddr: "127.0.0.1:0",
+		PSK:        []byte("0123456789abcdef-strong-psk"),
+		Logger:     log.New(&logBuf, "", 0),
+	})
+	if err != nil {
+		_ = rawLn.Close()
+		t.Fatal(err)
+	}
+	srv.wg.Add(1)
+	go func() {
+		defer srv.wg.Done()
+		srv.acceptLoop(wrapped)
+	}()
+
+	// Dial after transient accept failures; wait until acceptLoop survives >12 errors and accepts.
+	conn, err := net.DialTimeout("tcp", rawLn.Addr().String(), 2*time.Second)
+	if err != nil {
+		_ = rawLn.Close()
+		_ = srv.Close()
+		t.Fatalf("Dial after transient Accept error: %v", err)
+	}
+	select {
+	case <-wrapped.acceptedCh:
+	case <-time.After(15 * time.Second):
+		_ = conn.Close()
+		_ = rawLn.Close()
+		_ = srv.Close()
+		t.Fatal("timed out waiting for acceptLoop to accept after transient Accept errors")
+	}
+	_ = conn.Close()
+	_ = rawLn.Close()
+	_ = srv.Close()
+
+	if !strings.Contains(logBuf.String(), "TCP Accept error; retrying") {
+		t.Fatalf("expected retry warning log, got:\n%s", logBuf.String())
+	}
+}

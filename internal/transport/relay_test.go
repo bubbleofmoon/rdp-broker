@@ -173,7 +173,7 @@ func TestRelayUsesPooledBuffers(t *testing.T) {
 		done := make(chan struct{})
 		go func() {
 			defer close(done)
-			Relay(a, b)
+			RelayOptions{}.Relay(a, b)
 		}()
 		_ = c1.Close()
 		_ = c2.Close()
@@ -189,7 +189,7 @@ func TestRelayUsesPooledBuffers(t *testing.T) {
 		done := make(chan struct{})
 		go func() {
 			defer close(done)
-			Relay(a, b)
+			RelayOptions{}.Relay(a, b)
 		}()
 		errCh := make(chan error, 1)
 		go func() {
@@ -225,7 +225,7 @@ func TestRelayClosesBothSidesOnHardErrorWithoutIdleTimeout(t *testing.T) {
 		done := make(chan struct{})
 		go func() {
 			defer close(done)
-			Relay(a, b) // IdleTimeout == 0
+			RelayOptions{}.Relay(a, b) // IdleTimeout == 0
 		}()
 
 		// Exchange one byte to ensure both relayHalf goroutines are running.
@@ -404,5 +404,32 @@ func TestRelayIdleDeadlinesMonotonicAcrossSides(t *testing.T) {
 	}
 	if aCalls < 2 || bCalls < 2 {
 		t.Fatalf("expected repeated SetDeadline refreshes, got aCalls=%d bCalls=%d", aCalls, bCalls)
+	}
+}
+
+func TestRelayHalfCloseTimeoutClosesStalledReverseDirection(t *testing.T) {
+	t.Parallel()
+
+	a, aPeer := net.Pipe()
+	b, bPeer := net.Pipe()
+	defer aPeer.Close()
+	defer bPeer.Close()
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		RelayOptions{
+			HalfCloseTimeout: 80 * time.Millisecond,
+		}.Relay(a, b)
+	}()
+
+	// aPeer closes immediately (triggering EOF on A->B and arming HalfCloseTimeout)
+	// while bPeer never writes or closes. Relay must still unblock promptly.
+	_ = aPeer.Close()
+
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("Relay hung on half-closed peer despite HalfCloseTimeout")
 	}
 }

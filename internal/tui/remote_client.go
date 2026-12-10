@@ -211,6 +211,9 @@ func (r *RemoteClient) RunSpeedTest(ctx context.Context, opts client.SpeedTestOp
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	var cancel context.CancelFunc
+	ctx, cancel = context.WithTimeout(ctx, client.MaxSpeedTestTimeout+15*time.Second)
+	defer cancel()
 	serverAddr := r.Snapshot().ServerAddr
 	var finalReport *client.SpeedTestReport
 
@@ -228,6 +231,7 @@ func (r *RemoteClient) RunSpeedTest(ctx context.Context, opts client.SpeedTestOp
 			if ev.Report != nil {
 				cp := *ev.Report
 				finalReport = &cp
+				return adminapi.ErrStopStream
 			}
 		}
 		return nil
@@ -286,6 +290,7 @@ func (r *RemoteClient) ExportDiagnosticBundle(path string, opts client.Diagnosti
 	if err := r.api.DoJSON(context.Background(), http.MethodPost, "/api/v1/diag-export", opts, &bundle); err != nil {
 		return "", err
 	}
+	bundle = bundle.Redacted(r.logStore.Redactor(), opts.Privacy)
 	return client.WriteDiagnosticBundleFile(path, bundle)
 }
 

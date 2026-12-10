@@ -568,8 +568,7 @@ func TestControlGateHoldsPendingSlotAndDeadlineThroughTLSHandshake(t *testing.T)
 		t.Fatal("pending slot not released after TLS handshake failure")
 	}
 	// Release the test permit cleanly.
-	gate.pendingInUse.Add(-1)
-	<-gate.pendingSem
+	gate.releasePending(nil)
 	close(releaseWrite)
 	_ = cliRaw.Close()
 	<-cliDone
@@ -633,5 +632,118 @@ func TestControlGateNonTLSConfirmSplicesImmediatelyWithoutClientHelloWait(t *tes
 	stats := gate.decoyStats()
 	if stats.NonTLSX224 != 1 || stats.MalformedHello != 0 {
 		t.Fatalf("decoyStats = %+v, want NonTLSX224=1 MalformedHello=0", stats)
+	}
+}
+
+func TestControlGateDoesNotPreDialOnIdleTCPAndLimitsPerIP(t *testing.T) {
+	t.Parallel()
+
+	var dials atomic.Int32
+	gate := newControlGate(controlGateOptions{
+		MaxPendingConns: 8,
+		MaxPendingPerIP: 2,
+		PreAuthTimeout:  80 * time.Millisecond,
+		DialDecoy: func(context.Context) (net.Conn, error) {
+			dials.Add(1)
+			c1, c2 := net.Pipe()
+			_ = c2.Close()
+			return c1, nil
+		},
+		Logger: log.New(io.Discard, "", 0),
+	})
+
+	// 1. Connect-and-idle / EOF without sending bytes must not dial decoy.
+	cli, srv := net.Pipe()
+	if !gate.tryAcquirePending(srv.RemoteAddr()) {
+		t.Fatal("tryAcquirePending failed")
+	}
+	_ = cli.Close()
+	if _, ok := gate.accept(srv); ok {
+		t.Fatal("gate.accept(immediate EOF) succeeded, want false")
+	}
+	_ = srv.Close()
+	if got := dials.Load(); got != 0 {
+		t.Fatalf("decoy dials on 0-byte EOF = %d, want 0", got)
+	}
+
+	// 2. Per-IP pending cap (2) must reject 3rd connection from same IP even when global cap is 8.
+	ipA := &net.TCPAddr{IP: net.ParseIP("198.51.100.10"), Port: 1111}
+	ipB := &net.TCPAddr{IP: net.ParseIP("198.51.100.11"), Port: 2222}
+	if !gate.tryAcquirePending(ipA) || !gate.tryAcquirePending(ipA) {
+		t.Fatal("expected first 2 pending permits for ipA to succeed")
+	}
+	if gate.tryAcquirePending(ipA) {
+		t.Fatal("expected 3rd pending permit for ipA to fail under per-IP cap")
+	}
+	if !gate.tryAcquirePending(ipB) {
+		t.Fatal("expected different IP ipB to acquire pending permit despite ipA saturation")
+	}
+	gate.releasePending(ipA)
+	gate.releasePending(ipA)
+	gate.releasePending(ipB)
+	if !gate.tryAcquirePending(ipA) {
+		t.Fatal("expected ipA pending permit to be freed after releasePending")
+	}
+	gate.releasePending(ipA)
+}
+
+func TestControlGateFallbackMaxLifetimeEnforced(t *testing.T) {
+	t.Parallel()
+
+	cli, srv := net.Pipe()
+	defer cli.Close()
+	backendEnd, backendPeer := net.Pipe()
+	defer backendEnd.Close()
+	defer backendPeer.Close()
+
+	gate := newControlGate(controlGateOptions{
+		MaxPendingConns:     4,
+		MaxFallbackConns:    4,
+		PreAuthTimeout:      500 * time.Millisecond,
+		FallbackIdleTimeout: 5 * time.Second,
+		FallbackMaxLifetime: 120 * time.Millisecond,
+		DialDecoy: func(context.Context) (net.Conn, error) {
+			return backendEnd, nil
+		},
+		Logger: log.New(io.Discard, "", 0),
+	})
+
+	if !gate.tryAcquirePending(srv.RemoteAddr()) {
+		t.Fatal("tryAcquirePending failed")
+	}
+	done := make(chan bool, 1)
+	go func() {
+		defer srv.Close()
+		_, ok := gate.accept(srv)
+		done <- ok
+	}()
+
+	// Non-TLS initial bytes (4-byte non-TPKT prefix) route directly into fallback splice.
+	if _, err := cli.Write([]byte("GET ")); err != nil {
+		t.Fatal(err)
+	}
+	buf := make([]byte, 4)
+	if _, err := io.ReadFull(backendPeer, buf); err != nil {
+		t.Fatal(err)
+	}
+	// Keep sending small pings faster than FallbackIdleTimeout; hard max lifetime
+	// must still terminate the splice promptly.
+	go func() {
+		ticker := time.NewTicker(20 * time.Millisecond)
+		defer ticker.Stop()
+		for range ticker.C {
+			if _, err := cli.Write([]byte("x")); err != nil {
+				return
+			}
+		}
+	}()
+	go func() {
+		_, _ = io.Copy(io.Discard, backendPeer)
+	}()
+
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("fallback splice survived past FallbackMaxLifetime")
 	}
 }

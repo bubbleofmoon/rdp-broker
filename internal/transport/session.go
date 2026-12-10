@@ -41,6 +41,7 @@ func newSmuxConfig() *smux.Config {
 type ServerSession struct {
 	tcpMux    *smux.Session
 	streamSem chan struct{}
+	done      chan struct{}
 	closeOnce sync.Once
 }
 
@@ -69,6 +70,7 @@ func OpenServerSession(controlConn net.Conn, grant proto.SessionGrant, logger *s
 	return &ServerSession{
 		tcpMux:    tcpMux,
 		streamSem: make(chan struct{}, DefaultMaxConcurrentStreams),
+		done:      make(chan struct{}),
 	}, nil
 }
 
@@ -118,9 +120,17 @@ func (s *ServerSession) Serve(handleProxy func(stream net.Conn, target string)) 
 	wg.Wait()
 }
 
+// Done returns a channel that is closed when Close begins tearing down the session.
+func (s *ServerSession) Done() <-chan struct{} {
+	return s.done
+}
+
 // Close tears down the server mux session.
 func (s *ServerSession) Close() error {
 	s.closeOnce.Do(func() {
+		if s.done != nil {
+			close(s.done)
+		}
 		if s.tcpMux != nil {
 			_ = s.tcpMux.Close()
 		}

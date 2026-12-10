@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -597,5 +598,38 @@ func TestHostLoopbackOnlyValidatesAddrAndLogLevel500AndConcurrentClose(t *testin
 	}
 	if _, serr := os.Stat(statePath); !errors.Is(serr, os.ErrNotExist) {
 		t.Fatalf("state file still exists after concurrent Close(): %v", serr)
+	}
+}
+
+type fakeAddrListener struct {
+	addr   net.Addr
+	closed atomic.Bool
+}
+
+func (f *fakeAddrListener) Accept() (net.Conn, error) { return nil, net.ErrClosed }
+func (f *fakeAddrListener) Close() error {
+	f.closed.Store(true)
+	return nil
+}
+func (f *fakeAddrListener) Addr() net.Addr { return f.addr }
+
+func TestHostStartWithListenerRejectsNonLoopbackAddrWhenLoopbackOnly(t *testing.T) {
+	t.Parallel()
+
+	h, err := NewHost(HostConfig{
+		Addr:         "127.0.0.1:0",
+		LoopbackOnly: true,
+		Token:        "loopback-check-tok",
+		ErrorLog:     log.New(io.Discard, "", 0),
+	})
+	if err != nil {
+		t.Fatalf("NewHost: %v", err)
+	}
+	fakeLn := &fakeAddrListener{addr: &net.TCPAddr{IP: net.ParseIP("192.0.2.10"), Port: 9090}}
+	if err := h.StartWithListener(fakeLn); err == nil {
+		t.Fatal("StartWithListener(non-loopback) succeeded with LoopbackOnly=true, want error")
+	}
+	if !fakeLn.closed.Load() {
+		t.Fatal("expected StartWithListener to close rejected non-loopback listener")
 	}
 }

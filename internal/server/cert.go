@@ -59,7 +59,18 @@ func resolveServerCert(cfg Config) (tls.Certificate, proto.CertPin, error) {
 }
 
 func loadKeyPair(certFile, keyFile string) (tls.Certificate, proto.CertPin, error) {
-	cert, err := tls.LoadX509KeyPair(certFile, keyFile)
+	keyPEM, err := readExplicitCertPEM(keyFile, true, maxAutoCertFileBytes)
+	if err != nil {
+		return tls.Certificate{}, proto.CertPin{}, err
+	}
+	certPEM := keyPEM
+	if certFile != keyFile {
+		certPEM, err = readExplicitCertPEM(certFile, false, maxAutoCertFileBytes)
+		if err != nil {
+			return tls.Certificate{}, proto.CertPin{}, err
+		}
+	}
+	cert, err := tls.X509KeyPair(certPEM, keyPEM)
 	if err != nil {
 		return tls.Certificate{}, proto.CertPin{}, err
 	}
@@ -135,25 +146,80 @@ func validateCertPairPaths(certFile, keyFile string) error {
 	return checkCertLockSafe(lockPath, keyFile)
 }
 
+func validateCertPairDirs(certFile, keyFile string) error {
+	for _, p := range []string{certFile, keyFile} {
+		if p == "" {
+			continue
+		}
+		if _, derr := securefile.ValidateExistingSafeDir(securefile.RawParentDir(p)); derr != nil {
+			return fmt.Errorf("unsafe directory for %q: %w", p, derr)
+		}
+	}
+	return nil
+}
+
 func acquireCertLock(certFile, keyFile string) (*securefile.FileLock, error) {
 	if err := validateCertPairPaths(certFile, keyFile); err != nil {
 		return nil, err
 	}
-	return securefile.AcquireFileLock(certLockPath(certFile))
+	if err := validateCertPairDirs(certFile, keyFile); err != nil {
+		return nil, err
+	}
+	lock, err := securefile.AcquireFileLock(certLockPath(certFile))
+	if err != nil {
+		return nil, err
+	}
+	if err := verifyHeldCertLockNotAliased(lock, certFile, keyFile); err != nil {
+		return nil, err
+	}
+	return lock, nil
 }
 
 func acquireCertLockWait(certFile, keyFile string, timeout time.Duration) (*securefile.FileLock, error) {
 	if err := validateCertPairPaths(certFile, keyFile); err != nil {
 		return nil, err
 	}
+	if err := validateCertPairDirs(certFile, keyFile); err != nil {
+		return nil, err
+	}
 	lockPath := certLockPath(certFile)
-	return securefile.AcquireFileLockWait(lockPath, timeout, certLockRetryInterval, func() error {
+	lock, err := securefile.AcquireFileLockWait(lockPath, timeout, certLockRetryInterval, func() error {
 		return checkCertLockSafe(lockPath, keyFile)
 	})
+	if err != nil {
+		return nil, err
+	}
+	if err := verifyHeldCertLockNotAliased(lock, certFile, keyFile); err != nil {
+		return nil, err
+	}
+	return lock, nil
+}
+
+func verifyHeldCertLockNotAliased(lock *securefile.FileLock, certFile, keyFile string) error {
+	for _, p := range []string{certFile, keyFile} {
+		if p == "" {
+			continue
+		}
+		same, err := lock.SameTarget(p)
+		if err != nil {
+			_ = lock.ReleaseWithoutRemove()
+			return fmt.Errorf("verify cert lock identity against %q: %w", p, err)
+		}
+		if same {
+			_ = lock.ReleaseWithoutRemove()
+			return fmt.Errorf("cert path %q aliases reserved cert lock", p)
+		}
+	}
+	return nil
 }
 
 func loadExistingAutoCertPair(certFile, keyFile string) (tls.Certificate, proto.CertPin, error) {
-	if err := securefile.EnsureOwnerOnlyFile(keyFile); err != nil {
+	certInfo, err := statAutoCertFile(certFile)
+	if err != nil {
+		return tls.Certificate{}, proto.CertPin{}, err
+	}
+	keyInfo, err := statAutoCertFile(keyFile)
+	if err != nil {
 		return tls.Certificate{}, proto.CertPin{}, err
 	}
 	certPEM, err := securefile.ReadRegularFileNoFollow(certFile, maxAutoCertFileBytes)
@@ -162,6 +228,12 @@ func loadExistingAutoCertPair(certFile, keyFile string) (tls.Certificate, proto.
 	}
 	keyPEM, err := securefile.ReadOwnerOnlyFile(keyFile, maxAutoCertFileBytes)
 	if err != nil {
+		return tls.Certificate{}, proto.CertPin{}, err
+	}
+	if err := verifyAutoCertFileUnchanged(certFile, certInfo, len(certPEM)); err != nil {
+		return tls.Certificate{}, proto.CertPin{}, err
+	}
+	if err := verifyAutoCertFileUnchanged(keyFile, keyInfo, len(keyPEM)); err != nil {
 		return tls.Certificate{}, proto.CertPin{}, err
 	}
 	cert, err := tls.X509KeyPair(certPEM, keyPEM)
@@ -174,25 +246,112 @@ func loadExistingAutoCertPair(certFile, keyFile string) (tls.Certificate, proto.
 	return cert, proto.CertPinFromDER(cert.Certificate[0]), nil
 }
 
+func statAutoCertFile(path string) (os.FileInfo, error) {
+	info, exists, err := securefile.StatRegularFileNoFollow(path)
+	if err != nil {
+		return nil, err
+	}
+	if !exists {
+		return nil, fmt.Errorf("stat persisted TLS file %q: %w", path, os.ErrNotExist)
+	}
+	// Windows path-based FileInfo resolves its file ID lazily. Capture it now
+	// while this pathname still refers to the file whose metadata we recorded.
+	if !os.SameFile(info, info) {
+		return nil, fmt.Errorf("cannot determine persisted TLS file identity for %q: %w", path, securefile.ErrFileIdentityChanged)
+	}
+	return info, nil
+}
+
+func verifyAutoCertFileUnchanged(path string, before os.FileInfo, bytesRead int) error {
+	after, err := statAutoCertFile(path)
+	if err != nil {
+		return err
+	}
+	if !os.SameFile(before, after) || before.Size() != after.Size() || before.Size() != int64(bytesRead) ||
+		!before.ModTime().Equal(after.ModTime()) {
+		return fmt.Errorf("persisted TLS file %q changed while reading: %w", path, securefile.ErrFileIdentityChanged)
+	}
+	return nil
+}
+
+func loadReadOnlyAutoCertPair(certFile, keyFile string) (cert tls.Certificate, pin proto.CertPin, err error) {
+	lockPath := certLockPath(certFile)
+	_, lockExists, err := securefile.StatRegularFileNoFollow(lockPath)
+	if err != nil {
+		return tls.Certificate{}, proto.CertPin{}, err
+	}
+	if lockExists {
+		lock, lockErr := securefile.AcquireSharedFileLock(lockPath)
+		if lockErr != nil {
+			return tls.Certificate{}, proto.CertPin{}, lockErr
+		}
+		if err := verifyHeldCertLockNotAliased(lock, certFile, keyFile); err != nil {
+			return tls.Certificate{}, proto.CertPin{}, err
+		}
+		defer func() {
+			if releaseErr := lock.ReleaseWithoutRemove(); releaseErr != nil {
+				cert, pin = tls.Certificate{}, proto.CertPin{}
+				err = errors.Join(err, releaseErr)
+			}
+		}()
+		return loadExistingAutoCertPair(certFile, keyFile)
+	}
+	cert, pin, err = loadExistingAutoCertPair(certFile, keyFile)
+	if err != nil {
+		return tls.Certificate{}, proto.CertPin{}, err
+	}
+	if exists, err := securefile.RegularFileExistsNoFollow(lockPath); err != nil || exists {
+		if err == nil {
+			err = fmt.Errorf("cert lock %q appeared during the unlocked read: %w", lockPath, securefile.ErrLockContention)
+		}
+		return tls.Certificate{}, proto.CertPin{}, err
+	}
+	return cert, pin, nil
+}
+
+func tryLoadPersistedCertPair(certFile, keyFile string) (cert tls.Certificate, pin proto.CertPin, certExists, keyExists, loaded bool, err error) {
+	certExists, err = securefile.RegularFileExistsNoFollow(certFile)
+	if err != nil {
+		return tls.Certificate{}, proto.CertPin{}, false, false, false, err
+	}
+	keyExists, err = securefile.RegularFileExistsNoFollow(keyFile)
+	if err != nil {
+		return tls.Certificate{}, proto.CertPin{}, false, false, false, err
+	}
+	if !certExists || !keyExists {
+		return tls.Certificate{}, proto.CertPin{}, certExists, keyExists, false, nil
+	}
+	if err := securefile.EnsureOwnerOnlyFile(keyFile); err != nil {
+		return tls.Certificate{}, proto.CertPin{}, true, true, false, fmt.Errorf("secure persisted TLS key: %w", err)
+	}
+	cert, pin, lerr := loadExistingAutoCertPair(certFile, keyFile)
+	if lerr != nil {
+		return tls.Certificate{}, proto.CertPin{}, true, true, false, fmt.Errorf("load persisted TLS cert pair: %w", lerr)
+	}
+	return cert, pin, true, true, true, nil
+}
+
 func loadOrPersistCert(certFile, keyFile string) (retCert tls.Certificate, retPin proto.CertPin, retErr error) {
 	if err := validateCertPairPaths(certFile, keyFile); err != nil {
 		return tls.Certificate{}, proto.CertPin{}, err
 	}
-	certExists, err := securefile.RegularFileExistsNoFollow(certFile)
-	if err != nil {
+	if err := validateCertPairDirs(certFile, keyFile); err != nil {
 		return tls.Certificate{}, proto.CertPin{}, err
-	}
-	keyExists, err := securefile.RegularFileExistsNoFollow(keyFile)
-	if err != nil {
-		return tls.Certificate{}, proto.CertPin{}, err
-	}
-	if certExists && keyExists {
-		return loadExistingAutoCertPair(certFile, keyFile)
 	}
 
+	if isReadOnlyParentDir(certFile, keyFile) {
+		return loadReadOnlyAutoCertPair(certFile, keyFile)
+	}
 	lockPath := certLockPath(certFile)
 	lock, err := acquireCertLockWait(certFile, keyFile, certLockWaitTimeout)
 	if err != nil {
+		if isReadOnlyFSError(err) || (errors.Is(err, os.ErrPermission) && isReadOnlyParentDir(certFile, keyFile)) {
+			cert, pin, lerr := loadReadOnlyAutoCertPair(certFile, keyFile)
+			if lerr != nil {
+				return tls.Certificate{}, proto.CertPin{}, errors.Join(err, lerr)
+			}
+			return cert, pin, nil
+		}
 		return tls.Certificate{}, proto.CertPin{}, err
 	}
 	defer func() {
@@ -203,16 +362,12 @@ func loadOrPersistCert(certFile, keyFile string) (retCert tls.Certificate, retPi
 		}
 	}()
 
-	certExists, err = securefile.RegularFileExistsNoFollow(certFile)
+	cert, pin, certExists, keyExists, loaded, err := tryLoadPersistedCertPair(certFile, keyFile)
 	if err != nil {
 		return tls.Certificate{}, proto.CertPin{}, err
 	}
-	keyExists, err = securefile.RegularFileExistsNoFollow(keyFile)
-	if err != nil {
-		return tls.Certificate{}, proto.CertPin{}, err
-	}
-	if certExists && keyExists {
-		return loadExistingAutoCertPair(certFile, keyFile)
+	if loaded {
+		return cert, pin, nil
 	}
 	if certExists != keyExists {
 		return tls.Certificate{}, proto.CertPin{}, fmt.Errorf("incomplete persisted TLS cert pair (%q exists=%v, %q exists=%v)", certFile, certExists, keyFile, keyExists)
@@ -273,6 +428,9 @@ func writeCertPairAtomicLocked(certFile, keyFile string, der []byte, priv *ecdsa
 	certPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
 	keyPEM := pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: keyDER})
 
+	if err := validateCertPairDirs(certFile, keyFile); err != nil {
+		return err
+	}
 	tmpCert, err := securefile.StageFile(securefile.RawParentDir(certFile), ".rdp-broker-cert-*", certPEM, 0o644)
 	if err != nil {
 		return err

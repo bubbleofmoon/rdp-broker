@@ -507,7 +507,11 @@ func (s dashboardShell) renderHelpBox(innerW int, lines []string) string {
 func (s dashboardShell) renderFooterBar(keys, confirmPrompt string, redactor *obs.Redactor, innerW int) string {
 	footer := mutedStyle.Render(truncateRunes(obs.SanitizeTerminal(keys), innerW+2))
 	if confirmPrompt != "" {
-		prompt := lipgloss.NewStyle().Bold(true).Foreground(colorWarning).Render(obs.SanitizeTerminal(confirmPrompt))
+		safeConfirm := confirmPrompt
+		if redactor != nil {
+			safeConfirm = redactor.StripSecrets(safeConfirm)
+		}
+		prompt := lipgloss.NewStyle().Bold(true).Foreground(colorWarning).Render(obs.SanitizeTerminal(safeConfirm))
 		return footer + "\n" + prompt
 	}
 	if s.toast == "" {

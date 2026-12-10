@@ -3,8 +3,6 @@
 package securefile
 
 import (
-	"crypto/rand"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"os"
@@ -42,6 +40,34 @@ func splitTempPattern(pattern string) (prefix, suffix string) {
 	return pattern, ""
 }
 
+func buildProtectedOwnerOnlySA(pinner *runtime.Pinner, inheritance uint32) (*windows.SecurityAttributes, *windows.ACL, *windows.SID, error) {
+	dacl, userSID, err := buildOwnerOnlyACL(inheritance)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	sd, err := windows.NewSecurityDescriptor()
+	if err != nil {
+		return nil, nil, nil, fmt.Errorf("create security descriptor: %w", err)
+	}
+	if err := sd.SetOwner(userSID, false); err != nil {
+		return nil, nil, nil, fmt.Errorf("set owner: %w", err)
+	}
+	if err := sd.SetDACL(dacl, true, false); err != nil {
+		return nil, nil, nil, fmt.Errorf("set DACL: %w", err)
+	}
+	if err := sd.SetControl(windows.SE_DACL_PROTECTED, windows.SE_DACL_PROTECTED); err != nil {
+		return nil, nil, nil, fmt.Errorf("protect DACL: %w", err)
+	}
+	pinner.Pin(userSID)
+	pinner.Pin(dacl)
+	pinner.Pin(sd)
+	sa := &windows.SecurityAttributes{
+		Length:             uint32(unsafe.Sizeof(windows.SecurityAttributes{})),
+		SecurityDescriptor: sd,
+	}
+	return sa, dacl, userSID, nil
+}
+
 func createStageTempFile(dir, pattern string, perm os.FileMode) (*os.File, error) {
 	stageDir, err := ToWinLongPath(dir)
 	if err != nil {
@@ -61,42 +87,27 @@ func createStageTempFile(dir, pattern string, perm os.FileMode) (*os.File, error
 		return tmp, nil
 	}
 
-	dacl, userSID, err := buildOwnerOnlyACL(windows.NO_INHERITANCE)
+	prefix, suffix := splitTempPattern(pattern)
+	return createPrivateTempFile(stageDir, prefix, suffix,
+		windows.GENERIC_READ|windows.GENERIC_WRITE,
+		windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE)
+}
+
+func createOwnerOnlyTempFileOS(dir, prefix, suffix string) (*os.File, error) {
+	return createPrivateTempFile(dir, prefix, suffix, windows.GENERIC_READ|windows.GENERIC_WRITE|windows.DELETE, 0)
+}
+
+func createPrivateTempFile(dir, prefix, suffix string, access, share uint32) (*os.File, error) {
+	var pinner runtime.Pinner
+	defer pinner.Unpin()
+	sa, _, _, err := buildProtectedOwnerOnlySA(&pinner, windows.NO_INHERITANCE)
 	if err != nil {
 		return nil, fmt.Errorf("restrict temp file: %w", err)
 	}
-	sd, err := windows.NewSecurityDescriptor()
-	if err != nil {
-		return nil, fmt.Errorf("restrict temp file: create security descriptor: %w", err)
-	}
-	if err := sd.SetOwner(userSID, false); err != nil {
-		return nil, fmt.Errorf("restrict temp file: set owner: %w", err)
-	}
-	if err := sd.SetDACL(dacl, true, false); err != nil {
-		return nil, fmt.Errorf("restrict temp file: set DACL: %w", err)
-	}
-	if err := sd.SetControl(windows.SE_DACL_PROTECTED, windows.SE_DACL_PROTECTED); err != nil {
-		return nil, fmt.Errorf("restrict temp file: protect DACL: %w", err)
-	}
 
-	var pinner runtime.Pinner
-	defer pinner.Unpin()
-	pinner.Pin(userSID)
-	pinner.Pin(dacl)
-	pinner.Pin(sd)
-	sa := &windows.SecurityAttributes{
-		Length:             uint32(unsafe.Sizeof(windows.SecurityAttributes{})),
-		SecurityDescriptor: sd,
-	}
-
-	prefix, suffix := splitTempPattern(pattern)
 	for attempt := 0; attempt < 64; attempt++ {
-		var rnd [8]byte
-		if _, err := rand.Read(rnd[:]); err != nil {
-			return nil, fmt.Errorf("create temp file: %w", err)
-		}
-		name := prefix + hex.EncodeToString(rnd[:]) + suffix
-		candidate, err := ToWinLongPath(filepath.Join(stageDir, name))
+		path := randomTempPath(dir, prefix, suffix)
+		candidate, err := ToWinLongPath(path)
 		if err != nil {
 			return nil, fmt.Errorf("create temp file: resolve long path: %w", err)
 		}
@@ -106,8 +117,8 @@ func createStageTempFile(dir, pattern string, perm os.FileMode) (*os.File, error
 		}
 		h, err := windows.CreateFile(
 			p16,
-			windows.GENERIC_READ|windows.GENERIC_WRITE|windows.READ_CONTROL|windows.WRITE_DAC,
-			windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE,
+			access,
+			share,
 			sa,
 			windows.CREATE_NEW,
 			windows.FILE_ATTRIBUTE_NORMAL|windows.FILE_FLAG_OPEN_REPARSE_POINT,
@@ -119,13 +130,12 @@ func createStageTempFile(dir, pattern string, perm os.FileMode) (*os.File, error
 			}
 			return nil, fmt.Errorf("create temp file: %w", err)
 		}
-		// Ensure protected owner-only DACL even if parent filesystem ignored sa.
-		if err := setHandleProtectedOwnerOnlyDACL(h, candidate, windows.NO_INHERITANCE); err != nil {
+		if err := verifyHandleProtectedOwnerOnlyDACL(h, path); err != nil {
 			_ = windows.CloseHandle(h)
 			_ = os.Remove(candidate)
 			return nil, fmt.Errorf("restrict temp file: %w", err)
 		}
-		return os.NewFile(uintptr(h), candidate), nil
+		return os.NewFile(uintptr(h), path), nil
 	}
 	return nil, errors.New("create temp file: exceeded collision retries")
 }
@@ -286,8 +296,37 @@ func validateExistingBaseComponents(absBase string, isLeaf bool, tempCache *winT
 }
 
 func ensurePrivateDirOS(dir string) (string, error) {
+	return walkWinDirChain(dir, true)
+}
+
+func validateExistingSafeDirOS(dir string, _ bool) (string, error) {
+	return walkWinDirChain(dir, false)
+}
+
+func createProtectedOwnerOnlyWinDir(path string) error {
+	winPath, err := ToWinLongPath(path)
+	if err != nil {
+		return err
+	}
+	p16, err := windows.UTF16PtrFromString(winPath)
+	if err != nil {
+		return err
+	}
+	var pinner runtime.Pinner
+	defer pinner.Unpin()
+	sa, _, _, err := buildProtectedOwnerOnlySA(&pinner, windows.SUB_CONTAINERS_AND_OBJECTS_INHERIT)
+	if err != nil {
+		return err
+	}
+	return windows.CreateDirectory(p16, sa)
+}
+
+func walkWinDirChain(dir string, allowCreate bool) (string, error) {
 	if strings.TrimSpace(dir) == "" {
 		return "", errors.New("empty private dir")
+	}
+	if _, err := ToWinLongPath(dir); err != nil {
+		return "", fmt.Errorf("resolve private dir %q: %w", dir, err)
 	}
 	raw := stripWinExtendedPrefix(dir)
 	vol := filepath.VolumeName(raw)
@@ -380,7 +419,7 @@ func ensurePrivateDirOS(dir string) (string, error) {
 				cur = next
 				continue
 			}
-			if !errors.Is(lerr, os.ErrNotExist) {
+			if !errors.Is(lerr, os.ErrNotExist) || !allowCreate {
 				return "", fmt.Errorf("inspect private dir %q: %w", next, lerr)
 			}
 			if slices.Contains(segs[i+1:], "..") {
@@ -389,7 +428,7 @@ func ensurePrivateDirOS(dir string) (string, error) {
 			creating = true
 		}
 
-		err := os.Mkdir(next, 0o700)
+		err := createProtectedOwnerOnlyWinDir(next)
 		if err == nil {
 			if rerr := restrictNewOwnerOnlyDir(next); rerr != nil {
 				return "", fmt.Errorf("restrict private dir %q: %w", next, rerr)
@@ -397,7 +436,7 @@ func ensurePrivateDirOS(dir string) (string, error) {
 			cur = next
 			continue
 		}
-		if !errors.Is(err, os.ErrExist) {
+		if !errors.Is(err, windows.ERROR_ALREADY_EXISTS) && !errors.Is(err, os.ErrExist) {
 			return "", fmt.Errorf("create private dir %q: %w", next, err)
 		}
 		if verr := validateExistingDir(next, isLast, tempCache); verr != nil {
@@ -525,8 +564,12 @@ func verifyRootSecurityDescriptor(rootPath string, sd *windows.SECURITY_DESCRIPT
 		if err := windows.GetAce(dacl, i, &ace); err != nil {
 			return fmt.Errorf("read ACE %d of %q: %w", i, rootPath, err)
 		}
-		if ace.Header.AceType != windows.ACCESS_ALLOWED_ACE_TYPE {
+		switch ace.Header.AceType {
+		case windows.ACCESS_DENIED_ACE_TYPE:
 			continue
+		case windows.ACCESS_ALLOWED_ACE_TYPE:
+		default:
+			return fmt.Errorf("private root %q contains unsupported ACE type %#x: %w", rootPath, ace.Header.AceType, ErrInsecurePermissions)
 		}
 		if ace.Header.AceFlags&windows.INHERIT_ONLY_ACE != 0 {
 			continue
@@ -671,17 +714,29 @@ func matchesTempAllowedMask(allowed []windows.ACCESS_MASK, dirMask windows.ACCES
 }
 
 func verifySafeExistingDirACL(path string, isLeaf bool, tempCache *winTempPolicyCache) error {
-	tu, err := windows.GetCurrentProcessToken().GetTokenUser()
-	if err != nil {
-		return fmt.Errorf("resolve current process token user: %w", err)
-	}
-	userSID := tu.User.Sid
-
 	h, err := openDirNoReparse(path, windows.READ_CONTROL)
 	if err != nil {
 		return err
 	}
 	defer windows.CloseHandle(h)
+	return verifySafeExistingObjectACL(h, path, stripWinExtendedPrefix(path), "private dir", isLeaf, true, true, tempCache)
+}
+
+func verifySafeExistingObjectACL(
+	h windows.Handle,
+	path string,
+	plainPath string,
+	kind string,
+	isLeaf bool,
+	allowTrustedInstaller bool,
+	allowTempInherited bool,
+	tempCache *winTempPolicyCache,
+) error {
+	tu, err := windows.GetCurrentProcessToken().GetTokenUser()
+	if err != nil {
+		return fmt.Errorf("resolve current process token user: %w", err)
+	}
+	userSID := tu.User.Sid
 
 	sd, err := windows.GetSecurityInfo(
 		h,
@@ -696,8 +751,9 @@ func verifySafeExistingDirACL(path string, isLeaf bool, tempCache *winTempPolicy
 	if err != nil {
 		return fmt.Errorf("read owner SID of %q: %w", path, err)
 	}
-	if !isTrustedDirOwnerSID(ownerSID, userSID) {
-		return fmt.Errorf("private dir %q has untrusted owner SID %v", path, ownerSID)
+	trustedOwner := isTrustedDirOwnerSID(ownerSID, userSID) || (allowTrustedInstaller && isTrustedRootAccessSID(ownerSID, userSID))
+	if !trustedOwner {
+		return fmt.Errorf("%s %q has untrusted owner SID %v: %w", kind, path, ownerSID, ErrInsecurePermissions)
 	}
 
 	dacl, _, err := sd.DACL()
@@ -705,12 +761,11 @@ func verifySafeExistingDirACL(path string, isLeaf bool, tempCache *winTempPolicy
 		return fmt.Errorf("read DACL of %q: %w", path, err)
 	}
 	if dacl == nil {
-		return fmt.Errorf("private dir %q has empty DACL", path)
+		return fmt.Errorf("%s %q has empty DACL: %w", kind, path, ErrInsecurePermissions)
 	}
 	if tempCache == nil {
 		tempCache = &winTempPolicyCache{}
 	}
-	plainPath := stripWinExtendedPrefix(path)
 	var (
 		checkedTemp        bool
 		isTempRootAncestor bool
@@ -721,89 +776,85 @@ func verifySafeExistingDirACL(path string, isLeaf bool, tempCache *winTempPolicy
 		if err := windows.GetAce(dacl, i, &ace); err != nil {
 			return fmt.Errorf("read ACE %d of %q: %w", i, path, err)
 		}
-		if ace.Header.AceType != windows.ACCESS_ALLOWED_ACE_TYPE {
+		switch ace.Header.AceType {
+		case windows.ACCESS_DENIED_ACE_TYPE:
 			continue
+		case windows.ACCESS_ALLOWED_ACE_TYPE:
+		default:
+			return fmt.Errorf("%s %q contains unsupported ACE type %#x: %w", kind, path, ace.Header.AceType, ErrInsecurePermissions)
 		}
 		if ace.Mask&dirUnsafeAccessMask == 0 {
 			continue
 		}
 		aceSID := (*windows.SID)(unsafe.Pointer(&ace.SidStart))
-		if isTrustedDirAccessSID(aceSID, userSID) {
+		if isTrustedDirAccessSID(aceSID, userSID) || (allowTrustedInstaller && isTrustedRootAccessSID(aceSID, userSID)) {
 			continue
 		}
 		if isBroadWellKnownUntrustedSID(aceSID) {
-			return fmt.Errorf("private dir %q grants write/modify access (%#x) to untrusted SID %s", path, ace.Mask, aceSID.String())
+			return fmt.Errorf("%s %q grants write/modify access (%#x) to untrusted SID %s: %w", kind, path, ace.Mask, aceSID.String(), ErrInsecurePermissions)
 		}
 		dirMask := expandFileGenericMask(ace.Mask)
 		if dirMask&dirAlwaysForbiddenMask != 0 {
-			return fmt.Errorf("private dir %q grants write/modify access (%#x) to untrusted SID %s", path, ace.Mask, aceSID.String())
+			return fmt.Errorf("%s %q grants write/modify access (%#x) to untrusted SID %s: %w", kind, path, ace.Mask, aceSID.String(), ErrInsecurePermissions)
 		}
-		if !checkedTemp {
-			checkedTemp = true
-			tempCache.ensureCanonTemp()
-			canonPath := filepath.Clean(plainPath)
-			if !isLeaf {
-				isTempRootAncestor = strings.EqualFold(canonPath, tempCache.canonTemp) ||
-					(tempCache.canonLocalTemp != "" && strings.EqualFold(canonPath, tempCache.canonLocalTemp))
-			}
-			inTemp = isCanonicalSubdir(tempCache.canonTemp, canonPath)
-			if !isTempRootAncestor && !inTemp {
-				canonPath = canonicalWinPath(plainPath)
+		if allowTempInherited {
+			if !checkedTemp {
+				checkedTemp = true
+				tempCache.ensureCanonTemp()
+				canonPath := filepath.Clean(plainPath)
 				if !isLeaf {
 					isTempRootAncestor = strings.EqualFold(canonPath, tempCache.canonTemp) ||
 						(tempCache.canonLocalTemp != "" && strings.EqualFold(canonPath, tempCache.canonLocalTemp))
 				}
 				inTemp = isCanonicalSubdir(tempCache.canonTemp, canonPath)
+				if !isTempRootAncestor && !inTemp {
+					canonPath = canonicalWinPath(plainPath)
+					if !isLeaf {
+						isTempRootAncestor = strings.EqualFold(canonPath, tempCache.canonTemp) ||
+							(tempCache.canonLocalTemp != "" && strings.EqualFold(canonPath, tempCache.canonLocalTemp))
+					}
+					inTemp = isCanonicalSubdir(tempCache.canonTemp, canonPath)
+				}
 			}
-		}
-		if isTempRootAncestor {
-			continue
-		}
-		if inTemp && ace.Header.AceFlags&windows.INHERITED_ACE != 0 {
-			if matchesTempAllowedMask(tempCache.allowedMasks()[aceSID.String()], dirMask) {
+			if isTempRootAncestor {
 				continue
 			}
+			if inTemp && ace.Header.AceFlags&windows.INHERITED_ACE != 0 {
+				if matchesTempAllowedMask(tempCache.allowedMasks()[aceSID.String()], dirMask) {
+					continue
+				}
+			}
 		}
-		return fmt.Errorf("private dir %q grants write/modify access (%#x) to untrusted SID %s", path, ace.Mask, aceSID.String())
+		return fmt.Errorf("%s %q grants write/modify access (%#x) to untrusted SID %s: %w", kind, path, ace.Mask, aceSID.String(), ErrInsecurePermissions)
 	}
 	return nil
 }
 
 func ensureOwnerOnlyFileOS(path string) error {
-	h, _, _, err := openRegularFileNoReparse(path, windows.READ_CONTROL|windows.WRITE_DAC, "secure")
+	h, _, _, err := openRegularFileNoReparse(path, windows.READ_CONTROL, "secure")
 	if err != nil {
 		return err
 	}
 	defer windows.CloseHandle(h)
+	return ensureHandleOwnerOnlyDACL(h, path)
+}
 
+func ensureHandleOwnerOnlyDACL(h windows.Handle, path string) error {
 	ok, _, err := inspectHandleOwnerOnlyDACL(h, path)
+	if err != nil || ok {
+		return err
+	}
+	// Give SetSecurityInfo read and write access to the security descriptor
+	// when it replaces the DACL and changes its inheritance protection.
+	daclH, _, _, err := openRegularFileNoReparse(path, windows.READ_CONTROL|windows.WRITE_DAC|windows.FILE_READ_ATTRIBUTES, "secure")
 	if err != nil {
 		return err
 	}
-	if ok {
-		return nil
-	}
-
-	dacl, _, err := buildOwnerOnlyACL(windows.NO_INHERITANCE)
-	if err != nil {
+	defer windows.CloseHandle(daclH)
+	if err := sameWindowsHandleIdentity(h, daclH, path); err != nil {
 		return err
 	}
-	var pinner runtime.Pinner
-	defer pinner.Unpin()
-	pinner.Pin(dacl)
-
-	if err := windows.SetSecurityInfo(
-		h,
-		windows.SE_FILE_OBJECT,
-		windows.DACL_SECURITY_INFORMATION|windows.PROTECTED_DACL_SECURITY_INFORMATION,
-		nil,
-		nil,
-		dacl,
-		nil,
-	); err != nil {
-		return fmt.Errorf("apply owner-only DACL to %q: %w", path, err)
-	}
-	return nil
+	return setHandleProtectedOwnerOnlyDACL(daclH, path, windows.NO_INHERITANCE)
 }
 
 func openOwnerOnlyAppendFileOS(path string) (*os.File, error) {
@@ -823,22 +874,11 @@ func openOwnerOnlyAppendFileOS(path string) (*os.File, error) {
 		return nil, fmt.Errorf("stat %q: %w", path, err)
 	}
 
-	dacl, userSID, err := buildOwnerOnlyACL(windows.NO_INHERITANCE)
+	var pinner runtime.Pinner
+	defer pinner.Unpin()
+	sa, _, _, err := buildProtectedOwnerOnlySA(&pinner, windows.NO_INHERITANCE)
 	if err != nil {
 		return nil, err
-	}
-	sd, err := windows.NewSecurityDescriptor()
-	if err != nil {
-		return nil, fmt.Errorf("create security descriptor: %w", err)
-	}
-	if err := sd.SetOwner(userSID, false); err != nil {
-		return nil, fmt.Errorf("set security descriptor owner: %w", err)
-	}
-	if err := sd.SetDACL(dacl, true, false); err != nil {
-		return nil, fmt.Errorf("set security descriptor DACL: %w", err)
-	}
-	if err := sd.SetControl(windows.SE_DACL_PROTECTED, windows.SE_DACL_PROTECTED); err != nil {
-		return nil, fmt.Errorf("protect security descriptor DACL: %w", err)
 	}
 
 	p16, err := windows.UTF16PtrFromString(winPath)
@@ -846,19 +886,9 @@ func openOwnerOnlyAppendFileOS(path string) (*os.File, error) {
 		return nil, fmt.Errorf("encode path %q: %w", path, err)
 	}
 
-	var pinner runtime.Pinner
-	defer pinner.Unpin()
-	pinner.Pin(userSID)
-	pinner.Pin(dacl)
-	pinner.Pin(sd)
-	sa := &windows.SecurityAttributes{
-		Length:             uint32(unsafe.Sizeof(windows.SecurityAttributes{})),
-		SecurityDescriptor: sd,
-	}
-
 	h, err := windows.CreateFile(
 		p16,
-		windows.FILE_APPEND_DATA|windows.SYNCHRONIZE|windows.READ_CONTROL|windows.WRITE_DAC,
+		windows.FILE_APPEND_DATA|windows.SYNCHRONIZE|windows.READ_CONTROL,
 		windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE,
 		sa,
 		windows.OPEN_ALWAYS,
@@ -878,22 +908,8 @@ func openOwnerOnlyAppendFileOS(path string) (*os.File, error) {
 	if _, err := validateRegularFileHandle(h, path, "open"); err != nil {
 		return nil, err
 	}
-	ok, _, err := inspectHandleOwnerOnlyDACL(h, path)
-	if err != nil {
+	if err := ensureHandleOwnerOnlyDACL(h, path); err != nil {
 		return nil, err
-	}
-	if !ok {
-		if err := windows.SetSecurityInfo(
-			h,
-			windows.SE_FILE_OBJECT,
-			windows.DACL_SECURITY_INFORMATION|windows.PROTECTED_DACL_SECURITY_INFORMATION,
-			nil,
-			nil,
-			dacl,
-			nil,
-		); err != nil {
-			return nil, fmt.Errorf("apply owner-only DACL to %q: %w", path, err)
-		}
 	}
 
 	f := os.NewFile(uintptr(h), winPath)
@@ -1061,6 +1077,10 @@ func readOwnerOnlyFileOS(path string, maxBytes int64) ([]byte, error) {
 	return readBoundedFile(f, path, maxBytes)
 }
 
+func readOwnerOrRootGroupReadFileOS(path string, maxBytes int64) ([]byte, error) {
+	return readOwnerOnlyFileOS(path, maxBytes)
+}
+
 func readRegularFileNoFollowOS(path string, maxBytes int64) ([]byte, error) {
 	h, bhfi, winPath, err := openRegularFileNoReparse(path, windows.GENERIC_READ, "read")
 	if err != nil {
@@ -1077,28 +1097,100 @@ func readRegularFileNoFollowOS(path string, maxBytes int64) ([]byte, error) {
 }
 
 func readRegularWritableFileNoFollowOS(path string, maxBytes int64) ([]byte, error) {
-	h, bhfi, winPath, err := openRegularFileNoReparse(path, windows.GENERIC_READ|windows.GENERIC_WRITE, "read")
+	h, bhfi, winPath, err := openRegularFileNoReparse(path, windows.GENERIC_READ|windows.GENERIC_WRITE|windows.READ_CONTROL, "read")
 	if err != nil {
+		return nil, err
+	}
+	f := os.NewFile(uintptr(h), winPath)
+	defer f.Close()
+	if err := verifyHandleProtectedOwnerOnlyDACL(h, path); err != nil {
 		return nil, err
 	}
 	fileSize := (int64(bhfi.FileSizeHigh) << 32) | int64(bhfi.FileSizeLow)
 	if fileSize > maxBytes {
-		_ = windows.CloseHandle(h)
 		return nil, fmt.Errorf("refuse to read %q: %w (size %d exceeds %d bytes)", path, ErrFileTooLarge, fileSize, maxBytes)
 	}
-	f := os.NewFile(uintptr(h), winPath)
-	defer f.Close()
 	return readBoundedFile(f, path, maxBytes)
 }
 
-func truncateRegularFileNoFollowOS(path string, size int64) error {
-	h, _, winPath, err := openRegularFileNoReparse(path, windows.FILE_WRITE_DATA, "truncate")
+type winFileIDInfo struct {
+	VolumeSerialNumber uint64
+	FileID             [16]byte
+}
+
+func sameWindowsHandleIdentity(h1, h2 windows.Handle, path string) error {
+	var id1, id2 winFileIDInfo
+	err1 := windows.GetFileInformationByHandleEx(h1, windows.FileIdInfo, (*byte)(unsafe.Pointer(&id1)), uint32(unsafe.Sizeof(id1)))
+	err2 := windows.GetFileInformationByHandleEx(h2, windows.FileIdInfo, (*byte)(unsafe.Pointer(&id2)), uint32(unsafe.Sizeof(id2)))
+	if err1 == nil && err2 == nil {
+		if id1 != id2 {
+			return fmt.Errorf("%q: %w", path, ErrFileIdentityChanged)
+		}
+		return nil
+	}
+	if err1 != nil && !errors.Is(err1, windows.ERROR_INVALID_PARAMETER) && !errors.Is(err1, windows.ERROR_NOT_SUPPORTED) {
+		return fmt.Errorf("inspect identity of open %q: %w", path, err1)
+	}
+	var b1, b2 windows.ByHandleFileInformation
+	if err := windows.GetFileInformationByHandle(h1, &b1); err != nil {
+		return fmt.Errorf("inspect identity of open %q: %w", path, err)
+	}
+	if err := windows.GetFileInformationByHandle(h2, &b2); err != nil {
+		return fmt.Errorf("inspect identity of %q: %w", path, err)
+	}
+	if b1.VolumeSerialNumber != b2.VolumeSerialNumber ||
+		b1.FileIndexHigh != b2.FileIndexHigh ||
+		b1.FileIndexLow != b2.FileIndexLow {
+		return fmt.Errorf("%q: %w", path, ErrFileIdentityChanged)
+	}
+	return nil
+}
+
+func truncateOpenFileNoFollowOS(openFile *os.File, path string, size int64) error {
+	if openFile == nil {
+		return errors.New("nil open file handle")
+	}
+	defer runtime.KeepAlive(openFile)
+	openH := windows.Handle(openFile.Fd())
+	if openH == 0 || openH == windows.InvalidHandle {
+		return os.ErrClosed
+	}
+	if _, err := validateRegularFileHandle(openH, path, "truncate"); err != nil {
+		return err
+	}
+
+	attrH, _, _, err := openRegularFileNoReparse(path, windows.FILE_READ_ATTRIBUTES|windows.SYNCHRONIZE, "truncate")
+	if errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("%q: %w", path, ErrFileIdentityChanged)
+	}
+	if err != nil {
+		return err
+	}
+	defer windows.CloseHandle(attrH)
+	if err := sameWindowsHandleIdentity(openH, attrH, path); err != nil {
+		return err
+	}
+
+	h, _, winPath, err := openRegularFileNoReparse(path, windows.FILE_WRITE_DATA|windows.SYNCHRONIZE, "truncate")
+	if errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("%q: %w", path, ErrFileIdentityChanged)
+	}
 	if err != nil {
 		return err
 	}
 	f := os.NewFile(uintptr(h), winPath)
 	defer f.Close()
-	return f.Truncate(size)
+
+	if err := sameWindowsHandleIdentity(openH, h, path); err != nil {
+		return err
+	}
+	if err := f.Truncate(size); err != nil {
+		return fmt.Errorf("truncate %q: %w", path, err)
+	}
+	if err := f.Sync(); err != nil {
+		return fmt.Errorf("sync truncated %q: %w", path, err)
+	}
+	return nil
 }
 
 func verifyHandleProtectedOwnerOnlyDACL(h windows.Handle, displayPath string) error {
@@ -1170,4 +1262,23 @@ func inspectOwnerOnlySecurityDescriptor(displayPath string, sd *windows.SECURITY
 		}
 	}
 	return true, "", nil
+}
+
+func validateSafeTargetFileOS(path string) error {
+	_, exists, err := StatRegularFileNoFollow(path)
+	if err != nil {
+		return fmt.Errorf("inspect target file %q: %w", path, err)
+	}
+	if !exists {
+		return nil
+	}
+	h, _, winPath, err := openRegularFileNoReparse(path, windows.READ_CONTROL, "inspect")
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) || errors.Is(err, windows.ERROR_FILE_NOT_FOUND) || errors.Is(err, windows.ERROR_PATH_NOT_FOUND) {
+			return nil
+		}
+		return err
+	}
+	defer windows.CloseHandle(h)
+	return verifySafeExistingObjectACL(h, path, stripWinExtendedPrefix(winPath), "target file", true, true, false, nil)
 }

@@ -23,6 +23,7 @@ import (
 	"github.com/bubbleofmoon/rdp-broker/internal/client"
 	"github.com/bubbleofmoon/rdp-broker/internal/obs"
 	"github.com/bubbleofmoon/rdp-broker/internal/proto"
+	"github.com/bubbleofmoon/rdp-broker/internal/securefile"
 	"github.com/bubbleofmoon/rdp-broker/internal/server"
 	"github.com/bubbleofmoon/rdp-broker/internal/tui"
 	"github.com/bubbleofmoon/rdp-broker/internal/updater"
@@ -152,6 +153,18 @@ func waitClientConnected(t *testing.T, cl *client.Client, timeout time.Duration)
 	}
 }
 
+func writeE2ETargetBinary(t *testing.T, path string, data []byte) {
+	t.Helper()
+	if err := os.WriteFile(path, data, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if runtime.GOOS == "windows" {
+		if err := securefile.EnsureOwnerOnlyFile(path); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
 func TestE2ETUISelfUpdateOverSOCKS5AndConservativeRestart(t *testing.T) {
 	ext := ""
 	if runtime.GOOS == "windows" {
@@ -191,9 +204,7 @@ func TestE2ETUISelfUpdateOverSOCKS5AndConservativeRestart(t *testing.T) {
 		ghServer, tlsCfg := startMockGitHubReleaseTLSServer(t, "v2.0.0", clientAsset, v2ClientBytes)
 
 		targetPath := filepath.Join(t.TempDir(), "rdp-broker-client"+ext)
-		if err := os.WriteFile(targetPath, v1ClientBytes, 0o755); err != nil {
-			t.Fatal(err)
-		}
+		writeE2ETargetBinary(t, targetPath, v1ClientBytes)
 
 		beforeStreams := cl.Snapshot().TotalStreams
 		beforeRX := cl.Snapshot().BytesRX
@@ -288,9 +299,7 @@ func TestE2ETUISelfUpdateOverSOCKS5AndConservativeRestart(t *testing.T) {
 		ghServer, tlsCfg := startMockGitHubReleaseTLSServer(t, "v2.0.0", clientAsset, v2ClientBytes)
 
 		targetPath := filepath.Join(t.TempDir(), "rdp-broker-client"+ext)
-		if err := os.WriteFile(targetPath, v1ClientBytes, 0o755); err != nil {
-			t.Fatal(err)
-		}
+		writeE2ETargetBinary(t, targetPath, v1ClientBytes)
 
 		beforeStreams := cl.Snapshot().TotalStreams
 
@@ -372,9 +381,7 @@ func TestE2ETUISelfUpdateOverSOCKS5AndConservativeRestart(t *testing.T) {
 		ghServer, tlsCfg := startMockGitHubReleaseTLSServer(t, "v2.0.0", serverAsset, v2ServerBytes)
 
 		targetPath := filepath.Join(t.TempDir(), "rdp-broker-server"+ext)
-		if err := os.WriteFile(targetPath, v1ServerBytes, 0o755); err != nil {
-			t.Fatal(err)
-		}
+		writeE2ETargetBinary(t, targetPath, v1ServerBytes)
 
 		inR, inW := io.Pipe()
 		out := &syncOutputBuffer{}

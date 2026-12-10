@@ -116,7 +116,7 @@ func TestSpeedTestOptionsUpperBoundsValidation(t *testing.T) {
 		LatencyProbes:    MaxSpeedTestLatencyProbes,
 		Timeout:          MaxSpeedTestTimeout,
 		DownloadBytes:    MaxSpeedTestBytes,
-		MultiStreamBytes: MaxSpeedTestBytes,
+		MultiStreamBytes: MaxSpeedTestBytes / MaxSpeedTestMultiStreams,
 		UploadBytes:      MaxSpeedTestBytes,
 	}
 	if err := valid.Validate(); err != nil {
@@ -132,6 +132,7 @@ func TestSpeedTestOptionsUpperBoundsValidation(t *testing.T) {
 		{"timeout_over_max", SpeedTestOptions{Timeout: MaxSpeedTestTimeout + time.Millisecond}},
 		{"download_bytes_over_max", SpeedTestOptions{DownloadBytes: MaxSpeedTestBytes + 1}},
 		{"multistream_bytes_over_max", SpeedTestOptions{MultiStreamBytes: MaxSpeedTestBytes + 1}},
+		{"multistream_aggregate_over_max", SpeedTestOptions{MultiStreams: 2, MultiStreamBytes: MaxSpeedTestBytes}},
 		{"upload_bytes_over_max", SpeedTestOptions{UploadBytes: MaxSpeedTestBytes + 1}},
 	}
 	for _, tc := range oversized {
@@ -493,6 +494,14 @@ func TestSpeedTestCheckRedirect(t *testing.T) {
 		}
 		if err := checkSpeedTestRedirect(downgradeReq, []*http.Request{originHTTP, originHTTPS}); err == nil {
 			t.Fatal("expected error for http -> https -> http downgrade")
+		}
+		crossPortReq, _ := http.NewRequest(http.MethodGet, "https://example.com:8443/d", nil)
+		if err := checkSpeedTestRedirect(crossPortReq, []*http.Request{originHTTPS}); err == nil {
+			t.Fatal("expected error for cross-port redirect :443 -> :8443")
+		}
+		explicitDefaultPortReq, _ := http.NewRequest(http.MethodGet, "https://example.com:443/d", nil)
+		if err := checkSpeedTestRedirect(explicitDefaultPortReq, []*http.Request{originHTTPS}); err != nil {
+			t.Fatalf("explicit :443 matching default https port rejected: %v", err)
 		}
 	})
 }

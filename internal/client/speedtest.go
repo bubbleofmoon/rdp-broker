@@ -215,6 +215,17 @@ func (o SpeedTestOptions) Validate() error {
 	if o.UploadBytes < 0 || o.UploadBytes > MaxSpeedTestBytes {
 		return fmt.Errorf("speedtest UploadBytes must be between 0 and %d", MaxSpeedTestBytes)
 	}
+	streams := o.MultiStreams
+	if streams == 0 {
+		streams = DefaultSpeedTestMultiStreams
+	}
+	perStream := o.MultiStreamBytes
+	if perStream == 0 {
+		perStream = DefaultSpeedTestMultiStreamBytes
+	}
+	if perStream > MaxSpeedTestBytes/int64(streams) {
+		return fmt.Errorf("speedtest aggregate MultiStreams * MultiStreamBytes exceeds %d", MaxSpeedTestBytes)
+	}
 	if o.LatencyProbes < 0 || o.LatencyProbes > MaxSpeedTestLatencyProbes {
 		return fmt.Errorf("speedtest LatencyProbes must be between 0 and %d", MaxSpeedTestLatencyProbes)
 	}
@@ -305,10 +316,28 @@ func checkSpeedTestRedirect(req *http.Request, via []*http.Request) error {
 	if via[0] == nil || via[0].URL == nil {
 		return errors.New("speedtest redirect missing origin URL")
 	}
-	if !strings.EqualFold(req.URL.Hostname(), via[0].URL.Hostname()) {
-		return fmt.Errorf("speedtest redirect blocked: cross-host redirect from %q to %q", via[0].URL.Hostname(), req.URL.Hostname())
+	if !strings.EqualFold(req.URL.Hostname(), via[0].URL.Hostname()) ||
+		effectiveSpeedTestPort(req.URL) != effectiveSpeedTestPort(via[0].URL) {
+		return fmt.Errorf("speedtest redirect blocked: cross-host redirect from %q to %q", via[0].URL.Host, req.URL.Host)
 	}
 	return nil
+}
+
+func effectiveSpeedTestPort(u *url.URL) string {
+	if u == nil {
+		return ""
+	}
+	if p := u.Port(); p != "" {
+		return p
+	}
+	switch strings.ToLower(u.Scheme) {
+	case "https":
+		return "443"
+	case "http":
+		return "80"
+	default:
+		return ""
+	}
 }
 
 func normalizeSpeedTestOptions(opts SpeedTestOptions) SpeedTestOptions {

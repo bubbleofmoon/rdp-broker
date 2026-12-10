@@ -16,6 +16,7 @@ import (
 	tea "github.com/charmbracelet/bubbletea"
 
 	"github.com/bubbleofmoon/rdp-broker/internal/obs"
+	"github.com/bubbleofmoon/rdp-broker/internal/proto"
 	"github.com/bubbleofmoon/rdp-broker/internal/server"
 	"github.com/bubbleofmoon/rdp-broker/internal/updater"
 	"github.com/bubbleofmoon/rdp-broker/internal/version"
@@ -291,6 +292,11 @@ func (m ServerModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		if msg.needsHost {
 			m.generatedLink = ""
+			if m.privacy {
+				m.hostEditing = false
+				m.linkError = "Privacy redaction is ON — press x to reveal/edit public host"
+				return m, nil
+			}
 			if m.filterEditing || m.update.phase == updateConfirming {
 				m.hostEditing = false
 				m.linkError = "Public host unresolved — close prompt, then press h to enter host"
@@ -342,7 +348,16 @@ func (m ServerModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 		seq := msg.seq
-		link := msg.link
+		parsedLink, perr := proto.ParseConnectionLink(msg.link)
+		if perr != nil {
+			m.setToast(toastError, "Refused to copy invalid connection link")
+			return m, nil
+		}
+		link, ferr := proto.FormatConnectionLink(parsedLink)
+		if ferr != nil {
+			m.setToast(toastError, "Refused to copy unformattable connection link")
+			return m, nil
+		}
 		oscOut := m.oscOut
 		guard := m.copyGuard
 		return m, func() tea.Msg {
@@ -426,6 +441,8 @@ func (m ServerModel) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	case "x":
 		if m.togglePrivacy("Privacy redaction ON (hosts, cert pin masked)", "Privacy redaction OFF") {
 			m.linkRevealed = false
+			m.hostEditing = false
+			m.hostInput = ""
 		}
 		m.linkCopySeq++
 		m.syncCopyGuard()
@@ -515,6 +532,10 @@ func (m ServerModel) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 
 	case "h":
 		if m.showLinkDrawer {
+			if m.privacy {
+				m.setToast(toastInfo, "Privacy redaction is ON — press x to reveal/edit public host")
+				return m, nil
+			}
 			m.linkSeq++
 			m.hostEditing = true
 			m.hostInput = m.hostOverride

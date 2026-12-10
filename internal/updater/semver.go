@@ -69,13 +69,42 @@ func compareSemver(a, b semver) int {
 	return 0
 }
 
+func parseComparableSemver(raw string) (core semver, hasPre, ok bool) {
+	s := strings.TrimSpace(raw)
+	s = strings.TrimPrefix(s, "v")
+	if s == "" {
+		return semver{}, false, false
+	}
+	if plusIdx := strings.IndexByte(s, '+'); plusIdx >= 0 {
+		s = s[:plusIdx]
+	}
+	coreStr := s
+	if dashIdx := strings.IndexByte(s, '-'); dashIdx >= 0 {
+		coreStr = s[:dashIdx]
+		preStr := s[dashIdx+1:]
+		if preStr == "" || strings.ContainsAny(preStr, " \t\r\n") {
+			return semver{}, false, false
+		}
+		hasPre = true
+	}
+	core, ok = parseStableSemver("v" + coreStr)
+	if !ok {
+		return semver{}, false, false
+	}
+	return core, hasPre, true
+}
+
 func isNewerStable(currentRaw string, latest semver) bool {
 	if version.IsDev(currentRaw) {
 		return true
 	}
-	cur, ok := parseStableSemver(currentRaw)
+	cur, hasPre, ok := parseComparableSemver(currentRaw)
 	if !ok {
-		return true
+		return false
 	}
-	return compareSemver(cur, latest) < 0
+	cmp := compareSemver(cur, latest)
+	if cmp != 0 {
+		return cmp < 0
+	}
+	return hasPre
 }

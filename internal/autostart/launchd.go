@@ -85,9 +85,8 @@ func (b *launchdBackend) status(ctx context.Context) (Status, error) {
 	if err != nil {
 		return Status{}, err
 	}
-	_, statErr := os.Stat(plistPath)
-	enabled := statErr == nil
-	if statErr != nil && !errors.Is(statErr, os.ErrNotExist) {
+	enabled, statErr := securefile.RegularFileExistsNoFollow(plistPath)
+	if statErr != nil {
 		return Status{}, fmt.Errorf("inspect launchd plist %q: %w", plistPath, statErr)
 	}
 	return Status{

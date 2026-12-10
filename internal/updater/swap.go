@@ -15,10 +15,18 @@ import (
 	"github.com/bubbleofmoon/rdp-broker/internal/version"
 )
 
-// CleanupOldBinary removes any lingering <execPath>.old or <execPath>.*.old
-// files left by prior Windows self-updates. When execPath is empty,
-// os.Executable() is used.
+// CleanupOldBinary removes any lingering <execPath>.old or updater-generated
+// <execPath>.<digits>[.<digits>].old files left by prior Windows self-updates.
+// It is a no-op on non-Windows platforms. When execPath is empty, os.Executable()
+// is used.
 func CleanupOldBinary(execPath string) {
+	cleanupOldBinaryForOS(execPath, runtime.GOOS)
+}
+
+func cleanupOldBinaryForOS(execPath, goos string) {
+	if goos != "windows" {
+		return
+	}
 	if strings.TrimSpace(execPath) == "" {
 		exe, err := os.Executable()
 		if err != nil || strings.TrimSpace(exe) == "" {
@@ -29,54 +37,96 @@ func CleanupOldBinary(execPath string) {
 	if resolved, err := filepath.EvalSymlinks(execPath); err == nil && strings.TrimSpace(resolved) != "" {
 		execPath = resolved
 	}
-	lock, err := securefile.AcquireFileLock(execPath + ".update.lock")
+	dir, err := securefile.ValidateExistingSafeDir(filepath.Dir(execPath))
+	if err != nil {
+		return
+	}
+	execPath = filepath.Join(dir, filepath.Base(execPath))
+	lockPath := execPath + ".update.lock"
+	lock, err := securefile.AcquireFileLock(lockPath)
 	if err != nil {
 		return
 	}
 	defer func() { _ = lock.Release() }()
-	dir := filepath.Dir(execPath)
+	if aliased, serr := lock.SameTarget(execPath); serr != nil || aliased {
+		_ = lock.ReleaseWithoutRemove()
+		return
+	}
 	base := filepath.Base(execPath)
 	entries, err := os.ReadDir(dir)
 	if err != nil {
-		_ = os.Remove(execPath + ".old")
 		return
 	}
 	for _, entry := range entries {
-		if entry.IsDir() {
+		if entry.IsDir() || entry.Type()&os.ModeSymlink != 0 {
 			continue
 		}
-		if isMatchingBackupName(entry.Name(), base) {
-			_ = os.Remove(filepath.Join(dir, entry.Name()))
+		if isMatchingBackupNameForOS(entry.Name(), base, goos) {
+			candidate := filepath.Join(dir, entry.Name())
+			if _, exists, rerr := securefile.StatRegularFileNoFollow(candidate); rerr == nil && exists {
+				_ = os.Remove(candidate)
+			}
 		}
 	}
 }
 
 func isMatchingBackupName(name, base string) bool {
-	if runtime.GOOS == "windows" {
+	return isMatchingBackupNameForOS(name, base, runtime.GOOS)
+}
+
+func isMatchingBackupNameForOS(name, base, goos string) bool {
+	if goos == "windows" {
 		name = strings.ToLower(name)
 		base = strings.ToLower(base)
 	}
 	if name == base+".old" {
 		return true
 	}
-	return strings.HasPrefix(name, base+".") &&
-		strings.HasSuffix(name, ".old") &&
-		len(name) > len(base)+len(".old")+1
+	prefix := base + "."
+	const suffix = ".old"
+	if !strings.HasPrefix(name, prefix) || !strings.HasSuffix(name, suffix) || len(name) <= len(prefix)+len(suffix) {
+		return false
+	}
+	mid := name[len(prefix) : len(name)-len(suffix)]
+	if part1, part2, hasDot := strings.Cut(mid, "."); hasDot {
+		return isASCIIDigits(part1) && isASCIIDigits(part2)
+	}
+	return isASCIIDigits(mid)
+}
+
+func isASCIIDigits(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+func filterNonBrokerEnv() []string {
+	env := os.Environ()
+	out := make([]string, 0, len(env))
+	for _, kv := range env {
+		if strings.HasPrefix(strings.ToUpper(kv), "RDP_BROKER_") {
+			continue
+		}
+		out = append(out, kv)
+	}
+	return out
 }
 
 func (u *Updater) verifyStagedBinary(ctx context.Context, tmpPath, expectedVersion string) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	if runtime.GOOS != "windows" {
-		if err := os.Chmod(tmpPath, 0o755); err != nil {
-			return fmt.Errorf("chmod staged binary: %w", err)
-		}
-	}
 	checkCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 
 	cmd := exec.CommandContext(checkCtx, tmpPath, "-version")
+	cmd.Env = filterNonBrokerEnv()
 	out, err := cmd.Output()
 	if err != nil {
 		var detail string
@@ -93,12 +143,12 @@ func (u *Updater) verifyStagedBinary(ctx context.Context, tmpPath, expectedVersi
 }
 
 func (u *Updater) probeTargetVersion(ctx context.Context, targetPath string) (string, bool, error) {
-	info, err := os.Stat(targetPath)
+	info, exists, err := securefile.StatRegularFileNoFollow(targetPath)
 	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return "", false, nil
-		}
 		return "", false, fmt.Errorf("stat installed target %s: %w", targetPath, err)
+	}
+	if !exists {
+		return "", false, nil
 	}
 	if info.IsDir() {
 		return "", false, fmt.Errorf("target path %s is a directory", targetPath)
@@ -108,7 +158,9 @@ func (u *Updater) probeTargetVersion(ctx context.Context, targetPath string) (st
 	}
 	checkCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	out, err := exec.CommandContext(checkCtx, targetPath, "-version").Output()
+	cmd := exec.CommandContext(checkCtx, targetPath, "-version")
+	cmd.Env = filterNonBrokerEnv()
+	out, err := cmd.Output()
 	if err != nil {
 		var ee *exec.ExitError
 		if errors.As(err, &ee) && len(ee.Stderr) > 0 {
@@ -124,11 +176,10 @@ func (u *Updater) probeTargetVersion(ctx context.Context, targetPath string) (st
 	if version.IsDev(verStr) {
 		return verStr, true, nil
 	}
-	parsed, ok := parseStableSemver(verStr)
-	if !ok {
+	if _, _, ok := parseComparableSemver(verStr); !ok {
 		return "", false, fmt.Errorf("probe installed target %s -version: non-canonical version %q", targetPath, verStr)
 	}
-	return parsed.canonical(), true, nil
+	return strings.TrimSpace(verStr), true, nil
 }
 
 func verifyBinaryVersion(output, expectedBinary, expectedVersion string) error {

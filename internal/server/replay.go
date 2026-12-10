@@ -9,7 +9,6 @@ import (
 	"log/slog"
 	"os"
 	"strconv"
-	"strings"
 	"sync"
 	"time"
 
@@ -20,6 +19,7 @@ import (
 const (
 	defaultReplayCompactThreshold       = 1024
 	maxReplayFileBytes            int64 = 64 << 20
+	maxReplayLineBytes                  = 256
 )
 
 var errReplayGuardClosed = errors.New("replay guard closed")
@@ -35,11 +35,10 @@ type replayGuardOptions struct {
 	Now              func() time.Time
 	CompactThreshold int
 	Slog             *slog.Logger
-	compactFn        func(string) error
 	writeFn          func(*os.File, []byte) (int, error)
 	syncFn           func(*os.File) error
 	replaceFn        func(string, string) error
-	truncatePathFn   func(string, int64) error
+	truncatePathFn   func(*os.File, string, int64) error
 }
 
 // replayGuard validates full-ClientHello-bound stealth knocks and persists seen
@@ -50,11 +49,10 @@ type replayGuard struct {
 	filePath         string
 	compactThreshold int
 	slog             *slog.Logger
-	compactFn        func(string) error
 	writeFn          func(*os.File, []byte) (int, error)
 	syncFn           func(*os.File) error
 	replaceFn        func(string, string) error
-	truncatePathFn   func(string, int64) error
+	truncatePathFn   func(*os.File, string, int64) error
 
 	mu       sync.Mutex
 	seen     map[[12]byte]int64
@@ -64,10 +62,13 @@ type replayGuard struct {
 
 	// Owned exclusively by persistLoop once started (and initReplayFile before
 	// persistLoop starts, and Close() after rg.wg.Wait()).
-	file           *os.File
-	pendingDirSync bool
-	needsRecovery  bool
-	appendedCount  int
+	file            *os.File
+	fileInfo        os.FileInfo // Retained when the append handle is closed for recovery.
+	lock            *securefile.FileLock
+	pendingDirSync  bool
+	needsRecovery   bool
+	persistFatalErr error
+	appendedCount   int
 
 	wake chan struct{}
 	stop chan struct{}
@@ -98,7 +99,7 @@ func newReplayGuard(psk []byte, opts replayGuardOptions) (*replayGuard, error) {
 	}
 	truncatePathFn := opts.truncatePathFn
 	if truncatePathFn == nil {
-		truncatePathFn = securefile.TruncateRegularFileNoFollow
+		truncatePathFn = securefile.TruncateOpenFileNoFollow
 	}
 	rg := &replayGuard{
 		psk:              psk,
@@ -106,7 +107,6 @@ func newReplayGuard(psk []byte, opts replayGuardOptions) (*replayGuard, error) {
 		filePath:         opts.ReplayFile,
 		compactThreshold: threshold,
 		slog:             opts.Slog,
-		compactFn:        opts.compactFn,
 		writeFn:          writeFn,
 		syncFn:           syncFn,
 		replaceFn:        replaceFn,
@@ -117,11 +117,9 @@ func newReplayGuard(psk []byte, opts replayGuardOptions) (*replayGuard, error) {
 		stop:             make(chan struct{}),
 	}
 	if opts.ReplayFile != "" {
-		f, err := rg.initReplayFile(opts.ReplayFile)
-		if err != nil {
+		if err := rg.initReplayFile(opts.ReplayFile); err != nil {
 			return nil, err
 		}
-		rg.file = f
 		rg.wg.Add(1)
 		go func() {
 			defer rg.wg.Done()
@@ -152,6 +150,10 @@ func (rg *replayGuard) Close() {
 		if rg.file != nil {
 			_ = rg.file.Close()
 			rg.file = nil
+		}
+		if rg.lock != nil {
+			_ = rg.lock.ReleaseWithoutRemove()
+			rg.lock = nil
 		}
 	})
 }
@@ -315,7 +317,7 @@ func (rg *replayGuard) processBatch(batch []*persistReq) {
 		snapshot := rg.snapshotSeenLocked()
 		rg.mu.Unlock()
 
-		if err := rg.compactAndReopen(snapshot); err != nil && rg.slog != nil {
+		if err := rg.compactAndReopen(snapshot, rg.fileInfo); err != nil && rg.slog != nil {
 			rg.slog.Warn("[server] replay log compaction failed", "path", rg.filePath, "err", err.Error())
 		}
 	}
@@ -324,32 +326,32 @@ func (rg *replayGuard) processBatch(batch []*persistReq) {
 func (rg *replayGuard) recoverFailedBatchWrite(hasPreOffset bool, preOffset int64, logLabel string) {
 	needsCompaction := !hasPreOffset
 	if hasPreOffset {
-		if terr := rg.file.Truncate(preOffset); terr != nil {
-			_ = rg.file.Close()
-			rg.file = nil
-			if ferr := rg.truncatePathFn(rg.filePath, preOffset); ferr != nil {
-				if rg.slog != nil {
-					rg.slog.Warn("[server] truncate partial replay "+logLabel+" failed", "path", rg.filePath, "err", ferr.Error())
-				}
-				needsCompaction = true
+		if ferr := rg.truncatePathFn(rg.file, rg.filePath, preOffset); ferr != nil {
+			if rg.file != nil {
+				_ = rg.file.Close()
+				rg.file = nil
 			}
+			if errors.Is(ferr, securefile.ErrFileIdentityChanged) || errors.Is(ferr, securefile.ErrSymlink) || errors.Is(ferr, os.ErrPermission) {
+				rg.haltReplayPersistence(ferr)
+				return
+			}
+			if rg.slog != nil {
+				rg.slog.Warn("[server] truncate partial replay "+logLabel+" failed", "path", rg.filePath, "err", ferr.Error())
+			}
+			needsCompaction = true
 		}
 	}
 	if needsCompaction {
-		_ = rg.recoverByCompaction()
+		_ = rg.recoverByCompaction(rg.fileInfo)
 	}
 }
 
-func (rg *replayGuard) recoverByCompaction() error {
-	if rg.file != nil {
-		_ = rg.file.Close()
-		rg.file = nil
-	}
+func (rg *replayGuard) recoverByCompaction(expected os.FileInfo) error {
 	rg.mu.Lock()
 	snapshot := rg.snapshotSeenLocked()
 	rg.mu.Unlock()
-	if err := rg.compactAndReopen(snapshot); err != nil {
-		rg.needsRecovery = true
+	if err := rg.compactAndReopen(snapshot, expected); err != nil {
+		rg.needsRecovery = rg.persistFatalErr == nil
 		if rg.slog != nil {
 			rg.slog.Warn("[server] replay log recovery compaction failed", "path", rg.filePath, "err", err.Error())
 		}
@@ -371,8 +373,11 @@ func (rg *replayGuard) failBatch(batch []*persistReq, err error) {
 }
 
 func (rg *replayGuard) ensureAppendFile() error {
+	if rg.persistFatalErr != nil {
+		return rg.persistFatalErr
+	}
 	if rg.needsRecovery {
-		if err := rg.recoverByCompaction(); err != nil {
+		if err := rg.recoverByCompaction(rg.fileInfo); err != nil {
 			return err
 		}
 	}
@@ -388,6 +393,16 @@ func (rg *replayGuard) ensureAppendFile() error {
 		}
 		rg.pendingDirSync = false
 	}
+	return rg.openReplayAppend()
+}
+
+func (rg *replayGuard) openReplayAppend() error {
+	if rg.fileInfo == nil {
+		return rg.haltReplayPersistence(fmt.Errorf("missing replay file identity: %w", securefile.ErrFileIdentityChanged))
+	}
+	if err := verifyReplayPath(rg.filePath, rg.fileInfo); err != nil {
+		return rg.haltReplayPersistence(err)
+	}
 	f, err := securefile.OpenOwnerOnlyAppendFile(rg.filePath)
 	if err != nil {
 		if rg.slog != nil {
@@ -395,70 +410,124 @@ func (rg *replayGuard) ensureAppendFile() error {
 		}
 		return err
 	}
-	rg.file = f
+	info, err := f.Stat()
+	if err != nil || !os.SameFile(rg.fileInfo, info) {
+		_ = f.Close()
+		return rg.haltReplayPersistence(fmt.Errorf("verify replay append identity: %w", errors.Join(securefile.ErrFileIdentityChanged, err)))
+	}
+	rg.file, rg.fileInfo = f, info
 	return nil
 }
 
-func (rg *replayGuard) initReplayFile(path string) (*os.File, error) {
-	raw, err := securefile.ReadRegularWritableFileNoFollow(path, maxReplayFileBytes)
-	if err == nil {
-		cutoff := rg.now().Unix() - int64((2*proto.KnockSkew)/time.Second)
-		if err := rg.loadReplayLines(raw, cutoff); err != nil {
-			return nil, fmt.Errorf("parse replay file %q: %w", path, err)
-		}
-	} else if !errors.Is(err, os.ErrNotExist) {
-		return nil, fmt.Errorf("open replay file %q: %w", path, err)
+func (rg *replayGuard) initReplayFile(path string) error {
+	if _, verr := securefile.ValidateExistingSafeDir(securefile.RawParentDir(path)); verr != nil {
+		return fmt.Errorf("unsafe replay directory for %q: %w", path, verr)
+	}
+	if _, _, lerr := securefile.StatRegularFileNoFollow(path); lerr != nil {
+		return fmt.Errorf("open replay file %q: %w", path, lerr)
 	}
 
-	if err := rg.compactReplayFile(path, rg.seen, securefile.ReplaceFileDurable); err != nil {
-		return nil, err
-	}
-	f, err := securefile.OpenOwnerOnlyAppendFile(path)
+	lock, err := securefile.AcquireFileLock(path + ".lock")
 	if err != nil {
-		return nil, fmt.Errorf("open replay file %q: %w", path, err)
+		return fmt.Errorf("lock replay file %q: %w", path, err)
 	}
-	return f, nil
+	if same, serr := lock.SameTarget(path); serr != nil {
+		_ = lock.ReleaseWithoutRemove()
+		return fmt.Errorf("verify replay lock identity for %q: %w", path, serr)
+	} else if same {
+		_ = lock.ReleaseWithoutRemove()
+		return fmt.Errorf("replay path %q aliases reserved replay lock", path)
+	}
+	releaseLockOnErr := true
+	rg.lock = lock
+	defer func() {
+		if releaseLockOnErr && rg.lock != nil {
+			_ = rg.lock.ReleaseWithoutRemove()
+			rg.lock = nil
+		}
+	}()
+
+	expected, err := replayPathInfo(path)
+	if err != nil {
+		return err
+	}
+	if expected != nil {
+		raw, err := securefile.ReadRegularWritableFileNoFollow(path, maxReplayFileBytes)
+		if err != nil {
+			return fmt.Errorf("open replay file %q: %w", path, err)
+		}
+		cutoff := rg.now().Unix() - int64((2*proto.KnockSkew)/time.Second)
+		if err := rg.loadReplayLines(raw, cutoff); err != nil {
+			return fmt.Errorf("parse replay file %q: %w", path, err)
+		}
+	}
+
+	if err := rg.compactReplayFile(path, rg.seen, expected, securefile.ReplaceFileDurable); err != nil {
+		return err
+	}
+	if err := rg.openReplayAppend(); err != nil {
+		return err
+	}
+	releaseLockOnErr = false
+	return nil
 }
 
 func (rg *replayGuard) loadReplayLines(raw []byte, cutoff int64) error {
-	var lines []string
-	for _, line := range strings.Split(string(raw), "\n") {
-		trimmed := strings.TrimRight(line, "\r")
-		if trimmed != "" {
-			lines = append(lines, trimmed)
-		}
+	if len(raw) == 0 {
+		return nil
 	}
-	for i, line := range lines {
+	rem := raw
+	lineNum := 1
+	for {
+		idx := bytes.IndexByte(rem, '\n')
+		if idx < 0 {
+			break
+		}
+		lineBytes := rem[:idx]
+		rem = rem[idx+1:]
+		if len(lineBytes) > maxReplayLineBytes {
+			return fmt.Errorf("line %d: replay entry exceeds max length", lineNum)
+		}
+		line := bytes.TrimRight(lineBytes, "\r")
+		if len(line) == 0 {
+			return fmt.Errorf("line %d: empty replay entry", lineNum)
+		}
 		nonce, seenAt, err := parseReplayLine(line)
 		if err != nil {
-			// Tolerate a truncated trailing line left by an unclean shutdown.
-			if i == len(lines)-1 {
-				break
-			}
-			return fmt.Errorf("line %d: %w", i+1, err)
+			return fmt.Errorf("line %d: %w", lineNum, err)
 		}
 		if seenAt >= cutoff {
 			rg.seen[nonce] = seenAt
 		}
+		lineNum++
+	}
+	if len(rem) > 0 {
+		if len(rem) > maxReplayLineBytes {
+			return fmt.Errorf("line %d: replay entry exceeds max length", lineNum)
+		}
+		// Tolerate only a genuinely unterminated final record (torn write).
+		if line := bytes.TrimRight(rem, "\r"); len(line) != 0 {
+			if nonce, seenAt, err := parseReplayLine(line); err == nil && seenAt >= cutoff {
+				rg.seen[nonce] = seenAt
+			}
+		}
 	}
 	return nil
 }
 
-func parseReplayLine(line string) ([12]byte, int64, error) {
+func parseReplayLine(line []byte) ([12]byte, int64, error) {
 	var nonce [12]byte
-	fields := strings.Fields(line)
-	if len(fields) != 2 || len(fields[0]) != 24 {
+	nonceHex, timestamp, ok := bytes.Cut(line, []byte(" "))
+	if !ok || len(nonceHex) != hex.EncodedLen(len(nonce)) {
 		return nonce, 0, errors.New("malformed replay entry")
 	}
-	rawNonce, err := hex.DecodeString(fields[0])
-	if err != nil || len(rawNonce) != 12 {
+	if _, err := hex.Decode(nonce[:], nonceHex); err != nil {
 		return nonce, 0, errors.New("invalid replay nonce")
 	}
-	seenAt, err := strconv.ParseInt(fields[1], 10, 64)
+	seenAt, err := strconv.ParseInt(string(timestamp), 10, 64)
 	if err != nil {
 		return nonce, 0, errors.New("invalid replay timestamp")
 	}
-	copy(nonce[:], rawNonce)
 	return nonce, seenAt, nil
 }
 
@@ -470,7 +539,46 @@ func (rg *replayGuard) snapshotSeenLocked() map[[12]byte]int64 {
 	return snap
 }
 
-func (rg *replayGuard) compactReplayFile(path string, snapshot map[[12]byte]int64, replaceFn func(string, string) error) error {
+func replayPathInfo(path string) (os.FileInfo, error) {
+	info, exists, err := securefile.StatRegularFileNoFollow(path)
+	if err != nil || !exists {
+		return nil, err
+	}
+	// On Windows, SameFile resolves and caches the file ID for path-based
+	// FileInfo. Resolve it while this pathname still identifies this file.
+	if !os.SameFile(info, info) {
+		return nil, fmt.Errorf("cannot determine replay file identity for %q: %w", path, securefile.ErrFileIdentityChanged)
+	}
+	return info, nil
+}
+
+func verifyReplayPath(path string, expected os.FileInfo) error {
+	current, err := replayPathInfo(path)
+	if err != nil {
+		return fmt.Errorf("verify replay file %q: %w", path, err)
+	}
+	if (expected == nil && current == nil) || os.SameFile(expected, current) {
+		return nil
+	}
+	return fmt.Errorf("verify replay file %q: %w", path, securefile.ErrFileIdentityChanged)
+}
+
+func (rg *replayGuard) haltReplayPersistence(err error) error {
+	rg.persistFatalErr = err
+	if rg.file != nil {
+		_ = rg.file.Close()
+		rg.file = nil
+	}
+	if rg.slog != nil {
+		rg.slog.Error("[server] halting replay persistence", "path", rg.filePath, "err", err.Error())
+	}
+	return err
+}
+
+func (rg *replayGuard) compactReplayFile(path string, snapshot map[[12]byte]int64, expected os.FileInfo, replaceFn func(string, string) error) error {
+	if _, err := securefile.ValidateExistingSafeDir(securefile.RawParentDir(path)); err != nil {
+		return rg.haltReplayPersistence(fmt.Errorf("unsafe replay directory for %q: %w", path, err))
+	}
 	var buf bytes.Buffer
 	buf.Grow(len(snapshot) * 36)
 	for nonce, seenAt := range snapshot {
@@ -478,7 +586,18 @@ func (rg *replayGuard) compactReplayFile(path string, snapshot map[[12]byte]int6
 	}
 	tmpName, err := securefile.StageFile(securefile.RawParentDir(path), ".rdp-broker-replay-*", buf.Bytes(), 0o600)
 	if err != nil {
+		if identityErr := verifyReplayPath(path, expected); identityErr != nil {
+			return rg.haltReplayPersistence(identityErr)
+		}
 		return err
+	}
+	defer func() { _ = os.Remove(tmpName) }()
+	stagedInfo, err := replayPathInfo(tmpName)
+	if err != nil || stagedInfo == nil {
+		return rg.haltReplayPersistence(fmt.Errorf("cannot determine staged replay file identity: %w", errors.Join(securefile.ErrFileIdentityChanged, err)))
+	}
+	if err := verifyReplayPath(path, expected); err != nil {
+		return rg.haltReplayPersistence(err)
 	}
 	if rg.file != nil {
 		_ = rg.file.Close()
@@ -486,9 +605,20 @@ func (rg *replayGuard) compactReplayFile(path string, snapshot map[[12]byte]int6
 	}
 	if err := replaceFn(tmpName, path); err != nil {
 		rg.pendingDirSync = true
-		_ = os.Remove(tmpName)
+		// A durability failure may be reported after rename has committed.
+		current, statErr := replayPathInfo(path)
+		switch {
+		case statErr == nil && os.SameFile(stagedInfo, current):
+			rg.fileInfo = stagedInfo
+		case statErr == nil && ((expected == nil && current == nil) || os.SameFile(expected, current)):
+			// Replacement did not commit. Retain the previous identity.
+		default:
+			return rg.haltReplayPersistence(fmt.Errorf("verify replay file %q after failed replace: %w", path,
+				errors.Join(securefile.ErrFileIdentityChanged, statErr, err)))
+		}
 		return fmt.Errorf("replace replay file %q: %w", path, err)
 	}
+	rg.fileInfo = stagedInfo
 	rg.pendingDirSync = false
 	return nil
 }
@@ -502,32 +632,14 @@ func (rg *replayGuard) pruneExpiredLocked(nowUnix int64) {
 	}
 }
 
-func (rg *replayGuard) compactAndReopen(snapshot map[[12]byte]int64) error {
-	if rg.filePath == "" {
-		return nil
+func (rg *replayGuard) compactAndReopen(snapshot map[[12]byte]int64, expected os.FileInfo) error {
+	if expected == nil {
+		return rg.haltReplayPersistence(fmt.Errorf("missing replay file identity: %w", securefile.ErrFileIdentityChanged))
 	}
-	if rg.compactFn != nil {
-		if rg.file != nil {
-			_ = rg.file.Close()
-			rg.file = nil
-		}
-		if err := rg.compactFn(rg.filePath); err != nil {
-			return err
-		}
-	} else {
-		if err := rg.compactReplayFile(rg.filePath, snapshot, rg.replaceFn); err != nil {
-			return err
-		}
+	if err := rg.compactReplayFile(rg.filePath, snapshot, expected, rg.replaceFn); err != nil {
+		return err
 	}
-	if rg.file != nil {
-		return nil
-	}
-	f, err := securefile.OpenOwnerOnlyAppendFile(rg.filePath)
-	if err != nil {
-		return fmt.Errorf("reopen replay file %q: %w", rg.filePath, err)
-	}
-	rg.file = f
-	return nil
+	return rg.openReplayAppend()
 }
 
 func (rg *replayGuard) cleanupLoop() {

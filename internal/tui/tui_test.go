@@ -1410,3 +1410,51 @@ func TestTruncateANSIInvalidUTF8AndEscapes(t *testing.T) {
 		t.Fatalf("truncateANSI short string = %q", got)
 	}
 }
+
+func TestClientTUISanitizesSpeedTestHeaderAndConfirmPrompt(t *testing.T) {
+	t.Parallel()
+
+	const secret = "tui-secret-tok"
+	fc := newFakeClient(client.ClientStatusSnapshot{
+		State:      client.StateConnected,
+		ServerAddr: "203.0.113.10:3389",
+		SOCKSAddr:  "127.0.0.1:1080",
+	})
+	fc.LogStore().Redactor().RegisterSecretString(secret)
+
+	m := NewModel(fc, Options{
+		Version:       "v1.0.0+" + secret + "\x1b[31m",
+		NoUpdateCheck: true,
+		Autostart: AutostartOptions{
+			Manager: &fakeAutostartManager{
+				status: autostart.Status{
+					Supported:     true,
+					NeedsSaveLink: true,
+					SaveLinkPath:  "/tmp/" + secret + "\x1b]52;c;evil\x07/client.link",
+				},
+			},
+		},
+	})
+	next, _ := m.Update(tea.WindowSizeMsg{Width: 120, Height: 40})
+	m = next.(Model)
+
+	m.showSpeedTest = true
+	m.speedRunning = true
+	m.speedProgress = client.SpeedTestProgress{Phase: 1, Total: 4, Message: "download+" + secret + "\x1b[2J"}
+	next, cmdB := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'b'}})
+	m = next.(Model)
+	if cmdB != nil {
+		next, _ = m.Update(cmdB())
+		m = next.(Model)
+	}
+
+	view := m.View()
+	if strings.Contains(view, secret) {
+		t.Fatalf("client TUI View() leaked secret:\n%s", view)
+	}
+	for _, esc := range []string{"\x1b[31m", "\x1b[2J", "\x1b]52", "\x07"} {
+		if strings.Contains(view, esc) {
+			t.Fatalf("client TUI View() contained unescaped control sequence %q:\n%s", esc, view)
+		}
+	}
+}

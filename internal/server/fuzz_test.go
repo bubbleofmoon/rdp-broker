@@ -15,7 +15,7 @@ func FuzzReplayLogParse(f *testing.F) {
 	f.Add([]byte("deadbeef\n\n"))
 
 	f.Fuzz(func(t *testing.T, data []byte) {
-		_, _, _ = parseReplayLine(string(data))
+		_, _, _ = parseReplayLine(data)
 		rg := &replayGuard{seen: make(map[[12]byte]int64)}
 		_ = rg.loadReplayLines(data, 1759999940)
 	})

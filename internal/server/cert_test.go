@@ -6,6 +6,7 @@ import (
 	"encoding/pem"
 	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"sync"
@@ -16,6 +17,32 @@ import (
 	"github.com/bubbleofmoon/rdp-broker/internal/proto"
 	"github.com/bubbleofmoon/rdp-broker/internal/securefile"
 )
+
+func TestVerifyAutoCertFileUnchangedRejectsReplacement(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	path := filepath.Join(dir, "cert.pem")
+	content := []byte("same size and modification time")
+	if err := securefile.WriteOwnerOnlyFile(path, content); err != nil {
+		t.Fatal(err)
+	}
+	before, err := statAutoCertFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(path, filepath.Join(dir, "original.pem")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, content, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(path, before.ModTime(), before.ModTime()); err != nil {
+		t.Fatal(err)
+	}
+	if err := verifyAutoCertFileUnchanged(path, before, len(content)); !errors.Is(err, securefile.ErrFileIdentityChanged) {
+		t.Fatalf("verify replaced file = %v, want ErrFileIdentityChanged", err)
+	}
+}
 
 func TestResolveServerCert(t *testing.T) {
 	t.Run("ephemeral_cert_does_not_write_files", func(t *testing.T) {
@@ -135,7 +162,7 @@ func TestResolveServerCert(t *testing.T) {
 			pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: keyDER})...,
 		)
 		bundlePath := filepath.Join(dir, "bundle.pem")
-		if err := os.WriteFile(bundlePath, bundle, 0o600); err != nil {
+		if err := securefile.WriteOwnerOnlyFile(bundlePath, bundle); err != nil {
 			t.Fatal(err)
 		}
 
@@ -626,7 +653,7 @@ func TestLoadOrPersistCertLockAndCollision(t *testing.T) {
 		}
 	})
 
-	t.Run("existing_pair_loads_without_acquiring_lock", func(t *testing.T) {
+	t.Run("existing_pair_waits_for_writer_lock", func(t *testing.T) {
 		dir := t.TempDir()
 		certPath := filepath.Join(dir, "auto-cert.pem")
 		keyPath := filepath.Join(dir, "auto-key.pem")
@@ -636,13 +663,18 @@ func TestLoadOrPersistCertLockAndCollision(t *testing.T) {
 			t.Fatalf("initial loadOrPersistCert: %v", err)
 		}
 
-		// Hold the lock file externally; loading an already-persisted pair
-		// must not block on or require creating/acquiring the lock.
+		// Hold the lock file externally; loading must serialize under lock
+		// so an uncommitted or rolling-back writer's pin cannot be observed.
 		lock, err := securefile.AcquireFileLock(certPath + ".lock")
 		if err != nil {
 			t.Fatalf("AcquireFileLock: %v", err)
 		}
-		defer func() { _ = lock.Release() }()
+		released := false
+		defer func() {
+			if !released {
+				_ = lock.Release()
+			}
+		}()
 
 		done := make(chan proto.CertPin, 1)
 		errCh := make(chan error, 1)
@@ -657,17 +689,100 @@ func TestLoadOrPersistCertLockAndCollision(t *testing.T) {
 
 		select {
 		case err := <-errCh:
+			t.Fatalf("loadOrPersistCert failed while lock held: %v", err)
+		case gotPin := <-done:
+			t.Fatalf("loadOrPersistCert returned pin %s before writer released lock", gotPin)
+		case <-time.After(100 * time.Millisecond):
+		}
+
+		if err := lock.Release(); err != nil {
+			t.Fatalf("lock.Release: %v", err)
+		}
+		released = true
+
+		select {
+		case err := <-errCh:
 			t.Fatalf("loadOrPersistCert with existing pair failed: %v", err)
 		case gotPin := <-done:
 			if gotPin != wantPin {
 				t.Fatalf("loaded pin = %s, want %s", gotPin, wantPin)
 			}
-		case <-time.After(time.Second):
-			t.Fatal("loadOrPersistCert blocked on lock despite existing cert pair")
+		case <-time.After(2 * time.Second):
+			t.Fatal("loadOrPersistCert did not complete after lock release")
 		}
 	})
 
+	t.Run("corrupt_existing_pair_returns_error_without_overwriting", func(t *testing.T) {
+		dir := t.TempDir()
+		certPath := filepath.Join(dir, "auto-cert.pem")
+		keyPath := filepath.Join(dir, "auto-key.pem")
+		corruptCert := []byte("not-a-valid-cert-pem")
+		corruptKey := []byte("not-a-valid-key-pem")
+		if err := os.WriteFile(certPath, corruptCert, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := securefile.WriteOwnerOnlyFile(keyPath, corruptKey); err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := loadOrPersistCert(certPath, keyPath); err == nil {
+			t.Fatal("loadOrPersistCert succeeded for corrupt existing pair, want error")
+		}
+		if got, err := os.ReadFile(certPath); err != nil || !bytes.Equal(got, corruptCert) {
+			t.Fatalf("cert file overwritten on error: got=%q err=%v", got, err)
+		}
+		if got, err := os.ReadFile(keyPath); err != nil || !bytes.Equal(got, corruptKey) {
+			t.Fatalf("key file overwritten on error: got=%q err=%v", got, err)
+		}
+	})
+
+	t.Run("read_only_loader_respects_existing_writer_and_preserves_lock", func(t *testing.T) {
+		dir := t.TempDir()
+		certPath, keyPath := filepath.Join(dir, "cert.pem"), filepath.Join(dir, "key.pem")
+		_, wantPin, err := loadOrPersistCert(certPath, keyPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		lockPath := certLockPath(certPath)
+		writer, err := securefile.AcquireFileLock(lockPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer writer.ReleaseWithoutRemove()
+		if _, _, err := loadReadOnlyAutoCertPair(certPath, keyPath); !errors.Is(err, securefile.ErrLockContention) {
+			t.Fatalf("read-only loader with exclusive writer = %v, want lock contention", err)
+		}
+		if err := writer.ReleaseWithoutRemove(); err != nil {
+			t.Fatal(err)
+		}
+		if _, pin, err := loadReadOnlyAutoCertPair(certPath, keyPath); err != nil || pin != wantPin {
+			t.Fatalf("read-only loader after writer released = %v, %v", pin, err)
+		}
+		if _, err := os.Lstat(lockPath); err != nil {
+			t.Fatalf("read-only loader removed existing lock: %v", err)
+		}
+	})
 	if runtime.GOOS != "windows" {
+		t.Run("inaccessible_lock_in_writable_dir_does_not_bypass_lock", func(t *testing.T) {
+			if os.Geteuid() == 0 {
+				t.Skip("root can open a mode-000 lock file")
+			}
+			dir := t.TempDir()
+			certPath := filepath.Join(dir, "auto-cert.pem")
+			keyPath := filepath.Join(dir, "auto-key.pem")
+			if _, _, err := loadOrPersistCert(certPath, keyPath); err != nil {
+				t.Fatal(err)
+			}
+			lockPath := certLockPath(certPath)
+			if err := os.WriteFile(lockPath, nil, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Chmod(lockPath, 0); err != nil {
+				t.Fatal(err)
+			}
+			if _, _, err := loadOrPersistCert(certPath, keyPath); !errors.Is(err, os.ErrPermission) {
+				t.Fatalf("loadOrPersistCert = %v, want permission error from lock", err)
+			}
+		})
 		t.Run("read_only_dir_loads_existing_pair_and_resolves_pin", func(t *testing.T) {
 			dir := t.TempDir()
 			t.Cleanup(func() { _ = os.Chmod(dir, 0o700) })
@@ -755,7 +870,7 @@ func TestLoadOrPersistCertLockAndCollision(t *testing.T) {
 				t.Fatal("writeCertPairAtomicWith succeeded for symlinked dir alias to cert lock")
 			}
 
-			// 3. symlink/.. in certFile must keep lock in same directory and detect collision in resolved parent.
+			// 3. symlink/.. in certFile must be rejected by safe parent dir checks without touching parentB or parentA.
 			parentA := filepath.Join(base, "parentA")
 			subReal := filepath.Join(parentA, "subReal")
 			parentB := filepath.Join(base, "parentB")
@@ -781,18 +896,15 @@ func TestLoadOrPersistCertLockAndCollision(t *testing.T) {
 				t.Fatal("loadOrPersistCert succeeded for symlink/.. lock collision")
 			}
 			dotdotKeyValid := filepath.Join(parentA, "key.pem")
-			if _, _, err := loadOrPersistCert(uncleanCert, dotdotKeyValid); err != nil {
-				t.Fatalf("loadOrPersistCert with symlink/.. cert: %v", err)
-			}
-			if _, err := os.Stat(filepath.Join(parentA, "cert.pem")); err != nil {
-				t.Fatalf("expected cert.pem in resolved parentA: %v", err)
+			if _, _, err := loadOrPersistCert(uncleanCert, dotdotKeyValid); err == nil {
+				t.Fatal("loadOrPersistCert succeeded with symlinked ancestor parentB/subLink/..")
 			}
 			if entries, err := os.ReadDir(parentB); err != nil || len(entries) != 1 || entries[0].Name() != "subLink" {
-				t.Fatalf("parentB polluted by cleaned lock/cert paths: entries=%v err=%v", entries, err)
+				t.Fatalf("parentB polluted by rejected symlink/.. cert paths: entries=%v err=%v", entries, err)
 			}
 		})
 
-		t.Run("syncs_resolved_parent_dir_across_symlink_dotdot", func(t *testing.T) {
+		t.Run("rejects_unreadable_symlink_dotdot_parent_dir", func(t *testing.T) {
 			if os.Geteuid() == 0 {
 				t.Skip("requires non-root to enforce 0100 directory read restriction")
 			}
@@ -817,11 +929,8 @@ func TestLoadOrPersistCertLockAndCollision(t *testing.T) {
 
 			uncleanCert := parentB + "/subLink/../cert.pem"
 			keyPath := filepath.Join(parentA, "key.pem")
-			if _, _, err := loadOrPersistCert(uncleanCert, keyPath); err != nil {
-				t.Fatalf("loadOrPersistCert with 0100 symlink parentB: %v", err)
-			}
-			if _, err := os.Stat(filepath.Join(parentA, "cert.pem")); err != nil {
-				t.Fatalf("expected cert.pem in parentA: %v", err)
+			if _, _, err := loadOrPersistCert(uncleanCert, keyPath); err == nil {
+				t.Fatal("loadOrPersistCert succeeded with symlink/.. under 0100 parentB, want error")
 			}
 		})
 
@@ -1107,5 +1216,195 @@ func TestAutoPersistCertRejectsSymlinks(t *testing.T) {
 				t.Fatalf("replaceFn called %d times, want 0", calls)
 			}
 		})
+	}
+}
+
+func TestLoadKeyPairExplicitLimitsAndPermissions(t *testing.T) {
+	t.Parallel()
+
+	_, der, priv, err := generateSelfSignedCert()
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantPin := proto.CertPinFromDER(der)
+	keyDER, err := x509.MarshalECPrivateKey(priv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	certPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
+	keyPEM := pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: keyDER})
+
+	dir := t.TempDir()
+	certPath := filepath.Join(dir, "explicit-cert.pem")
+	keyPath := filepath.Join(dir, "explicit-key.pem")
+	if err := os.WriteFile(certPath, certPEM, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(keyPath, keyPEM, 0o640); err != nil {
+		t.Fatal(err)
+	}
+	if runtime.GOOS == "windows" {
+		if err := securefile.EnsureOwnerOnlyFile(keyPath); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// 0640 key (compatible with root:ssl-cert) on POSIX or owner-only on Windows must load cleanly.
+	if _, gotPin, err := loadKeyPair(certPath, keyPath); err != nil {
+		t.Fatalf("loadKeyPair(0640) = %v, want nil", err)
+	} else if gotPin != wantPin {
+		t.Fatalf("pin = %s, want %s", gotPin, wantPin)
+	}
+
+	if runtime.GOOS != "windows" {
+		// World-readable (0644) and group-writable (0660) explicit keys must be rejected.
+		for _, mode := range []os.FileMode{0o644, 0o660} {
+			if err := os.Chmod(keyPath, mode); err != nil {
+				t.Fatal(err)
+			}
+			if _, _, err := loadKeyPair(certPath, keyPath); !errors.Is(err, securefile.ErrInsecurePermissions) {
+				t.Fatalf("loadKeyPair(mode %#o) = %v, want ErrInsecurePermissions", mode, err)
+			}
+		}
+		_ = os.Chmod(keyPath, 0o600)
+	}
+
+	// Oversized PEM (> maxAutoCertFileBytes) must be rejected fail-closed.
+	bigKey := filepath.Join(dir, "big-key.pem")
+	if err := securefile.WriteOwnerOnlyFile(bigKey, bytes.Repeat([]byte("A"), maxAutoCertFileBytes+1)); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := loadKeyPair(certPath, bigKey); !errors.Is(err, securefile.ErrFileTooLarge) {
+		t.Fatalf("loadKeyPair(oversized) = %v, want ErrFileTooLarge", err)
+	}
+}
+
+func TestLoadOrPersistCertRejectsUnsafeParentDirBeforeLock(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX 0777 parent test applies on non-Windows kernels")
+	}
+	t.Parallel()
+
+	dir := filepath.Join(t.TempDir(), "world-writable-parent")
+	if err := os.Mkdir(dir, 0o777); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(dir, 0o777); err != nil {
+		t.Fatal(err)
+	}
+	certPath := filepath.Join(dir, "cert.pem")
+	keyPath := filepath.Join(dir, "key.pem")
+	if _, _, err := loadOrPersistCert(certPath, keyPath); err == nil {
+		t.Fatal("loadOrPersistCert succeeded in 0777 parent dir, want error")
+	}
+	for _, p := range []string{certPath, keyPath, certLockPath(certPath)} {
+		if _, err := os.Stat(p); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("loadOrPersistCert created %q in unsafe parent dir: err=%v", p, err)
+		}
+	}
+}
+
+func TestLoadOrPersistCertRetriesTransientMismatchUnderLock(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	certPath := filepath.Join(dir, "cert.pem")
+	keyPath := filepath.Join(dir, "key.pem")
+
+	// Start with an empty 0-byte key alongside cert (simulating unlocked fast-path race
+	// where fast path fails to parse and must fall through to acquire lock and fail or load).
+	_, der, priv, err := generateSelfSignedCert()
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantPin := proto.CertPinFromDER(der)
+	keyDER, err := x509.MarshalECPrivateKey(priv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	certPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
+	keyPEM := pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: keyDER})
+
+	if err := os.WriteFile(certPath, certPEM, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := securefile.WriteOwnerOnlyFile(keyPath, []byte("partial-not-pem")); err != nil {
+		t.Fatal(err)
+	}
+
+	lock, err := securefile.AcquireFileLock(certLockPath(certPath))
+	if err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan struct {
+		pin proto.CertPin
+		err error
+	}, 1)
+	go func() {
+		_, pin, err := loadOrPersistCert(certPath, keyPath)
+		done <- struct {
+			pin proto.CertPin
+			err error
+		}{pin: pin, err: err}
+	}()
+
+	// Give loadOrPersistCert a brief window to inspect the partial key and block
+	// waiting on certLock before completing the concurrent key write.
+	time.Sleep(50 * time.Millisecond)
+	if err := securefile.WriteOwnerOnlyFile(keyPath, keyPEM); err != nil {
+		_ = lock.Release()
+		t.Fatal(err)
+	}
+	_ = lock.Release()
+
+	res := <-done
+	if res.err != nil {
+		t.Fatalf("loadOrPersistCert after lock retry: %v", res.err)
+	}
+	if res.pin != wantPin {
+		t.Fatalf("pin = %s, want %s", res.pin, wantPin)
+	}
+}
+
+func TestLoadKeyPairRejectsBroadWindowsKeyDACL(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		t.Skip("Windows DACL test only applies on Windows")
+	}
+	t.Parallel()
+
+	dir := t.TempDir()
+	certPath := filepath.Join(dir, "explicit-cert.pem")
+	keyPath := filepath.Join(dir, "explicit-key.pem")
+	_, der, priv, err := generateSelfSignedCert()
+	if err != nil {
+		t.Fatal(err)
+	}
+	keyDER, err := x509.MarshalECPrivateKey(priv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	certPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
+	keyPEM := pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: keyDER})
+	if err := os.WriteFile(certPath, certPEM, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := securefile.WriteOwnerOnlyFile(keyPath, keyPEM); err != nil {
+		t.Fatal(err)
+	}
+	if out, err := exec.Command("icacls", keyPath, "/grant", "*S-1-1-0:(R)").CombinedOutput(); err != nil {
+		t.Fatalf("icacls grant Everyone:(R) failed: %v (%s)", err, string(out))
+	}
+	if _, _, err := loadKeyPair(certPath, keyPath); !errors.Is(err, securefile.ErrInsecurePermissions) {
+		t.Fatalf("loadKeyPair(Everyone:(R) key on Windows) err = %v, want ErrInsecurePermissions", err)
+	}
+
+	if err := securefile.WriteOwnerOnlyFile(keyPath, keyPEM); err != nil {
+		t.Fatal(err)
+	}
+	if out, err := exec.Command("icacls", keyPath, "/grant", "*S-1-5-32-545:(M)").CombinedOutput(); err != nil {
+		t.Fatalf("icacls grant Users:(M) failed: %v (%s)", err, string(out))
+	}
+	if _, _, err := loadKeyPair(certPath, keyPath); !errors.Is(err, securefile.ErrInsecurePermissions) {
+		t.Fatalf("loadKeyPair(Users:(M) key on Windows) err = %v, want ErrInsecurePermissions", err)
 	}
 }

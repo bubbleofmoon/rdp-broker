@@ -21,6 +21,7 @@ import (
 
 	"github.com/bubbleofmoon/rdp-broker/internal/client"
 	"github.com/bubbleofmoon/rdp-broker/internal/proto"
+	"github.com/bubbleofmoon/rdp-broker/internal/securefile"
 	"github.com/bubbleofmoon/rdp-broker/internal/server"
 
 	utls "github.com/refraction-networking/utls"
@@ -346,7 +347,7 @@ func writeSharedRSACertPair(t *testing.T) (string, string, tls.Certificate) {
 	if err := os.WriteFile(certPath, certPEM, 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(keyPath, keyPEM, 0o600); err != nil {
+	if err := securefile.WriteOwnerOnlyFile(keyPath, keyPEM); err != nil {
 		t.Fatal(err)
 	}
 	return certPath, keyPath, tls.Certificate{Certificate: [][]byte{der}, PrivateKey: priv}

@@ -12,6 +12,26 @@ import (
 	"time"
 )
 
+func TestCreateOwnerOnlyTempFileModeAndName(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	f, err := CreateOwnerOnlyTempFile(dir, "staged-", ".bin")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	if name := filepath.Base(f.Name()); !strings.HasPrefix(name, "staged-") || !strings.HasSuffix(name, ".bin") {
+		t.Fatalf("unexpected temp file name %q", name)
+	}
+	info, err := f.Stat()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Mode().Perm() != 0o600 {
+		t.Fatalf("temp file mode = %#o, want 0600", info.Mode().Perm())
+	}
+}
+
 func allowUnixTestSymlinks(paths ...string) func(string, os.FileInfo) bool {
 	allowed := make(map[string]struct{}, len(paths))
 	var allowedInfos []os.FileInfo
@@ -398,11 +418,14 @@ func TestValidateUnixDirInfoStickyLeafVsAncestor(t *testing.T) {
 		t.Skipf("umask/fs prevented setting sticky 0777 (got %v)", info.Mode())
 	}
 
-	if err := validateUnixDirInfo(sticky, info, false); err != nil {
+	if err := validateUnixDirInfo(sticky, info, false, false); err != nil {
 		t.Fatalf("validateUnixDirInfo(sticky, isLeaf=false) = %v, want nil", err)
 	}
-	if err := validateUnixDirInfo(sticky, info, true); err == nil {
+	if err := validateUnixDirInfo(sticky, info, true, false); err == nil {
 		t.Fatal("validateUnixDirInfo(sticky, isLeaf=true) = nil, want error")
+	}
+	if err := validateUnixDirInfo(sticky, info, true, true); err != nil {
+		t.Fatalf("validateUnixDirInfo(sticky, isLeaf=true, allowLeafSticky=true) = %v, want nil", err)
 	}
 
 	// EnsurePrivateDirForFile directly inside sticky dir must reject sticky leaf,
@@ -491,6 +514,87 @@ func TestAcquireFileLockUnixOwnership(t *testing.T) {
 		}
 		if _, err := AcquireFileLock(chownedLock); !errors.Is(err, ErrInsecurePermissions) {
 			t.Fatalf("AcquireFileLock(foreign uid file) = %v, want ErrInsecurePermissions", err)
+		}
+	}
+
+	// Reject permissive preexisting lock files (mode > 0600 or special bits).
+	for _, tc := range []struct {
+		name string
+		mode os.FileMode
+	}{
+		{name: "group_readable_0640", mode: 0o640},
+		{name: "world_readable_0644", mode: 0o644},
+		{name: "sticky_0600", mode: 0o600 | os.ModeSticky},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := filepath.Join(base, tc.name+".lock")
+			if err := os.WriteFile(p, nil, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Chmod(p, tc.mode); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := AcquireFileLock(p); !errors.Is(err, ErrInsecurePermissions) {
+				t.Fatalf("AcquireFileLock(%s) = %v, want ErrInsecurePermissions", tc.name, err)
+			}
+		})
+	}
+}
+
+func TestOpenRegularNoFollowRejectsFIFOWithoutBlocking(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	fifoPath := filepath.Join(dir, "pipe.fifo")
+	if err := syscall.Mkfifo(fifoPath, 0o600); err != nil {
+		t.Skipf("mkfifo unsupported: %v", err)
+	}
+	done := make(chan error, 1)
+	go func() {
+		_, err := ReadRegularFileNoFollow(fifoPath, 1024)
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Fatal("ReadRegularFileNoFollow(fifo) succeeded, want error")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("ReadRegularFileNoFollow(fifo) blocked instead of failing fast")
+	}
+}
+
+func TestCheckPOSIXServerSecretPerm(t *testing.T) {
+	t.Parallel()
+
+	// Owner-only (0600) accepted for self.
+	if err := checkPOSIXServerSecretPerm("/etc/rdp-broker/psk", 0o600, 1000, 1000, 1000, 1000); err != nil {
+		t.Fatalf("self 0600 rejected: %v", err)
+	}
+	// Self 0640 rejected (not root-owned).
+	if err := checkPOSIXServerSecretPerm("/etc/rdp-broker/psk", 0o640, 1000, 1000, 1000, 1000); !errors.Is(err, ErrInsecurePermissions) {
+		t.Fatalf("self 0640 error = %v, want ErrInsecurePermissions", err)
+	}
+	// Root-owned 0640 accepted when GID matches service primary group (egid).
+	if err := checkPOSIXServerSecretPerm("/etc/rdp-broker/psk", 0o640, 0, 999, 1000, 999); err != nil {
+		t.Fatalf("root 0640 primary group rejected: %v", err)
+	}
+	// Root-owned 0640 rejected when GID differs from egid.
+	if err := checkPOSIXServerSecretPerm("/etc/rdp-broker/psk", 0o640, 0, 999, 1000, 1000); !errors.Is(err, ErrInsecurePermissions) {
+		t.Fatalf("root 0640 non-primary-group error = %v, want ErrInsecurePermissions", err)
+	}
+	// Root-owned 0640 with non-root GID rejected when euid=0, egid=0.
+	if err := checkPOSIXServerSecretPerm("/etc/rdp-broker/psk", 0o640, 0, 999, 0, 0); !errors.Is(err, ErrInsecurePermissions) {
+		t.Fatalf("root euid=0 with foreign gid 0640 error = %v, want ErrInsecurePermissions", err)
+	}
+	// Root-owned 0640 with root GID accepted when euid=0, egid=0.
+	if err := checkPOSIXServerSecretPerm("/etc/rdp-broker/psk", 0o640, 0, 0, 0, 0); err != nil {
+		t.Fatalf("root 0640 root:root rejected: %v", err)
+	}
+	// Root-owned 0650 (group-exec), 0660 (group-write), 0644 (world-read), or setgid rejected.
+	for _, m := range []os.FileMode{0o650, 0o660, 0o644, 0o600 | os.ModeSetgid} {
+		if err := checkPOSIXServerSecretPerm("/etc/rdp-broker/psk", m, 0, 999, 1000, 999); !errors.Is(err, ErrInsecurePermissions) {
+			t.Fatalf("mode %v error = %v, want ErrInsecurePermissions", m, err)
 		}
 	}
 }

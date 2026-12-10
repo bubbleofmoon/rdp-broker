@@ -692,3 +692,28 @@ func TestUpdateHotkeyConfirmationProgressAndPostUpdateUX(t *testing.T) {
 		}
 	})
 }
+
+func TestModelUpdateSOCKSAddrRejectsNonLoopback(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		raw  string
+		want string
+	}{
+		{raw: "127.0.0.1:1080", want: "127.0.0.1:1080"},
+		{raw: "0.0.0.0:1080", want: ""},
+		{raw: "127.0.0.1:0", want: ""},
+		{raw: "198.51.100.20:1080", want: ""},
+		{raw: "evil.example:1080", want: ""},
+		{raw: "bad-addr", want: ""},
+	} {
+		fc := newFakeClient(client.ClientStatusSnapshot{
+			State:     client.StateConnected,
+			SOCKSAddr: tc.raw,
+		})
+		m := NewModel(fc, Options{NoUpdateCheck: true})
+		if got := m.updateSOCKSAddr(); got != tc.want {
+			t.Fatalf("updateSOCKSAddr(%q) = %q, want %q", tc.raw, got, tc.want)
+		}
+	}
+}

@@ -33,12 +33,18 @@ const (
 	// DefaultFallbackIdleTimeout closes silent spliced decoy connections.
 	DefaultFallbackIdleTimeout = 5 * time.Minute
 
-	preAuthTimeout = 8 * time.Second
+	preAuthTimeout               = 8 * time.Second
+	minRecommendedPSKBytes       = 16
+	defaultProxyHalfCloseTimeout = 2 * time.Minute
+	acceptRetryInitialDelay      = 5 * time.Millisecond
+	acceptRetryMaxDelay          = time.Second
 )
 
 type Config struct {
 	// ListenAddr is the TCP listen address.
 	ListenAddr string
+	// ListenTCP optionally overrides net.Listen for the main TCP listener.
+	ListenTCP func(network, address string) (net.Listener, error)
 	// PublicHost optionally overrides the public host[:port] advertised in
 	// status snapshots and generated rdpbroker:// connection links.
 	PublicHost string
@@ -84,38 +90,40 @@ type Config struct {
 }
 
 type Server struct {
-	cfg                       Config
-	logStore                  *obs.LogStore
-	slog                      *slog.Logger
-	logger                    *log.Logger
-	certPin                   proto.CertPin
-	certNotAfter              time.Time
-	replay                    *replayGuard
-	gate                      *controlGate
-	sessionSem                chan struct{}
-	adminLoopback             bool
-	adminToken                string
-	adminRequireTokenForReads bool
-	lifecycleMu               sync.RWMutex
-	started                   bool
-	tcpLn                     net.Listener
-	adminHost                 *adminapi.Host
-	startedAt                 atomic.Pointer[time.Time]
-	activeSessions            atomic.Int64
-	egress                    *egressDialer
-	ifaceAddrs                func() ([]net.Addr, error)
-	now                       func() time.Time
-	publicHostMu              sync.Mutex
-	cachedPublicHost          string
-	cachedPublicHostAt        time.Time
-	cachedPublicHostOK        bool
-	connMu                    sync.Mutex
-	conns                     map[net.Conn]struct{}
-	ctx                       context.Context
-	cancel                    context.CancelFunc
-	closeOne                  sync.Once
-	closed                    chan struct{}
-	wg                        sync.WaitGroup
+	cfg                Config
+	logStore           *obs.LogStore
+	slog               *slog.Logger
+	logger             *log.Logger
+	certPin            proto.CertPin
+	certNotAfter       time.Time
+	replay             *replayGuard
+	gate               *controlGate
+	sessionSem         chan struct{}
+	adminLoopback      bool
+	adminToken         string
+	lifecycleMu        sync.RWMutex
+	started            bool
+	tcpLn              net.Listener
+	adminHost          *adminapi.Host
+	startedAt          atomic.Pointer[time.Time]
+	activeSessions     atomic.Int64
+	egress             *egressDialer
+	ifaceAddrs         func() ([]net.Addr, error)
+	now                func() time.Time
+	publicHostMu       sync.Mutex
+	cachedPublicHost   string
+	cachedPublicHostAt time.Time
+	cachedPublicHostOK bool
+	connMu             sync.Mutex
+	conns              map[net.Conn]struct{}
+	ctx                context.Context
+	cancel             context.CancelFunc
+	closeOne           sync.Once
+	closed             chan struct{}
+	doneCh             chan struct{}
+	doneOnce           sync.Once
+	fatalErr           error // guarded by connMu
+	wg                 sync.WaitGroup
 }
 
 type validatedConfig struct {
@@ -203,7 +211,6 @@ func New(cfg Config) (*Server, error) {
 	store := obs.ResolveLogStore(cfg.LogStore, cfg.LogLevel, cfg.Logger)
 	store.Redactor().RegisterSecret(cfg.PSK)
 	adminToken := strings.TrimSpace(cfg.AdminToken)
-	adminRequireTokenForReads := adminToken != ""
 	if strings.TrimSpace(cfg.AdminAddr) != "" && adminToken == "" {
 		var gerr error
 		adminToken, gerr = adminapi.GenerateToken()
@@ -237,24 +244,24 @@ func New(cfg Config) (*Server, error) {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	s := &Server{
-		cfg:                       cfg,
-		logStore:                  store,
-		slog:                      slogger,
-		logger:                    stdLogger,
-		certPin:                   certPin,
-		certNotAfter:              certNotAfter,
-		replay:                    replay,
-		egress:                    newEgressDialer(egressDialerOptions{AllowPrivate: cfg.AllowPrivate, Now: cfg.Now}),
-		ifaceAddrs:                net.InterfaceAddrs,
-		now:                       nowFn,
-		sessionSem:                make(chan struct{}, vc.maxActiveSessions),
-		adminLoopback:             vc.adminLoopback,
-		adminToken:                adminToken,
-		adminRequireTokenForReads: adminRequireTokenForReads,
-		conns:                     make(map[net.Conn]struct{}),
-		ctx:                       ctx,
-		cancel:                    cancel,
-		closed:                    make(chan struct{}),
+		cfg:           cfg,
+		logStore:      store,
+		slog:          slogger,
+		logger:        stdLogger,
+		certPin:       certPin,
+		certNotAfter:  certNotAfter,
+		replay:        replay,
+		egress:        newEgressDialer(egressDialerOptions{AllowPrivate: cfg.AllowPrivate, Now: cfg.Now}),
+		ifaceAddrs:    net.InterfaceAddrs,
+		now:           nowFn,
+		sessionSem:    make(chan struct{}, vc.maxActiveSessions),
+		adminLoopback: vc.adminLoopback,
+		adminToken:    adminToken,
+		conns:         make(map[net.Conn]struct{}),
+		ctx:           ctx,
+		cancel:        cancel,
+		closed:        make(chan struct{}),
+		doneCh:        make(chan struct{}),
 	}
 
 	var dialDecoy func(context.Context) (net.Conn, error)
@@ -321,7 +328,11 @@ func (s *Server) Start() error {
 		return errors.New("server already started")
 	}
 
-	tcpLn, err := net.Listen("tcp", s.cfg.ListenAddr)
+	listen := s.cfg.ListenTCP
+	if listen == nil {
+		listen = net.Listen
+	}
+	tcpLn, err := listen("tcp", s.cfg.ListenAddr)
 	if err != nil {
 		return err
 	}
@@ -351,13 +362,19 @@ func (s *Server) Start() error {
 			"admin_addr", adminHost.Addr().String(),
 			"loopback_only", s.adminLoopback,
 			"tls", !s.adminLoopback,
-			"token_auth", s.adminRequireTokenForReads,
+			"token_auth", true,
 			"pprof", s.cfg.Pprof,
 		)
 	}
 
 	s.slog.Info(fmt.Sprintf("[server] listening on TCP %s (fallback=%q, cert_pin=%s, allow_private=%v)",
 		tcpLn.Addr(), s.cfg.FallbackAddr, s.CertPin(), s.cfg.AllowPrivate))
+	if len(s.cfg.PSK) < minRecommendedPSKBytes {
+		s.slog.Warn("[server] configured PSK is shorter than recommended minimum; offline brute-force risk",
+			"psk_bytes", len(s.cfg.PSK),
+			"recommended_min_bytes", minRecommendedPSKBytes,
+		)
+	}
 	s.slog.Debug("server configuration active",
 		"listen_addr", tcpLn.Addr().String(),
 		"cert_pin", s.CertPin(),
@@ -394,10 +411,38 @@ func (s *Server) AdminAddr() net.Addr {
 	return ah.Addr()
 }
 
+// Done closes when the server begins shutdown or detects a fatal error.
+func (s *Server) Done() <-chan struct{} { return s.doneCh }
+
+// Err returns the fatal error that caused shutdown, if any.
+func (s *Server) Err() error {
+	s.connMu.Lock()
+	defer s.connMu.Unlock()
+	return s.fatalErr
+}
+
+func (s *Server) signalFatal(err error) {
+	s.connMu.Lock()
+	defer s.connMu.Unlock()
+	select {
+	case <-s.closed:
+		return
+	default:
+	}
+	if s.fatalErr == nil {
+		s.fatalErr = err
+		s.doneOnce.Do(func() { close(s.doneCh) })
+		go func() { _ = s.Close() }()
+	}
+}
+
 func (s *Server) Close() error {
 	var err error
 	s.closeOne.Do(func() {
+		s.connMu.Lock()
 		close(s.closed)
+		s.doneOnce.Do(func() { close(s.doneCh) })
+		s.connMu.Unlock()
 		if s.cancel != nil {
 			s.cancel()
 		}
@@ -443,6 +488,8 @@ func (s *Server) untrackConn(c net.Conn) {
 }
 
 func (s *Server) acceptLoop(tcpLn net.Listener) {
+	var retryDelay time.Duration
+	var consecutiveErrs int
 	for {
 		conn, err := tcpLn.Accept()
 		if err != nil {
@@ -451,13 +498,37 @@ func (s *Server) acceptLoop(tcpLn net.Listener) {
 				return
 			default:
 			}
+			if transport.IsTerminalAcceptError(err) {
+				s.signalFatal(fmt.Errorf("TCP listener failed: %w", err))
+				return
+			}
 			var ne net.Error
 			if errors.As(err, &ne) && ne.Timeout() {
+				retryDelay = 0
+				consecutiveErrs = 0
 				continue
 			}
-			return
+			consecutiveErrs++
+			if retryDelay == 0 {
+				retryDelay = acceptRetryInitialDelay
+			} else {
+				retryDelay = min(retryDelay*2, acceptRetryMaxDelay)
+			}
+			if retryDelay < acceptRetryMaxDelay || consecutiveErrs%10 == 0 {
+				s.slog.Warn("[server] TCP Accept error; retrying", "retry_in", retryDelay.String(), "consecutive_errors", consecutiveErrs, "err", err.Error())
+			}
+			timer := time.NewTimer(retryDelay)
+			select {
+			case <-s.closed:
+				timer.Stop()
+				return
+			case <-timer.C:
+			}
+			continue
 		}
-		if !s.gate.tryAcquirePending() {
+		retryDelay = 0
+		consecutiveErrs = 0
+		if !s.gate.tryAcquirePending(conn.RemoteAddr()) {
 			s.slog.Warn(fmt.Sprintf("[server] pending connection cap (%d) reached, rejecting %s", s.gate.maxPending(), conn.RemoteAddr()))
 			_ = conn.Close()
 			continue
@@ -499,7 +570,26 @@ func (s *Server) handleTCP(raw net.Conn) {
 	s.activeSessions.Add(1)
 	defer s.activeSessions.Add(-1)
 	defer sess.Close()
-	sess.Serve(s.handleProxyStream)
+
+	sessCtx, cancelSess := context.WithCancel(s.ctx)
+	doneWatch := make(chan struct{})
+	defer func() {
+		cancelSess()
+		<-doneWatch
+	}()
+	sessDone := sess.Done()
+	go func() {
+		defer close(doneWatch)
+		select {
+		case <-sessDone:
+			cancelSess()
+		case <-sessCtx.Done():
+		}
+	}()
+
+	sess.Serve(func(stream net.Conn, target string) {
+		s.handleProxyStream(sessCtx, stream, target)
+	})
 }
 
 func (s *Server) newGrant() (proto.SessionGrant, error) {
@@ -513,10 +603,10 @@ func (s *Server) newGrant() (proto.SessionGrant, error) {
 	return g, nil
 }
 
-func (s *Server) handleProxyStream(stream net.Conn, target string) {
+func (s *Server) handleProxyStream(sessCtx context.Context, stream net.Conn, target string) {
 	defer stream.Close()
 
-	dialCtx, cancel := context.WithTimeout(s.ctx, 10*time.Second)
+	dialCtx, cancel := context.WithTimeout(sessCtx, 10*time.Second)
 	dst, err := s.egress.DialContext(dialCtx, target)
 	cancel()
 	if err != nil {
@@ -525,6 +615,11 @@ func (s *Server) handleProxyStream(stream net.Conn, target string) {
 		return
 	}
 	defer dst.Close()
+	stopAbort := context.AfterFunc(sessCtx, func() {
+		_ = dst.Close()
+	})
+	defer stopAbort()
+
 	if !s.trackConn(dst) {
 		return
 	}
@@ -532,5 +627,7 @@ func (s *Server) handleProxyStream(stream net.Conn, target string) {
 	if err := proto.WriteProxyDialStatus(stream, true); err != nil {
 		return
 	}
-	transport.Relay(stream, dst)
+	transport.RelayOptions{
+		HalfCloseTimeout: defaultProxyHalfCloseTimeout,
+	}.Relay(stream, dst)
 }

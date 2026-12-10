@@ -13,7 +13,7 @@ import (
 
 const deleteLockBeforeUnlock = false
 
-func openLockFile(path string) (*os.File, error) {
+func openLockFile(path string, shared bool) (*os.File, error) {
 	winPath, err := ToWinLongPath(path)
 	if err != nil {
 		return nil, err
@@ -22,15 +22,29 @@ func openLockFile(path string) (*os.File, error) {
 	if err != nil {
 		return nil, err
 	}
+	var pinner runtime.Pinner
+	defer pinner.Unpin()
+	var sa *windows.SecurityAttributes
+	access := uint32(windows.GENERIC_READ | windows.READ_CONTROL)
+	disposition := uint32(windows.OPEN_EXISTING)
+	if !shared {
+		sa, _, _, err = buildProtectedOwnerOnlySA(&pinner, windows.NO_INHERITANCE)
+		if err != nil {
+			return nil, err
+		}
+		access |= windows.GENERIC_WRITE
+		disposition = windows.OPEN_ALWAYS
+	}
+
 	// Omit FILE_SHARE_DELETE so concurrent Release() os.Remove gets
 	// ERROR_SHARING_VIOLATION instead of marking the lock file DELETE_PENDING,
 	// and pass FILE_FLAG_OPEN_REPARSE_POINT so symlinks/junctions are rejected.
 	h, err := windows.CreateFile(
 		p16,
-		windows.GENERIC_READ|windows.GENERIC_WRITE|windows.READ_CONTROL,
+		access,
 		windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE,
-		nil,
-		windows.OPEN_ALWAYS,
+		sa,
+		disposition,
 		windows.FILE_ATTRIBUTE_NORMAL|windows.FILE_FLAG_OPEN_REPARSE_POINT,
 		0,
 	)
@@ -42,6 +56,10 @@ func openLockFile(path string) (*os.File, error) {
 		return nil, verr
 	}
 	if verr := verifyLockFileOwnerHandle(h, path); verr != nil {
+		_ = windows.CloseHandle(h)
+		return nil, verr
+	}
+	if verr := verifyHandleProtectedOwnerOnlyDACL(h, path); verr != nil {
 		_ = windows.CloseHandle(h)
 		return nil, verr
 	}
@@ -87,11 +105,15 @@ func isTransientDeletePending(err error) bool {
 	return errors.Is(err, windows.ERROR_ACCESS_DENIED)
 }
 
-func tryLockFile(f *os.File) error {
+func tryLockFile(f *os.File, shared bool) error {
 	var ol windows.Overlapped
+	flags := uint32(windows.LOCKFILE_FAIL_IMMEDIATELY)
+	if !shared {
+		flags |= windows.LOCKFILE_EXCLUSIVE_LOCK
+	}
 	return windows.LockFileEx(
 		windows.Handle(f.Fd()),
-		windows.LOCKFILE_EXCLUSIVE_LOCK|windows.LOCKFILE_FAIL_IMMEDIATELY,
+		flags,
 		0,
 		1,
 		0,

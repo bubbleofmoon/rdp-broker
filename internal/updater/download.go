@@ -12,6 +12,8 @@ import (
 	"net/http"
 	"os"
 	"strings"
+
+	"github.com/bubbleofmoon/rdp-broker/internal/securefile"
 )
 
 const (
@@ -127,4 +129,52 @@ func (u *Updater) downloadToTempFile(ctx context.Context, client *http.Client, a
 		return "", fmt.Errorf("truncated asset download: got %d bytes, want %d", n, resp.ContentLength)
 	}
 	return hex.EncodeToString(hasher.Sum(nil)), nil
+}
+
+func hashAndInspectStagedFile(path string, maxBytes int64) (os.FileInfo, string, error) {
+	if maxBytes <= 0 {
+		maxBytes = maxReleaseAssetBytes
+	}
+	info, exists, err := securefile.StatRegularFileNoFollow(path)
+	if err != nil {
+		return nil, "", fmt.Errorf("inspect staged binary %q: %w", path, err)
+	}
+	if !exists {
+		return nil, "", fmt.Errorf("staged binary %q missing before verification", path)
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, "", fmt.Errorf("open staged binary %q: %w", path, err)
+	}
+	defer f.Close()
+	finfo, err := f.Stat()
+	if err != nil {
+		return nil, "", fmt.Errorf("stat open staged binary %q: %w", path, err)
+	}
+	if !os.SameFile(info, finfo) {
+		return nil, "", fmt.Errorf("staged binary %q changed during open", path)
+	}
+	h := sha256.New()
+	n, err := io.Copy(h, io.LimitReader(f, maxBytes+1))
+	if err != nil {
+		return nil, "", fmt.Errorf("re-hash staged binary %q: %w", path, err)
+	}
+	if n > maxBytes {
+		return nil, "", fmt.Errorf("%w: staged file > %d bytes", errAssetTooLarge, maxBytes)
+	}
+	return info, hex.EncodeToString(h.Sum(nil)), nil
+}
+
+func verifySameRegularFile(path string, wantInfo os.FileInfo, stage string) error {
+	curInfo, exists, err := securefile.StatRegularFileNoFollow(path)
+	if err != nil {
+		return fmt.Errorf("inspect staged binary %q (%s): %w", path, stage, err)
+	}
+	if !exists {
+		return fmt.Errorf("staged binary %q missing (%s)", path, stage)
+	}
+	if !os.SameFile(wantInfo, curInfo) {
+		return fmt.Errorf("staged binary %q replaced %s", path, stage)
+	}
+	return nil
 }

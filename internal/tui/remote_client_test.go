@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -580,5 +581,94 @@ func TestRemoteClientRestartSameAddrResetsLogCursorViaStartedAt(t *testing.T) {
 	entries := rc.LogStore().Entries()
 	if len(entries) != 3 || entries[2].Message != "restarted-seq-one" {
 		t.Fatalf("entries = %+v, want restarted-seq-one ingested", entries)
+	}
+}
+
+func TestRemoteClientExportDiagnosticBundleRedactsSecrets(t *testing.T) {
+	t.Parallel()
+
+	const tok = "diag-export-tok"
+	const secret = "remote-diag-secret-psk"
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/v1/diag-export":
+			adminapi.WriteJSON(w, http.StatusOK, client.DiagnosticBundle{
+				Build: client.DiagnosticBuildInfo{Version: "v1.0.0+" + secret},
+				Config: client.RedactedClientConfig{
+					ServerAddr: "rdpbroker://" + secret + "@203.0.113.10:3389",
+					SNI:        "sni-" + secret + ".example",
+				},
+				Snapshot: client.ClientStatusSnapshot{
+					Version: "v1.0.0+" + secret,
+				},
+				Logs: []obs.LogEntry{
+					{Seq: 1, Level: "INFO", Message: "leaked " + secret},
+				},
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	rc, err := NewRemoteClient(adminapi.ClientConfig{
+		AdminAddr:     strings.TrimPrefix(srv.URL, "http://"),
+		Token:         tok,
+		ExplicitToken: true,
+	})
+	if err != nil {
+		t.Fatalf("NewRemoteClient: %v", err)
+	}
+	defer rc.Close()
+	rc.LogStore().Redactor().RegisterSecretString(secret)
+
+	outPath := filepath.Join(t.TempDir(), "diag.json")
+	written, err := rc.ExportDiagnosticBundle(outPath, client.DiagnosticBundleOptions{})
+	if err != nil {
+		t.Fatalf("ExportDiagnosticBundle: %v", err)
+	}
+	raw, err := os.ReadFile(written)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(raw), secret) {
+		t.Fatalf("exported diagnostic bundle still contained secret:\n%s", raw)
+	}
+}
+
+func TestRemoteClientRunSpeedTestStopsOnFirstReportWithoutWaitingForEOF(t *testing.T) {
+	t.Parallel()
+
+	const tok = "speedtest-stop-tok"
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/v1/speedtest" {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", "application/x-ndjson")
+		_, _ = io.WriteString(w, "{\"type\":\"report\",\"report\":{\"single_download\":{\"bytes\":2048}}}\n")
+		if f, ok := w.(http.Flusher); ok {
+			f.Flush()
+		}
+		// Block until request context is cancelled; client must return promptly on ErrStopStream.
+		<-r.Context().Done()
+	}))
+	defer srv.Close()
+
+	rc, err := NewRemoteClient(adminapi.ClientConfig{
+		AdminAddr:     strings.TrimPrefix(srv.URL, "http://"),
+		Token:         tok,
+		ExplicitToken: true,
+	})
+	if err != nil {
+		t.Fatalf("NewRemoteClient: %v", err)
+	}
+	defer rc.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	rep := rc.RunSpeedTest(ctx, client.SpeedTestOptions{}, nil)
+	if rep.SingleDownload.Bytes != 2048 || rep.Latency.Error != "" {
+		t.Fatalf("RunSpeedTest did not return report promptly: %+v", rep)
 	}
 }

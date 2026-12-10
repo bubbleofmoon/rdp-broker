@@ -232,7 +232,11 @@ func (m Model) updateSOCKSAddr() string {
 	if m.daemonDisconnected || m.snap.State != client.StateConnected {
 		return ""
 	}
-	return strings.TrimSpace(m.snap.SOCKSAddr)
+	addr, err := client.ValidateSOCKSAddr(m.snap.SOCKSAddr, false)
+	if err != nil || strings.HasSuffix(addr, ":0") {
+		return ""
+	}
+	return addr
 }
 
 func (m Model) shouldDeferStartupUpdateCheck(now time.Time) bool {
@@ -366,7 +370,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, tea.Quit
 
 	case updateCheckResultMsg, updateInstallResultMsg:
-		otherConfirm := m.confirmStopDaemon || m.autostart.phase == autostartConfirmSave
+		otherConfirm := m.confirmStopDaemon || m.autostart.isConfirming()
 		prevPhase := m.update.phase
 		m.handleUpdateMsg(msg)
 		if otherConfirm && prevPhase == updateChecking && m.update.phase == updateConfirming {

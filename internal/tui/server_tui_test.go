@@ -990,3 +990,57 @@ func TestServerTUIEscHostEditRestoresExistingLink(t *testing.T) {
 		t.Fatalf("expected Esc to clear linkError and restore masked link:\n%s", view)
 	}
 }
+
+func TestServerTUIOSC52ValidationAndPrivacyBlocksHostEdit(t *testing.T) {
+	t.Parallel()
+
+	// 1. Privacy ON must block 'h' host editor (even when PublicHost is unresolved) and clear any open host edit on 'x'.
+	snapUnresolved := testServerSnapshot()
+	snapUnresolved.PublicHost = ""
+	fb := newFakeServerBackend(snapUnresolved, "secret-psk")
+	m := NewServerModel(fb, Options{NoUpdateCheck: true})
+	next, _ := m.Update(tea.WindowSizeMsg{Width: 120, Height: 36})
+	m = next.(ServerModel)
+
+	m = applyServerKey(t, m, tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'x'}}) // privacy ON
+	m = applyServerKey(t, m, tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'v'}})
+	if m.hostEditing {
+		t.Fatal("unresolved 'v' entered hostEditing while privacy mode was ON")
+	}
+	m = applyServerKey(t, m, tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'h'}})
+	if m.hostEditing {
+		t.Fatal("'h' entered hostEditing while privacy mode was ON")
+	}
+	m = applyServerKey(t, m, tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'x'}}) // privacy OFF
+	m = applyServerKey(t, m, tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'h'}})
+	if !m.hostEditing {
+		t.Fatal("'h' did not open hostEditing when privacy mode was OFF")
+	}
+	for _, r := range "secret-host" {
+		m = applyServerKey(t, m, tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{r}})
+	}
+	m.privacy = true
+	if strings.Contains(m.View(), "secret-host") {
+		t.Fatalf("privacy mode did not mask active hostInput in View():\n%s", m.View())
+	}
+	m.privacy = false
+	m = applyServerKey(t, m, tea.KeyMsg{Type: tea.KeyEsc})
+	m = applyServerKey(t, m, tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'x'}}) // toggle privacy ON clears hostInput
+	if m.hostEditing || m.hostInput != "" {
+		t.Fatal("'x' toggling privacy ON did not clear host editor")
+	}
+
+	// 2. OSC 52 copy handler refuses invalid connection link payloads.
+	var oscOut bytes.Buffer
+	m.oscOut = &oscOut
+	m.privacy = false
+	m.linkCopySeq = 7
+	next, copyCmd := m.Update(linkCopyMsg{seq: 7, link: "not-a-valid-link\x1b]52;c;evil\x07"})
+	m = next.(ServerModel)
+	if copyCmd != nil {
+		_ = copyCmd()
+	}
+	if oscOut.Len() != 0 {
+		t.Fatalf("OSC 52 output written for invalid link: %q", oscOut.String())
+	}
+}

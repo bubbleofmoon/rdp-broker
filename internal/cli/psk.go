@@ -3,6 +3,8 @@ package cli
 import (
 	"errors"
 	"flag"
+
+	"github.com/bubbleofmoon/rdp-broker/internal/securefile"
 )
 
 // EnvPSK is the environment variable carrying the tunnel pre-shared key.
@@ -17,10 +19,22 @@ func ResolvePSKFromFlagSet(fs *flag.FlagSet, pskFile, pskFlag string) ([]byte, e
 	return ResolvePSK(pskFile, pskFlag, flagVisited(fs, "psk"))
 }
 
+// ResolveServerPSKFromFlagSet resolves the server tunnel PSK, permitting
+// owner-only files or root-owned 0640 service-group secret files on POSIX.
+func ResolveServerPSKFromFlagSet(fs *flag.FlagSet, pskFile, pskFlag string) ([]byte, error) {
+	return resolvePSKWithReader(pskFile, pskFlag, flagVisited(fs, "psk"), func(p string) ([]byte, error) {
+		return securefile.ReadOwnerOrRootGroupReadFile(p, maxSecretFileBytes)
+	})
+}
+
 // ResolvePSK selects the pre-shared key using strict precedence:
 // pskFile > explicit -psk flag (pskExplicit) > RDP_BROKER_PSK env var.
 // Fails closed with ErrMissingPSK when none of them supplies a non-empty key.
 func ResolvePSK(pskFile, pskFlag string, pskExplicit bool) ([]byte, error) {
+	return resolvePSKWithReader(pskFile, pskFlag, pskExplicit, nil)
+}
+
+func resolvePSKWithReader(pskFile, pskFlag string, pskExplicit bool, readFn func(string) ([]byte, error)) ([]byte, error) {
 	raw, src, err := resolveSecret(secretSpec{
 		FlagName:     "psk",
 		FileFlagName: "psk-file",
@@ -29,6 +43,7 @@ func ResolvePSK(pskFile, pskFlag string, pskExplicit bool) ([]byte, error) {
 		FlagValue:    pskFlag,
 		FlagExplicit: pskExplicit,
 		EmptyFlagErr: "empty -psk value",
+		ReadFile:     readFn,
 	})
 	if err != nil {
 		return nil, err

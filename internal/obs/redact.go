@@ -8,6 +8,7 @@ import (
 	"net/netip"
 	"net/url"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -82,16 +83,20 @@ var (
 	}
 )
 
+const maxDynamicLinkSecrets = 256
+
 // Redactor strips secrets (PSK, UDPKey, raw knock nonces) unconditionally and
 // optionally masks infrastructure hosts, cert pins, and proxy targets for
 // screenshot-safe display or diagnostic bundle export.
 type Redactor struct {
 	mu           sync.RWMutex
 	exactSecrets map[string]struct{}
+	staticSeen   map[string]struct{}
+	dynRefs      map[string]int
+	dynQueue     []string
+	dynHead      int
 	subSecrets   []string
-	subSeen      map[string]struct{}
 	shortSecrets []string
-	shortSeen    map[string]struct{}
 }
 
 // RegisterSecret registers raw, hex, and base64 representations of a secret
@@ -100,62 +105,47 @@ func (r *Redactor) RegisterSecret(secret []byte) {
 	if r == nil || len(secret) == 0 {
 		return
 	}
-	candidates := []string{
-		string(secret),
-		hex.EncodeToString(secret),
-		base64.StdEncoding.EncodeToString(secret),
-		base64.RawStdEncoding.EncodeToString(secret),
-	}
+	candidates := secretRepresentations(string(secret))
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	if r.staticSeen == nil {
+		r.staticSeen = make(map[string]struct{})
+	}
 	if r.exactSecrets == nil {
 		r.exactSecrets = make(map[string]struct{})
 	}
-	if r.subSeen == nil {
-		r.subSeen = make(map[string]struct{})
-	}
-	if r.shortSeen == nil {
-		r.shortSeen = make(map[string]struct{})
-	}
-	nextSub := append([]string(nil), r.subSecrets...)
-	subChanged := false
-	nextShort := append([]string(nil), r.shortSecrets...)
-	shortChanged := false
+	changed := false
 	for _, s := range candidates {
-		if s == "" {
-			continue
-		}
-		r.exactSecrets[s] = struct{}{}
-		// Apply raw substring replacement to >=6-char forms; apply delimiter-aware
-		// replacement to shorter alphanumeric secrets so short values like "psk"
-		// still scrub token fields (e.g. psk=psk) without corrupting "psk-file".
-		if len(s) >= 6 {
-			if appendUniqueSecret(&nextSub, r.subSeen, s) {
-				subChanged = true
-			}
-		} else if utf8.ValidString(s) && hasSecretAlphaNum(s) {
-			if appendUniqueSecret(&nextShort, r.shortSeen, s) {
-				shortChanged = true
-			}
+		r.staticSeen[s] = struct{}{}
+		if _, ok := r.exactSecrets[s]; !ok {
+			r.exactSecrets[s] = struct{}{}
+			changed = true
 		}
 	}
-	if subChanged {
-		sortSecretsDesc(nextSub)
-		r.subSecrets = nextSub
-	}
-	if shortChanged {
-		sortSecretsDesc(nextShort)
-		r.shortSecrets = nextShort
+	if changed {
+		r.rebuildSecretLists()
 	}
 }
 
-func appendUniqueSecret(dst *[]string, seen map[string]struct{}, s string) bool {
-	if _, ok := seen[s]; ok {
-		return false
+func secretRepresentations(s string) [4]string {
+	data := []byte(s)
+	return [4]string{s, hex.EncodeToString(data), base64.StdEncoding.EncodeToString(data), base64.RawStdEncoding.EncodeToString(data)}
+}
+
+// Call with the write lock held. Readers may still hold the previous slices.
+func (r *Redactor) rebuildSecretLists() {
+	sub := make([]string, 0, len(r.exactSecrets))
+	var short []string
+	for s := range r.exactSecrets {
+		if len(s) >= 6 {
+			sub = append(sub, s)
+		} else if utf8.ValidString(s) && hasSecretAlphaNum(s) {
+			short = append(short, s)
+		}
 	}
-	seen[s] = struct{}{}
-	*dst = append(*dst, s)
-	return true
+	sortSecretsDesc(sub)
+	sortSecretsDesc(short)
+	r.subSecrets, r.shortSecrets = sub, short
 }
 
 func sortSecretsDesc(items []string) {
@@ -176,28 +166,130 @@ func (r *Redactor) RegisterSecretString(secret string) {
 	r.RegisterSecret([]byte(secret))
 }
 
-// RegisterLink registers a raw connection link, its underlying PSK, and any
+func isDirectPatternMatchedConnectionLink(trimmed string) bool {
+	if len(trimmed) < len("rdpbroker://a") || !strings.EqualFold(trimmed[:len("rdpbroker://")], "rdpbroker://") {
+		return false
+	}
+	if strings.ContainsAny(trimmed, " \t\r\n\"'<>`") {
+		return false
+	}
+	for i := 0; i < len(trimmed); i++ {
+		if trimmed[i] < 0x20 || trimmed[i] == 0x7f {
+			return false
+		}
+	}
+	_, err := url.Parse(trimmed)
+	return err == nil
+}
+
+func (r *Redactor) registerDynamicLinkSecret(s string) {
+	if s == "" {
+		return
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if _, ok := r.staticSeen[s]; ok {
+		return
+	}
+	if index := slices.Index(r.dynQueue, s); index >= 0 {
+		// Move an already registered value to the tail on a fresh fetch.
+		last := (r.dynHead + len(r.dynQueue) - 1) % len(r.dynQueue)
+		for index != last {
+			next := (index + 1) % len(r.dynQueue)
+			r.dynQueue[index] = r.dynQueue[next]
+			index = next
+		}
+		r.dynQueue[last] = s
+		return
+	}
+	if r.dynRefs == nil {
+		r.dynRefs = make(map[string]int)
+		r.dynQueue = make([]string, 0, maxDynamicLinkSecrets)
+	}
+	if r.exactSecrets == nil {
+		r.exactSecrets = make(map[string]struct{})
+	}
+	if len(r.dynQueue) == maxDynamicLinkSecrets {
+		for _, old := range secretRepresentations(r.dynQueue[r.dynHead]) {
+			r.dynRefs[old]--
+			if r.dynRefs[old] == 0 {
+				delete(r.dynRefs, old)
+				if _, static := r.staticSeen[old]; !static {
+					delete(r.exactSecrets, old)
+				}
+			}
+		}
+		r.dynQueue[r.dynHead] = s
+		r.dynHead = (r.dynHead + 1) % maxDynamicLinkSecrets
+	} else {
+		r.dynQueue = append(r.dynQueue, s)
+	}
+	for _, name := range secretRepresentations(s) {
+		r.dynRefs[name]++
+		r.exactSecrets[name] = struct{}{}
+	}
+	r.rebuildSecretLists()
+}
+
+// RegisterLink registers a raw connection link's underlying PSK and any
 // URL-encoded or malformed embedded URI userinfo forms for unconditional redaction.
+// Well-formed rdpbroker:// URIs are already redacted structurally by
+// connectionLinkPattern without accumulating per-host entries in memory.
 func (r *Redactor) RegisterLink(rawLink string, psk []byte) {
+	r.registerLinkWithPSK(rawLink, psk, false)
+}
+
+// RegisterDynamicLink registers a remotely fetched connection link and its
+// underlying PSK while bounding all additions under the dynamic link cap.
+func (r *Redactor) RegisterDynamicLink(rawLink string, psk []byte) {
+	r.registerLinkWithPSK(rawLink, psk, true)
+}
+func (r *Redactor) registerLinkWithPSK(rawLink string, psk []byte, bounded bool) {
 	if r == nil {
 		return
 	}
-	r.RegisterSecret(psk)
 	if len(psk) > 0 {
 		encodedUser := strings.TrimSuffix(strings.TrimPrefix((&url.URL{User: url.User(string(psk))}).String(), "//"), "@")
+		if bounded {
+			// Register the PSK last so even a link with many aliases leaves its
+			// underlying secret at the newest end of the queue.
+			r.registerLinkAliases(rawLink)
+			r.registerDynamicLinkSecret(string(psk))
+			r.registerDynamicLinkSecret(encodedUser)
+			return
+		}
+		r.RegisterSecret(psk)
 		r.RegisterSecretString(encodedUser)
 	}
-	r.RegisterSecretString(rawLink)
+	r.registerLinkAliases(rawLink)
+}
+
+func (r *Redactor) registerLinkAliases(rawLink string) {
 	trimmed := strings.TrimSpace(rawLink)
 	if trimmed == "" {
 		return
 	}
-	r.RegisterSecretString(trimmed)
+	// If rawLink is a canonical well-formed rdpbroker:// URI with no surrounding
+	// whitespace/delimiters, connectionLinkPattern strips the whole URI even
+	// across distinct hostOverrides; only register parsed userinfo & skip
+	// storing the host-varying full URI substring.
+	if isDirectPatternMatchedConnectionLink(trimmed) && rawLink == trimmed {
+		if u, err := url.Parse(trimmed); err == nil && u.User != nil {
+			r.registerDynamicLinkSecret(u.User.String())
+			r.registerLinkUserinfo(u.User.Username())
+			if pw, ok := u.User.Password(); ok {
+				r.registerLinkUserinfo(pw)
+			}
+		}
+		return
+	}
+	r.registerDynamicLinkSecret(rawLink)
+	r.registerDynamicLinkSecret(trimmed)
 	if quoted := strings.Trim(strconv.Quote(trimmed), `"`); quoted != "" {
-		r.RegisterSecretString(quoted)
+		r.registerDynamicLinkSecret(quoted)
 	}
 	if u, err := url.Parse(trimmed); err == nil && u.User != nil {
-		r.RegisterSecretString(u.User.String())
+		r.registerDynamicLinkSecret(u.User.String())
 		r.registerLinkUserinfo(u.User.Username())
 		if pw, ok := u.User.Password(); ok {
 			r.registerLinkUserinfo(pw)
@@ -224,18 +316,18 @@ func (r *Redactor) registerLinkUserinfo(rawUser string) {
 		if v == "" {
 			return
 		}
-		r.RegisterSecretString(v)
+		r.registerDynamicLinkSecret(v)
 		if quoted := strings.Trim(strconv.Quote(v), `"`); quoted != "" {
-			r.RegisterSecretString(quoted)
+			r.registerDynamicLinkSecret(quoted)
 		}
 		if colon := strings.IndexByte(v, ':'); colon >= 0 {
-			r.RegisterSecretString(v[:colon])
-			r.RegisterSecretString(v[colon+1:])
+			r.registerDynamicLinkSecret(v[:colon])
+			r.registerDynamicLinkSecret(v[colon+1:])
 		}
 		for _, tok := range strings.FieldsFunc(v, func(ch rune) bool {
 			return unicode.IsSpace(ch) || unicode.IsControl(ch)
 		}) {
-			r.RegisterSecretString(tok)
+			r.registerDynamicLinkSecret(tok)
 		}
 	}
 	registerParts(rawUser)
@@ -409,13 +501,29 @@ func isSecretKey(key string) bool {
 	return ok
 }
 
-// MaskHost masks a host or host:port address while preserving any port suffix.
+func isNumericPort(port string) bool {
+	if len(port) == 0 || len(port) > 5 {
+		return false
+	}
+	for i := 0; i < len(port); i++ {
+		if port[i] < '0' || port[i] > '9' {
+			return false
+		}
+	}
+	n, err := strconv.Atoi(port)
+	return err == nil && n >= 0 && n <= 65535
+}
+
+// MaskHost masks a host or host:port address while preserving any numeric port suffix.
 func (r *Redactor) MaskHost(addr string) string {
-	trimmed := strings.TrimSpace(addr)
+	trimmed := strings.TrimSpace(r.StripSecrets(addr))
 	if trimmed == "" {
 		return ""
 	}
 	if host, port, err := net.SplitHostPort(trimmed); err == nil {
+		if !isNumericPort(port) {
+			port = "<redacted-port>"
+		}
 		if host == "" {
 			return ":" + port
 		}
@@ -585,26 +693,28 @@ func SanitizeTerminal(s string) string {
 // pins, and targets masked.
 func (r *Redactor) RedactEntry(e LogEntry, privacy bool) LogEntry {
 	out := e.Clone()
-	out.Level = SanitizeTerminal(out.Level)
-	out.Component = SanitizeTerminal(out.Component)
+	out.Level = SanitizeTerminal(r.StripSecrets(out.Level))
+	out.Component = SanitizeTerminal(r.StripSecrets(out.Component))
 	msg := r.StripSecrets(out.Message)
 	if !privacy {
 		out.Message = SanitizeTerminal(msg)
 		for i := range out.Attrs {
-			out.Attrs[i].Key = SanitizeTerminal(out.Attrs[i].Key)
-			out.Attrs[i].Value = SanitizeTerminal(r.StripAttrValue(out.Attrs[i].Key, out.Attrs[i].Value))
+			origKey := out.Attrs[i].Key
+			out.Attrs[i].Key = SanitizeTerminal(r.StripSecrets(origKey))
+			out.Attrs[i].Value = SanitizeTerminal(r.StripAttrValue(origKey, out.Attrs[i].Value))
 		}
 		return out
 	}
 	out.Message = SanitizeTerminal(r.PrivacyText(msg))
 	for i := range out.Attrs {
-		out.Attrs[i].Key = SanitizeTerminal(out.Attrs[i].Key)
-		stripped := r.StripAttrValue(out.Attrs[i].Key, out.Attrs[i].Value)
+		origKey := out.Attrs[i].Key
+		out.Attrs[i].Key = SanitizeTerminal(r.StripSecrets(origKey))
+		stripped := r.StripAttrValue(origKey, out.Attrs[i].Value)
 		if stripped == RedactedPlaceholder {
 			out.Attrs[i].Value = stripped
 			continue
 		}
-		key := strings.ToLower(strings.TrimSpace(out.Attrs[i].Key))
+		key := strings.ToLower(strings.TrimSpace(origKey))
 		if idx := strings.LastIndexByte(key, '.'); idx >= 0 {
 			key = key[idx+1:]
 		}

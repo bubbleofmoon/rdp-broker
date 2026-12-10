@@ -11,12 +11,29 @@ import (
 
 const deleteLockBeforeUnlock = true
 
-func openLockFile(path string) (*os.File, error) {
-	fd, err := syscall.Open(path, syscall.O_CREAT|syscall.O_RDWR|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0o600)
+func openLockFile(path string, shared bool) (*os.File, error) {
+	flags := syscall.O_CREAT | syscall.O_RDWR
+	if shared {
+		flags = syscall.O_RDONLY
+	}
+	fd, err := syscall.Open(path, flags|syscall.O_NOFOLLOW|syscall.O_CLOEXEC|syscall.O_NONBLOCK, 0o600)
 	if err != nil {
-		if errors.Is(err, syscall.ELOOP) {
+		if errors.Is(err, syscall.ELOOP) || errors.Is(err, syscall.ENXIO) {
 			return nil, ErrSymlink
 		}
+		return nil, err
+	}
+	var st syscall.Stat_t
+	if err := syscall.Fstat(fd, &st); err != nil {
+		_ = syscall.Close(fd)
+		return nil, err
+	}
+	if st.Mode&syscall.S_IFMT != syscall.S_IFREG {
+		_ = syscall.Close(fd)
+		return nil, ErrSymlink
+	}
+	if err := syscall.SetNonblock(fd, false); err != nil {
+		_ = syscall.Close(fd)
 		return nil, err
 	}
 	f := os.NewFile(uintptr(fd), path)
@@ -29,7 +46,7 @@ func openLockFile(path string) (*os.File, error) {
 		_ = f.Close()
 		return nil, ErrSymlink
 	}
-	if err := validateLockFileOwner(path, info, os.Getuid()); err != nil {
+	if err := validateLockFileOwner(path, info, os.Geteuid()); err != nil {
 		_ = f.Close()
 		return nil, err
 	}
@@ -44,6 +61,9 @@ func validateLockFileOwner(path string, info os.FileInfo, expectedUID int) error
 	if int(st.Uid) != expectedUID {
 		return fmt.Errorf("lock file %q owned by uid %d (expected %d): %w", path, st.Uid, expectedUID, ErrInsecurePermissions)
 	}
+	if info.Mode()&(0o077|os.ModeSetuid|os.ModeSetgid|os.ModeSticky) != 0 {
+		return fmt.Errorf("lock file %q has insecure permissions %#o: %w", path, info.Mode()&(os.ModePerm|os.ModeSetuid|os.ModeSetgid|os.ModeSticky), ErrInsecurePermissions)
+	}
 	return nil
 }
 
@@ -55,8 +75,12 @@ func isTransientDeletePending(_ error) bool {
 	return false
 }
 
-func tryLockFile(f *os.File) error {
-	return syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
+func tryLockFile(f *os.File, shared bool) error {
+	mode := syscall.LOCK_EX
+	if shared {
+		mode = syscall.LOCK_SH
+	}
+	return syscall.Flock(int(f.Fd()), mode|syscall.LOCK_NB)
 }
 
 func unlockFile(f *os.File) error {

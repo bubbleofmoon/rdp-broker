@@ -28,7 +28,7 @@ func (b *systemdBackend) unixConfigBase() (string, error) {
 	if b.cfg.configDir != "" {
 		return filepath.Clean(b.cfg.configDir), nil
 	}
-	if xdg := strings.TrimSpace(b.cfg.getenv("XDG_CONFIG_HOME")); xdg != "" {
+	if xdg := strings.TrimSpace(b.cfg.getenv("XDG_CONFIG_HOME")); xdg != "" && (filepath.IsAbs(xdg) || strings.HasPrefix(xdg, "/")) {
 		return filepath.Clean(xdg), nil
 	}
 	home, err := b.cfg.resolveHomeDir()
@@ -79,12 +79,12 @@ func (b *systemdBackend) status(ctx context.Context) (Status, error) {
 	if err != nil {
 		return Status{}, err
 	}
-	_, unitErr := os.Stat(unitPath)
-	if unitErr != nil && !errors.Is(unitErr, os.ErrNotExist) {
+	unitExists, unitErr := securefile.RegularFileExistsNoFollow(unitPath)
+	if unitErr != nil {
 		return Status{}, fmt.Errorf("inspect systemd unit %q: %w", unitPath, unitErr)
 	}
 	enabled := false
-	if unitErr == nil {
+	if unitExists {
 		res := b.cfg.runner.Run(ctx, "systemctl", "--user", "is-enabled", LinuxUnitName)
 		if ctx.Err() != nil {
 			return Status{}, ctx.Err()

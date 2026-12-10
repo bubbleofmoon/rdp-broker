@@ -68,7 +68,7 @@ func TestOpenServerAndDialClientSessionWithRelay(t *testing.T) {
 				return
 			}
 			defer a.Close()
-			Relay(stream, a)
+			RelayOptions{}.Relay(stream, a)
 		})
 	}()
 
@@ -744,4 +744,47 @@ func TestSmuxConfigBuffersAndClientSessionStreamCount(t *testing.T) {
 	_ = cs.Close()
 	_ = cSide.Close()
 	<-srvDone
+}
+
+func TestServerSessionDoneClosesOnClose(t *testing.T) {
+	t.Parallel()
+
+	cSide, sSide := net.Pipe()
+	defer cSide.Close()
+	defer sSide.Close()
+
+	grant := proto.SessionGrant{Version: proto.GrantVersion, SessionID: 0xfeedface}
+	ssCh := make(chan *ServerSession, 1)
+	errCh := make(chan error, 1)
+	go func() {
+		ss, err := OpenServerSession(sSide, grant, slog.New(slog.DiscardHandler))
+		if err != nil {
+			errCh <- err
+			return
+		}
+		ssCh <- ss
+	}()
+	if _, err := proto.ReadSessionGrant(cSide); err != nil {
+		t.Fatalf("ReadSessionGrant: %v", err)
+	}
+	var ss *ServerSession
+	select {
+	case err := <-errCh:
+		t.Fatalf("OpenServerSession: %v", err)
+	case ss = <-ssCh:
+	}
+
+	select {
+	case <-ss.Done():
+		t.Fatal("Done() closed before Close()")
+	default:
+	}
+	if err := ss.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	select {
+	case <-ss.Done():
+	case <-time.After(time.Second):
+		t.Fatal("Done() remained open after Close()")
+	}
 }

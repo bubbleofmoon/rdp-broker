@@ -9,6 +9,7 @@ import (
 	"sync"
 	"testing"
 	"time"
+	"unsafe"
 )
 
 func TestParseLogLevel(t *testing.T) {
@@ -526,5 +527,82 @@ func TestQuerySinceNonMonotonicIngestRemote(t *testing.T) {
 	gotEarliest2 := store.QuerySince("", 4, 2)
 	if len(gotEarliest2) != 2 || gotEarliest2[0].Seq != 10 || gotEarliest2[1].Seq != 5 {
 		t.Fatalf("QuerySince('', 4, 2) = %+v, want [seq 10, seq 5]", gotEarliest2)
+	}
+}
+
+func TestLogStoreTruncatesFieldsAndEvictsOverRetainedBudget(t *testing.T) {
+	t.Parallel()
+
+	store := NewLogStore(LogStoreOptions{Capacity: DefaultRingCapacity, Level: slog.LevelInfo})
+	logger := store.Logger("client")
+	longMsg := strings.Repeat("m", 8192)
+	longVal := strings.Repeat("v", 2048)
+	logger.Info(longMsg, "k1", longVal, "k2", longVal)
+
+	entries := store.Entries()
+	if len(entries) != 1 {
+		t.Fatalf("len(Entries) = %d, want 1", len(entries))
+	}
+	if len(entries[0].Message) >= len(longMsg) {
+		t.Fatalf("oversized log message was not truncated (len=%d)", len(entries[0].Message))
+	}
+	if len(entries[0].Attrs) != 2 || len(entries[0].Attrs[0].Value) >= len(longVal) {
+		t.Fatalf("oversized log attr was not truncated: %+v", entries[0].Attrs)
+	}
+
+	// Fill > DefaultMaxRetainedBytes using ~3.5 KiB messages so eviction kicks in well before 1,000 entries.
+	bigMsg := strings.Repeat("A", 3500)
+	for i := 0; i < 3000; i++ {
+		logger.Info(bigMsg, "idx", i)
+	}
+	store.mu.RLock()
+	retained := store.retainedBytes
+	store.mu.RUnlock()
+	if retained > DefaultMaxRetainedBytes {
+		t.Fatalf("retainedBytes = %d > DefaultMaxRetainedBytes (%d)", retained, DefaultMaxRetainedBytes)
+	}
+
+	storeBudget := NewLogStore(LogStoreOptions{Capacity: DefaultRingCapacity, Level: slog.LevelInfo})
+	logger2 := storeBudget.Logger("server")
+	attrVal := strings.Repeat("z", 1024)
+	args := make([]any, 0, 32)
+	for k := 0; k < 16; k++ {
+		args = append(args, "k"+string(rune('a'+k)), attrVal)
+	}
+	for i := 0; i < 700; i++ {
+		logger2.Info(bigMsg, args...)
+	}
+	storeBudget.mu.RLock()
+	retained2 := storeBudget.retainedBytes
+	storeBudget.mu.RUnlock()
+	if retained2 > DefaultMaxRetainedBytes {
+		t.Fatalf("retainedBytes with attrs = %d > %d", retained2, DefaultMaxRetainedBytes)
+	}
+	if storeBudget.Len() >= 700 {
+		t.Fatalf("expected budget eviction before 700 large entries; Len=%d retained=%d", storeBudget.Len(), retained2)
+	}
+}
+
+func TestEmptyLogAttrsReleaseBackingArray(t *testing.T) {
+	t.Parallel()
+	entry := LogEntry{Attrs: make([]LogAttr, 0, 1024)}
+	if got := entry.Clone(); got.Attrs != nil || cap(got.Attrs) != 0 {
+		t.Fatalf("Clone retained empty attributes with capacity %d", cap(got.Attrs))
+	}
+	if got := boundLogEntry(entry); got.Attrs != nil || cap(got.Attrs) != 0 {
+		t.Fatalf("boundLogEntry retained empty attributes with capacity %d", cap(got.Attrs))
+	}
+}
+
+func TestClampUTF8StringClonesBackingArray(t *testing.T) {
+	t.Parallel()
+
+	huge := strings.Repeat("A", 1<<20)
+	clamped := clampUTF8String(huge, 32)
+	if len(clamped) != 32 {
+		t.Fatalf("len(clamped) = %d, want 32", len(clamped))
+	}
+	if unsafe.StringData(clamped) == unsafe.StringData(huge) {
+		t.Fatal("clampUTF8String returned substring aliasing huge backing array")
 	}
 }

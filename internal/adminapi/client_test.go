@@ -11,6 +11,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"math/big"
 	"net"
 	"net/http"
@@ -26,6 +27,7 @@ import (
 
 	"github.com/bubbleofmoon/rdp-broker/internal/obs"
 	"github.com/bubbleofmoon/rdp-broker/internal/proto"
+	"github.com/bubbleofmoon/rdp-broker/internal/securefile"
 )
 
 func TestAdminClientHTTPAndHTTPSDoJSONAndPostNDJSON(t *testing.T) {
@@ -1483,10 +1485,10 @@ func TestAdminClientReloadStateRejectsStaleFileWithLiveNonOwnerPID(t *testing.T)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(statePath, raw, 0o600); err != nil {
+	if err := securefile.WriteOwnerOnlyFile(statePath, raw); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(statePath+".lock", nil, 0o600); err != nil {
+	if err := securefile.WriteOwnerOnlyFile(statePath+".lock", nil); err != nil {
 		t.Fatal(err)
 	}
 
@@ -2886,5 +2888,65 @@ func TestAdminClientDoJSONAndPostNDJSONLazyLoadAnd401Retry(t *testing.T) {
 	}
 	if got := ndHits.Load(); got != 1 {
 		t.Fatalf("PostNDJSON(explicit) request count = %d, want 1", got)
+	}
+}
+
+func TestClientPostNDJSONStreamBoundsAndStopStream(t *testing.T) {
+	t.Parallel()
+
+	const tok = "ndjson-bounds-tok"
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/v1/early-stop":
+			w.Header().Set("Content-Type", "application/x-ndjson")
+			_, _ = io.WriteString(w, "{\"n\":1}\n{\"n\":2}\n")
+			if f, ok := w.(http.Flusher); ok {
+				f.Flush()
+			}
+			// Wait briefly for client close rather than streaming forever if not closed early.
+			<-r.Context().Done()
+		case "/api/v1/too-many-events":
+			w.Header().Set("Content-Type", "application/x-ndjson")
+			for i := 0; i <= maxStreamEvents+5; i++ {
+				_, _ = io.WriteString(w, "{\"n\":1}\n")
+			}
+		case "/api/v1/too-many-bytes":
+			w.Header().Set("Content-Type", "application/x-ndjson")
+			chunk := strings.Repeat(" ", 64*1024) + "\n"
+			for total := 0; total <= maxStreamTotalBytes+len(chunk); total += len(chunk) {
+				_, _ = io.WriteString(w, chunk)
+			}
+		}
+	}))
+	defer srv.Close()
+
+	c, err := NewClient(ClientConfig{
+		AdminAddr:     strings.TrimPrefix(srv.URL, "http://"),
+		Token:         tok,
+		ExplicitToken: true,
+	})
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+	defer c.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	var seen int
+	if err := c.PostNDJSON(ctx, "/api/v1/early-stop", nil, func(line []byte) error {
+		seen++
+		return ErrStopStream
+	}); err != nil {
+		t.Fatalf("PostNDJSON ErrStopStream returned error: %v", err)
+	}
+	if seen != 1 {
+		t.Fatalf("seen lines = %d, want 1", seen)
+	}
+
+	if err := c.PostNDJSON(context.Background(), "/api/v1/too-many-events", nil, func([]byte) error { return nil }); err == nil {
+		t.Fatal("expected PostNDJSON to reject stream exceeding maxStreamEvents")
+	}
+	if err := c.PostNDJSON(context.Background(), "/api/v1/too-many-bytes", nil, func([]byte) error { return nil }); err == nil {
+		t.Fatal("expected PostNDJSON to reject stream exceeding maxStreamTotalBytes")
 	}
 }

@@ -34,7 +34,15 @@ const (
 	autostartIdle autostartPhase = iota
 	autostartBusy
 	autostartConfirmSave
+	autostartConfirmNonLoopback
+	autostartConfirmSaveAndNonLoopback
 )
+
+func (a autostartState) isConfirming() bool {
+	return a.phase == autostartConfirmSave ||
+		a.phase == autostartConfirmNonLoopback ||
+		a.phase == autostartConfirmSaveAndNonLoopback
+}
 
 type autostartStatusMsg struct {
 	status      autostart.Status
@@ -102,7 +110,7 @@ func (a *autostartState) syncLiveSnapshot(snap client.ClientStatusSnapshot) {
 	a.liveAllowNonLoopback = allowNonLoopback
 	a.loaded = false
 	a.statusSeq++
-	if a.phase == autostartConfirmSave {
+	if a.isConfirming() {
 		a.phase = autostartIdle
 	}
 }
@@ -157,14 +165,21 @@ func (a autostartState) headerBadge() string {
 }
 
 func (a autostartState) confirmPrompt() string {
-	if a.phase != autostartConfirmSave {
-		return ""
-	}
 	target := strings.TrimSpace(a.status.SaveLinkPath)
 	if target == "" {
 		target = "client.link"
 	}
-	return fmt.Sprintf("Save link (0600) to %s & enable start on boot? [y/N]", obs.SanitizeTerminal(target))
+	socksAddr := obs.SanitizeTerminal(a.liveSOCKS)
+	switch a.phase {
+	case autostartConfirmSave:
+		return fmt.Sprintf("Save link (0600) to %s & enable start on boot? [y/N]", obs.SanitizeTerminal(target))
+	case autostartConfirmNonLoopback:
+		return fmt.Sprintf("Daemon exposes SOCKS on %s (-socks-allow-non-loopback); persist in start on boot? [y/N]", socksAddr)
+	case autostartConfirmSaveAndNonLoopback:
+		return fmt.Sprintf("Save link (0600) to %s & persist non-loopback SOCKS (%s) on boot? [y/N]", obs.SanitizeTerminal(target), socksAddr)
+	default:
+		return ""
+	}
 }
 
 func formatEnabledToast(st autostart.Status) string {
@@ -199,11 +214,20 @@ func (a *autostartState) applyCascade(ctx context.Context, allowConfirm bool) (t
 	if reason := strings.TrimSpace(a.status.BlockedReason); reason != "" {
 		return toastUpdate{action: toastSet, kind: toastError, msg: fmt.Sprintf("Start on boot failed: %s", reason)}, nil
 	}
-	if a.status.NeedsSaveLink {
+	needSave := a.status.NeedsSaveLink
+	needNonLoopbackConfirm := a.attachMode && a.liveAllowNonLoopback
+	if needSave || needNonLoopbackConfirm {
 		if !allowConfirm {
 			return toastUpdate{action: toastSet, kind: toastInfo, msg: "Start on boot deferred while another confirmation prompt is active"}, nil
 		}
-		a.phase = autostartConfirmSave
+		switch {
+		case needSave && needNonLoopbackConfirm:
+			a.phase = autostartConfirmSaveAndNonLoopback
+		case needSave:
+			a.phase = autostartConfirmSave
+		default:
+			a.phase = autostartConfirmNonLoopback
+		}
 		return toastUpdate{action: toastClear}, nil
 	}
 	a.statusSeq++
@@ -216,7 +240,7 @@ func (a *autostartState) trigger(ctx context.Context) (toastUpdate, tea.Cmd) {
 	if a.opts.Manager == nil {
 		return toastUpdate{action: toastSet, kind: toastError, msg: "Start on boot unavailable"}, nil
 	}
-	if a.phase == autostartBusy || a.phase == autostartConfirmSave {
+	if a.phase == autostartBusy || a.isConfirming() {
 		return toastUpdate{}, nil
 	}
 	if a.loaded {
@@ -230,9 +254,10 @@ func (a *autostartState) trigger(ctx context.Context) (toastUpdate, tea.Cmd) {
 }
 
 func (a *autostartState) handleConfirmKey(ctx context.Context, msg tea.KeyMsg) (bool, toastUpdate, tea.Cmd) {
-	if a.phase != autostartConfirmSave {
+	if !a.isConfirming() {
 		return false, toastUpdate{}, nil
 	}
+	allowSave := a.phase == autostartConfirmSave || a.phase == autostartConfirmSaveAndNonLoopback
 	switch {
 	case msg.Type == tea.KeyEsc || strings.EqualFold(msg.String(), "n"):
 		a.phase = autostartIdle
@@ -244,8 +269,12 @@ func (a *autostartState) handleConfirmKey(ctx context.Context, msg tea.KeyMsg) (
 		}
 		a.statusSeq++
 		a.phase = autostartBusy
-		return true, toastUpdate{action: toastSet, kind: toastProgress, msg: "Saving link & enabling start on boot..."},
-			a.runApplyCmd(ctx, autostart.ModeOn, true, formatEnabledToast, a.statusSeq)
+		progressMsg := "Enabling start on boot..."
+		if allowSave {
+			progressMsg = "Saving link & enabling start on boot..."
+		}
+		return true, toastUpdate{action: toastSet, kind: toastProgress, msg: progressMsg},
+			a.runApplyCmd(ctx, autostart.ModeOn, allowSave, formatEnabledToast, a.statusSeq)
 	default:
 		return true, toastUpdate{}, nil
 	}

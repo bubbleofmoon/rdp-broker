@@ -7,6 +7,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
 
@@ -41,15 +42,59 @@ func (t *socksFallbackTransport) CloseIdleConnections() {
 	}
 }
 
-func (u *Updater) effectiveSOCKSAddr(socksAddr string) string {
-	if s := strings.TrimSpace(socksAddr); s != "" {
-		return adminapi.NormalizeLoopbackAddr(s)
+func (u *Updater) effectiveSOCKSAddr(socksAddr string) (string, error) {
+	raw := strings.TrimSpace(socksAddr)
+	if raw == "" {
+		raw = strings.TrimSpace(u.opts.SOCKSAddr)
 	}
-	return adminapi.NormalizeLoopbackAddr(strings.TrimSpace(u.opts.SOCKSAddr))
+	if raw == "" {
+		return "", nil
+	}
+	host, portStr, err := net.SplitHostPort(raw)
+	if err != nil || strings.TrimSpace(host) == "" {
+		return "", fmt.Errorf("invalid updater SOCKS address %q", raw)
+	}
+	port, perr := strconv.Atoi(portStr)
+	if perr != nil || port < 1 || port > 65535 {
+		return "", fmt.Errorf("invalid updater SOCKS port %q", portStr)
+	}
+	if !adminapi.IsLoopbackHost(host) {
+		return "", fmt.Errorf("updater SOCKS address %q must be loopback", raw)
+	}
+	return net.JoinHostPort(host, strconv.Itoa(port)), nil
 }
 
-func (u *Updater) newHTTPClient(socksAddr string, checkRedirect func(*http.Request, []*http.Request) error) *http.Client {
-	effectiveSOCKS := u.effectiveSOCKSAddr(socksAddr)
+func resolveLoopbackSOCKSAddr(ctx context.Context, socksAddr string) (string, error) {
+	host, port, err := net.SplitHostPort(socksAddr)
+	if err != nil {
+		return "", fmt.Errorf("invalid updater SOCKS address %q: %w", socksAddr, err)
+	}
+	if ip := net.ParseIP(host); ip != nil {
+		if !ip.IsLoopback() {
+			return "", fmt.Errorf("updater SOCKS address %q must be loopback", socksAddr)
+		}
+		return net.JoinHostPort(ip.String(), port), nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	ips, err := net.DefaultResolver.LookupIPAddr(ctx, host)
+	if err != nil {
+		return "", fmt.Errorf("resolve updater SOCKS host %q: %w", host, err)
+	}
+	for _, addr := range ips {
+		if addr.IP != nil && addr.IP.IsLoopback() {
+			return net.JoinHostPort(addr.IP.String(), port), nil
+		}
+	}
+	return "", fmt.Errorf("updater SOCKS host %q did not resolve to a loopback address", host)
+}
+
+func (u *Updater) newHTTPClient(socksAddr string, checkRedirect func(*http.Request, []*http.Request) error) (*http.Client, error) {
+	effectiveSOCKS, err := u.effectiveSOCKSAddr(socksAddr)
+	if err != nil {
+		return nil, err
+	}
 	var rt http.RoundTripper
 	if u.opts.TransportFunc != nil {
 		rt = u.opts.TransportFunc(effectiveSOCKS)
@@ -67,7 +112,11 @@ func (u *Updater) newHTTPClient(socksAddr string, checkRedirect func(*http.Reque
 				Proxy:           nil,
 				TLSClientConfig: u.opts.tlsConfig,
 				DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
-					return proto.DialSOCKS5Context(ctx, effectiveSOCKS, network, addr)
+					pinnedSOCKS, derr := resolveLoopbackSOCKSAddr(ctx, effectiveSOCKS)
+					if derr != nil {
+						return nil, derr
+					}
+					return proto.DialSOCKS5Context(ctx, pinnedSOCKS, network, addr)
 				},
 				TLSHandshakeTimeout: 10 * time.Second,
 			}
@@ -90,7 +139,7 @@ func (u *Updater) newHTTPClient(socksAddr string, checkRedirect func(*http.Reque
 		Transport:     rt,
 		Timeout:       60 * time.Second,
 		CheckRedirect: checkRedirect,
-	}
+	}, nil
 }
 
 func (u *Updater) validateURLString(raw string) error {
@@ -105,12 +154,35 @@ func (u *Updater) validateURL(parsed *url.URL) error {
 	if parsed == nil {
 		return errors.New("untrusted URL (nil)")
 	}
+	if parsed.User != nil {
+		return fmt.Errorf("untrusted URL userinfo in %q", parsed.Redacted())
+	}
 	if !strings.EqualFold(parsed.Scheme, "https") {
 		return fmt.Errorf("untrusted URL scheme %q (HTTPS required)", parsed.Scheme)
 	}
 	host := strings.ToLower(strings.TrimSpace(parsed.Hostname()))
 	if _, ok := u.allowedHosts[host]; !ok {
 		return fmt.Errorf("untrusted host %q", host)
+	}
+	port := strings.TrimSpace(parsed.Port())
+	if port != "" && port != "443" {
+		if _, isProdHost := productionAllowedHosts[host]; isProdHost || !u.customTestHosts[host] {
+			return fmt.Errorf("untrusted non-443 port %q in URL", port)
+		}
+	}
+	return nil
+}
+
+func (u *Updater) validateWebFallbackTarget(resolved *url.URL) error {
+	webBase, err := url.Parse(u.opts.webBaseURL)
+	if err != nil {
+		return fmt.Errorf("invalid webBaseURL %q: %w", u.opts.webBaseURL, err)
+	}
+	if !strings.EqualFold(resolved.Hostname(), webBase.Hostname()) || resolved.Port() != webBase.Port() {
+		return fmt.Errorf("unsafe fallback redirect host %q (want %q)", resolved.Host, webBase.Host)
+	}
+	if resolved.RawQuery != "" || resolved.Fragment != "" {
+		return fmt.Errorf("unsafe fallback redirect query/fragment in %q", resolved.String())
 	}
 	return nil
 }

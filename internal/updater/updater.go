@@ -101,9 +101,10 @@ type UpdateResult struct {
 
 // Updater checks GitHub Releases and performs verified binary swaps.
 type Updater struct {
-	opts         Options
-	allowedHosts map[string]struct{}
-	now          func() time.Time
+	opts            Options
+	allowedHosts    map[string]struct{}
+	customTestHosts map[string]bool
+	now             func() time.Time
 }
 
 // New constructs an Updater with defaults applied.
@@ -132,16 +133,21 @@ func New(opts Options) *Updater {
 	for h := range productionAllowedHosts {
 		hosts[h] = struct{}{}
 	}
+	customTestHosts := make(map[string]bool, len(opts.allowedHosts))
 	for _, h := range opts.allowedHosts {
 		if normalized := strings.ToLower(strings.TrimSpace(h)); normalized != "" {
 			hosts[normalized] = struct{}{}
+			if _, isProd := productionAllowedHosts[normalized]; !isProd {
+				customTestHosts[normalized] = true
+			}
 		}
 	}
 
 	return &Updater{
-		opts:         opts,
-		allowedHosts: hosts,
-		now:          nowFn,
+		opts:            opts,
+		allowedHosts:    hosts,
+		customTestHosts: customTestHosts,
+		now:             nowFn,
 	}
 }
 
@@ -194,7 +200,10 @@ func (u *Updater) Check(ctx context.Context, socksAddr string, force bool) (Chec
 		return res, err
 	}
 
-	client := u.newHTTPClient(socksAddr, nil)
+	client, err := u.newHTTPClient(socksAddr, nil)
+	if err != nil {
+		return res, err
+	}
 	defer client.CloseIdleConnections()
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, apiURL, nil)
 	if err != nil {
@@ -276,9 +285,12 @@ func (u *Updater) checkViaWebRedirect(ctx context.Context, socksAddr, current st
 		return res, err
 	}
 
-	client := u.newHTTPClient(socksAddr, func(req *http.Request, via []*http.Request) error {
+	client, err := u.newHTTPClient(socksAddr, func(req *http.Request, via []*http.Request) error {
 		return http.ErrUseLastResponse
 	})
+	if err != nil {
+		return res, err
+	}
 	defer client.CloseIdleConnections()
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, webURL, nil)
 	if err != nil {
@@ -306,8 +318,11 @@ func (u *Updater) checkViaWebRedirect(ctx context.Context, socksAddr, current st
 	if err := u.validateURL(resolved); err != nil {
 		return res, fmt.Errorf("unsafe fallback redirect target: %w", err)
 	}
+	if err := u.validateWebFallbackTarget(resolved); err != nil {
+		return res, err
+	}
 
-	tag, ok := parseReleaseTagFromPath(resolved.Path)
+	tag, ok := parseReleaseTagFromRepoPath(resolved.Path, u.opts.RepoOwner, u.opts.RepoName)
 	if !ok {
 		return res, fmt.Errorf("unexpected fallback redirect path %q", resolved.Path)
 	}
@@ -338,13 +353,12 @@ func (u *Updater) sanitizeReleaseURL(raw string) string {
 	return obs.SanitizeTerminal(trimmed)
 }
 
-func parseReleaseTagFromPath(p string) (string, bool) {
-	const marker = "/releases/tag/"
-	idx := strings.Index(p, marker)
-	if idx < 0 {
+func parseReleaseTagFromRepoPath(p, owner, repo string) (string, bool) {
+	prefix := fmt.Sprintf("/%s/%s/releases/tag/", owner, repo)
+	if !strings.HasPrefix(p, prefix) {
 		return "", false
 	}
-	tag := strings.Trim(p[idx+len(marker):], "/")
+	tag := strings.Trim(p[len(prefix):], "/")
 	if tag == "" || strings.Contains(tag, "/") {
 		return "", false
 	}
@@ -393,7 +407,8 @@ func (u *Updater) Update(ctx context.Context, socksAddr, expectedVersion string)
 	res.TargetPath = targetPath
 
 	targetDir := filepath.Dir(targetPath)
-	lock, err := securefile.AcquireFileLock(targetPath + ".update.lock")
+	lockPath := targetPath + ".update.lock"
+	lock, err := securefile.AcquireFileLock(lockPath)
 	if err != nil {
 		if errors.Is(err, securefile.ErrLockContention) {
 			return res, fmt.Errorf("%w for %s: %w", ErrUpdateInProgress, targetPath, err)
@@ -404,6 +419,17 @@ func (u *Updater) Update(ctx context.Context, socksAddr, expectedVersion string)
 		return res, err
 	}
 	defer func() { _ = lock.Release() }()
+	if aliased, serr := lock.SameTarget(targetPath); serr != nil || aliased {
+		_ = lock.ReleaseWithoutRemove()
+		if serr != nil {
+			return res, fmt.Errorf("verify update lock %q vs target %q: %w", lockPath, targetPath, serr)
+		}
+		return res, fmt.Errorf("update lock %q aliases target binary %q", lockPath, targetPath)
+	}
+
+	if err := validateInstalledTarget(targetPath); err != nil {
+		return res, err
+	}
 
 	if latestVer, ok := parseStableSemver(checkRes.LatestVersion); ok {
 		installedVer, hasInstalled, err := u.probeTargetVersion(ctx, targetPath)
@@ -430,7 +456,7 @@ func (u *Updater) Update(ctx context.Context, socksAddr, expectedVersion string)
 	if runtime.GOOS == "windows" {
 		tmpExt = ".exe"
 	}
-	tmpFile, err := os.CreateTemp(targetDir, ".rdp-broker-update-*"+tmpExt)
+	tmpFile, err := securefile.CreateOwnerOnlyTempFile(targetDir, ".rdp-broker-update-", tmpExt)
 	if err != nil {
 		if errors.Is(err, os.ErrPermission) {
 			return res, fmt.Errorf("cannot write update temp file in %s (permission denied; run with write permissions to %s): %w", targetDir, targetDir, err)
@@ -446,7 +472,10 @@ func (u *Updater) Update(ctx context.Context, socksAddr, expectedVersion string)
 		}
 	}()
 
-	client := u.newHTTPClient(socksAddr, nil)
+	client, err := u.newHTTPClient(socksAddr, nil)
+	if err != nil {
+		return res, err
+	}
 	defer client.CloseIdleConnections()
 
 	expectedHash, err := u.fetchExpectedSHA256(ctx, client, sumsURL, assetName)
@@ -458,11 +487,6 @@ func (u *Updater) Update(ctx context.Context, socksAddr, expectedVersion string)
 	if err != nil {
 		return res, err
 	}
-	if runtime.GOOS != "windows" {
-		if err := tmpFile.Chmod(0o755); err != nil {
-			return res, fmt.Errorf("chmod staged binary: %w", err)
-		}
-	}
 	if err := tmpFile.Sync(); err != nil {
 		return res, fmt.Errorf("sync staged binary: %w", err)
 	}
@@ -472,8 +496,27 @@ func (u *Updater) Update(ctx context.Context, socksAddr, expectedVersion string)
 	if !strings.EqualFold(actualHash, expectedHash) {
 		return res, fmt.Errorf("%w: %s got %s, want %s", ErrChecksumMismatch, assetName, actualHash, expectedHash)
 	}
+	if err := ensureStagedOwnerOnly(tmpPath); err != nil {
+		return res, err
+	}
+	stagedInfo, diskHash, err := hashAndInspectStagedFile(tmpPath, u.opts.maxAssetBytes)
+	if err != nil {
+		return res, err
+	}
+	if !strings.EqualFold(diskHash, expectedHash) {
+		return res, fmt.Errorf("%w: on-disk %s got %s, want %s", ErrChecksumMismatch, assetName, diskHash, expectedHash)
+	}
+	if err := verifySameRegularFile(tmpPath, stagedInfo, "before verification"); err != nil {
+		return res, err
+	}
 
 	if err := u.verifyStagedBinary(ctx, tmpPath, checkRes.LatestVersion); err != nil {
+		return res, err
+	}
+	if err := verifySameRegularFile(tmpPath, stagedInfo, "before swap"); err != nil {
+		return res, err
+	}
+	if err := makeStagedExecutableForSwap(tmpPath, targetPath); err != nil {
 		return res, err
 	}
 
@@ -493,21 +536,48 @@ func (u *Updater) resolveTargetPath() (string, error) {
 		if err != nil {
 			return "", err
 		}
-		if info, lerr := os.Lstat(abs); lerr == nil && info.Mode()&os.ModeSymlink != 0 {
-			if resolved, serr := filepath.EvalSymlinks(abs); serr == nil && strings.TrimSpace(resolved) != "" {
-				return resolved, nil
-			}
+		if _, _, lerr := securefile.StatRegularFileNoFollow(abs); lerr != nil {
+			return "", fmt.Errorf("inspect target path %s: %w", abs, lerr)
 		}
-		return abs, nil
+		safeDir, err := securefile.ValidateExistingSafeDir(filepath.Dir(abs))
+		if err != nil {
+			return "", fmt.Errorf("unsafe target directory for %s: %w", abs, err)
+		}
+		return filepath.Join(safeDir, filepath.Base(abs)), nil
 	}
 	exe, err := os.Executable()
 	if err != nil {
 		return "", fmt.Errorf("resolve executable path: %w", err)
 	}
-	if resolved, err := filepath.EvalSymlinks(exe); err == nil && resolved != "" {
-		return resolved, nil
+	origDir, err := securefile.ValidateExistingSafeDir(filepath.Dir(exe))
+	if err != nil {
+		return "", fmt.Errorf("unsafe executable directory for %s: %w", exe, err)
 	}
-	return exe, nil
+	exePath := filepath.Join(origDir, filepath.Base(exe))
+	if _, _, lerr := securefile.StatRegularFileNoFollow(exePath); lerr != nil {
+		if errors.Is(lerr, securefile.ErrSymlink) {
+			if runtime.GOOS == "windows" {
+				return "", fmt.Errorf("refuse symlink executable %s: %w", exePath, securefile.ErrSymlink)
+			}
+			resolved, serr := filepath.EvalSymlinks(exePath)
+			if serr != nil || strings.TrimSpace(resolved) == "" {
+				return "", fmt.Errorf("resolve executable symlink %s: %w", exePath, serr)
+			}
+			resolvedDir, derr := securefile.ValidateExistingSafeDir(filepath.Dir(resolved))
+			if derr != nil {
+				return "", fmt.Errorf("unsafe resolved executable directory for %s: %w", resolved, derr)
+			}
+			candidate := filepath.Join(resolvedDir, filepath.Base(resolved))
+			if _, exists, rerr := securefile.StatRegularFileNoFollow(candidate); rerr != nil {
+				return "", fmt.Errorf("inspect resolved executable %s: %w", candidate, rerr)
+			} else if !exists {
+				return "", fmt.Errorf("resolved executable %s does not exist", candidate)
+			}
+			return candidate, nil
+		}
+		return "", fmt.Errorf("inspect executable %s: %w", exePath, lerr)
+	}
+	return exePath, nil
 }
 
 func (u *Updater) assetName() (string, error) {

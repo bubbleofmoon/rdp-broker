@@ -9,6 +9,8 @@ import (
 	"log"
 	"log/slog"
 	"net"
+	"net/netip"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -17,14 +19,23 @@ import (
 	"github.com/bubbleofmoon/rdp-broker/internal/transport"
 )
 
+const (
+	defaultMaxPendingPerIP     = 16
+	defaultMaxFallbackPerIP    = 16
+	defaultFallbackMaxLifetime = 30 * time.Minute
+)
+
 type controlGateOptions struct {
 	TLSConfig           *tls.Config
 	Replay              *replayGuard
 	DialDecoy           func(ctx context.Context) (net.Conn, error)
 	MaxPendingConns     int
+	MaxPendingPerIP     int
 	MaxFallbackConns    int
+	MaxFallbackPerIP    int
 	PreAuthTimeout      time.Duration
 	FallbackIdleTimeout time.Duration
+	FallbackMaxLifetime time.Duration
 	TrackConn           func(net.Conn) bool
 	UntrackConn         func(net.Conn)
 	Logger              *log.Logger
@@ -32,7 +43,7 @@ type controlGateOptions struct {
 }
 
 // controlGate owns pre-authentication slowloris bounds, ADR-0004 decoy
-// pre-dialing and X.224 CR->CC proxying, ADR-0003 knock verification, probe
+// dialing and X.224 CR->CC proxying, ADR-0003 knock verification, probe
 // splicing, and server TLS handshake completion.
 type controlGate struct {
 	tlsCfg              *tls.Config
@@ -40,11 +51,18 @@ type controlGate struct {
 	dialDecoy           func(ctx context.Context) (net.Conn, error)
 	pendingSem          chan struct{}
 	fallbackSem         chan struct{}
+	maxPendingPerIP     int
+	maxFallbackPerIP    int
 	preAuthTimeout      time.Duration
 	fallbackIdleTimeout time.Duration
+	fallbackMaxLifetime time.Duration
 	trackConn           func(net.Conn) bool
 	untrackConn         func(net.Conn)
 	slog                *slog.Logger
+
+	ipMu          sync.Mutex
+	pendingPerIP  map[string]int
+	fallbackPerIP map[string]int
 
 	pendingInUse        atomic.Int64
 	fallbackInUse       atomic.Int64
@@ -71,13 +89,25 @@ func newControlGate(opts controlGateOptions) *controlGate {
 	if fallbackIdle <= 0 {
 		fallbackIdle = DefaultFallbackIdleTimeout
 	}
+	fallbackMaxLife := opts.FallbackMaxLifetime
+	if fallbackMaxLife <= 0 {
+		fallbackMaxLife = defaultFallbackMaxLifetime
+	}
 	maxPending := opts.MaxPendingConns
 	if maxPending <= 0 {
 		maxPending = DefaultMaxPendingConns
 	}
+	maxPendingPerIP := opts.MaxPendingPerIP
+	if maxPendingPerIP <= 0 {
+		maxPendingPerIP = min(defaultMaxPendingPerIP, maxPending)
+	}
 	maxFallback := opts.MaxFallbackConns
 	if maxFallback <= 0 {
 		maxFallback = DefaultMaxFallbackConns
+	}
+	maxFallbackPerIP := opts.MaxFallbackPerIP
+	if maxFallbackPerIP <= 0 {
+		maxFallbackPerIP = min(defaultMaxFallbackPerIP, maxFallback)
 	}
 	track := opts.TrackConn
 	if track == nil {
@@ -93,22 +123,102 @@ func newControlGate(opts controlGateOptions) *controlGate {
 		dialDecoy:           opts.DialDecoy,
 		pendingSem:          make(chan struct{}, maxPending),
 		fallbackSem:         make(chan struct{}, maxFallback),
+		maxPendingPerIP:     maxPendingPerIP,
+		maxFallbackPerIP:    maxFallbackPerIP,
 		preAuthTimeout:      preAuth,
 		fallbackIdleTimeout: fallbackIdle,
+		fallbackMaxLifetime: fallbackMaxLife,
 		trackConn:           track,
 		untrackConn:         untrack,
 		slog:                slogger,
+		pendingPerIP:        make(map[string]int),
+		fallbackPerIP:       make(map[string]int),
 	}
 }
 
-func (g *controlGate) tryAcquirePending() bool {
+func remoteIPKey(addr net.Addr) string {
+	if addr == nil {
+		return "unknown"
+	}
+	if ta, ok := addr.(*net.TCPAddr); ok && ta != nil {
+		if ip, ok := netip.AddrFromSlice(ta.IP); ok {
+			return ip.Unmap().WithZone("").String()
+		}
+	}
+	if host, _, err := net.SplitHostPort(addr.String()); err == nil {
+		if ip, perr := netip.ParseAddr(host); perr == nil {
+			return ip.Unmap().WithZone("").String()
+		}
+	}
+	return "unknown"
+}
+
+func (g *controlGate) tryAcquirePending(addrs ...net.Addr) bool {
+	var addr net.Addr
+	if len(addrs) > 0 {
+		addr = addrs[0]
+	}
+	key := remoteIPKey(addr)
 	select {
 	case g.pendingSem <- struct{}{}:
-		g.pendingInUse.Add(1)
-		return true
 	default:
 		return false
 	}
+	g.ipMu.Lock()
+	if g.pendingPerIP[key] >= g.maxPendingPerIP {
+		g.ipMu.Unlock()
+		<-g.pendingSem
+		return false
+	}
+	g.pendingPerIP[key]++
+	g.ipMu.Unlock()
+	g.pendingInUse.Add(1)
+	return true
+}
+
+func (g *controlGate) releasePending(addr net.Addr) {
+	key := remoteIPKey(addr)
+	g.ipMu.Lock()
+	if n := g.pendingPerIP[key]; n <= 1 {
+		delete(g.pendingPerIP, key)
+	} else {
+		g.pendingPerIP[key] = n - 1
+	}
+	g.ipMu.Unlock()
+	g.pendingInUse.Add(-1)
+	<-g.pendingSem
+}
+
+func (g *controlGate) tryAcquireFallback(addr net.Addr) bool {
+	key := remoteIPKey(addr)
+	select {
+	case g.fallbackSem <- struct{}{}:
+	default:
+		return false
+	}
+	g.ipMu.Lock()
+	if g.fallbackPerIP[key] >= g.maxFallbackPerIP {
+		g.ipMu.Unlock()
+		<-g.fallbackSem
+		return false
+	}
+	g.fallbackPerIP[key]++
+	g.ipMu.Unlock()
+	g.fallbackInUse.Add(1)
+	return true
+}
+
+func (g *controlGate) releaseFallback(addr net.Addr) {
+	key := remoteIPKey(addr)
+	g.ipMu.Lock()
+	if n := g.fallbackPerIP[key]; n <= 1 {
+		delete(g.fallbackPerIP, key)
+	} else {
+		g.fallbackPerIP[key] = n - 1
+	}
+	g.ipMu.Unlock()
+	g.fallbackInUse.Add(-1)
+	<-g.fallbackSem
 }
 
 func (g *controlGate) maxPending() int {
@@ -182,8 +292,7 @@ func (g *controlGate) accept(raw net.Conn) (*tls.Conn, bool) {
 	releasePending := func() {
 		if !released {
 			released = true
-			g.pendingInUse.Add(-1)
-			<-g.pendingSem
+			g.releasePending(raw.RemoteAddr())
 		}
 	}
 	defer releasePending()
@@ -194,7 +303,45 @@ func (g *controlGate) accept(raw net.Conn) (*tls.Conn, bool) {
 
 	remote := remoteAddrString(raw)
 	deadline := time.Now().Add(g.preAuthTimeout)
+	_ = raw.SetDeadline(deadline)
 
+	// 1. Read initial client bytes (one TPKT X.224 Connection Request) BEFORE
+	// dialing the decoy so unauthenticated connect-only floods cannot consume
+	// decoy sockets.
+	initial, isTLSX224 := readTLSX224ConnReq(raw)
+	if !isTLSX224 {
+		if g.dialDecoy != nil && len(initial) > 0 {
+			if !g.tryAcquireFallback(raw.RemoteAddr()) {
+				g.slog.Warn("[probe] fallback connection cap reached, dropping", "cap", cap(g.fallbackSem), "remote", remote)
+				g.untrackConn(raw)
+				return nil, false
+			}
+			g.slog.Warn("[probe] non-tunnel RDP connection -> fallback", "remote", remote)
+			releasePending()
+			hardDeadline := time.Now().Add(g.fallbackMaxLifetime)
+			dialDeadline := deadline
+			if hardDeadline.Before(dialDeadline) {
+				dialDeadline = hardDeadline
+			}
+			backend, err := g.dialDecoyWithDeadline(dialDeadline)
+			if err != nil {
+				g.releaseFallback(raw.RemoteAddr())
+				g.slog.Warn("[probe] fail-closed: decoy dial failed", "remote", remote, "err", err.Error())
+				g.untrackConn(raw)
+				return nil, false
+			}
+			ok := g.spliceTrackedBackend(raw, backend, initial, hardDeadline)
+			g.releaseFallback(raw.RemoteAddr())
+			if ok {
+				g.decoyNonTLSX224.Add(1)
+			}
+		}
+		g.untrackConn(raw)
+		return nil, false
+	}
+
+	// 2. Dial the decoy (only after non-empty X.224 CR arrival) and proxy
+	// X.224 CR -> CC, or synthesize local X.224 CC (PROTOCOL_SSL) when disabled.
 	var backend net.Conn
 	if g.dialDecoy != nil {
 		var err error
@@ -213,24 +360,6 @@ func (g *controlGate) accept(raw net.Conn) (*tls.Conn, bool) {
 		_ = backend.SetDeadline(deadline)
 	}
 
-	_ = raw.SetDeadline(deadline)
-
-	// 1. Read one TPKT PDU (the X.224 Connection Request).
-	initial, isTLSX224 := readTLSX224ConnReq(raw)
-	if !isTLSX224 {
-		if backend != nil && len(initial) > 0 {
-			g.slog.Warn("[probe] non-tunnel RDP connection -> fallback", "remote", remote)
-			releasePending()
-			if g.spliceDecoy(raw, backend, initial) {
-				g.decoyNonTLSX224.Add(1)
-			}
-		}
-		g.untrackConn(raw)
-		return nil, false
-	}
-
-	// 2. Proxy X.224 CR -> CC through the pre-dialed decoy when configured, or
-	// synthesize local X.224 CC (flags=0x01, PROTOCOL_SSL) when disabled.
 	ccPDU := proto.X224ConnConfirm
 	nonTLSConfirm := false
 	if backend != nil {
@@ -251,10 +380,7 @@ func (g *controlGate) accept(raw net.Conn) (*tls.Conn, bool) {
 		return nil, false
 	}
 	if nonTLSConfirm {
-		releasePending()
-		if g.spliceDecoy(raw, backend, nil) {
-			g.decoyNonTLSX224.Add(1)
-		}
+		g.handoffFallback(raw, backend, nil, releasePending, &g.decoyNonTLSX224, remote)
 		g.untrackConn(raw)
 		return nil, false
 	}
@@ -264,10 +390,7 @@ func (g *controlGate) accept(raw net.Conn) (*tls.Conn, bool) {
 	if err != nil {
 		g.slog.Warn("[probe] unauthenticated/replayed connection -> fallback", "remote", remote, "reason", "invalid_client_hello", "err", err.Error())
 		if backend != nil && len(helloRaw) > 0 {
-			releasePending()
-			if g.spliceDecoy(raw, backend, helloRaw) {
-				g.decoyMalformedHello.Add(1)
-			}
+			g.handoffFallback(raw, backend, helloRaw, releasePending, &g.decoyMalformedHello, remote)
 		}
 		g.untrackConn(raw)
 		return nil, false
@@ -277,10 +400,7 @@ func (g *controlGate) accept(raw net.Conn) (*tls.Conn, bool) {
 	if outcome != knockOK {
 		g.slog.Warn("[probe] unauthenticated/replayed connection -> fallback", "remote", remote, "reason", outcome.String())
 		if backend != nil && len(helloRaw) > 0 {
-			releasePending()
-			if g.spliceDecoy(raw, backend, helloRaw) {
-				g.decoyFailedKnock.Add(1)
-			}
+			g.handoffFallback(raw, backend, helloRaw, releasePending, &g.decoyFailedKnock, remote)
 		}
 		g.untrackConn(raw)
 		return nil, false
@@ -337,21 +457,43 @@ func exchangeDecoyX224(backend net.Conn, cr []byte) ([]byte, error) {
 	return cc, nil
 }
 
-func (g *controlGate) spliceDecoy(client, backend net.Conn, initial []byte) bool {
-	select {
-	case g.fallbackSem <- struct{}{}:
-		g.fallbackInUse.Add(1)
-		defer func() {
-			g.fallbackInUse.Add(-1)
-			<-g.fallbackSem
-		}()
-	default:
-		g.slog.Warn("[probe] fallback connection cap reached, dropping", "cap", cap(g.fallbackSem), "remote", remoteAddrString(client))
+func (g *controlGate) handoffFallback(client, backend net.Conn, initial []byte, releasePending func(), counter *atomic.Uint64, remote string) {
+	if !g.tryAcquireFallback(client.RemoteAddr()) {
+		g.slog.Warn("[probe] fallback connection cap reached, dropping", "cap", cap(g.fallbackSem), "remote", remote)
+		return
+	}
+	releasePending()
+	if g.spliceDecoy(client, backend, initial, time.Now().Add(g.fallbackMaxLifetime)) {
+		counter.Add(1)
+	}
+	g.releaseFallback(client.RemoteAddr())
+}
+
+func (g *controlGate) spliceTrackedBackend(client, backend net.Conn, initial []byte, hardDeadline time.Time) bool {
+	defer backend.Close()
+	if !g.trackConn(backend) {
 		return false
 	}
+	defer g.untrackConn(backend)
+	return g.spliceDecoy(client, backend, initial, hardDeadline)
+}
+
+func (g *controlGate) spliceDecoy(client, backend net.Conn, initial []byte, hardDeadline time.Time) bool {
+	remaining := time.Until(hardDeadline)
+	if remaining <= 0 {
+		return true
+	}
+	lifeTimer := time.AfterFunc(remaining, func() {
+		_ = client.Close()
+		_ = backend.Close()
+	})
+	defer lifeTimer.Stop()
 
 	if len(initial) > 0 {
 		dl := time.Now().Add(g.fallbackIdleTimeout)
+		if hardDeadline.Before(dl) {
+			dl = hardDeadline
+		}
 		_ = client.SetDeadline(dl)
 		_ = backend.SetDeadline(dl)
 		if _, err := backend.Write(initial); err != nil {

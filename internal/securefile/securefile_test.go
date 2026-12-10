@@ -319,7 +319,7 @@ func TestWriteOwnerOnlyFileAt(t *testing.T) {
 			t.Fatal(err)
 		}
 		if runtime.GOOS != "windows" {
-			if err := os.Chmod(parent, 0o775); err != nil {
+			if err := os.Chmod(parent, 0o755); err != nil {
 				t.Fatal(err)
 			}
 		}
@@ -399,6 +399,30 @@ func TestWriteOwnerOnlyFileAt(t *testing.T) {
 		}
 		if err := securefile.WriteOwnerOnlyFileAt(filepath.Join(dir, "missing", "diag.json"), []byte("x")); err == nil {
 			t.Fatal("expected error when parent directory does not exist")
+		}
+
+		if runtime.GOOS != "windows" {
+			unsafeParent := filepath.Join(dir, "group-writable")
+			if err := os.Mkdir(unsafeParent, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Chmod(unsafeParent, 0o775); err != nil {
+				t.Fatal(err)
+			}
+			if err := securefile.WriteOwnerOnlyFileAt(filepath.Join(unsafeParent, "diag.json"), []byte("x")); err == nil {
+				t.Fatal("expected error for non-sticky group-writable parent directory")
+			}
+		}
+
+		symTargetDir := filepath.Join(dir, "real-out")
+		if err := os.Mkdir(symTargetDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		symParent := filepath.Join(dir, "sym-out")
+		if err := os.Symlink(symTargetDir, symParent); err == nil {
+			if err := securefile.WriteOwnerOnlyFileAt(filepath.Join(symParent, "diag.json"), []byte("x")); err == nil {
+				t.Fatal("expected error for symlinked parent directory")
+			}
 		}
 
 		victim := filepath.Join(dir, "victim.json")
@@ -758,6 +782,25 @@ func TestEnsureOwnerOnlyFile(t *testing.T) {
 		if woInfo.Mode().Perm() != 0o600 {
 			t.Fatalf("0200 file mode after EnsureOwnerOnlyFile = %#o, want 0600", woInfo.Mode().Perm())
 		}
+
+		// Sticky bit is cleared by EnsureOwnerOnlyFile.
+		stickyKey := filepath.Join(dir, "sticky.key")
+		if err := os.WriteFile(stickyKey, []byte("sticky-key"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(stickyKey, 0o600|os.ModeSticky); err != nil {
+			t.Fatal(err)
+		}
+		if err := securefile.EnsureOwnerOnlyFile(stickyKey); err != nil {
+			t.Fatalf("EnsureOwnerOnlyFile(sticky): %v", err)
+		}
+		stickyInfo, err := os.Stat(stickyKey)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if stickyInfo.Mode()&(os.ModePerm|os.ModeSetuid|os.ModeSetgid|os.ModeSticky) != 0o600 {
+			t.Fatalf("sticky file mode after EnsureOwnerOnlyFile = %v, want 0600 without special bits", stickyInfo.Mode())
+		}
 	}
 
 	// Rejects symlink without mutating target permissions.
@@ -892,24 +935,41 @@ func TestOpenOwnerOnlyAppendFile(t *testing.T) {
 	}
 }
 
-func TestReadAndTruncateRegularFileNoFollow(t *testing.T) {
+func TestReadAndTruncateOpenFileNoFollow(t *testing.T) {
 	t.Parallel()
 
 	dir := t.TempDir()
 	target := filepath.Join(dir, "ledger.log")
-	if err := os.WriteFile(target, []byte("line1\npartial"), 0o600); err != nil {
+	openF, err := securefile.OpenOwnerOnlyAppendFile(target)
+	if err != nil {
+		t.Fatalf("OpenOwnerOnlyAppendFile: %v", err)
+	}
+	if _, err := openF.WriteString("line1\npartial"); err != nil {
+		_ = openF.Close()
 		t.Fatal(err)
 	}
 	got, err := securefile.ReadRegularWritableFileNoFollow(target, 1024)
 	if err != nil || string(got) != "line1\npartial" {
+		_ = openF.Close()
 		t.Fatalf("ReadRegularWritableFileNoFollow = (%q, %v), want (%q, nil)", got, err, "line1\npartial")
 	}
-	if err := securefile.TruncateRegularFileNoFollow(target, 6); err != nil {
-		t.Fatalf("TruncateRegularFileNoFollow: %v", err)
+	if err := securefile.TruncateOpenFileNoFollow(openF, target, 6); err != nil {
+		_ = openF.Close()
+		t.Fatalf("TruncateOpenFileNoFollow: %v", err)
 	}
 	got2, err := securefile.ReadRegularWritableFileNoFollow(target, 1024)
 	if err != nil || string(got2) != "line1\n" {
-		t.Fatalf("after TruncateRegularFileNoFollow = (%q, %v), want (%q, nil)", got2, err, "line1\n")
+		_ = openF.Close()
+		t.Fatalf("after TruncateOpenFileNoFollow = (%q, %v), want (%q, nil)", got2, err, "line1\n")
+	}
+	if _, err := openF.WriteString("line2\n"); err != nil {
+		_ = openF.Close()
+		t.Fatal(err)
+	}
+	_ = openF.Close()
+	got3, err := securefile.ReadRegularWritableFileNoFollow(target, 1024)
+	if err != nil || string(got3) != "line1\nline2\n" {
+		t.Fatalf("after append post-truncate = (%q, %v), want (%q, nil)", got3, err, "line1\nline2\n")
 	}
 	if _, err := securefile.ReadRegularWritableFileNoFollow(target, 2); !errors.Is(err, securefile.ErrFileTooLarge) {
 		t.Fatalf("ReadRegularWritableFileNoFollow(too large) = %v, want ErrFileTooLarge", err)
@@ -930,8 +990,39 @@ func TestReadAndTruncateRegularFileNoFollow(t *testing.T) {
 		if _, err := securefile.ReadRegularWritableFileNoFollow(sym, 1024); !errors.Is(err, securefile.ErrSymlink) {
 			t.Fatalf("ReadRegularWritableFileNoFollow(symlink) = %v, want ErrSymlink", err)
 		}
-		if err := securefile.TruncateRegularFileNoFollow(sym, 0); !errors.Is(err, securefile.ErrSymlink) {
-			t.Fatalf("TruncateRegularFileNoFollow(symlink) = %v, want ErrSymlink", err)
+		if err := securefile.TruncateOpenFileNoFollow(nil, sym, 0); err == nil {
+			t.Fatal("TruncateOpenFileNoFollow(nil) succeeded, want error")
+		}
+	}
+
+	// Verify file-identity check rejects truncating a replaced file at the same pathname.
+	swappedTarget := filepath.Join(dir, "identity.log")
+	openOrig, err := securefile.OpenOwnerOnlyAppendFile(swappedTarget)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer openOrig.Close()
+	if _, err := openOrig.WriteString("orig\n"); err != nil {
+		t.Fatal(err)
+	}
+	if runtime.GOOS == "windows" {
+		// Rename swappedTarget away while holding openOrig (FILE_SHARE_DELETE), then write
+		// a new file at swappedTarget; file identity differs so TruncateOpenFileNoFollow refuses.
+		if err := os.Rename(swappedTarget, filepath.Join(dir, "moved-identity.log")); err != nil {
+			t.Fatal(err)
+		}
+		if err := securefile.WriteOwnerOnlyFile(swappedTarget, []byte("new-victim-data\n")); err != nil {
+			t.Fatal(err)
+		}
+		if err := securefile.TruncateOpenFileNoFollow(openOrig, swappedTarget, 0); !errors.Is(err, securefile.ErrFileIdentityChanged) {
+			t.Fatalf("TruncateOpenFileNoFollow(swapped file identity) = %v, want ErrFileIdentityChanged", err)
+		}
+		gotVictim, err := os.ReadFile(swappedTarget)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if string(gotVictim) != "new-victim-data\n" {
+			t.Fatalf("swapped file was truncated/modified: %q", string(gotVictim))
 		}
 	}
 }

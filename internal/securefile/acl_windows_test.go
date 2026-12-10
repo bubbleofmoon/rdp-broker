@@ -10,9 +10,69 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+	"unsafe"
 
 	"golang.org/x/sys/windows"
 )
+
+func TestCreateOwnerOnlyTempFileHasProtectedExclusiveHandle(t *testing.T) {
+	t.Parallel()
+	f, err := CreateOwnerOnlyTempFile(t.TempDir(), "staged-", ".exe")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	if err := verifyHandleProtectedOwnerOnlyDACL(windows.Handle(f.Fd()), f.Name()); err != nil {
+		t.Fatal(err)
+	}
+	if other, err := os.Open(f.Name()); !errors.Is(err, windows.ERROR_SHARING_VIOLATION) {
+		if other != nil {
+			_ = other.Close()
+		}
+		t.Fatalf("second open returned %v, want sharing violation", err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := EnsureOwnerOnlyFile(f.Name()); err != nil {
+		t.Fatalf("ensure staged temp file after close: %v", err)
+	}
+	if _, err := ReadOwnerOnlyFile(f.Name(), 1024); err != nil {
+		t.Fatalf("read staged temp file after close: %v", err)
+	}
+}
+
+func TestTruncateOpenFileRejectsReadOnlyReplacement(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	path := filepath.Join(dir, "ledger")
+	if err := WriteOwnerOnlyFile(path, []byte("original")); err != nil {
+		t.Fatal(err)
+	}
+	h, _, winPath, err := openRegularFileNoReparse(path, windows.GENERIC_READ, "open")
+	if err != nil {
+		t.Fatal(err)
+	}
+	f := os.NewFile(uintptr(h), winPath)
+	defer f.Close()
+	if err := os.Rename(path, filepath.Join(dir, "old-ledger")); err != nil {
+		t.Fatal(err)
+	}
+	const replacement = "read-only replacement"
+	if err := os.WriteFile(path, []byte(replacement), 0o400); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(path, 0o600) })
+	if info, err := os.Stat(path); err != nil || info.Mode().Perm()&0o200 != 0 {
+		t.Fatalf("replacement is not read-only: %v, %v", info, err)
+	}
+	if err := TruncateOpenFileNoFollow(f, path, 0); !errors.Is(err, ErrFileIdentityChanged) {
+		t.Fatalf("truncate with read-only replacement = %v, want ErrFileIdentityChanged", err)
+	}
+	if got, err := os.ReadFile(path); err != nil || string(got) != replacement {
+		t.Fatalf("replacement changed: %q, %v", got, err)
+	}
+}
 
 func setInternalDirDACLExtraWithoutPropagation(t *testing.T, dir string, ownerSID *windows.SID, extras []struct {
 	sid         *windows.SID
@@ -411,5 +471,107 @@ func TestVerifyLockFileOwnerSD(t *testing.T) {
 		if _, err := AcquireFileLock(sym); !errors.Is(err, ErrSymlink) {
 			t.Fatalf("AcquireFileLock(symlink) = %v, want ErrSymlink", err)
 		}
+	}
+}
+
+func TestVerifySafeExistingDirACLRejectsUnknownOrCallbackAllowACE(t *testing.T) {
+	t.Parallel()
+
+	tu, err := windows.GetCurrentProcessToken().GetTokenUser()
+	if err != nil {
+		t.Fatalf("GetTokenUser: %v", err)
+	}
+	userSID := tu.User.Sid
+	usersSID, err := windows.CreateWellKnownSid(windows.WinBuiltinUsersSid)
+	if err != nil {
+		t.Fatalf("CreateWellKnownSid(Users): %v", err)
+	}
+	var pinner runtime.Pinner
+	defer pinner.Unpin()
+	pinner.Pin(userSID)
+	pinner.Pin(usersSID)
+
+	ea := []windows.EXPLICIT_ACCESS{
+		{
+			AccessPermissions: windows.GENERIC_ALL,
+			AccessMode:        windows.SET_ACCESS,
+			Inheritance:       windows.NO_INHERITANCE,
+			Trustee: windows.TRUSTEE{
+				TrusteeForm:  windows.TRUSTEE_IS_SID,
+				TrusteeType:  windows.TRUSTEE_IS_USER,
+				TrusteeValue: windows.TrusteeValueFromSID(userSID),
+			},
+		},
+		{
+			AccessPermissions: windows.FILE_GENERIC_READ,
+			AccessMode:        windows.SET_ACCESS,
+			Inheritance:       windows.NO_INHERITANCE,
+			Trustee: windows.TRUSTEE{
+				TrusteeForm:  windows.TRUSTEE_IS_SID,
+				TrusteeType:  windows.TRUSTEE_IS_WELL_KNOWN_GROUP,
+				TrusteeValue: windows.TrusteeValueFromSID(usersSID),
+			},
+		},
+	}
+	twoEntryACL, err := windows.ACLFromEntries(ea, nil)
+	if err != nil {
+		t.Fatalf("ACLFromEntries: %v", err)
+	}
+
+	sd, err := windows.NewSecurityDescriptor()
+	if err != nil {
+		t.Fatalf("NewSecurityDescriptor: %v", err)
+	}
+	if err := sd.SetOwner(userSID, false); err != nil {
+		t.Fatalf("SetOwner: %v", err)
+	}
+
+	// Clone ACL bytes (ACL header stores AclSize uint16 at byte offset 2)
+	// and mutate the second ACE's AceType to ACCESS_ALLOWED_CALLBACK_ACE_TYPE (9).
+	aclSize := *(*uint16)(unsafe.Add(unsafe.Pointer(twoEntryACL), 2))
+	origBytes := unsafe.Slice((*byte)(unsafe.Pointer(twoEntryACL)), aclSize)
+	buf := make([]byte, len(origBytes))
+	copy(buf, origBytes)
+	pinner.Pin(&buf[0])
+	mutatedACL := (*windows.ACL)(unsafe.Pointer(&buf[0]))
+	var ace *windows.ACCESS_ALLOWED_ACE
+	if err := windows.GetAce(mutatedACL, 1, &ace); err != nil {
+		t.Fatalf("GetAce(1): %v", err)
+	}
+	const accessAllowedCallbackACEType = 9
+	ace.Header.AceType = accessAllowedCallbackACEType
+
+	if err := sd.SetDACL(mutatedACL, true, false); err != nil {
+		t.Fatalf("SetDACL: %v", err)
+	}
+	if err := verifyRootSecurityDescriptor(`C:\`, sd, userSID); !errors.Is(err, ErrInsecurePermissions) {
+		t.Fatalf("verifyRootSecurityDescriptor(callback ACE) = %v, want ErrInsecurePermissions", err)
+	}
+
+	// Verify directory-level check rejects a real directory whose DACL contains an
+	// unknown/callback ACE type (applied via SetSecurityInfo).
+	dir := filepath.Join(t.TempDir(), "callback-ace-dir")
+	if err := os.Mkdir(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	h, err := openDirNoReparse(dir, windows.READ_CONTROL|windows.WRITE_DAC)
+	if err != nil {
+		t.Fatalf("openDirNoReparse: %v", err)
+	}
+	defer windows.CloseHandle(h)
+
+	if err := windows.SetSecurityInfo(
+		h,
+		windows.SE_FILE_OBJECT,
+		windows.DACL_SECURITY_INFORMATION|windows.PROTECTED_DACL_SECURITY_INFORMATION,
+		nil,
+		nil,
+		mutatedACL,
+		nil,
+	); err != nil {
+		t.Skipf("SetSecurityInfo with callback ACE unsupported on host: %v", err)
+	}
+	if err := verifySafeExistingDirACL(dir, true, nil); !errors.Is(err, ErrInsecurePermissions) {
+		t.Fatalf("verifySafeExistingDirACL(callback ACE) = %v, want ErrInsecurePermissions", err)
 	}
 }

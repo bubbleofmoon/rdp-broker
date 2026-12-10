@@ -334,7 +334,7 @@ func TestEgressDialerSocketControlBlocksPrivateAndAllowsOptIn(t *testing.T) {
 func TestEgressDialerSingleLookupCacheHitAndTTLExpiry(t *testing.T) {
 	res := newMockEgressResolver()
 	res.set("example.com", "93.184.216.34")
-	res.set("Example.COM.", "93.184.216.34")
+	res.set("Example.COM.", "93.184.216.36")
 	clk := newFakeClock(time.Unix(1700000000, 0))
 
 	var dialed []string
@@ -366,9 +366,9 @@ func TestEgressDialerSingleLookupCacheHitAndTTLExpiry(t *testing.T) {
 		t.Fatalf("dialed = %v, want [93.184.216.34:443]", dialed)
 	}
 
-	// Normalized host (uppercase + trailing dot) must hit the cache with 0 lookups.
+	// Case-insensitive relative host hits the cache with 0 lookups.
 	clk.Advance(defaultEgressCacheTTL - time.Millisecond)
-	c, err = d.DialContext(ctx, "Example.COM.:443")
+	c, err = d.DialContext(ctx, "Example.COM:443")
 	if err != nil {
 		t.Fatalf("cached DialContext: %v", err)
 	}
@@ -381,6 +381,19 @@ func TestEgressDialerSingleLookupCacheHitAndTTLExpiry(t *testing.T) {
 		t.Fatalf("dialed = %v, want second dial to 93.184.216.34:443", dialed)
 	}
 
+	// Trailing-dot FQDN must not share a DNS cache key with the search-relative host.
+	c, err = d.DialContext(ctx, "Example.COM.:443")
+	if err != nil {
+		t.Fatalf("FQDN DialContext: %v", err)
+	}
+	_ = c.Close()
+	if got := res.totalCalls(); got != 2 {
+		t.Fatalf("resolver calls after distinct trailing-dot lookup = %d, want 2", got)
+	}
+	if len(dialed) != 3 || dialed[2] != "93.184.216.36:443" {
+		t.Fatalf("dialed = %v, want third dial to 93.184.216.36:443", dialed)
+	}
+
 	// Reaching exact TTL boundary expires the entry and triggers a fresh lookup.
 	clk.Advance(time.Millisecond)
 	res.set("example.com", "93.184.216.35")
@@ -390,14 +403,33 @@ func TestEgressDialerSingleLookupCacheHitAndTTLExpiry(t *testing.T) {
 	}
 	_ = c.Close()
 
-	if got := res.totalCalls(); got != 2 {
-		t.Fatalf("resolver calls after TTL expiry = %d, want 2", got)
+	if got := res.totalCalls(); got != 3 {
+		t.Fatalf("resolver calls after TTL expiry = %d, want 3", got)
 	}
-	if len(dialed) != 3 || dialed[2] != "93.184.216.35:443" {
-		t.Fatalf("dialed = %v, want third dial to 93.184.216.35:443", dialed)
+	if len(dialed) != 4 || dialed[3] != "93.184.216.35:443" {
+		t.Fatalf("dialed = %v, want fourth dial to 93.184.216.35:443", dialed)
 	}
 	if errors.Is(err, ErrEgressBlocked) {
 		t.Fatalf("unexpected ErrEgressBlocked")
+	}
+}
+
+func TestCheckEgressIPBlocksIPv4CompatibleAndORCHIDPrefixes(t *testing.T) {
+	t.Parallel()
+
+	for _, s := range []string{
+		"::127.0.0.1",
+		"::10.0.0.1",
+		"::1.1.1.1",
+		"100:0:0:1::1",
+		"2001:10::1",
+		"2001:20::1",
+		"5f00::1",
+	} {
+		addr := netip.MustParseAddr(s)
+		if err := CheckEgressIP(addr); !errors.Is(err, ErrEgressBlocked) {
+			t.Fatalf("CheckEgressIP(%s) = %v, want ErrEgressBlocked", s, err)
+		}
 	}
 }
 

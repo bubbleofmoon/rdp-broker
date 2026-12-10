@@ -7,7 +7,9 @@ Wants=network-online.target
 Type=simple
 User=rdp-broker
 Group=rdp-broker
-SupplementaryGroups=ssl-cert
+# Prefer a scoped POSIX ACL on /etc/xrdp/key.pem (e.g. setfacl -m u:rdp-broker:r /etc/xrdp/key.pem)
+# or systemd LoadCredential over host-wide ssl-cert group membership; uncomment SupplementaryGroups=ssl-cert only if using ssl-cert fallback.
+#SupplementaryGroups=ssl-cert
 WorkingDirectory=/var/lib/rdp-broker
 StateDirectory=rdp-broker
 StateDirectoryMode=0750

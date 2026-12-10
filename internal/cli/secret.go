@@ -5,6 +5,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"os"
 	"strings"
 	"unicode"
@@ -60,7 +61,7 @@ func resolveSecret(spec secretSpec) ([]byte, secretSource, error) {
 		readFn := spec.ReadFile
 		if readFn == nil {
 			readFn = func(p string) ([]byte, error) {
-				return securefile.ReadRegularFileNoFollow(p, maxSecretFileBytes)
+				return securefile.ReadOwnerOnlyFile(p, maxSecretFileBytes)
 			}
 		}
 		raw, err := readFn(spec.FilePath)
@@ -103,10 +104,7 @@ func resolveSecret(spec secretSpec) ([]byte, secretSource, error) {
 	return nil, secretSourceNone, nil
 }
 
-// ResolveAdminTokenFromFlagSet resolves an Admin API Bearer token using strict
-// precedence: -admin-token-file > explicit -admin-token flag > RDP_BROKER_ADMIN_TOKEN.
-// explicit reports whether the token was supplied via file, flag, or non-empty env.
-func ResolveAdminTokenFromFlagSet(fs *flag.FlagSet, tokenFile, tokenFlag string) (token string, explicit bool, err error) {
+func resolveAdminTokenWithPolicy(fs *flag.FlagSet, tokenFile, tokenFlag string, readFn func(string) ([]byte, error)) (token string, explicit bool, err error) {
 	raw, src, err := resolveSecret(secretSpec{
 		FlagName:     "admin-token",
 		FileFlagName: "admin-token-file",
@@ -118,11 +116,27 @@ func ResolveAdminTokenFromFlagSet(fs *flag.FlagSet, tokenFile, tokenFlag string)
 		TrimFlag:     true,
 		TrimEnvBoth:  true,
 		EmptyFlagErr: "empty -admin-token value",
+		ReadFile:     readFn,
 	})
 	if err != nil {
 		return "", false, err
 	}
 	return string(raw), src != secretSourceNone, nil
+}
+
+// ResolveAdminTokenFromFlagSet resolves an Admin API Bearer token using strict
+// owner-only secret file checks: -admin-token-file > explicit -admin-token > env.
+func ResolveAdminTokenFromFlagSet(fs *flag.FlagSet, tokenFile, tokenFlag string) (token string, explicit bool, err error) {
+	return resolveAdminTokenWithPolicy(fs, tokenFile, tokenFlag, nil)
+}
+
+// ResolveServerAdminTokenFromFlagSet resolves an Admin API Bearer token for the
+// server CLI, permitting owner-only files or root-owned 0640 service-group
+// secret files on POSIX.
+func ResolveServerAdminTokenFromFlagSet(fs *flag.FlagSet, tokenFile, tokenFlag string) (token string, explicit bool, err error) {
+	return resolveAdminTokenWithPolicy(fs, tokenFile, tokenFlag, func(p string) ([]byte, error) {
+		return securefile.ReadOwnerOrRootGroupReadFile(p, maxSecretFileBytes)
+	})
 }
 
 // SanitizeError redacts secrets from err using store (or a temporary redactor
@@ -141,4 +155,52 @@ func SanitizeError(store *obs.LogStore, token string, err error) string {
 		return r.SanitizeError(err)
 	}
 	return (*obs.Redactor)(nil).SanitizeError(err)
+}
+
+func newStartupRedactor(extraSecrets ...string) *obs.Redactor {
+	var r obs.Redactor
+	for _, envKey := range []string{EnvPSK, EnvAdminToken, EnvLink} {
+		if v := os.Getenv(envKey); v != "" {
+			r.RegisterSecretString(v)
+			if envKey == EnvLink {
+				r.RegisterLink(v, nil)
+			}
+		}
+	}
+	for _, s := range extraSecrets {
+		if s != "" {
+			r.RegisterSecretString(s)
+			r.RegisterLink(s, nil)
+		}
+	}
+	return &r
+}
+
+// SanitizeFlagSetOutput flushes captured flag.FlagSet output to errOut while
+// stripping secrets and terminal control sequences for non-help parse errors,
+// and returns an error whose text is likewise sanitized.
+func SanitizeFlagSetOutput(err error, flagOutput string, errOut io.Writer, extraSecrets ...string) error {
+	if errors.Is(err, flag.ErrHelp) {
+		if errOut != nil && flagOutput != "" {
+			_, _ = io.WriteString(errOut, flagOutput)
+		}
+		return err
+	}
+	r := newStartupRedactor(extraSecrets...)
+	if errOut != nil && flagOutput != "" {
+		_, _ = io.WriteString(errOut, obs.SanitizeTerminal(r.StripSecrets(flagOutput)))
+	}
+	if err == nil {
+		return nil
+	}
+	return errors.New(r.SanitizeError(err))
+}
+
+// SanitizeStartupError redacts environment secrets and strips terminal control
+// sequences from a CLI parse/startup error before printing to stderr.
+func SanitizeStartupError(err error, extraSecrets ...string) string {
+	if err == nil {
+		return ""
+	}
+	return newStartupRedactor(extraSecrets...).SanitizeError(err)
 }

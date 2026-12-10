@@ -9,9 +9,27 @@ import (
 	"path/filepath"
 	"strings"
 	"syscall"
-
-	"golang.org/x/sys/unix"
 )
+
+func createOwnerOnlyTempFileOS(dir, prefix, suffix string) (*os.File, error) {
+	for attempt := 0; attempt < 64; attempt++ {
+		path := randomTempPath(dir, prefix, suffix)
+		f, err := openAndWrapRegularFD(path, syscall.O_RDWR|syscall.O_CREAT|syscall.O_EXCL, 0o600, "create")
+		if errors.Is(err, os.ErrExist) {
+			continue
+		}
+		if err != nil {
+			return nil, fmt.Errorf("create temp file %q: %w", path, err)
+		}
+		if err := ensureOwnerOnlyFD(f, path); err != nil {
+			_ = f.Close()
+			_ = os.Remove(path)
+			return nil, err
+		}
+		return f, nil
+	}
+	return nil, errors.New("create temp file: exceeded collision retries")
+}
 
 func createStageTempFile(dir, pattern string, perm os.FileMode) (*os.File, error) {
 	tmp, err := os.CreateTemp(dir, pattern)
@@ -63,7 +81,7 @@ func ensurePrivateDirOS(dir string) (string, error) {
 }
 
 func ensureUnixPrivateDirWithPolicy(dir string, isAllowedSymlink func(string, os.FileInfo) bool) (string, error) {
-	cur, remaining, err := resolveUnixDirPrefixWithPolicy(dir, "", true, true, 0, isAllowedSymlink)
+	cur, remaining, err := resolveUnixDirPrefixWithPolicy(dir, "", true, false, true, 0, isAllowedSymlink)
 	if err != nil {
 		return "", err
 	}
@@ -95,7 +113,7 @@ func ensureUnixPrivateDirWithPolicy(dir string, isAllowedSymlink func(string, os
 		if lerr != nil {
 			return "", fmt.Errorf("restrict private dir %q: %w", next, lerr)
 		}
-		nextCur, verr := validateOrResolveExistingSegment(next, info, cur, isLeaf, 0, isAllowedSymlink)
+		nextCur, verr := validateOrResolveExistingSegment(next, info, cur, isLeaf, false, 0, isAllowedSymlink)
 		if verr != nil {
 			return "", fmt.Errorf("restrict private dir %q: %w", next, verr)
 		}
@@ -104,13 +122,18 @@ func ensureUnixPrivateDirWithPolicy(dir string, isAllowedSymlink func(string, os
 	return cur, nil
 }
 
+func validateExistingSafeDirOS(dir string, allowLeafSticky bool) (string, error) {
+	cur, _, err := resolveUnixDirPrefixWithPolicy(dir, "", true, allowLeafSticky, false, 0, isAllowedOSSystemSymlink)
+	return cur, err
+}
+
 func validateExistingUnixDirWithPolicy(
 	path string,
 	isLeaf bool,
 	depth int,
 	isAllowedSymlink func(string, os.FileInfo) bool,
 ) error {
-	_, _, err := resolveUnixDirPrefixWithPolicy(path, "", isLeaf, false, depth, isAllowedSymlink)
+	_, _, err := resolveUnixDirPrefixWithPolicy(path, "", isLeaf, false, false, depth, isAllowedSymlink)
 	return err
 }
 
@@ -118,6 +141,7 @@ func resolveUnixDirPrefixWithPolicy(
 	rawPath string,
 	startBase string,
 	isLeaf bool,
+	allowLeafSticky bool,
 	allowMissingSuffix bool,
 	depth int,
 	isAllowedSymlink func(string, os.FileInfo) bool,
@@ -143,7 +167,7 @@ func resolveUnixDirPrefixWithPolicy(
 		if err != nil {
 			return "", nil, err
 		}
-		if err := validateUnixDirInfo("/", rootInfo, isLeaf && lastEffective < 0); err != nil {
+		if err := validateUnixDirInfo("/", rootInfo, isLeaf && lastEffective < 0, allowLeafSticky); err != nil {
 			return "", nil, fmt.Errorf("restrict private dir %q: %w", "/", err)
 		}
 		cur = "/"
@@ -154,7 +178,7 @@ func resolveUnixDirPrefixWithPolicy(
 		if err != nil {
 			return "", nil, fmt.Errorf("resolve private dir %q: %w", rawPath, err)
 		}
-		resolvedWD, _, err := resolveUnixDirPrefixWithPolicy(wd, "", false, false, depth, isAllowedSymlink)
+		resolvedWD, _, err := resolveUnixDirPrefixWithPolicy(wd, "", false, false, false, depth, isAllowedSymlink)
 		if err != nil {
 			return "", nil, err
 		}
@@ -183,7 +207,7 @@ func resolveUnixDirPrefixWithPolicy(
 			return "", nil, err
 		}
 		segIsLeaf := isLeaf && i == lastEffective
-		nextCur, err := validateOrResolveExistingSegment(next, info, cur, segIsLeaf, depth, isAllowedSymlink)
+		nextCur, err := validateOrResolveExistingSegment(next, info, cur, segIsLeaf, allowLeafSticky, depth, isAllowedSymlink)
 		if err != nil {
 			return "", nil, fmt.Errorf("restrict private dir %q: %w", next, err)
 		}
@@ -197,7 +221,7 @@ func resolveUnixDirPrefixWithPolicy(
 		if info.Mode()&os.ModeSymlink != 0 {
 			return "", nil, fmt.Errorf("restrict private dir %q: private dir %q must not be a symlink", cur, cur)
 		}
-		if err := validateUnixDirInfo(cur, info, true); err != nil {
+		if err := validateUnixDirInfo(cur, info, true, allowLeafSticky); err != nil {
 			return "", nil, fmt.Errorf("restrict private dir %q: %w", cur, err)
 		}
 		if _, err := os.Stat(joinUnixSegment(cur, ".")); err != nil {
@@ -212,11 +236,12 @@ func validateOrResolveExistingSegment(
 	info os.FileInfo,
 	parentCur string,
 	isLeaf bool,
+	allowLeafSticky bool,
 	depth int,
 	isAllowedSymlink func(string, os.FileInfo) bool,
 ) (string, error) {
 	if info.Mode()&os.ModeSymlink != 0 {
-		if isLeaf {
+		if isLeaf && !(allowLeafSticky && isAllowedSymlink != nil && isAllowedSymlink(next, info)) {
 			return "", fmt.Errorf("private dir %q must not be a symlink", next)
 		}
 		if isAllowedSymlink == nil || !isAllowedSymlink(next, info) {
@@ -229,19 +254,19 @@ func validateOrResolveExistingSegment(
 		if target == "" {
 			return "", fmt.Errorf("readlink private ancestor %q: empty target", next)
 		}
-		resolvedTarget, _, err := resolveUnixDirPrefixWithPolicy(target, parentCur, false, false, depth+1, isAllowedSymlink)
+		resolvedTarget, _, err := resolveUnixDirPrefixWithPolicy(target, parentCur, false, false, false, depth+1, isAllowedSymlink)
 		if err != nil {
 			return "", err
 		}
 		return resolvedTarget, nil
 	}
-	if err := validateUnixDirInfo(next, info, isLeaf); err != nil {
+	if err := validateUnixDirInfo(next, info, isLeaf, allowLeafSticky); err != nil {
 		return "", err
 	}
 	return next, nil
 }
 
-func validateUnixDirInfo(path string, info os.FileInfo, isLeaf bool) error {
+func validateUnixDirInfo(path string, info os.FileInfo, isLeaf, allowLeafSticky bool) error {
 	if !info.IsDir() {
 		if isLeaf {
 			return fmt.Errorf("private parent %q is not a directory", path)
@@ -252,14 +277,14 @@ func validateUnixDirInfo(path string, info os.FileInfo, isLeaf bool) error {
 	if !ok {
 		return fmt.Errorf("inspect ownership of %q: unsupported stat type %T", path, info.Sys())
 	}
-	uid := os.Getuid()
+	uid := os.Geteuid()
 	if int(st.Uid) != uid && st.Uid != 0 {
 		return fmt.Errorf("private dir %q is owned by uid %d (expected %d or 0)", path, st.Uid, uid)
 	}
 	mode := info.Mode()
 	perm := mode.Perm()
 	if perm&0o022 != 0 {
-		if isLeaf {
+		if isLeaf && !allowLeafSticky {
 			return fmt.Errorf("private dir %q has unsafe permissions %#o (group/world writable)", path, perm)
 		}
 		if mode&os.ModeSticky == 0 {
@@ -297,6 +322,32 @@ func isAllowedOSSystemSymlink(path string, info os.FileInfo) bool {
 	return parent == "/" || clean == "/var/run" || clean == "/var/lock" || clean == "/private/var/run" || clean == "/private/var/lock"
 }
 
+const unixSpecialModeMask = os.ModeSetuid | os.ModeSetgid | os.ModeSticky
+
+func openAndWrapRegularFD(path string, flags int, mode uint32, op string) (*os.File, error) {
+	fd, err := syscall.Open(path, flags|syscall.O_NOFOLLOW|syscall.O_CLOEXEC|syscall.O_NONBLOCK, mode)
+	if err != nil {
+		if errors.Is(err, syscall.ELOOP) || errors.Is(err, syscall.ENXIO) {
+			return nil, fmt.Errorf("refuse to %s %q: %w (replace with a regular file)", op, path, ErrSymlink)
+		}
+		return nil, err
+	}
+	var st syscall.Stat_t
+	if err := syscall.Fstat(fd, &st); err != nil {
+		_ = syscall.Close(fd)
+		return nil, fmt.Errorf("fstat %q: %w", path, err)
+	}
+	if st.Mode&syscall.S_IFMT != syscall.S_IFREG {
+		_ = syscall.Close(fd)
+		return nil, fmt.Errorf("refuse to %s %q: not a regular file (mode %#o)", op, path, st.Mode)
+	}
+	if err := syscall.SetNonblock(fd, false); err != nil {
+		_ = syscall.Close(fd)
+		return nil, fmt.Errorf("clear nonblock on %q: %w", path, err)
+	}
+	return os.NewFile(uintptr(fd), path), nil
+}
+
 func ensureOwnerOnlyFD(f *os.File, path string) error {
 	info, err := f.Stat()
 	if err != nil {
@@ -309,16 +360,16 @@ func ensureOwnerOnlyFD(f *os.File, path string) error {
 	if !ok {
 		return fmt.Errorf("inspect ownership of %q: unsupported stat type %T", path, info.Sys())
 	}
-	uid := os.Getuid()
+	uid := os.Geteuid()
 	if int(st.Uid) != uid {
 		return fmt.Errorf("refuse to secure %q: %w (owned by uid %d, expected current user uid %d)", path, ErrInsecurePermissions, st.Uid, uid)
 	}
-	if info.Mode().Perm() != 0o600 {
+	if info.Mode()&(os.ModePerm|unixSpecialModeMask) != 0o600 {
 		if err := f.Chmod(0o600); err != nil {
 			return fmt.Errorf("chmod %q: %w", path, err)
 		}
 	}
-	return nil
+	return checkPOSIXAccessACL(int(f.Fd()), path, -1)
 }
 
 func ensureOwnerOnlyFileOS(path string) error {
@@ -333,46 +384,19 @@ func ensureOwnerOnlyFileOS(path string) error {
 		return fmt.Errorf("refuse to secure %q: not a regular file (mode %s)", path, linfo.Mode())
 	}
 
-	fd, err := syscall.Open(path, syscall.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
+	f, err := openAndWrapRegularFD(path, syscall.O_RDONLY, 0, "secure")
 	if err != nil && errors.Is(err, syscall.EACCES) {
-		fd, err = syscall.Open(path, syscall.O_WRONLY|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
+		f, err = openAndWrapRegularFD(path, syscall.O_WRONLY, 0, "secure")
 	}
 	if err != nil {
-		if errors.Is(err, syscall.ELOOP) {
-			return fmt.Errorf("refuse to secure %q: %w (replace or remove symlink first)", path, ErrSymlink)
-		}
 		if errors.Is(err, syscall.EACCES) {
-			curInfo, lerr := os.Lstat(path)
-			if lerr != nil {
-				return fmt.Errorf("stat %q: %w", path, lerr)
-			}
-			if curInfo.Mode()&os.ModeSymlink != 0 {
-				return fmt.Errorf("refuse to secure %q: %w (replace or remove symlink first)", path, ErrSymlink)
-			}
-			if !curInfo.Mode().IsRegular() {
-				return fmt.Errorf("refuse to secure %q: not a regular file (mode %s)", path, curInfo.Mode())
-			}
-			if !os.SameFile(linfo, curInfo) {
-				return fmt.Errorf("refuse to secure %q: %w (file changed concurrently)", path, ErrSymlink)
-			}
-			st, ok := curInfo.Sys().(*syscall.Stat_t)
-			if !ok {
-				return fmt.Errorf("inspect ownership of %q: unsupported stat type %T", path, curInfo.Sys())
-			}
-			uid := os.Getuid()
-			if int(st.Uid) != uid {
-				return fmt.Errorf("refuse to secure %q: %w (owned by uid %d, expected current user uid %d)", path, ErrInsecurePermissions, st.Uid, uid)
-			}
-			if curInfo.Mode().Perm() != 0o600 {
-				if cerr := unix.Fchmodat(unix.AT_FDCWD, path, 0o600, unix.AT_SYMLINK_NOFOLLOW); cerr != nil {
-					return fmt.Errorf("chmod %q without following symlinks: %w", path, cerr)
-				}
-			}
-			return nil
+			return repairMode000OwnerOnlyFileOS(path, linfo)
+		}
+		if errors.Is(err, ErrSymlink) {
+			return err
 		}
 		return fmt.Errorf("open %q: %w", path, err)
 	}
-	f := os.NewFile(uintptr(fd), path)
 	defer f.Close()
 	return ensureOwnerOnlyFD(f, path)
 }
@@ -390,14 +414,13 @@ func openOwnerOnlyAppendFileOS(path string) (*os.File, error) {
 		return nil, fmt.Errorf("stat %q: %w", path, err)
 	}
 
-	fd, err := syscall.Open(path, syscall.O_CREAT|syscall.O_WRONLY|syscall.O_APPEND|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0o600)
+	f, err := openAndWrapRegularFD(path, syscall.O_CREAT|syscall.O_WRONLY|syscall.O_APPEND, 0o600, "open")
 	if err != nil {
-		if errors.Is(err, syscall.ELOOP) {
-			return nil, fmt.Errorf("refuse to open %q: %w (replace with a regular owner-only file)", path, ErrSymlink)
+		if errors.Is(err, ErrSymlink) {
+			return nil, err
 		}
 		return nil, fmt.Errorf("open %q: %w", path, err)
 	}
-	f := os.NewFile(uintptr(fd), path)
 	if err := ensureOwnerOnlyFD(f, path); err != nil {
 		_ = f.Close()
 		return nil, err
@@ -417,14 +440,13 @@ func openRegularNoFollow(path string, flags int, op string) (*os.File, os.FileIn
 		return nil, nil, fmt.Errorf("refuse to %s %q: not a regular file (mode %s)", op, path, linfo.Mode())
 	}
 
-	fd, err := syscall.Open(path, flags|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
+	f, err := openAndWrapRegularFD(path, flags, 0, op)
 	if err != nil {
-		if errors.Is(err, syscall.ELOOP) {
-			return nil, nil, fmt.Errorf("refuse to %s %q: %w (replace with a regular file)", op, path, ErrSymlink)
+		if errors.Is(err, ErrSymlink) {
+			return nil, nil, err
 		}
 		return nil, nil, fmt.Errorf("open %q: %w", path, err)
 	}
-	f := os.NewFile(uintptr(fd), path)
 	info, err := f.Stat()
 	if err != nil {
 		_ = f.Close()
@@ -455,19 +477,43 @@ func readRegularWritableFileNoFollowOS(path string, maxBytes int64) ([]byte, err
 		return nil, err
 	}
 	defer f.Close()
+	if err := verifyUnixOwnerOnlyFile(f, info, path); err != nil {
+		return nil, err
+	}
+	if info.Mode()&0o200 == 0 {
+		return nil, fmt.Errorf("refuse to read %q as writable: %w", path, os.ErrPermission)
+	}
 	if info.Size() > maxBytes {
 		return nil, fmt.Errorf("refuse to read %q: %w (size %d exceeds %d bytes)", path, ErrFileTooLarge, info.Size(), maxBytes)
 	}
 	return readBoundedFile(f, path, maxBytes)
 }
 
-func truncateRegularFileNoFollowOS(path string, size int64) error {
-	f, _, err := openRegularNoFollow(path, syscall.O_WRONLY, "truncate")
+func truncateOpenFileNoFollowOS(openFile *os.File, path string, size int64) error {
+	if openFile == nil {
+		return errors.New("nil open file handle")
+	}
+	info, err := openFile.Stat()
+	if err != nil {
+		return fmt.Errorf("fstat %q: %w", path, err)
+	}
+	if !info.Mode().IsRegular() {
+		return fmt.Errorf("refuse to truncate %q: not a regular file", path)
+	}
+	current, exists, err := StatRegularFileNoFollow(path)
 	if err != nil {
 		return err
 	}
-	defer f.Close()
-	return f.Truncate(size)
+	if !exists || !os.SameFile(info, current) {
+		return fmt.Errorf("refuse to truncate %q: %w", path, ErrFileIdentityChanged)
+	}
+	if err := openFile.Truncate(size); err != nil {
+		return fmt.Errorf("truncate %q: %w", path, err)
+	}
+	if err := openFile.Sync(); err != nil {
+		return fmt.Errorf("sync truncated %q: %w", path, err)
+	}
+	return nil
 }
 
 func rejectTargetSymlink(path string) error {
@@ -490,20 +536,91 @@ func readOwnerOnlyFileOS(path string, maxBytes int64) ([]byte, error) {
 		return nil, err
 	}
 	defer f.Close()
-	st, ok := info.Sys().(*syscall.Stat_t)
-	if !ok {
-		return nil, fmt.Errorf("inspect ownership of %q: unsupported stat type %T", path, info.Sys())
-	}
-	uid := os.Getuid()
-	if int(st.Uid) != uid {
-		return nil, fmt.Errorf("refuse to read %q: %w (owned by uid %d, expected current user uid %d; run chown or recreate the file)", path, ErrInsecurePermissions, st.Uid, uid)
-	}
-	perm := info.Mode().Perm()
-	if perm&0o077 != 0 {
-		return nil, fmt.Errorf("refuse to read %q: %w (mode %#o exposes group/other permissions; run chmod 0600 %q)", path, ErrInsecurePermissions, perm, path)
+	if err := verifyUnixOwnerOnlyFile(f, info, path); err != nil {
+		return nil, err
 	}
 	if info.Size() > maxBytes {
 		return nil, fmt.Errorf("refuse to read %q: %w (size %d exceeds %d bytes)", path, ErrFileTooLarge, info.Size(), maxBytes)
 	}
 	return readBoundedFile(f, path, maxBytes)
+}
+
+func verifyUnixOwnerOnlyFile(f *os.File, info os.FileInfo, path string) error {
+	st, ok := info.Sys().(*syscall.Stat_t)
+	if !ok {
+		return fmt.Errorf("inspect ownership of %q: unsupported stat type %T", path, info.Sys())
+	}
+	uid := os.Geteuid()
+	if int(st.Uid) != uid {
+		return fmt.Errorf("refuse to read %q: %w (owned by uid %d, expected current user uid %d; run chown or recreate the file)", path, ErrInsecurePermissions, st.Uid, uid)
+	}
+	mode := info.Mode()
+	perm := mode.Perm()
+	if mode&(0o077|unixSpecialModeMask) != 0 {
+		return fmt.Errorf("refuse to read %q: %w (mode %#o exposes group/other or special bits; run chmod 0600 %q)", path, ErrInsecurePermissions, perm, path)
+	}
+	return checkPOSIXAccessACL(int(f.Fd()), path, -1)
+}
+
+func checkPOSIXServerSecretPerm(path string, mode os.FileMode, fileUID, fileGID uint32, euid, egid int) error {
+	if mode&unixSpecialModeMask != 0 {
+		return fmt.Errorf("refuse to read %q: %w (special mode bits forbidden)", path, ErrInsecurePermissions)
+	}
+	perm := mode.Perm()
+	if int(fileUID) == euid && perm&0o077 == 0 {
+		return nil
+	}
+	if fileUID == 0 && perm&0o037 == 0 && int(fileGID) == egid {
+		return nil
+	}
+	return fmt.Errorf("refuse to read %q: %w (uid=%d gid=%d mode=%#o exceeds owner-only or root-owned 0640 group-read policy)", path, ErrInsecurePermissions, fileUID, fileGID, perm)
+}
+
+func readOwnerOrRootGroupReadFileOS(path string, maxBytes int64) ([]byte, error) {
+	f, info, err := openRegularNoFollow(path, syscall.O_RDONLY, "read")
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	st, ok := info.Sys().(*syscall.Stat_t)
+	if !ok {
+		return nil, fmt.Errorf("inspect ownership of %q: unsupported stat type %T", path, info.Sys())
+	}
+	if err := checkPOSIXServerSecretPerm(path, info.Mode(), st.Uid, st.Gid, os.Geteuid(), os.Getegid()); err != nil {
+		return nil, err
+	}
+	allowedGID := -1
+	if st.Uid == 0 {
+		allowedGID = os.Getegid()
+	}
+	if err := checkPOSIXAccessACL(int(f.Fd()), path, allowedGID); err != nil {
+		return nil, err
+	}
+	if info.Size() > maxBytes {
+		return nil, fmt.Errorf("refuse to read %q: %w (size %d exceeds %d bytes)", path, ErrFileTooLarge, info.Size(), maxBytes)
+	}
+	return readBoundedFile(f, path, maxBytes)
+}
+
+func validateSafeTargetFileOS(path string) error {
+	info, exists, err := StatRegularFileNoFollow(path)
+	if err != nil {
+		return fmt.Errorf("inspect target file %q: %w", path, err)
+	}
+	if !exists {
+		return nil
+	}
+	st, ok := info.Sys().(*syscall.Stat_t)
+	if !ok {
+		return fmt.Errorf("inspect ownership of %q: unsupported stat type %T", path, info.Sys())
+	}
+	uid := os.Geteuid()
+	if int(st.Uid) != uid && st.Uid != 0 {
+		return fmt.Errorf("refuse target file %q: %w (owned by uid %d, expected %d or 0)", path, ErrInsecurePermissions, st.Uid, uid)
+	}
+	mode := info.Mode()
+	if mode&unixSpecialModeMask != 0 || mode.Perm()&0o022 != 0 {
+		return fmt.Errorf("refuse target file %q: %w (mode %#o allows group/world write or special bits)", path, ErrInsecurePermissions, mode)
+	}
+	return nil
 }

@@ -50,7 +50,20 @@ Template: [`rdp-broker-server.service`](rdp-broker-server.service)
 ```bash
 sudo install -m 0755 bin/rdp-broker-server-linux-amd64 /usr/local/bin/rdp-broker-server
 sudo useradd --system --no-create-home --shell /usr/sbin/nologin rdp-broker || true
-sudo usermod -a -G ssl-cert rdp-broker
+# Prefer a scoped POSIX ACL on the xrdp key (fallback: ssl-cert group + SupplementaryGroups=ssl-cert).
+# If /etc/xrdp/key.pem is a symlink (e.g. to /etc/ssl/private/ssl-cert-snakeoil.key), also grant rx on its real parent directory and verify readability as rdp-broker.
+USE_SSL_CERT_GROUP=0
+KEY_REAL="$(readlink -f /etc/xrdp/key.pem 2>/dev/null || printf '/etc/xrdp/key.pem')"
+KEY_DIR="$(dirname "$KEY_REAL")"
+if command -v setfacl >/dev/null 2>&1; then
+  sudo setfacl -m u:rdp-broker:rx /etc/xrdp || true
+  [ "$KEY_DIR" = "/etc/xrdp" ] || sudo setfacl -m u:rdp-broker:rx "$KEY_DIR" || true
+  sudo setfacl -m u:rdp-broker:r "$KEY_REAL" || true
+fi
+if ! sudo -u rdp-broker test -r /etc/xrdp/key.pem; then
+  sudo usermod -a -G ssl-cert rdp-broker
+  USE_SSL_CERT_GROUP=1
+fi
 
 sudo mkdir -p /etc/rdp-broker /var/lib/rdp-broker
 sudo chown root:rdp-broker /etc/rdp-broker
@@ -63,11 +76,14 @@ sudo chown root:rdp-broker /etc/rdp-broker/psk
 sudo chmod 0640 /etc/rdp-broker/psk
 
 sudo cp contrib/services/rdp-broker-server.service /etc/systemd/system/
+if [ "$USE_SSL_CERT_GROUP" -eq 1 ]; then
+  sudo sed -i 's/^#SupplementaryGroups=ssl-cert$/SupplementaryGroups=ssl-cert/' /etc/systemd/system/rdp-broker-server.service
+fi
 sudo systemctl daemon-reload
 sudo systemctl enable --now rdp-broker-server.service
 ```
 
-The unit runs with `User=rdp-broker`, `Group=rdp-broker`, and `SupplementaryGroups=ssl-cert`. That primary/supplementary group split lets the service account traverse `/etc/rdp-broker` (`0750 root:rdp-broker`) and read `/etc/rdp-broker/psk` (`0640 root:rdp-broker`) while also reading `/etc/xrdp/key.pem` (`0640 root:ssl-cert`). Because the `rdp-broker` system account is created with `--no-create-home`, the unit passes `-state-file /var/lib/rdp-broker/server-daemon.json` so the server writes its `0600` **runtime state file** (owned by `rdp-broker:rdp-broker`) inside `StateDirectory=rdp-broker` (`/var/lib/rdp-broker`).
+The unit runs with `User=rdp-broker` and `Group=rdp-broker` so the service account can traverse `/etc/rdp-broker` (`0750 root:rdp-broker`) and read `/etc/rdp-broker/psk` (`0640 root:rdp-broker`), while using scoped POSIX ACLs on `/etc/xrdp/key.pem` by default (only uncommenting `SupplementaryGroups=ssl-cert` if `setfacl` cannot grant read access and `ssl-cert` fallback is needed). Because the `rdp-broker` system account is created with `--no-create-home`, the unit passes `-state-file /var/lib/rdp-broker/server-daemon.json` so the server writes its `0600` **runtime state file** (owned by `rdp-broker:rdp-broker`) inside `StateDirectory=rdp-broker` (`/var/lib/rdp-broker`).
 
 To open an interactive **attach session** against the running `systemd` server:
 

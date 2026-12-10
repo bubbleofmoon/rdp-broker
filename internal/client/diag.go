@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/bubbleofmoon/rdp-broker/internal/adminapi"
 	"github.com/bubbleofmoon/rdp-broker/internal/obs"
 	"github.com/bubbleofmoon/rdp-broker/internal/proto"
 	"github.com/bubbleofmoon/rdp-broker/internal/securefile"
@@ -166,6 +167,43 @@ func (c *Client) BuildDiagnosticBundle(opts DiagnosticBundleOptions) DiagnosticB
 			NumGC:        mem.NumGC,
 		},
 	}
+}
+
+// Redacted returns a copy of b with registered secrets stripped and, when
+// privacy is true, hosts, cert pins, stream targets, and log payloads masked.
+func (b DiagnosticBundle) Redacted(r *obs.Redactor, privacy bool) DiagnosticBundle {
+	if r == nil {
+		r = &obs.Redactor{}
+	}
+	out := b
+	out.Build.Version = r.StripSecrets(out.Build.Version)
+	out.Build.GoVersion = r.StripSecrets(out.Build.GoVersion)
+	out.Build.GOOS = r.StripSecrets(out.Build.GOOS)
+	out.Build.GOARCH = r.StripSecrets(out.Build.GOARCH)
+	out.Config.ServerAddr = r.MaskHostIf(out.Config.ServerAddr, privacy)
+	if out.Config.SOCKSAddr != "" {
+		out.Config.SOCKSAddr = r.StripSecrets(out.Config.SOCKSAddr)
+		if privacy && adminapi.ValidateLoopbackAdminConfig(out.Config.SOCKSAddr) != nil {
+			out.Config.SOCKSAddr = r.MaskHost(out.Config.SOCKSAddr)
+		}
+	}
+	out.Config.SNI = r.MaskHostIf(out.Config.SNI, privacy)
+	if len(b.Config.CertPins) > 0 {
+		out.Config.CertPins = redactCertPinStrings(b.Config.CertPins, r, privacy)
+	} else if b.Config.CertPins != nil {
+		out.Config.CertPins = []string{}
+	}
+	out.Config.LogLevel = r.StripSecrets(out.Config.LogLevel)
+	out.Config.PrivacyRedacted = b.Config.PrivacyRedacted || privacy
+	out.Snapshot = b.Snapshot.Redacted(r, privacy)
+	if len(b.Logs) > 0 {
+		logs := make([]obs.LogEntry, len(b.Logs))
+		for i, entry := range b.Logs {
+			logs[i] = r.RedactEntry(entry, privacy)
+		}
+		out.Logs = logs
+	}
+	return out
 }
 
 // ExportDiagnosticBundle writes a redacted DiagnosticBundle JSON file to path

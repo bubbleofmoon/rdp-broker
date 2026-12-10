@@ -16,6 +16,58 @@ import (
 	"github.com/bubbleofmoon/rdp-broker/internal/securefile"
 )
 
+func TestRuntimeStateRefusesUnrelatedMalformedJSON(t *testing.T) {
+	t.Parallel()
+	for _, unrelated := range []string{
+		`{"message":"started_at",`,
+		`{"message":"unrelated","started_at":"2026-12-10`,
+		`{"started_at":"2026-12-10`,
+		`{"admin_addr":"127.0.0.1:12345","unrelated":`,
+		`{"message":{"admin_addr":"nested"},`,
+		`{"message":"quoted \"admin_addr\": value",`,
+	} {
+		path := filepath.Join(t.TempDir(), ServerStateFile)
+		if err := securefile.WriteOwnerOnlyFile(path, []byte(unrelated)); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := LookupLiveRuntimeState(path); err == nil || !strings.Contains(err.Error(), "non-state file") {
+			t.Fatalf("LookupLiveRuntimeState(%q) = %v, want non-state refusal", unrelated, err)
+		}
+		lease, err := AcquireRuntimeState(path, RuntimeState{AdminAddr: "127.0.0.1:12345", Token: "test-token"})
+		if err == nil || !strings.Contains(err.Error(), "non-state file") {
+			_ = lease.Release()
+			t.Fatalf("AcquireRuntimeState(%q) = %v, want non-state refusal", unrelated, err)
+		}
+		if got, err := os.ReadFile(path); err != nil || string(got) != unrelated {
+			t.Fatalf("unrelated file changed: %q, %v", got, err)
+		}
+	}
+	if !looksLikeRuntimeStateData([]byte("{\"admin_addr\" \t : \"127.0.0.1")) {
+		t.Fatal("torn state with whitespace before the colon was not recognized")
+	}
+}
+
+func TestAcquireRuntimeStateRefusalPreservesExistingLock(t *testing.T) {
+	t.Parallel()
+	path := filepath.Join(t.TempDir(), ServerStateFile)
+	if err := securefile.WriteOwnerOnlyFile(path, []byte(`{"unrelated":"data"}`)); err != nil {
+		t.Fatal(err)
+	}
+	lockPath := path + ".lock"
+	const companion = "pre-existing companion"
+	if err := securefile.WriteOwnerOnlyFile(lockPath, []byte(companion)); err != nil {
+		t.Fatal(err)
+	}
+	lease, err := AcquireRuntimeState(path, RuntimeState{AdminAddr: "127.0.0.1:12345", Token: "test-token"})
+	if err == nil || !strings.Contains(err.Error(), "refuse overwriting non-state file") {
+		_ = lease.Release()
+		t.Fatalf("AcquireRuntimeState = %v, want non-state refusal", err)
+	}
+	if got, err := os.ReadFile(lockPath); err != nil || string(got) != companion {
+		t.Fatalf("pre-existing lock changed: %q, %v", got, err)
+	}
+}
+
 // TestRuntimeStateHelperProcess is a helper subprocess used by
 // TestRuntimeStateSingleInstanceGuardAndStaleCleanup to obtain a real live PID
 // that exits cleanly on request.
@@ -499,7 +551,7 @@ func TestLookupLiveRuntimeState(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := os.WriteFile(statePath, raw, 0o600); err != nil {
+		if err := securefile.WriteOwnerOnlyFile(statePath, raw); err != nil {
 			t.Fatal(err)
 		}
 
@@ -528,10 +580,10 @@ func TestLookupLiveRuntimeState(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := os.WriteFile(statePath, raw, 0o600); err != nil {
+		if err := securefile.WriteOwnerOnlyFile(statePath, raw); err != nil {
 			t.Fatal(err)
 		}
-		if err := os.WriteFile(statePath+".lock", nil, 0o600); err != nil {
+		if err := securefile.WriteOwnerOnlyFile(statePath+".lock", nil); err != nil {
 			t.Fatal(err)
 		}
 
@@ -548,10 +600,10 @@ func TestLookupLiveRuntimeState(t *testing.T) {
 
 	t.Run("corrupt_unheld_state_file_is_removed_and_returns_ErrStaleRuntimeState", func(t *testing.T) {
 		statePath := filepath.Join(t.TempDir(), ServerStateFile)
-		if err := os.WriteFile(statePath, []byte("{not-json"), 0o600); err != nil {
+		if err := securefile.WriteOwnerOnlyFile(statePath, []byte(`{"pid":1234,"admin_addr":"127.0.0.1`)); err != nil {
 			t.Fatal(err)
 		}
-		if err := os.WriteFile(statePath+".lock", nil, 0o600); err != nil {
+		if err := securefile.WriteOwnerOnlyFile(statePath+".lock", nil); err != nil {
 			t.Fatal(err)
 		}
 
@@ -673,5 +725,61 @@ func TestLookupLiveRuntimeState(t *testing.T) {
 		}
 		close(stopToggle)
 		toggleWG.Wait()
+	})
+
+	t.Run("refuses_directory_and_non_state_user_file_deletion", func(t *testing.T) {
+		dir := t.TempDir()
+		subDir := filepath.Join(dir, "subdir")
+		if err := os.Mkdir(subDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := LookupLiveRuntimeState(subDir); err == nil {
+			t.Fatal("LookupLiveRuntimeState(dir) succeeded, want error")
+		}
+		if _, err := os.Stat(subDir); err != nil {
+			t.Fatalf("expected directory preserved: %v", err)
+		}
+
+		userKey := filepath.Join(dir, "user-key.pem")
+		keyBody := []byte("-----BEGIN PRIVATE KEY-----\nsecret-user-data\n")
+		if err := securefile.WriteOwnerOnlyFile(userKey, keyBody); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := LookupLiveRuntimeState(userKey); err == nil || errors.Is(err, ErrStaleRuntimeState) {
+			t.Fatalf("LookupLiveRuntimeState(non-state user file) = %v, want non-stale refusal error", err)
+		}
+		got, err := os.ReadFile(userKey)
+		if err != nil || string(got) != string(keyBody) {
+			t.Fatalf("user file was deleted or modified: (%q, %v)", got, err)
+		}
+		if _, err := os.Stat(userKey + ".lock"); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("expected newly created lock removed, stat err = %v", err)
+		}
+
+		unrelatedCreds := filepath.Join(dir, "api-creds.json")
+		credsBody := []byte(`{"token":"secret-api-key"}`)
+		if err := securefile.WriteOwnerOnlyFile(unrelatedCreds, credsBody); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := LookupLiveRuntimeState(unrelatedCreds); err == nil || errors.Is(err, ErrStaleRuntimeState) {
+			t.Fatalf("LookupLiveRuntimeState(unrelated token JSON) = %v, want non-stale refusal", err)
+		}
+		gotCreds, err := os.ReadFile(unrelatedCreds)
+		if err != nil || string(gotCreds) != string(credsBody) {
+			t.Fatalf("unrelated token JSON deleted or modified: (%q, %v)", gotCreds, err)
+		}
+
+		ambiguousPath := filepath.Join(dir, "ambiguous.json")
+		ambiguousBody := []byte("{not-json")
+		if err := securefile.WriteOwnerOnlyFile(ambiguousPath, ambiguousBody); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := LookupLiveRuntimeState(ambiguousPath); err == nil || errors.Is(err, ErrStaleRuntimeState) {
+			t.Fatalf("LookupLiveRuntimeState(ambiguous) = %v, want non-stale refusal", err)
+		}
+		gotAmb, err := os.ReadFile(ambiguousPath)
+		if err != nil || string(gotAmb) != string(ambiguousBody) {
+			t.Fatalf("ambiguous file deleted or modified: (%q, %v)", gotAmb, err)
+		}
 	})
 }

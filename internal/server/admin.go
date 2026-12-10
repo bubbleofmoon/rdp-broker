@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/bubbleofmoon/rdp-broker/internal/adminapi"
+	"github.com/bubbleofmoon/rdp-broker/internal/obs"
 )
 
 const maxServerAdminBodyBytes = 4096
@@ -25,10 +26,6 @@ func validateAdminConfig(adminAddr, adminToken string, pprofEnabled bool) (loopb
 	return adminapi.ValidateAdminConfig(adminAddr, adminToken)
 }
 
-func isLegacyUnauthenticatedReadRoute(p string) bool {
-	return p == "/api/v1/status" || p == "/api/v1/logs"
-}
-
 func (s *Server) newAdminHost(loopbackOnly bool, startedAt time.Time) (*adminapi.Host, error) {
 	var tlsCfg *tls.Config
 	if !loopbackOnly && s.gate != nil {
@@ -38,14 +35,8 @@ func (s *Server) newAdminHost(loopbackOnly bool, startedAt time.Time) (*adminapi
 		Addr:         s.cfg.AdminAddr,
 		LoopbackOnly: loopbackOnly,
 		Token:        s.adminToken,
-		RequireTokenFunc: func(r *http.Request) bool {
-			if s.adminRequireTokenForReads {
-				return true
-			}
-			return !isLegacyUnauthenticatedReadRoute(r.URL.Path)
-		},
-		TLSConfig: tlsCfg,
-		StateFile: s.cfg.StateFile,
+		TLSConfig:    tlsCfg,
+		StateFile:    s.cfg.StateFile,
 		BuildState: func(addr, scheme string) adminapi.RuntimeState {
 			certPin := ""
 			if scheme == "https" {
@@ -61,7 +52,7 @@ func (s *Server) newAdminHost(loopbackOnly bool, startedAt time.Time) (*adminapi
 			}
 		},
 		LogStore:     s.logStore,
-		HonorPrivacy: false,
+		HonorPrivacy: true,
 		SetLogLevel:  s.SetLogLevel,
 		MaxBodyBytes: maxServerAdminBodyBytes,
 		ErrorLog:     s.logger,
@@ -96,7 +87,16 @@ func (s *Server) handleAdminStatus(w http.ResponseWriter, r *http.Request) {
 	if !adminapi.RequireReadOnlyMethod(w, r) {
 		return
 	}
-	adminapi.WriteJSON(w, http.StatusOK, s.Status())
+	privacy, err := adminapi.ParseOptionalBoolQuery(r.URL.Query().Get("privacy"))
+	if err != nil {
+		adminapi.WriteError(w, http.StatusBadRequest, "invalid privacy query parameter")
+		return
+	}
+	var redactor *obs.Redactor
+	if s.logStore != nil {
+		redactor = s.logStore.Redactor()
+	}
+	adminapi.WriteJSON(w, http.StatusOK, s.Status().Redacted(redactor, privacy))
 }
 
 func (s *Server) handleAdminLink(w http.ResponseWriter, r *http.Request) {

@@ -4,6 +4,8 @@
 package securefile
 
 import (
+	"crypto/rand"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -21,6 +23,8 @@ var (
 	ErrInsecurePermissions = errors.New("insecure file ownership or permissions")
 	// ErrFileTooLarge is returned when a file exceeds the caller's maximum byte cap.
 	ErrFileTooLarge = errors.New("file exceeds maximum allowed size")
+	// ErrFileIdentityChanged is returned when an open file's pathname now points to a different file.
+	ErrFileIdentityChanged = errors.New("file identity changed")
 )
 
 // EnsurePrivateDir validates that dir and its ancestor chain are safe (free
@@ -49,6 +53,26 @@ func EnsurePrivateDirForFile(path string) (string, error) {
 		return "", err
 	}
 	return filepath.Join(resolvedDir, base), nil
+}
+
+// ValidateExistingSafeDir verifies that dir already exists, its ancestor chain
+// is free of unsafe symlinks/junctions, and no untrusted principals hold write
+// or DACL modification rights on dir or its ancestors. Unlike EnsurePrivateDir,
+// it never creates missing directories or mutates permissions.
+func ValidateExistingSafeDir(dir string) (string, error) {
+	return validateExistingSafeDirOS(dir, false)
+}
+
+// ValidateSafeTargetFile verifies that if path exists it is a regular
+// non-symlink/non-reparse file owned by the current user or a trusted OS/system
+// principal and not writable by untrusted users or groups. If path does not
+// exist, it returns nil.
+func ValidateSafeTargetFile(path string) error {
+	rawPath, err := validateReadArgs(path, 1)
+	if err != nil {
+		return err
+	}
+	return validateSafeTargetFileOS(rawPath)
 }
 
 // RawParentDir returns the raw parent directory of path without cleaning or
@@ -96,6 +120,25 @@ func ReplaceFileDurable(tmpPath, dstPath string) error {
 // to disk on POSIX, and is a no-op on Windows.
 func SyncDir(dir string) error {
 	return syncDir(dir)
+}
+
+// CreateOwnerOnlyTempFile creates an exclusive read/write temporary file in an
+// existing safe directory. The caller closes and removes the file.
+func CreateOwnerOnlyTempFile(dir, prefix, suffix string) (*os.File, error) {
+	if strings.ContainsAny(prefix+suffix, "/\\:\x00") {
+		return nil, errors.New("temp file prefix and suffix must not contain path separators or volume delimiters")
+	}
+	safeDir, err := ValidateExistingSafeDir(dir)
+	if err != nil {
+		return nil, err
+	}
+	return createOwnerOnlyTempFileOS(safeDir, prefix, suffix)
+}
+
+func randomTempPath(dir, prefix, suffix string) string {
+	var random [16]byte
+	rand.Read(random[:])
+	return filepath.Join(dir, prefix+hex.EncodeToString(random[:])+suffix)
 }
 
 // StageFile creates a temporary file in dir matching pattern, applies perm
@@ -155,11 +198,12 @@ func WriteOwnerOnlyFile(path string, data []byte) error {
 	})
 }
 
-// WriteOwnerOnlyFileAt atomically and durably writes data to path using
-// path's raw parent directory without enforcing private-directory constraints
-// on arbitrary operator-chosen parent directories. On POSIX it applies 0600
-// before writing bytes and fsyncs the parent directory after rename. On Windows
-// it applies a protected owner-only DACL before writing bytes and replaces the
+// WriteOwnerOnlyFileAt atomically and durably writes data to path inside a
+// validated existing parent directory (rejecting symlink/junction parents and
+// non-sticky writable shared directories while preserving safe operator-chosen
+// parent DACLs/modes such as sticky /tmp). On POSIX it applies 0600 before
+// writing bytes and fsyncs the parent directory after rename. On Windows it
+// applies a protected owner-only DACL before writing bytes and replaces the
 // target with write-through and bounded retry. Existing symlinks at the target
 // path are rejected.
 func WriteOwnerOnlyFileAt(path string, data []byte) error {
@@ -194,6 +238,19 @@ func ReadOwnerOnlyFile(path string, maxBytes int64) ([]byte, error) {
 	return readOwnerOnlyFileOS(rawPath, maxBytes)
 }
 
+// ReadOwnerOrRootGroupReadFile reads at most maxBytes from an existing regular
+// file at path after rejecting symlinks/reparse points. On Windows it enforces
+// the same protected owner-only DACL as ReadOwnerOnlyFile; on POSIX it permits
+// either current-user owner-only files (0600/0400) or root-owned read-only
+// service-group files (0640/0440 where the current process is root or in st.Gid).
+func ReadOwnerOrRootGroupReadFile(path string, maxBytes int64) ([]byte, error) {
+	rawPath, err := validateReadArgs(path, maxBytes)
+	if err != nil {
+		return nil, err
+	}
+	return readOwnerOrRootGroupReadFileOS(rawPath, maxBytes)
+}
+
 // ReadRegularFileNoFollow opens an existing regular non-symlink file read-only
 // without following symlinks/reparse points and reads at most maxBytes.
 func ReadRegularFileNoFollow(path string, maxBytes int64) ([]byte, error) {
@@ -205,9 +262,7 @@ func ReadRegularFileNoFollow(path string, maxBytes int64) ([]byte, error) {
 }
 
 // ReadRegularWritableFileNoFollow opens an existing regular non-symlink file
-// for read/write (failing closed on read-only files and symlinks/reparse
-// points) without enforcing private-dir or owner-only DACL requirements, and
-// reads at most maxBytes.
+// for read/write, verifies owner-only permissions, and reads at most maxBytes.
 func ReadRegularWritableFileNoFollow(path string, maxBytes int64) ([]byte, error) {
 	rawPath, err := validateReadArgs(path, maxBytes)
 	if err != nil {
@@ -216,9 +271,13 @@ func ReadRegularWritableFileNoFollow(path string, maxBytes int64) ([]byte, error
 	return readRegularWritableFileNoFollowOS(rawPath, maxBytes)
 }
 
-// TruncateRegularFileNoFollow opens an existing regular non-symlink file for
-// write without following symlinks/reparse points and truncates it to size.
-func TruncateRegularFileNoFollow(path string, size int64) error {
+// TruncateOpenFileNoFollow truncates a previously opened ledger file to size
+// and syncs it to disk without following symlinks/reparse points or falling
+// victim to pathname replacement between open and truncate.
+func TruncateOpenFileNoFollow(openFile *os.File, path string, size int64) error {
+	if openFile == nil {
+		return errors.New("nil open file handle")
+	}
 	rawPath := strings.TrimSpace(path)
 	if rawPath == "" {
 		return errors.New("empty file path")
@@ -229,7 +288,7 @@ func TruncateRegularFileNoFollow(path string, size int64) error {
 	if size < 0 {
 		return fmt.Errorf("invalid truncate size %d: must be non-negative", size)
 	}
-	return truncateRegularFileNoFollowOS(rawPath, size)
+	return truncateOpenFileNoFollowOS(openFile, rawPath, size)
 }
 
 func readBoundedFile(r io.Reader, path string, maxBytes int64) ([]byte, error) {
@@ -260,10 +319,16 @@ func writeOwnerOnlyFileAtWithOps(path string, data []byte, ops ownerOnlyWriteOps
 	if rawPath == "" {
 		return errors.New("empty file path")
 	}
-	if _, _, err := splitRawPath(rawPath); err != nil {
+	rawDir, base, err := splitRawPath(rawPath)
+	if err != nil {
 		return err
 	}
-	return writeOwnerOnlyToTarget(rawParentDir(rawPath), rawPath, data, ops)
+	validatedDir, err := validateExistingSafeDirOS(rawDir, true)
+	if err != nil {
+		return err
+	}
+	targetPath := filepath.Join(validatedDir, base)
+	return writeOwnerOnlyToTarget(validatedDir, targetPath, data, ops)
 }
 
 func writeOwnerOnlyToTarget(dir, targetPath string, data []byte, ops ownerOnlyWriteOps) error {

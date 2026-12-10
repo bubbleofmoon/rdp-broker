@@ -95,6 +95,21 @@ func (s ClientStatusSnapshot) Redacted(r *obs.Redactor, privacy bool) ClientStat
 		r = &obs.Redactor{}
 	}
 	out := s
+	switch out.State {
+	case "", StateDisconnected, StateConnecting, StateConnected, StateError:
+	default:
+		out.State = "unknown"
+	}
+	switch out.LastErrorCategory {
+	case "", proto.ErrCatConfig, proto.ErrCatTCPDial, proto.ErrCatX224, proto.ErrCatCertPin,
+		proto.ErrCatTLS, proto.ErrCatSessionGrant, proto.ErrCatTransport,
+		proto.ErrCatSOCKS5Handshake, proto.ErrCatTargetUnreachable:
+	default:
+		out.LastErrorCategory = "unknown"
+	}
+	out.Version = r.StripSecrets(out.Version)
+	out.LogLevel = r.StripSecrets(out.LogLevel)
+	out.SessionIDHex = r.StripSecrets(out.SessionIDHex)
 	out.StateReason = r.RedactText(out.StateReason, privacy)
 	out.LastError = r.RedactText(out.LastError, privacy)
 	out.ServerAddr = r.MaskHostIf(out.ServerAddr, privacy)
@@ -108,20 +123,17 @@ func (s ClientStatusSnapshot) Redacted(r *obs.Redactor, privacy bool) ClientStat
 	if len(s.Streams) > 0 {
 		out.Streams = make([]StreamSnapshot, len(s.Streams))
 		copy(out.Streams, s.Streams)
-		if privacy {
-			for i := range out.Streams {
-				out.Streams[i].Target = r.MaskTarget(out.Streams[i].Target)
-			}
+		for i := range out.Streams {
+			out.Streams[i].Target = r.MaskHostIf(out.Streams[i].Target, privacy)
 		}
 	}
 	if len(s.RecentStreams) > 0 {
 		out.RecentStreams = make([]RecentStreamSnapshot, len(s.RecentStreams))
 		copy(out.RecentStreams, s.RecentStreams)
 		for i := range out.RecentStreams {
+			out.RecentStreams[i].Outcome = r.StripSecrets(out.RecentStreams[i].Outcome)
 			out.RecentStreams[i].Error = r.RedactText(out.RecentStreams[i].Error, privacy)
-			if privacy {
-				out.RecentStreams[i].Target = r.MaskTarget(out.RecentStreams[i].Target)
-			}
+			out.RecentStreams[i].Target = r.MaskHostIf(out.RecentStreams[i].Target, privacy)
 		}
 	}
 	return out

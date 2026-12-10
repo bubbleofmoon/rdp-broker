@@ -556,3 +556,59 @@ func TestAutostartTUIAttachUsesSnapshotAllowNonLoopbackSOCKS(t *testing.T) {
 		t.Fatalf("expected AllowNonLoopbackSOCKS=true on refreshed status and action, got %+v", newCalls)
 	}
 }
+
+func TestAutostartTUIAttachPromptsBeforePersistingNonLoopbackSOCKS(t *testing.T) {
+	t.Parallel()
+
+	for _, needsSave := range []bool{false, true} {
+		name := "nonloopback_only"
+		if needsSave {
+			name = "save_and_nonloopback"
+		}
+		t.Run(name, func(t *testing.T) {
+			fc := newFakeAttachClient(client.ClientStatusSnapshot{
+				State:                 client.StateConnected,
+				ServerAddr:            "203.0.113.10:3389",
+				SOCKSAddr:             "0.0.0.0:1085",
+				AllowNonLoopbackSOCKS: true,
+			})
+			mgr := &fakeAutostartManager{
+				status: autostart.Status{
+					Supported:     true,
+					Enabled:       false,
+					Backend:       "systemd --user",
+					NeedsSaveLink: needsSave,
+					SaveLinkPath:  "/home/alice/.config/rdp-broker/client.link",
+				},
+			}
+			m := NewModel(fc, Options{
+				TickInterval:  time.Millisecond,
+				NoUpdateCheck: true,
+				Autostart:     AutostartOptions{Manager: mgr},
+			})
+			m = driveAutostartCmd(t, m, m.Init())
+
+			prevCalls := len(mgr.calls)
+			next, cmd := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'b'}})
+			m = driveAutostartCmd(t, next.(Model), cmd)
+			if len(mgr.calls) != prevCalls {
+				t.Fatalf("ModeOn ran before [y/N] confirmation: %+v", mgr.calls[prevCalls:])
+			}
+			if !m.autostart.isConfirming() {
+				t.Fatalf("expected confirming phase, got %v", m.autostart.phase)
+			}
+			view := m.View()
+			if !strings.Contains(view, "0.0.0.0:1085") || !strings.Contains(view, "[y/N]") {
+				t.Fatalf("confirmation prompt missing bind address 0.0.0.0:1085 or [y/N]:\n%s", view)
+			}
+
+			// Confirm 'y' proceeds with ModeOn and sets AllowSave == needsSave.
+			next, yCmd := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'y'}})
+			m = driveAutostartCmd(t, next.(Model), yCmd)
+			after := mgr.calls[prevCalls:]
+			if len(after) != 1 || after[0].Mode != autostart.ModeOn || !after[0].AllowNonLoopbackSOCKS || after[0].AllowSave != needsSave {
+				t.Fatalf("unexpected confirmed Apply call: %+v", after)
+			}
+		})
+	}
+}

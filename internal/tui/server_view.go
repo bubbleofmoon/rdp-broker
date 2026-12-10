@@ -148,7 +148,11 @@ func (m ServerModel) renderLinkDrawer(redactor *obs.Redactor, innerW int) string
 	lines = append(lines, titleStyle.Render("Connection Link")+"  "+mutedStyle.Render(hint))
 
 	if m.hostEditing {
-		lines = append(lines, fmt.Sprintf("Public host[:port]: %s_", obs.SanitizeTerminal(m.hostInput)))
+		shownHost := obs.SanitizeTerminal(m.hostInput)
+		if m.privacy {
+			shownHost = strings.Repeat("*", len([]rune(shownHost)))
+		}
+		lines = append(lines, fmt.Sprintf("Public host[:port]: %s_", shownHost))
 		if m.linkError != "" {
 			lines = append(lines, formatDrawerError(m.linkError, redactor, m.privacy, innerW)...)
 		}

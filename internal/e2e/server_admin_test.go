@@ -277,10 +277,17 @@ func TestE2EServerAdminSinceSeqStateFileAndLeak(t *testing.T) {
 
 		base := "http://" + st.AdminAddr
 
-		// Backward-compatible unauthenticated loopback GET /api/v1/status.
-		respStatus, statusBody := adminGet(t, base+"/api/v1/status", "")
+		// Unauthenticated loopback GET /api/v1/status and /api/v1/logs reject with 401;
+		// per-boot Bearer token from RuntimeState authorizes both.
+		if respUnauth, _ := adminGet(t, base+"/api/v1/status", ""); respUnauth.StatusCode != http.StatusUnauthorized {
+			t.Fatalf("unauthenticated GET /api/v1/status = %d, want 401", respUnauth.StatusCode)
+		}
+		if respUnauthLogs, _ := adminGet(t, base+"/api/v1/logs", ""); respUnauthLogs.StatusCode != http.StatusUnauthorized {
+			t.Fatalf("unauthenticated GET /api/v1/logs = %d, want 401", respUnauthLogs.StatusCode)
+		}
+		respStatus, statusBody := adminGet(t, base+"/api/v1/status", st.Token)
 		if respStatus.StatusCode != http.StatusOK {
-			t.Fatalf("unauthenticated GET /api/v1/status = %d, want 200", respStatus.StatusCode)
+			t.Fatalf("authenticated GET /api/v1/status = %d, want 200", respStatus.StatusCode)
 		}
 		if strings.Contains(statusBody, string(testPSK)) || strings.Contains(statusBody, st.Token) {
 			t.Fatalf("status leaked secret: %s", statusBody)
@@ -291,7 +298,7 @@ func TestE2EServerAdminSinceSeqStateFileAndLeak(t *testing.T) {
 		srv.LogStore().Logger("server").Info("e2e-cursor-2", "psk", string(testPSK))
 		srv.LogStore().Logger("server").Info("e2e-cursor-3")
 
-		rAll, bodyAll := adminGet(t, base+"/api/v1/logs", "")
+		rAll, bodyAll := adminGet(t, base+"/api/v1/logs", st.Token)
 		if rAll.StatusCode != http.StatusOK {
 			t.Fatalf("GET /api/v1/logs = %d, want 200", rAll.StatusCode)
 		}
@@ -313,7 +320,7 @@ func TestE2EServerAdminSinceSeqStateFileAndLeak(t *testing.T) {
 			t.Fatalf("e2e-cursor-1 not found in logs: %+v", allEntries)
 		}
 
-		rPage, bodyPage := adminGet(t, base+"/api/v1/logs?since_seq="+strconv.FormatUint(cursor1, 10)+"&limit=1", "")
+		rPage, bodyPage := adminGet(t, base+"/api/v1/logs?since_seq="+strconv.FormatUint(cursor1, 10)+"&limit=1", st.Token)
 		if rPage.StatusCode != http.StatusOK {
 			t.Fatalf("GET /api/v1/logs?since_seq = %d, want 200", rPage.StatusCode)
 		}
@@ -435,7 +442,7 @@ func TestE2EServerAdminLogLevelLinkAndLeak(t *testing.T) {
 			t.Fatalf("unexpected POST /api/v1/log-level response: %q err=%v", string(lvlBody), err)
 		}
 
-		_, statusBody := adminGet(t, base+"/api/v1/status", "")
+		_, statusBody := adminGet(t, base+"/api/v1/status", st.Token)
 		if strings.Contains(statusBody, string(testPSK)) || strings.Contains(statusBody, "rdpbroker://") {
 			t.Fatalf("GET /api/v1/status leaked secret: %s", statusBody)
 		}
@@ -477,7 +484,7 @@ func TestE2EServerAdminLogLevelLinkAndLeak(t *testing.T) {
 		}
 
 		srv.LogStore().Logger("server").Info("e2e link redaction check", "link", linkOut.Link)
-		_, logsBody := adminGet(t, base+"/api/v1/logs", "")
+		_, logsBody := adminGet(t, base+"/api/v1/logs", st.Token)
 		if strings.Contains(logsBody, string(testPSK)) || strings.Contains(logsBody, "rdpbroker://") {
 			t.Fatalf("GET /api/v1/logs leaked secret/link: %s", logsBody)
 		}

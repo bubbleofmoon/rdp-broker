@@ -17,18 +17,14 @@ var relayBufPool = sync.Pool{
 	},
 }
 
-// RelayOptions configures optional idle-timeout and per-direction byte-count
-// callbacks for bidirectional stream relaying.
+// RelayOptions configures optional idle-timeout, post-EOF half-close drain
+// timeout, and per-direction byte-count callbacks for bidirectional stream
+// relaying.
 type RelayOptions struct {
-	IdleTimeout time.Duration
-	OnAToB      func(n int64)
-	OnBToA      func(n int64)
-}
-
-// Relay bidirectionally copies bytes between a and b, propagating half-close
-// (CloseWrite) in each direction when supported by the underlying connection.
-func Relay(a, b net.Conn) {
-	RelayOptions{}.Relay(a, b)
+	IdleTimeout      time.Duration
+	HalfCloseTimeout time.Duration
+	OnAToB           func(n int64)
+	OnBToA           func(n int64)
 }
 
 // RelayWithIdleTimeout bidirectionally copies bytes between a and b,
@@ -79,20 +75,46 @@ func (o RelayOptions) Relay(a, b net.Conn) {
 		}
 	}
 
+	var (
+		armHalfCloseOnce sync.Once
+		hcMu             sync.Mutex
+		hcTimer          *time.Timer
+	)
+	onFirstEOF := func() {
+		if o.HalfCloseTimeout <= 0 {
+			return
+		}
+		armHalfCloseOnce.Do(func() {
+			hcMu.Lock()
+			hcTimer = time.AfterFunc(o.HalfCloseTimeout, func() {
+				_ = a.Close()
+				_ = b.Close()
+			})
+			hcMu.Unlock()
+		})
+	}
+	defer func() {
+		hcMu.Lock()
+		if hcTimer != nil {
+			hcTimer.Stop()
+		}
+		hcMu.Unlock()
+	}()
+
 	var wg sync.WaitGroup
 	wg.Add(2)
 	go func() {
 		defer wg.Done()
-		relayHalf(b, a, bump, o.OnAToB)
+		relayHalf(b, a, bump, onFirstEOF, o.OnAToB)
 	}()
 	go func() {
 		defer wg.Done()
-		relayHalf(a, b, bump, o.OnBToA)
+		relayHalf(a, b, bump, onFirstEOF, o.OnBToA)
 	}()
 	wg.Wait()
 }
 
-func relayHalf(dst, src net.Conn, bump func(), onBytes func(int64)) {
+func relayHalf(dst, src net.Conn, bump, onFirstEOF func(), onBytes func(int64)) {
 	bufPtr := relayBufPool.Get().(*[]byte)
 	defer relayBufPool.Put(bufPtr)
 	buf := *bufPtr
@@ -118,6 +140,7 @@ func relayHalf(dst, src net.Conn, bump func(), onBytes func(int64)) {
 				_ = src.Close()
 				return
 			}
+			onFirstEOF()
 			if cw, ok := dst.(interface{ CloseWrite() error }); ok {
 				if err := cw.CloseWrite(); err != nil {
 					_ = dst.Close()

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/base64"
 	"encoding/hex"
+	"fmt"
 	"log/slog"
 	"strings"
 	"testing"
@@ -565,5 +566,126 @@ func TestRegisterLinkMalformedUserinfo(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestRegisterLinkBoundsSubSecretsAndDynamicCap(t *testing.T) {
+	t.Parallel()
+
+	// 1. Canonical rdpbroker:// links with varying hosts/ports must not accumulate in subSecrets.
+	r := &Redactor{}
+	const sharedPSK = "shared-server-psk-01"
+	r.RegisterLink(fmt.Sprintf("rdpbroker://%s@198.51.100.1:3389?pin=%064x", sharedPSK, 1), []byte(sharedPSK))
+	r.mu.RLock()
+	afterFirst := len(r.subSecrets)
+	r.mu.RUnlock()
+	for i := 1; i < maxDynamicLinkSecrets+32; i++ {
+		pin := fmt.Sprintf("%064x", i+1)
+		link := fmt.Sprintf("rdpbroker://%s@198.51.100.%d:%d?pin=%s", sharedPSK, (i%200)+1, 3389+i, pin)
+		r.RegisterLink(link, []byte(sharedPSK))
+	}
+	r.mu.RLock()
+	canonicalSubCount := len(r.subSecrets)
+	r.mu.RUnlock()
+	if canonicalSubCount != afterFirst {
+		t.Fatalf("canonical RegisterLink grew subSecrets from %d to %d across varying hosts", afterFirst, canonicalSubCount)
+	}
+
+	// 2. Malformed/unparsed links hit maxDynamicLinkSecrets cap.
+	r2 := &Redactor{}
+	for i := 0; i < maxDynamicLinkSecrets+32; i++ {
+		r2.RegisterLink(fmt.Sprintf("bad-link %04d", i), nil)
+	}
+	r2.mu.RLock()
+	gotLinks := len(r2.dynQueue)
+	r2.mu.RUnlock()
+	if gotLinks != maxDynamicLinkSecrets {
+		t.Fatalf("dynamicLinks = %d, want %d", gotLinks, maxDynamicLinkSecrets)
+	}
+
+	// 3. Keep the newest remote PSK redacted at capacity.
+	r3 := &Redactor{}
+	for i := 0; i < maxDynamicLinkSecrets; i++ {
+		psk := fmt.Sprintf("remote-psk-cap-%04d", i)
+		r3.RegisterDynamicLink(fmt.Sprintf("rdpbroker://%s@198.51.100.10:3389", psk), []byte(psk))
+	}
+	r3.mu.RLock()
+	atCapDyn := len(r3.dynQueue)
+	atCapSubs := len(r3.subSecrets)
+	r3.mu.RUnlock()
+	if atCapDyn != maxDynamicLinkSecrets {
+		t.Fatalf("at cap dynamicLinks = %d, want %d", atCapDyn, maxDynamicLinkSecrets)
+	}
+	for i := maxDynamicLinkSecrets; i < maxDynamicLinkSecrets+32; i++ {
+		psk := fmt.Sprintf("remote-psk-cap-%04d", i)
+		r3.RegisterDynamicLink(fmt.Sprintf("rdpbroker://%s@198.51.100.10:3389", psk), []byte(psk))
+	}
+	r3.mu.RLock()
+	gotDyn3 := len(r3.dynQueue)
+	subCount3 := len(r3.subSecrets)
+	r3.mu.RUnlock()
+	if gotDyn3 != maxDynamicLinkSecrets {
+		t.Fatalf("dynamicLinks = %d, want %d", gotDyn3, maxDynamicLinkSecrets)
+	}
+	if subCount3 != atCapSubs {
+		t.Fatalf("subSecrets grew past cap: got %d, want %d", subCount3, atCapSubs)
+	}
+	newest := fmt.Sprintf("remote-psk-cap-%04d", maxDynamicLinkSecrets+31)
+	if got := r3.StripSecrets("received " + newest); got != "received "+RedactedPlaceholder {
+		t.Fatalf("newest PSK was not redacted: %q", got)
+	}
+	oldest := "remote-psk-cap-0000"
+	if got := r3.StripSecrets(oldest); got != oldest {
+		t.Fatalf("evicted PSK still registered: %q", got)
+	}
+}
+
+func TestRegisterDynamicLinkEvictionPreservesStaticSecrets(t *testing.T) {
+	t.Parallel()
+	var r Redactor
+	const secret = "promoted-remote-psk"
+	r.RegisterDynamicLink("", []byte(secret))
+	r.RegisterSecretString(secret)
+	for i := range maxDynamicLinkSecrets {
+		r.RegisterDynamicLink("", []byte(fmt.Sprintf("remote-secret-%d", i)))
+	}
+	for _, representation := range secretRepresentations(secret) {
+		if got := r.StripSecrets(representation); got != RedactedPlaceholder {
+			t.Fatalf("static secret was evicted: %q", got)
+		}
+	}
+}
+
+func TestRedactEntryStripsSecretsInComponentAttrKeyAndNonNumericPort(t *testing.T) {
+	t.Parallel()
+
+	const sec = "top-secret-diag-token"
+	var r Redactor
+	r.RegisterSecretString(sec)
+
+	if got := r.MaskHost("example.com:" + sec); strings.Contains(got, sec) || got != "<redacted-host>" {
+		t.Fatalf("MaskHost(secret port) = %q, want <redacted-host>", got)
+	}
+	if got := r.MaskHost("example.com:nonnumeric"); got != "<redacted-host>:<redacted-port>" {
+		t.Fatalf("MaskHost(nonnumeric port) = %q, want <redacted-host>:<redacted-port>", got)
+	}
+	if got := r.MaskHost(":notaport"); got != ":<redacted-port>" {
+		t.Fatalf("MaskHost(:notaport) = %q", got)
+	}
+
+	entry := LogEntry{
+		Level:     "INFO-" + sec,
+		Component: "comp-" + sec,
+		Message:   "ok",
+		Attrs: []LogAttr{
+			{Key: "k-" + sec, Value: "v-" + sec},
+		},
+	}
+	for _, priv := range []bool{false, true} {
+		clean := r.RedactEntry(entry, priv)
+		if strings.Contains(clean.Level, sec) || strings.Contains(clean.Component, sec) ||
+			strings.Contains(clean.Attrs[0].Key, sec) || strings.Contains(clean.Attrs[0].Value, sec) {
+			t.Fatalf("RedactEntry(privacy=%v) leaked secret: %+v", priv, clean)
+		}
 	}
 }

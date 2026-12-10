@@ -655,3 +655,52 @@ func TestRemoteServerBackendLoopbackURLTokenlessAttach(t *testing.T) {
 		}
 	}
 }
+
+func TestRemoteServerBuildConnectionLinkValidatesAndCanonicalizes(t *testing.T) {
+	t.Parallel()
+
+	const tok = "link-validate-tok"
+	var replyLink string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/v1/link" {
+			adminapi.WriteJSON(w, http.StatusOK, map[string]string{
+				"link":        replyLink,
+				"public_host": "203.0.113.10:3389",
+			})
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer srv.Close()
+
+	b, err := NewRemoteServerBackend(adminapi.ClientConfig{
+		AdminAddr:     strings.TrimPrefix(srv.URL, "http://"),
+		Token:         tok,
+		ExplicitToken: true,
+	})
+	if err != nil {
+		t.Fatalf("NewRemoteServerBackend: %v", err)
+	}
+	defer b.Close()
+
+	for _, bad := range []string{
+		"",
+		"https://evil.example/payload",
+		"rdpbroker://secret@203.0.113.10:3389?pin=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\x1b]52;c;evil\x07",
+		strings.Repeat("a", 4100),
+	} {
+		replyLink = bad
+		if got, err := b.BuildConnectionLink(""); err == nil {
+			t.Fatalf("BuildConnectionLink(%q) succeeded with %q, want error", bad, got)
+		}
+	}
+
+	replyLink = "  rdpbroker://canon-psk@203.0.113.10:3389?pin=0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF  "
+	got, err := b.BuildConnectionLink("")
+	if err != nil {
+		t.Fatalf("BuildConnectionLink(valid) failed: %v", err)
+	}
+	if !strings.HasPrefix(got, "rdpbroker://") || strings.ContainsAny(got, " \x1b") {
+		t.Fatalf("BuildConnectionLink returned non-canonical link: %q", got)
+	}
+}

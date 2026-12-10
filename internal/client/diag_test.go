@@ -25,6 +25,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/bubbleofmoon/rdp-broker/internal/obs"
 	"github.com/bubbleofmoon/rdp-broker/internal/proto"
 	"github.com/bubbleofmoon/rdp-broker/internal/securefile"
 	"github.com/bubbleofmoon/rdp-broker/internal/transport"
@@ -572,5 +573,56 @@ func TestWriteDiagnosticBundleFilePersistenceAndSymlinkRejection(t *testing.T) {
 		if _, err := os.Lstat(danglingTarget); !errors.Is(err, os.ErrNotExist) {
 			t.Fatalf("dangling symlink target unexpectedly created: err=%v", err)
 		}
+	}
+}
+
+func TestDiagnosticBundleRedactsRemoteSnapshotEnumFields(t *testing.T) {
+	t.Parallel()
+	const secret = "registered-remote-secret"
+	var red obs.Redactor
+	red.RegisterSecretString(secret)
+	bundle := DiagnosticBundle{Snapshot: ClientStatusSnapshot{
+		State:             ConnectionState("state-" + secret),
+		LastErrorCategory: proto.ErrorCategory("category-" + secret),
+	}}
+	for _, privacy := range []bool{false, true} {
+		got := bundle.Redacted(&red, privacy).Snapshot
+		if strings.Contains(string(got.State), secret) || strings.Contains(string(got.LastErrorCategory), secret) {
+			t.Fatalf("privacy=%v: snapshot leaked a secret: %+v", privacy, got)
+		}
+	}
+}
+
+func TestDiagnosticBundleRedactedStripsAllBuildMetadataAndTargets(t *testing.T) {
+	t.Parallel()
+
+	const sec = "bundle-meta-secret-999"
+	var r obs.Redactor
+	r.RegisterSecretString(sec)
+
+	bundle := DiagnosticBundle{
+		Build: DiagnosticBuildInfo{
+			Version:   "v1.0.0-" + sec,
+			GoVersion: "go1.27-" + sec,
+			GOOS:      "linux-" + sec,
+			GOARCH:    "amd64-" + sec,
+		},
+		Snapshot: ClientStatusSnapshot{
+			Streams: []StreamSnapshot{
+				{ID: 1, Target: "internal.corp:" + sec},
+			},
+			RecentStreams: []RecentStreamSnapshot{
+				{Target: "db.corp:" + sec, Outcome: "ok-" + sec, Error: sec},
+			},
+		},
+	}
+
+	out := bundle.Redacted(&r, true)
+	encoded, err := json.Marshal(out)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(encoded), sec) {
+		t.Fatalf("DiagnosticBundle.Redacted leaked registered secret in payload:\n%s", string(encoded))
 	}
 }

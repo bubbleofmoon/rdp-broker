@@ -64,9 +64,6 @@ func TestWriteOwnerOnlyFileUnixApplies0600BeforeWriteAndFsyncsParentDir(t *testi
 			if err != nil {
 				t.Fatal(err)
 			}
-			if tc.name == "WriteOwnerOnlyFileAt" {
-				wantDir = dir
-			}
 			if syncedDir != wantDir {
 				t.Fatalf("syncedDir = %q, want %q", syncedDir, wantDir)
 			}

@@ -3,10 +3,11 @@ package cli
 import (
 	"bytes"
 	"flag"
-	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/bubbleofmoon/rdp-broker/internal/securefile"
 )
 
 func TestResolvePSKPrecedenceAndFileErrors(t *testing.T) {
@@ -77,7 +78,7 @@ func TestResolvePSKPrecedenceAndFileErrors(t *testing.T) {
 	t.Run("file_overrides_flag_and_env_and_trims_trailing_whitespace", func(t *testing.T) {
 		t.Setenv(EnvPSK, "from-env")
 		path := filepath.Join(t.TempDir(), "psk.txt")
-		if err := os.WriteFile(path, []byte("from-file-secret \t\r\n\n"), 0o600); err != nil {
+		if err := securefile.WriteOwnerOnlyFile(path, []byte("from-file-secret \t\r\n\n")); err != nil {
 			t.Fatal(err)
 		}
 		got, err := ResolvePSK(path, "from-flag", true)
@@ -100,7 +101,7 @@ func TestResolvePSKPrecedenceAndFileErrors(t *testing.T) {
 	t.Run("empty_or_whitespace_psk_file_fails", func(t *testing.T) {
 		for _, raw := range []string{"", "\n", "  \t\r\n"} {
 			path := filepath.Join(t.TempDir(), "empty.psk")
-			if err := os.WriteFile(path, []byte(raw), 0o600); err != nil {
+			if err := securefile.WriteOwnerOnlyFile(path, []byte(raw)); err != nil {
 				t.Fatal(err)
 			}
 			if _, err := ResolvePSK(path, "", false); err == nil {

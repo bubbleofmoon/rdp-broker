@@ -12,6 +12,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/bubbleofmoon/rdp-broker/internal/adminapi"
 )
 
 func TestClientConfigValidate(t *testing.T) {
@@ -578,5 +580,177 @@ func TestClientConfigRejectsBadServerAndSOCKSAndMasksNonLoopbackSOCKS(t *testing
 	masked := snap.Redacted(nil, true)
 	if masked.SOCKSAddr == "0.0.0.0:1080" || !strings.HasSuffix(masked.SOCKSAddr, ":1080") {
 		t.Fatalf("Redacted(privacy=true).SOCKSAddr = %q, want masked IP with :1080", masked.SOCKSAddr)
+	}
+}
+
+type clientTransientAcceptListener struct {
+	net.Listener
+	errsRemaining atomic.Int32
+	acceptedOnce  sync.Once
+	acceptedCh    chan struct{}
+}
+
+func (l *clientTransientAcceptListener) Accept() (net.Conn, error) {
+	if l.errsRemaining.Add(-1) >= 0 {
+		return nil, errors.New("simulated EMFILE transient accept failure")
+	}
+	conn, err := l.Listener.Accept()
+	if err == nil && l.acceptedCh != nil {
+		l.acceptedOnce.Do(func() { close(l.acceptedCh) })
+	}
+	return conn, err
+}
+
+func TestClientStartWarnsOnShortPSK(t *testing.T) {
+	t.Parallel()
+
+	const shortPSK = "tiny-psk"
+	var logBuf bytes.Buffer
+	c := New(Config{
+		ServerAddr: "127.0.0.1:1",
+		SOCKSAddr:  "127.0.0.1:0",
+		PSK:        []byte(shortPSK),
+		Insecure:   true,
+		Logger:     log.New(&logBuf, "", 0),
+	})
+	if err := c.Start(); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	_ = c.Close()
+
+	logs := logBuf.String()
+	if !strings.Contains(logs, "shorter than recommended minimum") {
+		t.Fatalf("expected short-PSK warning in logs, got:\n%s", logs)
+	}
+	if strings.Contains(logs, shortPSK) {
+		t.Fatalf("short PSK value leaked in warning logs:\n%s", logs)
+	}
+}
+
+type terminalAcceptListener struct {
+	net.Listener
+	err   error
+	calls atomic.Int32
+}
+
+func (l *terminalAcceptListener) Accept() (net.Conn, error) {
+	l.calls.Add(1)
+	return nil, l.err
+}
+
+func testTerminalAcceptError(t *testing.T, acceptErr error) {
+	t.Parallel()
+	ln := &terminalAcceptListener{err: &net.OpError{Op: "accept", Net: "tcp", Err: acceptErr}}
+	srv := New(Config{PSK: []byte("terminal-accept-test")})
+	t.Cleanup(func() { _ = srv.Close() })
+	srv.wg.Add(1)
+	go func() {
+		defer srv.wg.Done()
+		srv.acceptLoop(ln)
+	}()
+	select {
+	case <-srv.Done():
+	case <-time.After(3 * time.Second):
+		t.Fatal("terminal Accept error did not signal shutdown")
+	}
+	if err := srv.Err(); !errors.Is(err, acceptErr) {
+		t.Fatalf("Err() = %v, want %v", err, acceptErr)
+	}
+	if calls := ln.calls.Load(); calls != 1 {
+		t.Fatalf("Accept called %d times, want 1", calls)
+	}
+}
+
+func TestClientDoneReportsUnexpectedListenerClose(t *testing.T) {
+	t.Parallel()
+	c := New(Config{ServerAddr: "127.0.0.1:1", SOCKSAddr: "127.0.0.1:0", PSK: []byte("test-psk"), Insecure: true})
+	t.Cleanup(func() { _ = c.Close() })
+	if err := c.Start(); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.ln.Close(); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-c.Done():
+	case <-time.After(3 * time.Second):
+		t.Fatal("client did not stop after its listener closed")
+	}
+	if err := c.Err(); !errors.Is(err, net.ErrClosed) {
+		t.Fatalf("Client.Err() = %v, want net.ErrClosed", err)
+	}
+}
+
+func TestClientAcceptLoopRetriesTransientNonTimeoutError(t *testing.T) {
+	t.Parallel()
+
+	rawLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	wrapped := &clientTransientAcceptListener{
+		Listener:   rawLn,
+		acceptedCh: make(chan struct{}),
+	}
+	wrapped.errsRemaining.Store(13)
+
+	var logBuf bytes.Buffer
+	c := New(Config{
+		ServerAddr: "127.0.0.1:1",
+		SOCKSAddr:  "127.0.0.1:0",
+		PSK:        []byte("0123456789abcdef-strong-psk"),
+		Insecure:   true,
+		Logger:     log.New(&logBuf, "", 0),
+	})
+	c.wg.Add(1)
+	go func() {
+		defer c.wg.Done()
+		c.acceptLoop(wrapped)
+	}()
+
+	conn, err := net.DialTimeout("tcp", rawLn.Addr().String(), 2*time.Second)
+	if err != nil {
+		_ = rawLn.Close()
+		_ = c.Close()
+		t.Fatalf("Dial after transient Accept error: %v", err)
+	}
+	select {
+	case <-wrapped.acceptedCh:
+	case <-time.After(15 * time.Second):
+		_ = conn.Close()
+		_ = rawLn.Close()
+		_ = c.Close()
+		t.Fatal("timed out waiting for acceptLoop to accept after transient Accept errors")
+	}
+	_ = conn.Close()
+	_ = rawLn.Close()
+	_ = c.Close()
+
+	if !strings.Contains(logBuf.String(), "SOCKS5 Accept error; retrying") {
+		t.Fatalf("expected retry warning log, got:\n%s", logBuf.String())
+	}
+}
+
+func TestVerifyLoopbackListenerAddr(t *testing.T) {
+	t.Parallel()
+
+	for _, okAddr := range []net.Addr{
+		&net.TCPAddr{IP: net.ParseIP("127.0.0.1"), Port: 1080},
+		&net.TCPAddr{IP: net.ParseIP("::1"), Port: 1080},
+		&net.TCPAddr{IP: net.ParseIP("::ffff:127.0.0.1"), Port: 1080},
+	} {
+		if err := adminapi.VerifyLoopbackListenerAddr(okAddr); err != nil {
+			t.Fatalf("VerifyLoopbackListenerAddr(%v) = %v, want nil", okAddr, err)
+		}
+	}
+	for _, badAddr := range []net.Addr{
+		nil,
+		&net.TCPAddr{IP: net.ParseIP("192.0.2.50"), Port: 1080},
+		&net.TCPAddr{IP: net.IPv4zero, Port: 1080},
+		&net.TCPAddr{IP: net.IPv6zero, Port: 1080},
+	} {
+		if err := adminapi.VerifyLoopbackListenerAddr(badAddr); err == nil {
+			t.Fatalf("VerifyLoopbackListenerAddr(%v) = nil, want error", badAddr)
+		}
 	}
 }

@@ -15,6 +15,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode/utf8"
 )
 
 // DefaultRingCapacity is the default number of recent structured log entries
@@ -52,7 +53,9 @@ type LogEntry struct {
 // Clone returns a deep copy of the LogEntry so callers cannot mutate shared slices.
 func (e LogEntry) Clone() LogEntry {
 	out := e
-	if len(e.Attrs) > 0 {
+	if len(e.Attrs) == 0 {
+		out.Attrs = nil
+	} else {
 		out.Attrs = slices.Clone(e.Attrs)
 	}
 	return out
@@ -118,23 +121,38 @@ type subscriber struct {
 	dropped atomic.Uint64
 }
 
+const (
+	// DefaultMaxRetainedBytes bounds total buffered LogStore string/attr memory.
+	DefaultMaxRetainedBytes = 8 * 1024 * 1024
+
+	maxLogLevelBytes     = 32
+	maxLogComponentBytes = 128
+	maxLogMessageBytes   = 4096
+	maxLogAttrsCount     = 32
+	maxLogAttrKeyBytes   = 128
+	maxLogAttrValBytes   = 1024
+)
+
 // LogStore is a thread-safe bounded log ring buffer with dynamic level control,
 // non-blocking subscriber fan-out, and optional plain-text output.
 type LogStore struct {
 	levelVar slog.LevelVar
 	redactor *Redactor
 
-	mu          sync.RWMutex
-	buf         []LogEntry
-	cap         int
-	head        int
-	count       int
-	nextSeq     uint64
-	monotonic   bool
-	subs        map[uint64]*subscriber
-	nextSubID   uint64
-	plainWriter io.Writer
-	plainLogger *log.Logger
+	mu               sync.RWMutex
+	buf              []LogEntry
+	entryBytes       []int
+	retainedBytes    int
+	maxRetainedBytes int
+	cap              int
+	head             int
+	count            int
+	nextSeq          uint64
+	monotonic        bool
+	subs             map[uint64]*subscriber
+	nextSubID        uint64
+	plainWriter      io.Writer
+	plainLogger      *log.Logger
 
 	outMu   sync.Mutex
 	dropped atomic.Uint64
@@ -157,13 +175,15 @@ func NewLogStore(opts LogStoreOptions) *LogStore {
 		}
 	}
 	s := &LogStore{
-		redactor:    red,
-		buf:         make([]LogEntry, capacity),
-		cap:         capacity,
-		monotonic:   true,
-		subs:        make(map[uint64]*subscriber),
-		plainWriter: opts.PlainWriter,
-		plainLogger: opts.PlainLogger,
+		redactor:         red,
+		buf:              make([]LogEntry, capacity),
+		entryBytes:       make([]int, capacity),
+		maxRetainedBytes: DefaultMaxRetainedBytes,
+		cap:              capacity,
+		monotonic:        true,
+		subs:             make(map[uint64]*subscriber),
+		plainWriter:      opts.PlainWriter,
+		plainLogger:      opts.PlainLogger,
 	}
 	s.levelVar.Set(lvl)
 	return s
@@ -425,15 +445,77 @@ func (s *LogStore) IngestRemote(entries ...LogEntry) {
 	}
 }
 
-func (s *LogStore) appendLocked(entry LogEntry) {
-	if s.count < s.cap {
-		idx := (s.head + s.count) % s.cap
-		s.buf[idx] = entry
-		s.count++
-	} else {
-		s.buf[s.head] = entry
-		s.head = (s.head + 1) % s.cap
+func clampUTF8String(s string, maxBytes int) string {
+	if len(s) <= maxBytes {
+		return s
 	}
+	cut := maxBytes
+	for cut > 0 && !utf8.RuneStart(s[cut]) {
+		cut--
+	}
+	return strings.Clone(s[:cut])
+}
+
+func boundLogEntry(entry LogEntry) LogEntry {
+	entry.Level = clampUTF8String(entry.Level, maxLogLevelBytes)
+	entry.Component = clampUTF8String(entry.Component, maxLogComponentBytes)
+	entry.Message = clampUTF8String(entry.Message, maxLogMessageBytes)
+	if len(entry.Attrs) == 0 {
+		entry.Attrs = nil
+	} else if len(entry.Attrs) > maxLogAttrsCount {
+		trimmed := make([]LogAttr, maxLogAttrsCount)
+		copy(trimmed, entry.Attrs[:maxLogAttrsCount])
+		entry.Attrs = trimmed
+	} else if cap(entry.Attrs) > len(entry.Attrs) {
+		exact := make([]LogAttr, len(entry.Attrs))
+		copy(exact, entry.Attrs)
+		entry.Attrs = exact
+	}
+	for i := range entry.Attrs {
+		if len(entry.Attrs[i].Key) > maxLogAttrKeyBytes {
+			entry.Attrs[i].Key = clampUTF8String(entry.Attrs[i].Key, maxLogAttrKeyBytes)
+		}
+		if len(entry.Attrs[i].Value) > maxLogAttrValBytes {
+			entry.Attrs[i].Value = clampUTF8String(entry.Attrs[i].Value, maxLogAttrValBytes)
+		}
+	}
+	return entry
+}
+
+func computeLogEntryBytes(entry LogEntry) int {
+	n := len(entry.Level) + len(entry.Component) + len(entry.Message) + 64
+	for _, a := range entry.Attrs {
+		n += len(a.Key) + len(a.Value) + 32
+	}
+	return n
+}
+
+func (s *LogStore) appendLocked(entry LogEntry) {
+	entry = boundLogEntry(entry)
+	nb := computeLogEntryBytes(entry)
+	if s.count == s.cap {
+		s.retainedBytes -= s.entryBytes[s.head]
+		s.buf[s.head] = LogEntry{}
+		s.entryBytes[s.head] = 0
+		s.head = (s.head + 1) % s.cap
+		s.count--
+	}
+	budget := s.maxRetainedBytes
+	if budget <= 0 {
+		budget = DefaultMaxRetainedBytes
+	}
+	for s.retainedBytes+nb > budget && s.count > 0 {
+		s.retainedBytes -= s.entryBytes[s.head]
+		s.buf[s.head] = LogEntry{}
+		s.entryBytes[s.head] = 0
+		s.head = (s.head + 1) % s.cap
+		s.count--
+	}
+	idx := (s.head + s.count) % s.cap
+	s.buf[idx] = entry
+	s.entryBytes[idx] = nb
+	s.retainedBytes += nb
+	s.count++
 	for _, sub := range s.subs {
 		select {
 		case sub.ch <- entry.Clone():

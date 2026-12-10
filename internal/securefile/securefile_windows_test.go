@@ -764,14 +764,15 @@ func TestWriteOwnerOnlyFileAtWindowsDACLAndArbitraryParent(t *testing.T) {
 		t.Fatalf("CreateWellKnownSid(Users): %v", err)
 	}
 
-	// Non-private parent granting BUILTIN\Users write/read access: WriteOwnerOnlyFileAt
-	// does not reject or mutate the parent directory, while the written file gets a
-	// protected owner-only DACL.
-	dir := filepath.Join(t.TempDir(), "users-write-parent")
+	// Non-private parent granting BUILTIN\Users read+execute only: WriteOwnerOnlyFileAt
+	// accepts read-only shared parents without mutating the parent DACL, while the
+	// written file receives a protected owner-only DACL. Untrusted write parents
+	// (BUILTIN\Users GENERIC_ALL) and junctions are rejected.
+	dir := filepath.Join(t.TempDir(), "users-ro-parent")
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	setTestCustomDirDACL(t, dir, ownerSID, usersSID, windows.GENERIC_ALL)
+	setTestCustomDirDACL(t, dir, ownerSID, usersSID, windows.FILE_GENERIC_READ|windows.FILE_GENERIC_EXECUTE)
 
 	target := filepath.Join(dir, "diag.json")
 	if err := securefile.WriteOwnerOnlyFileAt(target, []byte("first")); err != nil {
@@ -799,6 +800,24 @@ func TestWriteOwnerOnlyFileAtWindowsDACLAndArbitraryParent(t *testing.T) {
 	}
 	if string(got) != "second" {
 		t.Fatalf("content = %q, want %q", got, "second")
+	}
+
+	writableDir := filepath.Join(t.TempDir(), "users-rw-parent")
+	if err := os.MkdirAll(writableDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	setTestCustomDirDACL(t, writableDir, ownerSID, usersSID, windows.GENERIC_ALL)
+	if err := securefile.WriteOwnerOnlyFileAt(filepath.Join(writableDir, "diag.json"), []byte("bad")); err == nil {
+		t.Fatal("WriteOwnerOnlyFileAt succeeded inside BUILTIN\\Users writable parent, want error")
+	}
+
+	juncDir := filepath.Join(t.TempDir(), "junc-parent")
+	if out, err := exec.Command("cmd", "/c", "mklink", "/J", juncDir, dir).CombinedOutput(); err == nil {
+		if err := securefile.WriteOwnerOnlyFileAt(filepath.Join(juncDir, "diag.json"), []byte("bad")); err == nil {
+			t.Fatal("WriteOwnerOnlyFileAt succeeded inside junction parent, want error")
+		}
+	} else {
+		t.Logf("mklink /J unavailable: %v (%s)", err, strings.TrimSpace(string(out)))
 	}
 }
 
@@ -1207,5 +1226,88 @@ func TestOpenOwnerOnlyAppendFileWindowsDACL(t *testing.T) {
 		if _, err := os.Lstat(danglingTarget); !errors.Is(err, os.ErrNotExist) {
 			t.Fatalf("dangling target unexpectedly created: err=%v", err)
 		}
+	}
+}
+
+func TestToWinLongPathRejectsTraversalAndDeviceNamespaces(t *testing.T) {
+	t.Parallel()
+
+	for _, bad := range []string{
+		"",
+		"C:\\temp\\bad\x00.txt",
+		`\??\C:\Windows\System32`,
+		`/??/C:/Windows/System32`,
+		`\\.\PhysicalDrive0`,
+		`//./PhysicalDrive0`,
+		`/?/C:/temp`,
+		`//?/C:/temp`,
+		`\\?\C:\temp\..\other`,
+		`\\?\C:\temp\.\other`,
+		`\\?\C:/temp/file.txt`,
+		`\\?\C:relative.txt`,
+		`\\?\GLOBALROOT\Device\HarddiskVolume1`,
+		`\\?\UNC\server`,
+		`\\?\UNC\server\share\..\escape`,
+		`\\?\Volume{not-a-guid}\foo`,
+	} {
+		if got, err := securefile.ToWinLongPath(bad); err == nil {
+			t.Fatalf("ToWinLongPath(%q) = %q, want error", bad, got)
+		}
+	}
+
+	for _, okPath := range []string{
+		`\\?\C:\valid\sub\file.dat`,
+		`\\?\UNC\server\share\sub\file.dat`,
+		`\\?\Volume{12345678-1234-1234-1234-123456789abc}\sub\file.dat`,
+	} {
+		if got, err := securefile.ToWinLongPath(okPath); err != nil || got != okPath {
+			t.Fatalf("ToWinLongPath(%q) = (%q, %v), want (%q, nil)", okPath, got, err, okPath)
+		}
+	}
+}
+
+func TestAcquireFileLockSetsProtectedOwnerOnlyDACLOnWindows(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	lockPath := filepath.Join(dir, "new.lock")
+	l, err := securefile.AcquireFileLock(lockPath)
+	if err != nil {
+		t.Fatalf("AcquireFileLock: %v", err)
+	}
+	defer func() { _ = l.Release() }()
+
+	sd, err := windows.GetNamedSecurityInfo(lockPath, windows.SE_FILE_OBJECT, windows.DACL_SECURITY_INFORMATION)
+	if err != nil {
+		t.Fatalf("GetNamedSecurityInfo(%q): %v", lockPath, err)
+	}
+	ctrl, _, err := sd.Control()
+	if err != nil {
+		t.Fatalf("sd.Control: %v", err)
+	}
+	if ctrl&windows.SE_DACL_PROTECTED == 0 {
+		t.Fatalf("lock file %q missing SE_DACL_PROTECTED", lockPath)
+	}
+
+	usersSID, err := windows.CreateWellKnownSid(windows.WinBuiltinUsersSid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if daclContainsSID(t, lockPath, usersSID) {
+		t.Fatalf("lock file %q unexpectedly grants access to BUILTIN\\Users", lockPath)
+	}
+
+	// Preexisting lock with inherited/permissive DACL must fail closed.
+	unprotectedLock := filepath.Join(dir, "legacy.lock")
+	if err := os.WriteFile(unprotectedLock, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	tu, err := windows.GetCurrentProcessToken().GetTokenUser()
+	if err != nil {
+		t.Fatal(err)
+	}
+	setTestCustomDirDACL(t, unprotectedLock, tu.User.Sid, usersSID, windows.GENERIC_ALL)
+	if _, err := securefile.AcquireFileLock(unprotectedLock); !errors.Is(err, securefile.ErrInsecurePermissions) {
+		t.Fatalf("AcquireFileLock(unprotected preexisting) = %v, want ErrInsecurePermissions", err)
 	}
 }

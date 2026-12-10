@@ -8,6 +8,8 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+
+	"github.com/bubbleofmoon/rdp-broker/internal/securefile"
 )
 
 func TestResolveAdminTokenFromFlagSet(t *testing.T) {
@@ -50,7 +52,7 @@ func TestResolveAdminTokenFromFlagSet(t *testing.T) {
 		}
 
 		tokPath := filepath.Join(t.TempDir(), "adm.tok")
-		if err := os.WriteFile(tokPath, []byte("file-tok\r\n"), 0o600); err != nil {
+		if err := securefile.WriteOwnerOnlyFile(tokPath, []byte("file-tok\r\n")); err != nil {
 			t.Fatal(err)
 		}
 		fsFile := flag.NewFlagSet("test", flag.ContinueOnError)
@@ -67,7 +69,7 @@ func TestResolveAdminTokenFromFlagSet(t *testing.T) {
 
 	t.Run("errors_on_empty_or_missing_token_file", func(t *testing.T) {
 		emptyPath := filepath.Join(t.TempDir(), "empty.tok")
-		if err := os.WriteFile(emptyPath, []byte("  \n"), 0o600); err != nil {
+		if err := securefile.WriteOwnerOnlyFile(emptyPath, []byte("  \n")); err != nil {
 			t.Fatal(err)
 		}
 		if _, _, err := ResolveAdminTokenFromFlagSet(nil, emptyPath, ""); err == nil {
@@ -103,7 +105,7 @@ func TestResolveAdminTokenFromFlagSet(t *testing.T) {
 		}
 
 		tokPath := filepath.Join(t.TempDir(), "adm-spaces.tok")
-		if err := os.WriteFile(tokPath, []byte("  \t file-tok \r\n "), 0o600); err != nil {
+		if err := securefile.WriteOwnerOnlyFile(tokPath, []byte("  \t file-tok \r\n ")); err != nil {
 			t.Fatal(err)
 		}
 		fsFile, fileVal, tokVal := parse("-admin-token-file", tokPath)
@@ -193,7 +195,7 @@ func TestResolveAdminTokenRejectsWhitespaceAndSymlinks(t *testing.T) {
 	t.Run("symlink_secret_file_rejected", func(t *testing.T) {
 		dir := t.TempDir()
 		realPath := filepath.Join(dir, "real.tok")
-		if err := os.WriteFile(realPath, []byte("secret-token\n"), 0o600); err != nil {
+		if err := securefile.WriteOwnerOnlyFile(realPath, []byte("secret-token\n")); err != nil {
 			t.Fatal(err)
 		}
 		symPath := filepath.Join(dir, "sym.tok")
@@ -210,4 +212,56 @@ func TestResolveAdminTokenRejectsWhitespaceAndSymlinks(t *testing.T) {
 			t.Fatal("expected symlinked -admin-token-file to be rejected")
 		}
 	})
+
+	t.Run("permissive_secret_files_rejected", func(t *testing.T) {
+		dir := t.TempDir()
+		badPath := filepath.Join(dir, "bad.tok")
+		if err := os.WriteFile(badPath, []byte("too-open-secret\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if runtime.GOOS != "windows" {
+			_ = os.Chmod(badPath, 0o644)
+		}
+		fs := flag.NewFlagSet("perm", flag.ContinueOnError)
+		fTok := fs.String("admin-token", "", "")
+		fFile := fs.String("admin-token-file", "", "")
+		if err := fs.Parse([]string{"-admin-token-file", badPath}); err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := ResolveAdminTokenFromFlagSet(fs, *fFile, *fTok); !errors.Is(err, securefile.ErrInsecurePermissions) {
+			t.Fatalf("ResolveAdminTokenFromFlagSet(permissive file) = %v, want ErrInsecurePermissions", err)
+		}
+		if _, _, err := ResolveServerAdminTokenFromFlagSet(fs, *fFile, *fTok); !errors.Is(err, securefile.ErrInsecurePermissions) {
+			t.Fatalf("ResolveServerAdminTokenFromFlagSet(permissive file) = %v, want ErrInsecurePermissions", err)
+		}
+	})
+}
+
+func TestSanitizeFlagSetOutputRedactsErrorAndOutput(t *testing.T) {
+	t.Parallel()
+
+	const cliSecret = "cli-inline-secret-9876"
+	fs := flag.NewFlagSet("test", flag.ContinueOnError)
+	var rawBuf strings.Builder
+	fs.SetOutput(&rawBuf)
+	_ = fs.String("admin-token", "", "")
+	var port int
+	fs.IntVar(&port, "port", 0, "")
+
+	parseErr := fs.Parse([]string{"-admin-token", cliSecret, "-port", cliSecret})
+	if parseErr == nil {
+		t.Fatal("expected parse error for non-int port")
+	}
+
+	var cleanOut strings.Builder
+	sanitizedErr := SanitizeFlagSetOutput(parseErr, rawBuf.String(), &cleanOut, cliSecret)
+	if sanitizedErr == nil {
+		t.Fatal("expected non-nil sanitized error")
+	}
+	if strings.Contains(cleanOut.String(), cliSecret) {
+		t.Fatalf("SanitizeFlagSetOutput leaked secret in flag output: %q", cleanOut.String())
+	}
+	if strings.Contains(sanitizedErr.Error(), cliSecret) {
+		t.Fatalf("SanitizeFlagSetOutput leaked secret in returned error: %q", sanitizedErr.Error())
+	}
 }

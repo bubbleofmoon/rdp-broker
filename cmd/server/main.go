@@ -1,12 +1,14 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"flag"
 	"fmt"
 	"io"
 	"log"
+	"net"
 	"os"
 	"os/signal"
 	"strings"
@@ -32,6 +34,7 @@ const (
 type serverRunnerDeps struct {
 	runTUI     func(context.Context, tui.ServerBackend, tui.Options) error
 	runUpdater func(context.Context, updater.Options, io.Writer, string) error
+	listenTCP  func(network, address string) (net.Listener, error)
 }
 
 func (d serverRunnerDeps) tuiRunner() func(context.Context, tui.ServerBackend, tui.Options) error {
@@ -66,12 +69,12 @@ type serverCLIOptions struct {
 	AlreadyRunning      *adminapi.RuntimeState
 }
 
-func liveRunningServerState(statePath string) (adminapi.RuntimeState, bool) {
+func liveRunningServerState(statePath string) (adminapi.RuntimeState, bool, error) {
 	st, err := adminapi.LookupLiveRuntimeState(statePath)
-	if err != nil {
-		return adminapi.RuntimeState{}, false
+	if errors.Is(err, adminapi.ErrNoRuntimeState) || errors.Is(err, adminapi.ErrStaleRuntimeState) {
+		return adminapi.RuntimeState{}, false, nil
 	}
-	return st, true
+	return st, err == nil, err
 }
 
 func formatAlreadyRunningHint(st adminapi.RuntimeState) string {
@@ -91,9 +94,8 @@ func parseServerArgs(args []string, errOut io.Writer) (server.Config, error) {
 
 func parseServerCLI(args []string, errOut io.Writer) (serverCLIOptions, error) {
 	fs := flag.NewFlagSet("rdp-broker-server", flag.ContinueOnError)
-	if errOut != nil {
-		fs.SetOutput(errOut)
-	}
+	var flagOut bytes.Buffer
+	fs.SetOutput(&flagOut)
 	listenAddr := fs.String("listen", ":3389", "TCP listen address")
 	publicHost := fs.String("public-host", "", "Optional public host[:port] advertised in status and rdpbroker:// share links")
 	fallbackAddr := fs.String("fallback", "127.0.0.1:33890", "Real xrdp decoy backend for active probes")
@@ -117,7 +119,7 @@ func parseServerCLI(args []string, errOut io.Writer) (serverCLIOptions, error) {
 	doUpdate := fs.Bool("update", false, "Check GitHub Releases and self-update the binary, then exit")
 	noUpdateCheck := fs.Bool("no-update-check", false, "Disable automatic GitHub release check on interactive TUI startup")
 	if err := fs.Parse(args); err != nil {
-		return serverCLIOptions{}, err
+		return serverCLIOptions{}, cli.SanitizeFlagSetOutput(err, flagOut.String(), errOut, *pskStr, *adminToken)
 	}
 	if *showVersion {
 		return serverCLIOptions{Version: true}, nil
@@ -147,7 +149,7 @@ func parseServerCLI(args []string, errOut io.Writer) (serverCLIOptions, error) {
 		return serverCLIOptions{}, err
 	}
 
-	resolvedAdminToken, tokenExplicit, err := cli.ResolveAdminTokenFromFlagSet(fs, *adminTokenFile, *adminToken)
+	resolvedAdminToken, tokenExplicit, err := cli.ResolveServerAdminTokenFromFlagSet(fs, *adminTokenFile, *adminToken)
 	if err != nil {
 		return serverCLIOptions{}, err
 	}
@@ -228,10 +230,12 @@ func parseServerCLI(args []string, errOut io.Writer) (serverCLIOptions, error) {
 			checkStatePath = defaultState
 		}
 	}
-	psk, err := cli.ResolvePSKFromFlagSet(fs, *pskFile, *pskStr)
+	psk, err := cli.ResolveServerPSKFromFlagSet(fs, *pskFile, *pskStr)
 	if err != nil {
 		if len(visited) == 0 {
-			if st, live := liveRunningServerState(checkStatePath); live {
+			if st, live, stateErr := liveRunningServerState(checkStatePath); stateErr != nil {
+				return serverCLIOptions{}, stateErr
+			} else if live {
 				return serverCLIOptions{
 					AlreadyRunning: &st,
 					CheckStatePath: checkStatePath,
@@ -312,19 +316,19 @@ func runServer(args []string, stdout, stderr io.Writer, sigCh <-chan os.Signal) 
 }
 
 func runServerWithDeps(args []string, stdout, stderr io.Writer, sigCh <-chan os.Signal, deps serverRunnerDeps) int {
-	updater.CleanupOldBinary("")
 	opts, err := parseServerCLI(args, stderr)
 	if err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return 0
 		}
-		fmt.Fprintf(stderr, "init: %s\n", cli.SanitizeError(nil, "", err))
+		fmt.Fprintf(stderr, "init: %s\n", cli.SanitizeStartupError(err))
 		return 1
 	}
 	if opts.Version {
 		fmt.Fprintln(stdout, version.Format("rdp-broker-server"))
 		return 0
 	}
+	updater.CleanupOldBinary("")
 	if opts.Update {
 		return runServerUpdate(stdout, stderr, sigCh, deps)
 	}
@@ -370,7 +374,10 @@ func runServerWithDeps(args []string, stdout, stderr io.Writer, sigCh <-chan os.
 		return 0
 	}
 
-	if st, live := liveRunningServerState(opts.CheckStatePath); live {
+	if st, live, err := liveRunningServerState(opts.CheckStatePath); err != nil {
+		fmt.Fprintf(stderr, "state: %s\n", sanitizeServerErr(nil, err))
+		return 1
+	} else if live {
 		fmt.Fprintln(stderr, formatAlreadyRunningHint(st))
 		return 1
 	}
@@ -388,6 +395,7 @@ func runServerWithDeps(args []string, stdout, stderr io.Writer, sigCh <-chan os.
 	store.Redactor().RegisterSecret(opts.Config.PSK)
 	store.Redactor().RegisterSecretString(opts.Config.AdminToken)
 	opts.Config.LogStore = store
+	opts.Config.ListenTCP = deps.listenTCP
 
 	srv, err := server.New(opts.Config)
 	if err != nil {
@@ -402,7 +410,7 @@ func runServerWithDeps(args []string, stdout, stderr io.Writer, sigCh <-chan os.
 
 	exitCode := 0
 	if useTUI {
-		ctx, cancel := cli.SignalContext(sigCh)
+		ctx, cancel := cli.SignalOrDoneContext(sigCh, srv.Done())
 		if err := deps.tuiRunner()(ctx, tui.NewLocalServerBackend(srv), tui.Options{
 			Output:        stdout,
 			Version:       version.Version,
@@ -414,10 +422,17 @@ func runServerWithDeps(args []string, stdout, stderr io.Writer, sigCh <-chan os.
 		cancel()
 		store.SetPlainWriter(stderr)
 	} else if sigCh != nil {
-		<-sigCh
+		select {
+		case <-sigCh:
+		case <-srv.Done():
+		}
 	}
 	srv.LogStore().Logger("server").Info("[server] shutting down")
 	_ = srv.Close()
+	if err := srv.Err(); err != nil {
+		fmt.Fprintf(stderr, "server: %s\n", sanitizeServerErr(store, err))
+		return 1
+	}
 	return exitCode
 }
 

@@ -56,7 +56,7 @@ func startCountingTCPProxy(t *testing.T, upstream string) *countingTCPProxy {
 				defer p.wg.Done()
 				defer a.Close()
 				defer b.Close()
-				transport.Relay(a, b)
+				transport.RelayOptions{}.Relay(a, b)
 			}(c, up)
 		}
 	}()

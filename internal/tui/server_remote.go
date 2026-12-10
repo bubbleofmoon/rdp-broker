@@ -153,12 +153,20 @@ func (b *RemoteServerBackend) BuildConnectionLink(hostOverride string) (string, 
 	if err != nil {
 		return "", mapRemoteServerError(err)
 	}
-	var psk []byte
-	if parsed, perr := proto.ParseConnectionLink(resp.Link); perr == nil {
-		psk = parsed.PSK
+	link := strings.TrimSpace(resp.Link)
+	if len(link) == 0 || len(link) > 4096 {
+		return "", errors.New("server returned invalid connection link")
 	}
-	b.logStore.Redactor().RegisterLink(resp.Link, psk)
-	return resp.Link, nil
+	parsed, perr := proto.ParseConnectionLink(link)
+	if perr != nil {
+		return "", fmt.Errorf("server returned invalid connection link: %w", perr)
+	}
+	canonical, ferr := proto.FormatConnectionLink(parsed)
+	if ferr != nil {
+		return "", fmt.Errorf("server returned unformattable connection link: %w", ferr)
+	}
+	b.logStore.Redactor().RegisterDynamicLink(link, parsed.PSK)
+	return canonical, nil
 }
 
 // Sync refreshes server status and incremental logs over the Admin API.

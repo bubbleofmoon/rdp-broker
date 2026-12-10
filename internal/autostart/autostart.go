@@ -148,6 +148,15 @@ func (execCommandRunner) Run(ctx context.Context, name string, args ...string) C
 		ctx = context.Background()
 	}
 	cmd := exec.CommandContext(ctx, name, args...)
+	env := os.Environ()
+	filtered := make([]string, 0, len(env))
+	for _, kv := range env {
+		if strings.HasPrefix(strings.ToUpper(kv), "RDP_BROKER_") {
+			continue
+		}
+		filtered = append(filtered, kv)
+	}
+	cmd.Env = filtered
 	out, err := cmd.CombinedOutput()
 	exitCode := 0
 	if err != nil {
@@ -338,8 +347,10 @@ func validateSafeArgPath(p, label string) error {
 	if strings.TrimSpace(p) == "" {
 		return fmt.Errorf("%w: empty %s", ErrInvalidConfig, label)
 	}
-	if strings.ContainsAny(p, "\r\n\x00") {
-		return fmt.Errorf("%w: %s contains invalid control characters", ErrInvalidConfig, label)
+	for i := 0; i < len(p); i++ {
+		if p[i] < 0x20 || p[i] == 0x7f {
+			return fmt.Errorf("%w: %s contains invalid control characters", ErrInvalidConfig, label)
+		}
 	}
 	return nil
 }

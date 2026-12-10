@@ -67,6 +67,9 @@ func (s ServerStatusSnapshot) Redacted(r *obs.Redactor, privacy bool) ServerStat
 		r = &obs.Redactor{}
 	}
 	out := s
+	out.Version = r.StripSecrets(out.Version)
+	out.LogLevel = r.StripSecrets(out.LogLevel)
+	out.CertPin = r.StripSecrets(out.CertPin)
 	out.ListenAddr = r.StripSecrets(out.ListenAddr)
 	out.PublicHost = r.StripSecrets(out.PublicHost)
 	if !privacy {
@@ -194,6 +197,10 @@ func extractNetIP(a net.Addr) net.IP {
 // Status returns a point-in-time read-only telemetry snapshot backed by
 // atomic counters and lightweight state reads.
 func (s *Server) Status() ServerStatusSnapshot {
+	return s.status()
+}
+
+func (s *Server) status() ServerStatusSnapshot {
 	listenAddr := s.currentListenAddr()
 	publicHost := s.resolvedPublicHost()
 	logLevel := "info"

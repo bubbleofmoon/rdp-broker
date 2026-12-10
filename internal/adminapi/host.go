@@ -8,6 +8,7 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"net/netip"
 	"os"
 	"strings"
 	"sync"
@@ -203,6 +204,31 @@ func (h *Host) Start() error {
 	return h.StartWithListener(ln)
 }
 
+// VerifyLoopbackListenerAddr checks that addr represents a bound IP whose
+// unmapped address is loopback, failing closed on wildcard, non-IP, or external
+// bindings (for example when "localhost" resolved non-loopback).
+func VerifyLoopbackListenerAddr(addr net.Addr) error {
+	if addr == nil {
+		return errors.New("loopback listener check: nil address")
+	}
+	if ta, ok := addr.(*net.TCPAddr); ok && ta != nil {
+		ip, ok := netip.AddrFromSlice(ta.IP)
+		if !ok || !ip.Unmap().IsLoopback() {
+			return fmt.Errorf("loopback listener check: bound address %q is not loopback", addr.String())
+		}
+		return nil
+	}
+	host, _, err := net.SplitHostPort(addr.String())
+	if err != nil {
+		return fmt.Errorf("loopback listener check: parse %q: %w", addr.String(), err)
+	}
+	ip, err := netip.ParseAddr(host)
+	if err != nil || !ip.Unmap().IsLoopback() {
+		return fmt.Errorf("loopback listener check: bound address %q is not loopback", addr.String())
+	}
+	return nil
+}
+
 // StartWithListener wraps rawLn with TLS when non-loopback, acquires any
 // configured RuntimeState lease, and begins serving in a background goroutine.
 func (h *Host) StartWithListener(rawLn net.Listener) error {
@@ -211,6 +237,12 @@ func (h *Host) StartWithListener(rawLn net.Listener) error {
 	}
 	if rawLn == nil {
 		return errors.New("nil admin listener")
+	}
+	if h.loopbackOnly {
+		if err := VerifyLoopbackListenerAddr(rawLn.Addr()); err != nil {
+			_ = rawLn.Close()
+			return err
+		}
 	}
 
 	h.mu.Lock()

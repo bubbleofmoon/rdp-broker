@@ -85,8 +85,8 @@ Both CLIs resolve the PSK in strict precedence order and fail closed if none is 
 | `-log-level` | `info` | Structured `log/slog` verbosity (`info` or `debug`) mirrored into the 1,000-entry in-memory log ring buffer |
 | `-tui` | `auto` | Interactive Bubble Tea server TUI mode: `auto` (launches in interactive TTYs when not running under `systemd` `INVOCATION_ID` or `TERM=dumb`, staying headless in pipes/services), `on`, or `off` |
 | `-attach` | `false` | Open a zero-flag **attach session** to a running server via its **runtime state file** (or explicit `-admin` + `-admin-token`); exiting detaches without stopping the server |
-| `-admin` | `""` | Optional **admin API** listen address (e.g. `127.0.0.1:9090`). Serves secret-free `GET /api/v1/status` and `/api/v1/logs`, token-gated `POST /api/v1/log-level` and `POST /api/v1/link`, and writes a `0600` **runtime state file** with an auto-generated per-boot Bearer token unless `-admin-token` is set. Refuses non-loopback binds without `-admin-token`, and wraps non-loopback binds in TLS (never plaintext HTTP). |
-| `-admin-token` | `""` | Optional `Authorization: Bearer <token>` secret for `-admin` / `-attach` (prefer `-admin-token-file` or `RDP_BROKER_ADMIN_TOKEN`; required on non-loopback `-admin` binds and mutating/link routes) |
+| `-admin` | `""` | Optional **admin API** listen address (e.g. `127.0.0.1:9090`). Serves secret-free `GET /api/v1/status` and `/api/v1/logs`, token-gated `POST /api/v1/log-level` and `POST /api/v1/link`, requires Bearer auth across **all** routes (including loopback `GET`), and writes a `0600` **runtime state file** with an auto-generated per-boot Bearer token unless `-admin-token` is set. Refuses non-loopback binds without `-admin-token`, and wraps non-loopback binds in TLS (never plaintext HTTP). |
+| `-admin-token` | `""` | Optional `Authorization: Bearer <token>` secret for `-admin` / `-attach` (prefer `-admin-token-file` or `RDP_BROKER_ADMIN_TOKEN`; auto-generated per boot when unset on loopback) |
 | `-admin-token-file` | `""` | Path to file containing Bearer token for `-admin` / `-attach` (overrides `-admin-token` and `RDP_BROKER_ADMIN_TOKEN`) |
 | `-admin-cert-pin` | `""` | Optional SHA-256 leaf **cert pin** (`sha256:<hex>`) for remote `-attach` over HTTPS without a local **runtime state file** |
 | `-state-file` | `""` | Override server **runtime state file** path (defaults to `os.UserConfigDir()/rdp-broker/server-daemon.json` when `-admin` is set; pass `-state-file=` to disable) |
@@ -359,17 +359,24 @@ Inside the server TUI (foreground or `-attach`), press `c` to copy the one-line 
 Inspect live server state or mint the link via HTTP over SSH (without leaking `PSK` or links into `/api/v1/status` or `/api/v1/logs`):
 
 ```bash
-# Option A: query secret-free read-only endpoints inside an SSH session
-ssh user@vps 'curl -sS http://127.0.0.1:9090/api/v1/status'
-ssh user@vps 'curl -sS "http://127.0.0.1:9090/api/v1/logs?level=warn&limit=50"'
+# Read the per-boot Bearer token from the 0600 server runtime state file on the VPS
+# and pipe it via curl stdin (-K -) so secrets stay off both local and remote argv:
+ssh user@vps '
+  TOKEN="$(jq -r .token ~/.config/rdp-broker/server-daemon.json)"
+  printf "header = \"Authorization: Bearer %s\"\n" "$TOKEN" | \
+    curl -sS -K - http://127.0.0.1:9090/api/v1/status
+'
 
-# Option B: token-gated link minting (read token from the 0600 server runtime state file)
-TOKEN="$(jq -r .token ~/.config/rdp-broker/server-daemon.json)"
-curl -sS -X POST -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" -d '{}' \
-  http://127.0.0.1:9090/api/v1/link
+# Token-gated link minting on the VPS (stdin config keeps Bearer token out of argv)
+ssh user@vps '
+  TOKEN="$(jq -r .token ~/.config/rdp-broker/server-daemon.json)"
+  printf "header = \"Authorization: Bearer %s\"\n" "$TOKEN" | \
+    curl -sS -K - -X POST -H "Content-Type: application/json" -d "{}" \
+      http://127.0.0.1:9090/api/v1/link
+'
 ```
 
-- **Bearer auth & non-loopback safety:** loopback `GET /api/v1/status` and `/api/v1/logs` remain backward-compatible when `-admin-token` is unset; `POST /api/v1/log-level`, `POST /api/v1/link`, and all `/debug/pprof/*` routes **always** require the Bearer token (`-admin` refuses non-loopback binds unless `-admin-token` is set, wraps non-loopback listeners in TLS, and loopback binds validate a loopback `Host` header).
+- **Bearer auth & non-loopback safety:** **All** server Admin API routes (including loopback `GET /api/v1/status` and `/api/v1/logs`, `POST /api/v1/log-level`, `POST /api/v1/link`, and `/debug/pprof/*`) require the `Authorization: Bearer` token (`-admin` refuses non-loopback binds unless `-admin-token` is set, wraps non-loopback listeners in TLS, and loopback binds validate a loopback `Host` header).
 - **`pprof` double-gating:** `/debug/pprof/` returns `404` unless **both** `-admin` and `-pprof` are enabled, always requires Bearer auth (even on loopback using the per-boot token), and disables `/debug/pprof/cmdline` (`404`).
 
 ### 6. Self-Updates & Version Metadata (`-version`, `-update`, `-no-update-check`, `u`)

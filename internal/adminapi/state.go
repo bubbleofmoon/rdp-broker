@@ -1,11 +1,13 @@
 package adminapi
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -87,6 +89,67 @@ func DefaultStatePath(filename string) (string, error) {
 	return filepath.Join(cfgDir, "rdp-broker", filename), nil
 }
 
+func looksLikeRuntimeStateData(raw []byte) bool {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 {
+		return true
+	}
+	if trimmed[0] != '{' {
+		return false
+	}
+	// A torn write can end anywhere. Only count complete top-level keys
+	// followed by a colon, so quoted values and nested objects do not count.
+	dec := json.NewDecoder(bytes.NewReader(trimmed))
+	_, _ = dec.Token() // Opening brace was checked above.
+	var pid, token, brokerField bool
+	for dec.More() {
+		k, err := dec.Token()
+		if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+			break
+		}
+		if err != nil {
+			return false
+		}
+		switch k {
+		case "admin_addr", "socks_addr", "exec_id", "pid", "token", "admin_scheme", "cert_pin", "started_at":
+		default:
+			return false
+		}
+		afterKey := bytes.TrimSpace(trimmed[dec.InputOffset():])
+		if len(afterKey) == 0 {
+			break
+		}
+		if afterKey[0] != ':' {
+			return false
+		}
+		switch k {
+		case "admin_addr", "socks_addr", "exec_id":
+			brokerField = true
+		case "pid":
+			pid = true
+		case "token":
+			token = true
+		}
+		var value json.RawMessage
+		err = dec.Decode(&value)
+		if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+			break
+		}
+		if err != nil {
+			return false
+		}
+	}
+	if json.Valid(trimmed) {
+		var st RuntimeState
+		return json.Unmarshal(trimmed, &st) == nil && st.PID > 0 &&
+			strings.TrimSpace(st.AdminAddr) != "" && strings.TrimSpace(st.Token) != ""
+	}
+	if end, err := dec.Token(); err == nil && end == json.Delim('}') {
+		return false // A complete object followed by unrelated data is not a torn write.
+	}
+	return brokerField || (pid && token)
+}
+
 // LookupLiveRuntimeState reports who owns the runtime state file at path right
 // now, deciding liveness solely by whether the OS file lock (<path>.lock) is held.
 // If the state file is missing, it returns ErrNoRuntimeState without touching
@@ -101,15 +164,20 @@ func LookupLiveRuntimeState(path string) (RuntimeState, error) {
 		return RuntimeState{}, ErrNoRuntimeState
 	}
 	cleanPath := filepath.Clean(trimmed)
-	linfo, err := os.Lstat(cleanPath)
+	_, exists, err := securefile.StatRegularFileNoFollow(cleanPath)
 	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return RuntimeState{}, ErrNoRuntimeState
-		}
-		return RuntimeState{}, err
+		return RuntimeState{}, fmt.Errorf("refuse runtime state %q: %w", cleanPath, err)
 	}
-	if linfo.Mode()&(os.ModeSymlink|os.ModeIrregular) != 0 {
-		return RuntimeState{}, fmt.Errorf("refuse runtime state symlink %q: %w", cleanPath, securefile.ErrSymlink)
+	if !exists {
+		return RuntimeState{}, ErrNoRuntimeState
+	}
+	if _, verr := securefile.ValidateExistingSafeDir(securefile.RawParentDir(cleanPath)); verr != nil {
+		return RuntimeState{}, fmt.Errorf("refuse runtime state %q in unsafe directory: %w", cleanPath, verr)
+	}
+
+	_, lockPreexisted, lockStatErr := securefile.StatRegularFileNoFollow(cleanPath + ".lock")
+	if lockStatErr != nil {
+		return RuntimeState{}, fmt.Errorf("inspect runtime state lock %q: %w", cleanPath+".lock", lockStatErr)
 	}
 	lock, err := securefile.AcquireFileLock(cleanPath + ".lock")
 	if err != nil {
@@ -125,16 +193,38 @@ func LookupLiveRuntimeState(path string) (RuntimeState, error) {
 		}
 		return RuntimeState{}, err
 	}
-	defer func() { _ = lock.Release() }()
-	linfo, err = os.Lstat(cleanPath)
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
+	removeLockOnRelease := true
+	defer func() {
+		if removeLockOnRelease {
+			_ = lock.Release()
+		} else {
+			_ = lock.ReleaseWithoutRemove()
+		}
+	}()
+
+	if same, serr := lock.SameTarget(cleanPath); serr != nil {
+		removeLockOnRelease = false
+		return RuntimeState{}, fmt.Errorf("verify runtime state lock identity %q: %w", cleanPath, serr)
+	} else if same {
+		removeLockOnRelease = false
+		return RuntimeState{}, fmt.Errorf("runtime state %q aliases its lock file", cleanPath)
+	}
+
+	raw, rerr := securefile.ReadOwnerOnlyFile(cleanPath, maxRuntimeStateBytes)
+	if rerr != nil {
+		if errors.Is(rerr, os.ErrNotExist) {
 			return RuntimeState{}, ErrNoRuntimeState
 		}
-		return RuntimeState{}, err
+		if lockPreexisted {
+			removeLockOnRelease = false
+		}
+		return RuntimeState{}, rerr
 	}
-	if linfo.Mode()&(os.ModeSymlink|os.ModeIrregular) != 0 {
-		return RuntimeState{}, fmt.Errorf("refuse runtime state symlink %q: %w", cleanPath, securefile.ErrSymlink)
+	if !looksLikeRuntimeStateData(raw) {
+		if lockPreexisted {
+			removeLockOnRelease = false
+		}
+		return RuntimeState{}, fmt.Errorf("refuse removing unheld non-state file %q", cleanPath)
 	}
 	if err := os.Remove(cleanPath); err != nil {
 		if errors.Is(err, os.ErrNotExist) {
@@ -187,6 +277,10 @@ func AcquireRuntimeState(path string, state RuntimeState) (*StateLease, error) {
 	}
 
 	lockPath := resolvedPath + ".lock"
+	_, lockPreexisted, err := securefile.StatRegularFileNoFollow(lockPath)
+	if err != nil {
+		return nil, fmt.Errorf("inspect runtime state lock %q: %w", lockPath, err)
+	}
 	fileLock, err := securefile.AcquireFileLock(lockPath)
 	if err != nil {
 		if errors.Is(err, securefile.ErrLockContention) {
@@ -198,19 +292,40 @@ func AcquireRuntimeState(path string, state RuntimeState) (*StateLease, error) {
 		return nil, err
 	}
 
-	lease := &StateLease{
-		path: resolvedPath,
-		lock: fileLock,
+	published := false
+	preserveLock := lockPreexisted
+	defer func() {
+		if published {
+			return
+		}
+		if preserveLock {
+			_ = fileLock.ReleaseWithoutRemove()
+		} else {
+			_ = fileLock.Release()
+		}
+	}()
+	if same, err := fileLock.SameTarget(resolvedPath); err != nil || same {
+		preserveLock = true
+		if err != nil {
+			return nil, fmt.Errorf("verify runtime state lock identity %q: %w", resolvedPath, err)
+		}
+		return nil, fmt.Errorf("runtime state %q aliases its lock file", resolvedPath)
+	}
+	existing, err := securefile.ReadRegularFileNoFollow(resolvedPath, maxRuntimeStateBytes)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return nil, err
+	}
+	if err == nil && !looksLikeRuntimeStateData(existing) {
+		return nil, fmt.Errorf("refuse overwriting non-state file %q", resolvedPath)
 	}
 	if err := securefile.EnsureOwnerOnlyFile(lockPath); err != nil {
-		_ = fileLock.Release()
 		return nil, fmt.Errorf("restrict runtime lock file %q: %w", lockPath, err)
 	}
 	if err := writeRuntimeStateAtomically(resolvedPath, state); err != nil {
-		_ = fileLock.Release()
 		return nil, err
 	}
-	return lease, nil
+	published = true
+	return &StateLease{path: resolvedPath, lock: fileLock}, nil
 }
 
 func writeRuntimeStateAtomically(cleanPath string, state RuntimeState) error {

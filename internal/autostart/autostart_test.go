@@ -1838,3 +1838,100 @@ func TestModeSaveLinkAndModeStartAcrossBackends(t *testing.T) {
 		}
 	})
 }
+
+func TestAutostartHardeningXDGAndSymlinksAndControls(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+
+	// 1. Relative XDG_CONFIG_HOME is ignored (falls back to home/.config).
+	tmp := t.TempDir()
+	home := filepath.Join(tmp, "home")
+	mgrRel := autostart.New(autostart.Options{
+		OS:       "linux",
+		Runner:   &fakeRunner{},
+		ExecPath: filepath.Join(tmp, "rdp-broker-client"),
+		HomeDir:  home,
+		Getenv: func(k string) string {
+			if k == "XDG_CONFIG_HOME" {
+				return "relative/cfg"
+			}
+			return ""
+		},
+		UserConfigDir: func() (string, error) { return filepath.Join(tmp, "cfg"), nil },
+	})
+	stRel, err := mgrRel.Status(ctx)
+	if err != nil {
+		t.Fatalf("Status(relative XDG_CONFIG_HOME): %v", err)
+	}
+	if strings.Contains(stRel.ConfigPath, "relative") || !strings.HasPrefix(stRel.ConfigPath, filepath.Join(home, ".config")) {
+		t.Fatalf("ConfigPath used relative XDG_CONFIG_HOME: %q", stRel.ConfigPath)
+	}
+
+	// 2. Symlinked unit file (linux) / plist (darwin) fails closed in Status().
+	for _, tc := range []struct {
+		osName  string
+		relPath string
+	}{
+		{osName: "linux", relPath: filepath.Join("systemd", "user", autostart.LinuxUnitName)},
+		{osName: "darwin", relPath: filepath.Join("LaunchAgents", autostart.ServiceLabel+".plist")},
+	} {
+		t.Run("symlink_status_"+tc.osName, func(t *testing.T) {
+			root := t.TempDir()
+			cfgBase := filepath.Join(root, "cfg")
+			if tc.osName == "darwin" {
+				cfgBase = filepath.Join(root, "home")
+			}
+			var targetFile string
+			if tc.osName == "linux" {
+				targetFile = filepath.Join(cfgBase, tc.relPath)
+			} else {
+				targetFile = filepath.Join(root, "home", "Library", tc.relPath)
+			}
+			if err := os.MkdirAll(filepath.Dir(targetFile), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			victim := filepath.Join(root, "victim.txt")
+			if err := os.WriteFile(victim, []byte("x"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Symlink(victim, targetFile); err != nil {
+				t.Skipf("symlink creation unavailable: %v", err)
+			}
+			mgrSym := autostart.New(autostart.Options{
+				OS:            tc.osName,
+				Runner:        &fakeRunner{},
+				ExecPath:      filepath.Join(root, "rdp-broker-client"),
+				HomeDir:       filepath.Join(root, "home"),
+				ConfigDir:     filepath.Join(root, "cfg"),
+				UID:           "501",
+				Getenv:        func(string) string { return "" },
+				UserConfigDir: func() (string, error) { return filepath.Join(root, "cfg"), nil },
+			})
+			if _, err := mgrSym.Status(ctx); !errors.Is(err, securefile.ErrSymlink) {
+				t.Fatalf("Status(%s symlink) err = %v, want ErrSymlink", tc.osName, err)
+			}
+		})
+	}
+
+	// 3. Control characters (< 0x20 and 0x7f) rejected in ExecPath / LinkFilePath.
+	for _, bad := range []string{"bad\tbin", "bad\x1bbin", "bad\x7fbin"} {
+		mgrBad := autostart.New(autostart.Options{
+			OS:            "linux",
+			Runner:        &fakeRunner{},
+			ExecPath:      filepath.Join(tmp, bad),
+			HomeDir:       home,
+			ConfigDir:     filepath.Join(tmp, "cfg"),
+			Getenv:        func(string) string { return "" },
+			UserConfigDir: func() (string, error) { return filepath.Join(tmp, "cfg"), nil },
+		})
+		if _, err := mgrBad.Apply(ctx, autostart.Config{
+			Mode:          autostart.ModeOn,
+			SOCKSAddr:     autostart.DefaultSOCKSAddr,
+			CanonicalLink: testSampleLink,
+			AllowSave:     true,
+		}); !errors.Is(err, autostart.ErrInvalidConfig) {
+			t.Fatalf("Apply(ExecPath=%q) err = %v, want ErrInvalidConfig", bad, err)
+		}
+	}
+}
