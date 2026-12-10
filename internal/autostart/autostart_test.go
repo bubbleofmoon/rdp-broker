@@ -895,6 +895,9 @@ func TestAdaptersLifecycle(t *testing.T) {
 					}
 				}
 				wantDir := filepath.Join(cfgDir, "rdp-broker")
+				if resolved, rerr := filepath.EvalSymlinks(wantDir); rerr == nil {
+					wantDir = resolved
+				}
 				if filepath.Dir(actualXML) != wantDir ||
 					!strings.HasPrefix(filepath.Base(actualXML), ".rdp-broker-task-") ||
 					!strings.HasSuffix(filepath.Base(actualXML), ".xml.tmp") {

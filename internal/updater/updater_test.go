@@ -811,11 +811,15 @@ func TestUpdateVerificationAndSwap(t *testing.T) {
 			allowedHosts:   []string{"127.0.0.1"},
 		})
 
+		wantTargetPath := targetPath
+		if resolved, rerr := filepath.EvalSymlinks(targetPath); rerr == nil {
+			wantTargetPath = resolved
+		}
 		res, err := u.Update(context.Background(), "", "")
 		if err != nil {
 			t.Fatalf("Update: %v", err)
 		}
-		if !res.Updated || res.LatestVersion != "v2.0.0" || res.TargetPath != targetPath {
+		if !res.Updated || res.LatestVersion != "v2.0.0" || res.TargetPath != wantTargetPath {
 			t.Fatalf("unexpected UpdateResult: %+v", res)
 		}
 		if socksHits.Load() == 0 {
@@ -832,7 +836,7 @@ func TestUpdateVerificationAndSwap(t *testing.T) {
 		}
 
 		if runtime.GOOS == "windows" {
-			wantPrefix := fmt.Sprintf("%s.%d.", targetPath, os.Getpid())
+			wantPrefix := fmt.Sprintf("%s.%d.", wantTargetPath, os.Getpid())
 			if !strings.HasPrefix(res.BackupPath, wantPrefix) || !strings.HasSuffix(res.BackupPath, ".old") {
 				t.Fatalf("BackupPath = %q, want %s*.old", res.BackupPath, wantPrefix)
 			}
