@@ -895,10 +895,16 @@ func TestAdaptersLifecycle(t *testing.T) {
 					}
 				}
 				wantDir := filepath.Join(cfgDir, "rdp-broker")
-				if resolved, rerr := filepath.EvalSymlinks(wantDir); rerr == nil {
-					wantDir = resolved
+				gotDir := filepath.Dir(actualXML)
+				sameDir := gotDir == wantDir
+				if !sameDir {
+					if rGot, err1 := filepath.EvalSymlinks(gotDir); err1 == nil {
+						if rWant, err2 := filepath.EvalSymlinks(wantDir); err2 == nil && rGot == rWant {
+							sameDir = true
+						}
+					}
 				}
-				if filepath.Dir(actualXML) != wantDir ||
+				if !sameDir ||
 					!strings.HasPrefix(filepath.Base(actualXML), ".rdp-broker-task-") ||
 					!strings.HasSuffix(filepath.Base(actualXML), ".xml.tmp") {
 					t.Fatalf("unexpected temp XML path %q (want under %q)", actualXML, wantDir)
