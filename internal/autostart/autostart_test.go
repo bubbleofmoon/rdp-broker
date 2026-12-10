@@ -1666,3 +1666,175 @@ func TestSystemdStatusPropagatesCanceledContext(t *testing.T) {
 		t.Fatalf("Status(canceledCtx) = %v, want context.Canceled", err)
 	}
 }
+
+func TestModeSaveLinkAndModeStartAcrossBackends(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+
+	t.Run("save_link_writes_file_without_touching_service", func(t *testing.T) {
+		tmp := t.TempDir()
+		runner := &fakeRunner{}
+		mgr := autostart.New(autostart.Options{
+			OS:            "linux",
+			Runner:        runner,
+			ExecPath:      filepath.Join(tmp, "rdp-broker-client"),
+			HomeDir:       filepath.Join(tmp, "home"),
+			ConfigDir:     filepath.Join(tmp, "cfg"),
+			Getenv:        func(string) string { return "" },
+			UserConfigDir: func() (string, error) { return filepath.Join(tmp, "cfg"), nil },
+		})
+
+		customFile := filepath.Join(tmp, "nested", "custom.link")
+		st, err := mgr.Apply(ctx, autostart.Config{
+			Mode:          autostart.ModeSaveLink,
+			CanonicalLink: "\xef\xbb\xbf" + testSampleLink + "\n",
+			LinkFilePath:  customFile,
+		})
+		if err != nil {
+			t.Fatalf("ModeSaveLink Apply: %v", err)
+		}
+		if st.LinkFile != customFile || st.SaveLinkPath != customFile || !st.Supported {
+			t.Fatalf("unexpected ModeSaveLink Status: %+v", st)
+		}
+		if len(runner.calls) != 0 {
+			t.Fatalf("ModeSaveLink unexpectedly invoked OS runner: %+v", runner.calls)
+		}
+		raw, err := os.ReadFile(customFile)
+		if err != nil {
+			t.Fatalf("ReadFile(%q): %v", customFile, err)
+		}
+		if string(raw) != testSampleLink+"\n" {
+			t.Fatalf("saved link bytes = %q, want %q", string(raw), testSampleLink+"\n")
+		}
+
+		if err := (autostart.Config{Mode: autostart.ModeSaveLink}).Validate(); !errors.Is(err, autostart.ErrLinkRequired) {
+			t.Fatalf("Validate(ModeSaveLink without link) = %v, want ErrLinkRequired", err)
+		}
+		if err := (autostart.Config{Mode: autostart.ModeSaveLink, Insecure: true, CanonicalLink: testSampleLink}).Validate(); !errors.Is(err, autostart.ErrInsecureUnsupported) {
+			t.Fatalf("Validate(ModeSaveLink with Insecure) = %v, want ErrInsecureUnsupported", err)
+		}
+		if _, err := mgr.Apply(ctx, autostart.Config{Mode: autostart.ModeSaveLink}); !errors.Is(err, autostart.ErrLinkRequired) {
+			t.Fatalf("ModeSaveLink without link err = %v, want ErrLinkRequired", err)
+		}
+		if _, err := mgr.Apply(ctx, autostart.Config{Mode: autostart.ModeSaveLink, Insecure: true, CanonicalLink: testSampleLink}); !errors.Is(err, autostart.ErrInsecureUnsupported) {
+			t.Fatalf("ModeSaveLink with Insecure err = %v, want ErrInsecureUnsupported", err)
+		}
+	})
+
+	t.Run("start_systemd_restart", func(t *testing.T) {
+		tmp := t.TempDir()
+		runner := &fakeRunner{}
+		exe := filepath.Join(tmp, "rdp-broker-client")
+		if err := os.WriteFile(exe, []byte("bin"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		mgr := autostart.New(autostart.Options{
+			OS:            "linux",
+			Runner:        runner,
+			ExecPath:      exe,
+			HomeDir:       filepath.Join(tmp, "home"),
+			ConfigDir:     filepath.Join(tmp, "cfg"),
+			Getenv:        func(string) string { return "" },
+			UserConfigDir: func() (string, error) { return filepath.Join(tmp, "cfg"), nil },
+		})
+
+		st, err := mgr.Apply(ctx, autostart.Config{
+			Mode:          autostart.ModeStart,
+			SOCKSAddr:     autostart.DefaultSOCKSAddr,
+			CanonicalLink: testSampleLink,
+			AllowSave:     true,
+		})
+		if err != nil {
+			t.Fatalf("ModeStart(linux): %v", err)
+		}
+		if !st.Enabled || st.LinkFile == "" {
+			t.Fatalf("unexpected ModeStart(linux) Status: %+v", st)
+		}
+		var sawRestart bool
+		for _, call := range runner.calls {
+			if call.name == "systemctl" && len(call.args) == 3 && call.args[0] == "--user" && call.args[1] == "restart" && call.args[2] == autostart.LinuxUnitName {
+				sawRestart = true
+			}
+		}
+		if !sawRestart {
+			t.Fatalf("expected systemctl --user restart call, got: %+v", runner.calls)
+		}
+
+		// Missing explicit LinkFilePath must fail closed even when default client.link exists.
+		if _, err := mgr.Apply(ctx, autostart.Config{
+			Mode:         autostart.ModeStart,
+			SOCKSAddr:    autostart.DefaultSOCKSAddr,
+			LinkFilePath: filepath.Join(tmp, "missing.link"),
+		}); !errors.Is(err, autostart.ErrLinkRequired) {
+			t.Fatalf("ModeStart(missing explicit LinkFilePath) err = %v, want ErrLinkRequired", err)
+		}
+	})
+
+	t.Run("start_launchd_bootout_bootstrap", func(t *testing.T) {
+		tmp := t.TempDir()
+		runner := &fakeRunner{}
+		exe := filepath.Join(tmp, "rdp-broker-client")
+		if err := os.WriteFile(exe, []byte("bin"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		mgr := autostart.New(autostart.Options{
+			OS:            "darwin",
+			Runner:        runner,
+			ExecPath:      exe,
+			HomeDir:       filepath.Join(tmp, "home"),
+			ConfigDir:     filepath.Join(tmp, "cfg"),
+			UID:           "501",
+			Getenv:        func(string) string { return "" },
+			UserConfigDir: func() (string, error) { return filepath.Join(tmp, "cfg"), nil },
+		})
+
+		st, err := mgr.Apply(ctx, autostart.Config{
+			Mode:          autostart.ModeStart,
+			SOCKSAddr:     autostart.DefaultSOCKSAddr,
+			CanonicalLink: testSampleLink,
+			AllowSave:     true,
+		})
+		if err != nil {
+			t.Fatalf("ModeStart(darwin): %v", err)
+		}
+		if len(runner.calls) < 3 {
+			t.Fatalf("expected launchctl enable + bootout + bootstrap calls, got %+v", runner.calls)
+		}
+		last := runner.calls[len(runner.calls)-1]
+		if last.name != "launchctl" || len(last.args) != 3 || last.args[0] != "bootstrap" || last.args[1] != "gui/501" || last.args[2] != st.ConfigPath {
+			t.Fatalf("unexpected final launchctl call: %+v", last)
+		}
+	})
+
+	t.Run("start_windows_schtasks_run", func(t *testing.T) {
+		tmp := t.TempDir()
+		runner := &fakeRunner{}
+		exe := filepath.Join(tmp, "rdp-broker-client.exe")
+		if err := os.WriteFile(exe, []byte("bin"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		mgr := autostart.New(autostart.Options{
+			OS:            "windows",
+			Runner:        runner,
+			ExecPath:      exe,
+			HomeDir:       filepath.Join(tmp, "home"),
+			ConfigDir:     filepath.Join(tmp, "cfg"),
+			Getenv:        func(string) string { return "" },
+			UserConfigDir: func() (string, error) { return filepath.Join(tmp, "cfg"), nil },
+		})
+
+		if _, err := mgr.Apply(ctx, autostart.Config{
+			Mode:          autostart.ModeStart,
+			SOCKSAddr:     autostart.DefaultSOCKSAddr,
+			CanonicalLink: testSampleLink,
+			AllowSave:     true,
+		}); err != nil {
+			t.Fatalf("ModeStart(windows): %v", err)
+		}
+		last := runner.calls[len(runner.calls)-1]
+		if last.name != "schtasks.exe" || len(last.args) != 3 || last.args[0] != "/Run" || last.args[1] != "/TN" || last.args[2] != autostart.WindowsTaskName {
+			t.Fatalf("unexpected final schtasks call: %+v", last)
+		}
+	})
+}

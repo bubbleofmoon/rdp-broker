@@ -119,6 +119,7 @@ func (r *RemoteClient) Sync(ctx context.Context) error {
 	snap, err := adminapi.SyncStatusAndLogs[client.ClientStatusSnapshot](ctx, r.api, adminapi.SyncOptions[client.ClientStatusSnapshot]{
 		LogStore:        r.logStore,
 		FailOnReloadErr: true,
+		StartedAt:       func(s client.ClientStatusSnapshot) time.Time { return s.StartedAt },
 	})
 	if err != nil {
 		return err
@@ -136,7 +137,7 @@ func (r *RemoteClient) Sync(ctx context.Context) error {
 
 // Reconnect triggers POST /api/v1/reconnect on the running client daemon.
 func (r *RemoteClient) Reconnect() error {
-	return r.api.DoJSONWithReload(context.Background(), http.MethodPost, "/api/v1/reconnect", struct{}{}, nil)
+	return r.api.DoJSON(context.Background(), http.MethodPost, "/api/v1/reconnect", struct{}{}, nil)
 }
 
 // SetLogLevel updates the daemon's log verbosity via POST /api/v1/log-level.
@@ -157,7 +158,7 @@ func setRemoteLogLevel(ctx context.Context, api *adminapi.Client, logStore *obs.
 		Level    string `json:"level"`
 		LogLevel string `json:"log_level"`
 	}
-	if err := api.DoJSONWithReload(ctx, http.MethodPost, "/api/v1/log-level", map[string]string{"level": level}, &resp); err != nil {
+	if err := api.DoJSON(ctx, http.MethodPost, "/api/v1/log-level", map[string]string{"level": level}, &resp); err != nil {
 		return "", err
 	}
 	resolved := strings.ToLower(strings.TrimSpace(resp.LogLevel))
@@ -186,7 +187,7 @@ func (r *RemoteClient) RunPreflight(ctx context.Context, opts client.PreflightOp
 	}
 	serverAddr := r.Snapshot().ServerAddr
 	var rep client.PreflightReport
-	err := r.api.DoJSONWithReload(ctx, http.MethodPost, "/api/v1/preflight", opts, &rep)
+	err := r.api.DoJSON(ctx, http.MethodPost, "/api/v1/preflight", opts, &rep)
 	if err != nil {
 		if errors.Is(err, adminapi.ErrConflict) {
 			msg := statusErrorMessage(err, "preflight or speedtest already in progress")
@@ -213,7 +214,7 @@ func (r *RemoteClient) RunSpeedTest(ctx context.Context, opts client.SpeedTestOp
 	serverAddr := r.Snapshot().ServerAddr
 	var finalReport *client.SpeedTestReport
 
-	err := r.api.PostNDJSONWithReload(ctx, "/api/v1/speedtest", opts, func(line []byte) error {
+	err := r.api.PostNDJSON(ctx, "/api/v1/speedtest", opts, func(line []byte) error {
 		var ev client.SpeedTestStreamEvent
 		if err := json.Unmarshal(line, &ev); err != nil {
 			return fmt.Errorf("decode speedtest event: %w", err)
@@ -282,7 +283,7 @@ func (r *RemoteClient) RunSpeedTest(ctx context.Context, opts client.SpeedTestOp
 // POST /api/v1/diag-export and writes it locally with 0600 permissions.
 func (r *RemoteClient) ExportDiagnosticBundle(path string, opts client.DiagnosticBundleOptions) (string, error) {
 	var bundle client.DiagnosticBundle
-	if err := r.api.DoJSONWithReload(context.Background(), http.MethodPost, "/api/v1/diag-export", opts, &bundle); err != nil {
+	if err := r.api.DoJSON(context.Background(), http.MethodPost, "/api/v1/diag-export", opts, &bundle); err != nil {
 		return "", err
 	}
 	return client.WriteDiagnosticBundleFile(path, bundle)
@@ -305,7 +306,7 @@ func (r *RemoteClient) CanRestartDaemon() bool {
 // Shutdown requests a graceful stop (or supervisor restart when restart=true)
 // of the background client daemon via POST /api/v1/shutdown.
 func (r *RemoteClient) Shutdown(ctx context.Context, restart bool) error {
-	return r.api.DoJSONWithReload(ctx, http.MethodPost, "/api/v1/shutdown", map[string]bool{
+	return r.api.DoJSON(ctx, http.MethodPost, "/api/v1/shutdown", map[string]bool{
 		"restart": restart,
 	}, nil)
 }

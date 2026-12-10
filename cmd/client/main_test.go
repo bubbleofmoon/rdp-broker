@@ -18,6 +18,8 @@ import (
 	"testing"
 	"time"
 
+	tea "github.com/charmbracelet/bubbletea"
+
 	"github.com/bubbleofmoon/rdp-broker/internal/adminapi"
 	"github.com/bubbleofmoon/rdp-broker/internal/autostart"
 	"github.com/bubbleofmoon/rdp-broker/internal/client"
@@ -1444,9 +1446,11 @@ func TestClientRunStopRedactsAndSanitizesErrors(t *testing.T) {
 type fakeAutostartRunner struct {
 	enabled     bool
 	lastTaskXML string
+	calls       [][]string
 }
 
 func (f *fakeAutostartRunner) Run(_ context.Context, name string, args ...string) autostart.CommandResult {
+	f.calls = append(f.calls, append([]string{name}, args...))
 	switch {
 	case name == "schtasks.exe" && len(args) > 0 && args[0] == "/Query":
 		if !f.enabled {
@@ -1618,28 +1622,43 @@ func TestClientCLIAutostartAndAdapter(t *testing.T) {
 				UID:       "1000",
 			})
 		},
-		runTUI: func(ctx context.Context, _ tui.Client, opts tui.Options) error {
-			info, err := opts.Autostart.Status(ctx)
+		runTUI: func(ctx context.Context, tc tui.Client, opts tui.Options) error {
+			cfgFor := func(mode autostart.Mode, allowSave bool) autostart.Config {
+				socks := strings.TrimSpace(tc.Snapshot().SOCKSAddr)
+				if socks == "" {
+					socks = strings.TrimSpace(opts.Autostart.SOCKSAddr)
+				}
+				return autostart.Config{
+					Mode:                  mode,
+					SOCKSAddr:             socks,
+					AllowNonLoopbackSOCKS: opts.Autostart.AllowNonLoopbackSOCKS,
+					Insecure:              opts.Autostart.Insecure || tc.Snapshot().Insecure,
+					CanonicalLink:         opts.Autostart.CanonicalLink,
+					LinkFilePath:          opts.Autostart.LinkFilePath,
+					AllowSave:             allowSave,
+				}
+			}
+			info, err := opts.Autostart.Manager.Apply(ctx, cfgFor(autostart.ModeStatus, false))
 			if err != nil {
 				return fmt.Errorf("Status: %w", err)
 			}
 			if !info.NeedsSaveLink || info.SaveLinkPath == "" {
 				return fmt.Errorf("expected NeedsSaveLink=true, got %+v", info)
 			}
-			if _, err := opts.Autostart.Enable(ctx, false); !errors.Is(err, autostart.ErrLinkRequired) {
+			if _, err := opts.Autostart.Manager.Apply(ctx, cfgFor(autostart.ModeOn, false)); !errors.Is(err, autostart.ErrLinkRequired) {
 				return fmt.Errorf("expected ErrLinkRequired when saveLink=false, got %v", err)
 			}
-			enInfo, err := opts.Autostart.Enable(ctx, true)
+			enInfo, err := opts.Autostart.Manager.Apply(ctx, cfgFor(autostart.ModeOn, true))
 			if err != nil {
 				return fmt.Errorf("Enable(true): %w", err)
 			}
 			if !enInfo.Enabled {
 				return fmt.Errorf("expected Enabled=true after save, got %+v", enInfo)
 			}
-			if _, err := opts.Autostart.Disable(ctx); err != nil {
+			if _, err := opts.Autostart.Manager.Apply(ctx, cfgFor(autostart.ModeOff, false)); err != nil {
 				return fmt.Errorf("Disable: %w", err)
 			}
-			infoAfter, err := opts.Autostart.Status(ctx)
+			infoAfter, err := opts.Autostart.Manager.Apply(ctx, cfgFor(autostart.ModeStatus, false))
 			if err != nil {
 				return fmt.Errorf("Status after disable: %w", err)
 			}
@@ -1660,15 +1679,24 @@ func TestClientCLIAutostartAndAdapter(t *testing.T) {
 	// Local TUI in -insecure mode blocks autostart.
 	depsInsecure := clientRunnerDeps{
 		newAutostart: deps2.newAutostart,
-		runTUI: func(ctx context.Context, _ tui.Client, opts tui.Options) error {
-			info, err := opts.Autostart.Status(ctx)
+		runTUI: func(ctx context.Context, tc tui.Client, opts tui.Options) error {
+			cfg := autostart.Config{
+				Mode:          autostart.ModeStatus,
+				SOCKSAddr:     tc.Snapshot().SOCKSAddr,
+				Insecure:      opts.Autostart.Insecure || tc.Snapshot().Insecure,
+				CanonicalLink: opts.Autostart.CanonicalLink,
+				LinkFilePath:  opts.Autostart.LinkFilePath,
+			}
+			info, err := opts.Autostart.Manager.Apply(ctx, cfg)
 			if err != nil {
 				return err
 			}
 			if info.BlockedReason == "" {
 				return fmt.Errorf("expected BlockedReason in -insecure mode, got %+v", info)
 			}
-			if _, err := opts.Autostart.Enable(ctx, true); !errors.Is(err, autostart.ErrInsecureUnsupported) {
+			cfg.Mode = autostart.ModeOn
+			cfg.AllowSave = true
+			if _, err := opts.Autostart.Manager.Apply(ctx, cfg); !errors.Is(err, autostart.ErrInsecureUnsupported) {
 				return fmt.Errorf("expected ErrInsecureUnsupported, got %v", err)
 			}
 			return nil
@@ -1711,8 +1739,12 @@ func TestClientCLIAutostartAndAdapter(t *testing.T) {
 				UID:       "1000",
 			})
 		},
-		runTUI: func(ctx context.Context, _ tui.Client, opts tui.Options) error {
-			info, err := opts.Autostart.Status(ctx)
+		runTUI: func(ctx context.Context, tc tui.Client, opts tui.Options) error {
+			info, err := opts.Autostart.Manager.Apply(ctx, autostart.Config{
+				Mode:      autostart.ModeStatus,
+				SOCKSAddr: tc.Snapshot().SOCKSAddr,
+				Insecure:  opts.Autostart.Insecure || tc.Snapshot().Insecure,
+			})
 			if err != nil {
 				return err
 			}
@@ -1744,21 +1776,33 @@ func TestClientCLIAutostartAndAdapter(t *testing.T) {
 	}
 	depsAttachNonLoop := clientRunnerDeps{
 		newAutostart: func() *autostart.Manager { return mgrAttach },
-		runTUI: func(ctx context.Context, _ tui.Client, opts tui.Options) error {
-			info, err := opts.Autostart.Status(ctx)
-			if err != nil {
-				return err
+		runTUI: func(ctx context.Context, tc tui.Client, opts tui.Options) error {
+			// Drive real tui.Model in attach mode to verify SOCKSAddr / AllowNonLoopbackSOCKS flow end-to-end.
+			opts.TickInterval = time.Hour
+			opts.NoUpdateCheck = true
+			m := tui.NewModel(tc, opts)
+			var drive func(tea.Cmd)
+			drive = func(c tea.Cmd) {
+				if c == nil {
+					return
+				}
+				msg := c()
+				if msg == nil {
+					return
+				}
+				if batch, ok := msg.(tea.BatchMsg); ok {
+					for _, sub := range batch {
+						drive(sub)
+					}
+					return
+				}
+				next, nextCmd := m.Update(msg)
+				m = next.(tui.Model)
+				drive(nextCmd)
 			}
-			if info.BlockedReason != "" {
-				return fmt.Errorf("unexpected BlockedReason for attach non-loopback daemon: %q", info.BlockedReason)
-			}
-			enInfo, err := opts.Autostart.Enable(ctx, false)
-			if err != nil {
-				return fmt.Errorf("attach Enable: %w", err)
-			}
-			if !enInfo.Enabled {
-				return fmt.Errorf("expected Enabled=true, got %+v", enInfo)
-			}
+			next, cmd := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'b'}})
+			m = next.(tui.Model)
+			drive(cmd)
 			return nil
 		},
 	}
@@ -1982,6 +2026,10 @@ func TestClientCLIAttachAndStopModeIsolationAndLogLevel(t *testing.T) {
 		{"-update", "-tui=off"},
 		{"-autostart=on", "-admin", "127.0.0.1:9090"},
 		{"-autostart=on", "-pool", "4"},
+		{"-stop", "-no-update-check"},
+		{"-stop", "-log-level", "info"},
+		{"-doctor", "-insecure", "-psk", "secret", "-admin", "127.0.0.1:9090"},
+		{"-speedtest", "-insecure", "-psk", "secret", "-state-file", "foo.json"},
 	} {
 		if _, err := parseClientCLI(bad, io.Discard); err == nil {
 			t.Fatalf("parseClientCLI(%v) succeeded, want error", bad)
@@ -1993,6 +2041,10 @@ func TestClientCLIAttachAndStopModeIsolationAndLogLevel(t *testing.T) {
 	for _, badLink := range []string{
 		"rdpbroker://my secret psk@203.0.113.10:3389?pin=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
 		"rdpbroker://secret\"psk@203.0.113.10:3389?pin=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+		strings.Repeat("\u0130", 8) + "RDPBROKER://cli-secret-psk@203.0.113.10:3389?pin=bad",
+		"rdpbroker://cli%20secret-psk@203.0.113.10:badport",
+		"rdpbroker://cli-secret-psk\x00x@203.0.113.10:3389",
+		"rdpbroker://cli-secret-psk@bad host:3389",
 	} {
 		var out, errBuf bytes.Buffer
 		if code := runClientWithDeps([]string{"-link", badLink}, &out, &errBuf, nil, clientRunnerDeps{}); code != 1 {
@@ -2009,5 +2061,79 @@ func TestClientCLIAttachAndStopModeIsolationAndLogLevel(t *testing.T) {
 		t.Fatalf("parseClientCLI(-autostart=on with ambient RDP_BROKER_PSK): %v", err)
 	} else if opts.AutostartConfig.Mode != autostart.ModeOn {
 		t.Fatalf("AutostartConfig.Mode = %q, want on", opts.AutostartConfig.Mode)
+	}
+}
+
+func TestClientCLIAutostartSaveLinkAndStartModes(t *testing.T) {
+	const sampleLink = "rdpbroker://cli-save-link-psk@203.0.113.10:3389?pin=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+	tmp := t.TempDir()
+	runner := &fakeAutostartRunner{}
+	deps := clientRunnerDeps{
+		newAutostart: func() *autostart.Manager {
+			return autostart.New(autostart.Options{
+				OS:        "windows",
+				Runner:    runner,
+				ExecPath:  filepath.Join(tmp, "rdp-broker-client.exe"),
+				HomeDir:   filepath.Join(tmp, "home"),
+				ConfigDir: filepath.Join(tmp, "cfg"),
+				UID:       "1000",
+			})
+		},
+	}
+
+	customLink := filepath.Join(tmp, "custom", "saved.link")
+	t.Setenv("RDP_BROKER_LINK", "\xef\xbb\xbf"+sampleLink)
+	var out, errBuf bytes.Buffer
+	if code := runClientWithDeps([]string{"-autostart=save-link", "-link-file", customLink}, &out, &errBuf, nil, deps); code != 0 {
+		t.Fatalf("-autostart=save-link exited %d; stderr=%s", code, errBuf.String())
+	}
+	if !strings.Contains(out.String(), "autostart link saved (link_file="+customLink+")") {
+		t.Fatalf("unexpected -autostart=save-link stdout: %q", out.String())
+	}
+	if len(runner.calls) != 0 {
+		t.Fatalf("-autostart=save-link touched runner unexpectedly: %+v", runner.calls)
+	}
+
+	// Reject disallowed flags with -autostart=save-link and -autostart=start.
+	for _, bad := range [][]string{
+		{"-autostart=save-link", "-socks", "127.0.0.1:1080"},
+		{"-autostart=save-link", "-insecure"},
+		{"-autostart=start", "-admin", "127.0.0.1:9090"},
+	} {
+		if _, err := parseClientCLI(bad, io.Discard); err == nil {
+			t.Fatalf("parseClientCLI(%v) succeeded, want error", bad)
+		}
+	}
+
+	t.Setenv("RDP_BROKER_LINK", "")
+	out.Reset()
+	errBuf.Reset()
+	if code := runClientWithDeps([]string{"-autostart=start", "-link-file", customLink, "-socks", "127.0.0.1:1080"}, &out, &errBuf, nil, deps); code != 0 {
+		t.Fatalf("-autostart=start exited %d; stderr=%s", code, errBuf.String())
+	}
+	if !strings.Contains(out.String(), "autostart enabled and started") {
+		t.Fatalf("unexpected -autostart=start stdout: %q", out.String())
+	}
+	var sawRun bool
+	for _, call := range runner.calls {
+		if len(call) >= 3 && call[0] == "schtasks.exe" && call[1] == "/Run" {
+			sawRun = true
+		}
+	}
+	if !sawRun {
+		t.Fatalf("-autostart=start did not invoke schtasks /Run: %+v", runner.calls)
+	}
+
+	cliLink := filepath.Join(tmp, "custom", "cli.link")
+	out.Reset()
+	errBuf.Reset()
+	if code := runClientWithDeps([]string{"-autostart=save-link", "-link", sampleLink, "-link-file", cliLink}, &out, &errBuf, nil, deps); code != 0 {
+		t.Fatalf("-autostart=save-link -link exited %d; stderr=%s", code, errBuf.String())
+	}
+	if !strings.Contains(errBuf.String(), linkCLIWarning) {
+		t.Fatalf("expected link CLI warning on stderr for -autostart=save-link -link, got %q", errBuf.String())
+	}
+	if !strings.Contains(out.String(), "autostart link saved (link_file="+cliLink+")") {
+		t.Fatalf("unexpected -autostart=save-link -link stdout: %q", out.String())
 	}
 }

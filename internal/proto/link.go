@@ -76,9 +76,15 @@ func FormatConnectionLink(l ConnectionLink) (string, error) {
 	return u.String(), nil
 }
 
+// TrimConnectionLink removes any leading UTF-8 BOM and surrounding whitespace
+// from a connection link string.
+func TrimConnectionLink(raw string) string {
+	return strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(raw), "\xef\xbb\xbf"))
+}
+
 // ParseConnectionLink parses and validates a single-line rdpbroker:// share link.
 func ParseConnectionLink(raw string) (ConnectionLink, error) {
-	trimmed := strings.TrimSpace(raw)
+	trimmed := TrimConnectionLink(raw)
 	if trimmed == "" {
 		return ConnectionLink{}, errors.New("empty connection link")
 	}

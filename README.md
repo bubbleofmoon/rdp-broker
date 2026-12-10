@@ -131,7 +131,7 @@ On startup, `rdp-broker-server` logs its leaf **cert pin** as `cert_pin=sha256:<
 | `-admin-token` | `""` | Optional Bearer token for `-admin` / `-attach` / `-stop` (prefer `-admin-token-file` or `RDP_BROKER_ADMIN_TOKEN`; auto-generated per boot when unset on loopback) |
 | `-admin-token-file` | `""` | Path to file containing Bearer token for `-admin` / `-attach` / `-stop` |
 | `-state-file` | `""` | Override **runtime state file** path (defaults to `os.UserConfigDir()/rdp-broker/client-daemon.json` when `-daemon`, `-stop`, or `-attach` is used; `-state-file=` disables in `-daemon`). Never stores `PSK` or **connection links**. |
-| `-autostart` | `""` | Manage OS start-on-boot client registration (`on`, `off`, or `status`) using macOS `launchd`, Linux `systemd --user`, or Windows Task Scheduler (reads/writes `client.link` with `0600` / owner-only ACL; rejects `-insecure`). |
+| `-autostart` | `""` | Manage OS start-on-boot client registration (`on`, `off`, `status`, `start`, or `save-link`) using macOS `launchd`, Linux `systemd --user`, or Windows Task Scheduler (reads/writes `client.link` with `0600` / owner-only ACL; rejects `-insecure`). |
 | `-version` | `false` | Print build version, commit, and build date, and exit `0` |
 | `-update` | `false` | Check GitHub Releases (direct / standard proxy env vars, or via `-socks`), verify `SHA256SUMS.txt` and `<tmp> -version`, swap the binary, and exit |
 | `-no-update-check` | `false` | Disable the automatic non-blocking GitHub release check on interactive TUI startup |
@@ -201,7 +201,7 @@ Automated installers download the matching release binary from GitHub Releases, 
   .\install-client.ps1 -Autostart -Start -AddToPath
   ```
 
-After installation, run `rdp-broker-client -autostart=status|on|off` or press `b` inside the client TUI at any time to toggle start on boot.
+After installation, run `rdp-broker-client -autostart=status|on|start|off|save-link` or press `b` inside the client TUI at any time to toggle start on boot.
 
 ### 1. Linux `xrdp` Decoy Setup (Ubuntu/Debian, `0x1301` Parity)
 

@@ -289,7 +289,7 @@ func ensurePrivateDirOS(dir string) (string, error) {
 	if strings.TrimSpace(dir) == "" {
 		return "", errors.New("empty private dir")
 	}
-	raw := StripWinExtendedPrefix(dir)
+	raw := stripWinExtendedPrefix(dir)
 	vol := filepath.VolumeName(raw)
 	rest := raw[len(vol):]
 	segs := splitRawWinSegments(rest)
@@ -330,7 +330,7 @@ func ensurePrivateDirOS(dir string) (string, error) {
 		if err != nil {
 			return "", fmt.Errorf("resolve private dir %q: %w", dir, err)
 		}
-		wd = filepath.Clean(StripWinExtendedPrefix(wd))
+		wd = filepath.Clean(stripWinExtendedPrefix(wd))
 		if err := validateExistingBaseComponents(wd, lastEffective < 0, tempCache); err != nil {
 			return "", err
 		}
@@ -554,9 +554,12 @@ func isBroadWellKnownUntrustedSID(sid *windows.SID) bool {
 }
 
 func canonicalWinPath(p string) string {
-	clean := filepath.Clean(StripWinExtendedPrefix(p))
+	clean := filepath.Clean(stripWinExtendedPrefix(p))
+	if resolved, err := ResolveAliasPath(clean); err == nil && strings.TrimSpace(resolved) != "" {
+		return filepath.Clean(stripWinExtendedPrefix(resolved))
+	}
 	if resolved, err := filepath.EvalSymlinks(clean); err == nil && strings.TrimSpace(resolved) != "" {
-		return filepath.Clean(StripWinExtendedPrefix(resolved))
+		return filepath.Clean(stripWinExtendedPrefix(resolved))
 	}
 	return clean
 }
@@ -707,7 +710,7 @@ func verifySafeExistingDirACL(path string, isLeaf bool, tempCache *winTempPolicy
 	if tempCache == nil {
 		tempCache = &winTempPolicyCache{}
 	}
-	plainPath := StripWinExtendedPrefix(path)
+	plainPath := stripWinExtendedPrefix(path)
 	var (
 		checkedTemp        bool
 		isTempRootAncestor bool

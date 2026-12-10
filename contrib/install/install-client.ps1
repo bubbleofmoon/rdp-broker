@@ -349,61 +349,6 @@ function Get-WinDirAcl {
     return [System.IO.Directory]::GetAccessControl($Path)
 }
 
-function Get-WinFileAcl {
-    param([string]$Path)
-    if ($PSVersionTable.PSEdition -eq 'Core') {
-        return [System.IO.FileSystemAclExtensions]::GetAccessControl([System.IO.FileInfo]::new($Path))
-    }
-    return [System.IO.File]::GetAccessControl($Path)
-}
-
-function New-WinOwnerOnlyDirSecurity {
-    param([System.Security.Principal.IdentityReference]$Owner)
-    $sec = New-Object System.Security.AccessControl.DirectorySecurity
-    $sec.SetAccessRuleProtection($true, $false)
-    $rule = New-Object System.Security.AccessControl.FileSystemAccessRule(
-        $Owner,
-        [System.Security.AccessControl.FileSystemRights]::FullControl,
-        ([System.Security.AccessControl.InheritanceFlags]::ContainerInherit -bor [System.Security.AccessControl.InheritanceFlags]::ObjectInherit),
-        [System.Security.AccessControl.PropagationFlags]::None,
-        [System.Security.AccessControl.AccessControlType]::Allow
-    )
-    $sec.AddAccessRule($rule)
-    return $sec
-}
-
-function New-WinOwnerOnlyDir {
-    param(
-        [string]$Path,
-        [System.Security.Principal.IdentityReference]$Owner
-    )
-    $dirSec = New-WinOwnerOnlyDirSecurity -Owner $Owner
-    if ($PSVersionTable.PSEdition -eq 'Core') {
-        [void][System.IO.FileSystemAclExtensions]::Create([System.IO.DirectoryInfo]::new($Path), $dirSec)
-        return
-    }
-    [void][System.IO.Directory]::CreateDirectory($Path, $dirSec)
-}
-
-function New-WinOwnerOnlyFileStream {
-    param(
-        [string]$Path,
-        [System.Security.AccessControl.FileSecurity]$Security
-    )
-    if ($PSVersionTable.PSEdition -eq 'Core') {
-        return [System.IO.FileSystemAclExtensions]::Create(
-            [System.IO.FileInfo]::new($Path),
-            [System.IO.FileMode]::CreateNew,
-            [System.Security.AccessControl.FileSystemRights]::Write,
-            [System.IO.FileShare]::None,
-            4096,
-            [System.IO.FileOptions]::WriteThrough,
-            $Security
-        )
-    }
-    return [System.IO.File]::Create($Path, 4096, [System.IO.FileOptions]::WriteThrough, $Security)
-}
-
 function Get-TempDirAllowedMasks {
     param([string]$TempPath)
     $out = @{}
@@ -471,7 +416,7 @@ function Assert-SafeWindowsAncestorDir {
         [string]$CurrentUserSid,
         [string]$CanonTempPath,
         [hashtable]$TempAllowedMasks,
-        [string]$Purpose = "link file"
+        [string]$Purpose = "install directory"
     )
     $winDir = ConvertTo-WinLongPath -Path $DirPath
     if (Test-IsReparsePoint -Path $winDir) {
@@ -553,7 +498,7 @@ function Test-SafeWindowsDirChain {
         [string]$DirPath,
         [string]$CurrentUserSid,
         [hashtable]$TempPolicy,
-        [string]$Purpose = "link file",
+        [string]$Purpose = "install directory",
         [bool]$RejectRootLeaf = $true
     )
     $winDir = ConvertTo-WinLongPath -Path $DirPath
@@ -593,37 +538,6 @@ function Test-SafeWindowsDirChain {
     return ,$missingSegments
 }
 
-function Assert-ProtectedOwnerOnlyFileAcl {
-    param(
-        [string]$FilePath,
-        [string]$CurrentUserSid
-    )
-    $winFile = ConvertTo-WinLongPath -Path $FilePath
-    $acl = Get-WinFileAcl -Path $winFile
-    $ownerSid = $acl.GetOwner([System.Security.Principal.SecurityIdentifier]).Value
-    if (-not (Test-TrustedWindowsOwnerSid -OwnerSid $ownerSid -CurrentUserSid $CurrentUserSid -AllowTrustedInstaller $false)) {
-        throw "Link file $FilePath has untrusted owner SID $ownerSid"
-    }
-    if (-not $acl.AreAccessRulesProtected) {
-        throw "Link file $FilePath DACL inheritance is still enabled"
-    }
-    $rules = $acl.GetAccessRules($true, $true, [System.Security.Principal.SecurityIdentifier])
-    if ($rules.Count -eq 0) {
-        throw "Link file $FilePath has empty DACL"
-    }
-    foreach ($rule in $rules) {
-        if ($rule.AccessControlType -ne [System.Security.AccessControl.AccessControlType]::Allow) {
-            throw "Link file $FilePath contains non-Allow ACE"
-        }
-        if ($rule.IsInherited) {
-            throw "Link file $FilePath contains inherited ACE"
-        }
-        if ($rule.IdentityReference.Value -ne $CurrentUserSid) {
-            throw "Link file $FilePath grants access to non-owner SID $($rule.IdentityReference.Value)"
-        }
-    }
-}
-
 function Stop-ClientDaemonBestEffort {
     param([string]$ClientExe)
     if ([string]::IsNullOrWhiteSpace($ClientExe) -or -not (Test-Path -LiteralPath $ClientExe)) {
@@ -640,83 +554,6 @@ function Stop-ClientDaemonBestEffort {
     }
 }
 
-function Assert-ValidLinkSyntax {
-    param([string]$RawLink)
-    $trimmed = if ($null -eq $RawLink) { "" } else { $RawLink.Trim() }
-    if ([string]::IsNullOrWhiteSpace($trimmed)) {
-        throw "Connection link is empty"
-    }
-    if ($trimmed -match '[\s\x00-\x1f\x7f]') {
-        throw "Connection link must be a single line without whitespace or control characters"
-    }
-    if (-not $trimmed.StartsWith("rdpbroker://", [System.StringComparison]::OrdinalIgnoreCase)) {
-        throw "Connection link must start with rdpbroker://"
-    }
-    $withoutScheme = $trimmed.Substring("rdpbroker://".Length)
-    $beforeFrag = ($withoutScheme -split '#', 2)[0]
-    $parts = $beforeFrag -split '\?', 2
-    $authority = $parts[0]
-    if ($authority -match '/') {
-        $authParts = $authority -split '/', 2
-        if (-not [string]::IsNullOrEmpty($authParts[1])) {
-            throw "Connection link must not contain a path"
-        }
-        $authority = $authParts[0]
-    }
-    $atIdx = $authority.LastIndexOf('@')
-    if ($atIdx -le 0 -or $atIdx -ge ($authority.Length - 1)) {
-        throw "Connection link must have <psk>@<host>:<port> authority"
-    }
-    $hostPort = $authority.Substring($atIdx + 1)
-    if ($hostPort -notmatch '^(\[[^\]]+\]|[^:\[\]]+):([0-9]+)$') {
-        throw "Connection link server must be <host>:<port>"
-    }
-    $portNum = [int]$Matches[2]
-    if ($portNum -lt 1 -or $portNum -gt 65535) {
-        throw "Connection link port must be between 1 and 65535"
-    }
-    if ($parts.Count -lt 2 -or [string]::IsNullOrEmpty($parts[1])) {
-        throw "Connection link must include a non-empty pin= query parameter"
-    }
-    $pinValue = $null
-    $seenPin = $false
-    $seenSni = $false
-    foreach ($kv in ($parts[1] -split '&')) {
-        if ($kv -match '^pin=(.*)$') {
-            if ($seenPin) {
-                throw "Connection link contains duplicate pin= query parameter"
-            }
-            $seenPin = $true
-            $pinValue = $Matches[1]
-            if ([string]::IsNullOrWhiteSpace($pinValue)) {
-                throw "Connection link pin= parameter cannot be empty"
-            }
-        } elseif ($kv -match '^sni=(.*)$') {
-            if ($seenSni) {
-                throw "Connection link contains duplicate sni= query parameter"
-            }
-            $seenSni = $true
-            $sniVal = $Matches[1]
-            if (-not [string]::IsNullOrEmpty($sniVal) -and $sniVal -match '[\s\x00-\x1f\x7f-\x9f]') {
-                throw "Connection link sni= parameter cannot contain whitespace or control characters"
-            }
-        } elseif ($kv -match '^([^=]+)=') {
-            throw "Connection link contains unsupported query parameter: $($Matches[1])"
-        } else {
-            throw "Connection link contains malformed query parameter"
-        }
-    }
-    if ([string]::IsNullOrWhiteSpace($pinValue)) {
-        throw "Connection link must include a non-empty pin= query parameter"
-    }
-    foreach ($p in ($pinValue -split ',')) {
-        if ($p -notmatch '^(?:sha256:)?[0-9a-fA-F]{64}$') {
-            throw "Connection link pin must be 64 hex chars (optional sha256: prefix)"
-        }
-    }
-    return $trimmed
-}
-
 function Read-LinkFromStdin {
     $line = $null
     if ($script:PipelineInputLines.Count -gt 0) {
@@ -730,10 +567,11 @@ function Read-LinkFromStdin {
     } else {
         $line = [Console]::In.ReadLine()
     }
-    if ($null -ne $line) {
-        $line = $line.TrimStart([char]0xFEFF)
+    $trimmed = if ($null -eq $line) { "" } else { $line.TrimStart([char]0xFEFF).Trim() }
+    if ([string]::IsNullOrWhiteSpace($trimmed)) {
+        throw "Connection link is empty"
     }
-    return (Assert-ValidLinkSyntax -RawLink $line)
+    return $trimmed
 }
 
 function Read-LinkInteractive {
@@ -747,14 +585,40 @@ function Read-LinkInteractive {
     $bstr = [System.Runtime.InteropServices.Marshal]::SecureStringToBSTR($sec)
     try {
         $plain = [System.Runtime.InteropServices.Marshal]::PtrToStringBSTR($bstr)
-        if ([string]::IsNullOrWhiteSpace($plain)) {
-            return ""
-        }
-        return (Assert-ValidLinkSyntax -RawLink $plain)
+        $trimmed = if ($null -eq $plain) { "" } else { $plain.TrimStart([char]0xFEFF).Trim() }
+        return $trimmed
     }
     finally {
         if ($bstr -ne [IntPtr]::Zero) {
             [System.Runtime.InteropServices.Marshal]::ZeroFreeBSTR($bstr)
+        }
+    }
+}
+
+function Invoke-ClientAutostartWithEnv {
+    param(
+        [string]$ExePath,
+        [string[]]$CliArgs,
+        [string]$LinkOverride,
+        [bool]$ClearAmbientEnv
+    )
+    $prevEnvLink = $env:RDP_BROKER_LINK
+    try {
+        if (-not [string]::IsNullOrWhiteSpace($LinkOverride)) {
+            $env:RDP_BROKER_LINK = $LinkOverride
+        } elseif ($ClearAmbientEnv) {
+            Remove-Item Env:RDP_BROKER_LINK -ErrorAction SilentlyContinue
+        }
+        & $ExePath @CliArgs
+        if ($LASTEXITCODE -ne 0) {
+            throw "rdp-broker-client $($CliArgs[0]) failed with exit $LASTEXITCODE"
+        }
+    }
+    finally {
+        if ($null -eq $prevEnvLink) {
+            Remove-Item Env:RDP_BROKER_LINK -ErrorAction SilentlyContinue
+        } else {
+            $env:RDP_BROKER_LINK = $prevEnvLink
         }
     }
 }
@@ -935,112 +799,6 @@ function Resolve-LatestTag {
     }
 }
 
-function Save-OwnerOnlyLinkFile {
-    param(
-        [string]$Path,
-        [string]$RawLink
-    )
-    if ([string]::IsNullOrWhiteSpace($Path)) {
-        throw "LinkFile path cannot be empty"
-    }
-    $trimmed = Assert-ValidLinkSyntax -RawLink $RawLink
-    $winFullPath = ConvertTo-WinLongPath -Path $Path
-    $plainFullPath = Strip-WinExtendedPrefix -Path $winFullPath
-
-    if (Test-IsReparsePoint -Path $winFullPath) {
-        throw "Refusing to write link file through symlink or reparse point: $plainFullPath"
-    }
-    if ([System.IO.Directory]::Exists($winFullPath)) {
-        throw "LinkFile path points to a directory: $plainFullPath"
-    }
-
-    $currentUser = [System.Security.Principal.WindowsIdentity]::GetCurrent().User
-    $sid = $currentUser.Value
-    $winParentRaw = [System.IO.Path]::GetDirectoryName($winFullPath)
-    $parent = if ([string]::IsNullOrWhiteSpace($winParentRaw)) { "" } else { Strip-WinExtendedPrefix -Path $winParentRaw }
-    if ([string]::IsNullOrWhiteSpace($parent)) {
-        throw "LinkFile path missing parent directory: $plainFullPath"
-    }
-    $winParent = ConvertTo-WinLongPath -Path $parent
-
-    $tempPolicy = Get-WindowsTempPolicy
-    $canonTemp = $tempPolicy.CanonTemp
-
-    $canonParent = Resolve-CanonicalWinPath -Path $parent
-    $protectedRoots = @(
-        $env:USERPROFILE,
-        $env:HOME,
-        $env:APPDATA,
-        $env:LOCALAPPDATA,
-        [System.IO.Path]::GetTempPath(),
-        $env:TEMP,
-        $env:TMP
-    ) | Where-Object { -not [string]::IsNullOrWhiteSpace($_) } | ForEach-Object {
-        try { Resolve-CanonicalWinPath -Path $_ } catch { "" }
-    } | Where-Object { -not [string]::IsNullOrWhiteSpace($_) }
-    foreach ($pr in $protectedRoots) {
-        if ($canonParent -ieq $pr) {
-            throw "Refusing to place LinkFile directly inside shared root directory: $parent"
-        }
-    }
-
-    # Phase 1: Walk and verify existing root + ancestors BEFORE creating or mutating any directory.
-    $missingSegments = Test-SafeWindowsDirChain -DirPath $parent -CurrentUserSid $sid -TempPolicy $tempPolicy -Purpose "link file" -RejectRootLeaf $true
-
-    # Phase 2: Create missing directories atomically with fresh owner-only DirectorySecurity while preserving safe existing parents (ADR-0009).
-    if ($missingSegments.Count -gt 0) {
-        foreach ($winMissing in $missingSegments) {
-            New-WinOwnerOnlyDir -Path $winMissing -Owner $currentUser
-            if (Test-IsReparsePoint -Path $winMissing) {
-                throw "Refusing to write link file inside symlink or reparse-point directory: $winMissing"
-            }
-        }
-        Assert-SafeWindowsAncestorDir -DirPath $parent -IsRoot $false -IsLeaf $true -CurrentUserSid $sid -CanonTempPath $canonTemp -TempAllowedMasks $tempPolicy.AllowedMasks -Purpose "link file"
-    }
-    if (Test-IsReparsePoint -Path $winParent) {
-        throw "Refusing to write link file inside symlink or reparse-point directory: $parent"
-    }
-
-    $fileSec = New-Object System.Security.AccessControl.FileSecurity
-    $fileSec.SetAccessRuleProtection($true, $false)
-    $fileRule = New-Object System.Security.AccessControl.FileSystemAccessRule(
-        $currentUser,
-        [System.Security.AccessControl.FileSystemRights]::FullControl,
-        [System.Security.AccessControl.AccessControlType]::Allow
-    )
-    $fileSec.AddAccessRule($fileRule)
-
-    $tmpLink = $parent.TrimEnd('\') + '\' + (".client.link." + [guid]::NewGuid().ToString("N") + ".tmp")
-    $winTmpLink = ConvertTo-WinLongPath -Path $tmpLink
-    $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
-    try {
-        $bytes = $utf8NoBom.GetBytes($trimmed + "`n")
-        $fsWrite = New-WinOwnerOnlyFileStream -Path $winTmpLink -Security $fileSec
-        try {
-            $fsWrite.Write($bytes, 0, $bytes.Length)
-            $fsWrite.Flush($true)
-        }
-        finally {
-            $fsWrite.Dispose()
-        }
-        Assert-ProtectedOwnerOnlyFileAcl -FilePath $winTmpLink -CurrentUserSid $sid
-
-        if (Test-IsReparsePoint -Path $winFullPath) {
-            throw "Refusing to write link file through symlink or reparse point: $plainFullPath"
-        }
-        Invoke-WinMoveFileDurable -SourcePath $winTmpLink -DestinationPath $winFullPath
-        if (Test-IsReparsePoint -Path $winFullPath) {
-            throw "Refusing to verify link file through symlink or reparse point: $plainFullPath"
-        }
-        Assert-ProtectedOwnerOnlyFileAcl -FilePath $winFullPath -CurrentUserSid $sid
-    }
-    finally {
-        if ([System.IO.File]::Exists($winTmpLink)) {
-            [System.IO.File]::Delete($winTmpLink)
-        }
-    }
-}
-
 Assert-ValidGitHubReleaseParams -RepoSlug $Repo -TagVersion $Version
 $InstallDir = Resolve-CanonicalRootedDir -Path $InstallDir -ParamName "InstallDir"
 $targetExe = Join-Path $InstallDir "rdp-broker-client.exe"
@@ -1216,59 +974,38 @@ $explicitLinkFile = $PSBoundParameters.ContainsKey('LinkFile')
 $linkValue = ""
 if ($LinkStdin) {
     $linkValue = Read-LinkFromStdin
-} elseif ($Autostart -and (-not [string]::IsNullOrWhiteSpace($env:RDP_BROKER_LINK))) {
-    $linkValue = Assert-ValidLinkSyntax -RawLink $env:RDP_BROKER_LINK
-} elseif ($Autostart -and (-not (Test-Path -LiteralPath $LinkFile))) {
+} elseif ($Autostart -and (-not $explicitLinkFile) -and ($null -ne $env:RDP_BROKER_LINK) -and ($env:RDP_BROKER_LINK.Length -gt 0)) {
+    $linkValue = $env:RDP_BROKER_LINK.TrimStart([char]0xFEFF).Trim()
+    if ([string]::IsNullOrWhiteSpace($linkValue)) {
+        throw "RDP_BROKER_LINK must not be whitespace-only"
+    }
+} elseif ($Autostart -and (-not $explicitLinkFile) -and (-not (Test-Path -LiteralPath $LinkFile))) {
     $linkValue = Read-LinkInteractive
 }
 
-if ($Autostart -and (-not $explicitLinkFile)) {
-    # Delegate default client.link validation and creation to rdp-broker-client -autostart=on
-    # via RDP_BROKER_LINK env (never argv) so securefile + proto.ParseConnectionLink own persistence.
-    $prevEnvLink = $env:RDP_BROKER_LINK
-    try {
-        if (-not [string]::IsNullOrWhiteSpace($linkValue)) {
-            $env:RDP_BROKER_LINK = $linkValue
-        }
-        & $targetExe -autostart=on -socks $Socks
-        if ($LASTEXITCODE -ne 0) {
-            throw "rdp-broker-client -autostart=on failed with exit $LASTEXITCODE"
-        }
+$autostartMode = if ($Start) { "start" } elseif ($Autostart) { "on" } else { "" }
+
+if (-not [string]::IsNullOrWhiteSpace($linkValue) -and ($explicitLinkFile -or $autostartMode -eq "")) {
+    $saveArgs = @("-autostart=save-link")
+    if ($explicitLinkFile) {
+        $saveArgs += @("-link-file", $LinkFile)
     }
-    finally {
-        if ($null -eq $prevEnvLink) {
-            Remove-Item Env:RDP_BROKER_LINK -ErrorAction SilentlyContinue
-        } else {
-            $env:RDP_BROKER_LINK = $prevEnvLink
-        }
-    }
-} else {
-    if (-not [string]::IsNullOrWhiteSpace($linkValue)) {
-        Save-OwnerOnlyLinkFile -Path $LinkFile -RawLink $linkValue
-        Write-Host "[install-client] Saved connection link to $LinkFile"
-    }
-    if ($Autostart) {
-        & $targetExe -autostart=on -link-file $LinkFile -socks $Socks
-        if ($LASTEXITCODE -ne 0) {
-            throw "rdp-broker-client -autostart=on failed with exit $LASTEXITCODE"
-        }
-    }
+    Invoke-ClientAutostartWithEnv -ExePath $targetExe -CliArgs $saveArgs -LinkOverride $linkValue -ClearAmbientEnv $false
+    Write-Host "[install-client] Saved connection link to $LinkFile"
+    $linkValue = ""
 }
 
-if ($Start) {
-    $statusOut = (& $targetExe -autostart=status | Out-String).Trim()
-    if ($LASTEXITCODE -ne 0) {
-        throw "rdp-broker-client -autostart=status failed with exit $LASTEXITCODE"
+if ($autostartMode -ne "") {
+    $modeArgs = @("-autostart=$autostartMode")
+    if ($explicitLinkFile) {
+        $modeArgs += @("-link-file", $LinkFile)
     }
-    if ($statusOut -notmatch '^autostart:\s+enabled\s+\(.*,\s*config=(.+)\)\s*$') {
-        throw "Failed to determine registered task name from -autostart=status output: $statusOut"
+    $modeArgs += @("-socks", $Socks)
+    $clearEnv = [string]::IsNullOrWhiteSpace($linkValue)
+    Invoke-ClientAutostartWithEnv -ExePath $targetExe -CliArgs $modeArgs -LinkOverride $linkValue -ClearAmbientEnv $clearEnv
+    if ($Start) {
+        Write-Host "[install-client] Enabled autostart and started client service"
     }
-    $taskName = $Matches[1].Trim().TrimStart('\')
-    & schtasks.exe /Run /TN $taskName
-    if ($LASTEXITCODE -ne 0) {
-        throw "schtasks /Run failed with exit $LASTEXITCODE"
-    }
-    Write-Host "[install-client] Started Windows Task Scheduler task '$taskName'"
 }
 
 if ($AddToPath) {

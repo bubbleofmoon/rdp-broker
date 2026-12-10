@@ -179,7 +179,7 @@ func TestWriteCertPairAtomicRollback(t *testing.T) {
 		certPath := filepath.Join(dir, "cert.pem")
 		keyPath := filepath.Join(dir, "key.pem")
 		err := writeCertPairAtomicWith(certPath, keyPath, der, priv, func(tmp, dst string) error {
-			if err := os.Rename(tmp, dst); err != nil {
+			if err := securefile.ReplaceFileDurable(tmp, dst); err != nil {
 				return err
 			}
 			return errors.New("simulated syncDir failure after cert rename")
@@ -198,7 +198,7 @@ func TestWriteCertPairAtomicRollback(t *testing.T) {
 		err := writeCertPairAtomicWith(certPath, keyPath, der, priv, func(tmp, dst string) error {
 			calls++
 			if calls == 1 {
-				return os.Rename(tmp, dst)
+				return securefile.ReplaceFileDurable(tmp, dst)
 			}
 			return errors.New("simulated key rename failure")
 		})
@@ -215,7 +215,7 @@ func TestWriteCertPairAtomicRollback(t *testing.T) {
 		calls := 0
 		err := writeCertPairAtomicWith(certPath, keyPath, der, priv, func(tmp, dst string) error {
 			calls++
-			if err := os.Rename(tmp, dst); err != nil {
+			if err := securefile.ReplaceFileDurable(tmp, dst); err != nil {
 				return err
 			}
 			if calls == 2 {
@@ -245,12 +245,12 @@ func TestWriteCertPairAtomicRollback(t *testing.T) {
 		err := writeCertPairAtomicWith(certPath, keyPath, der, priv, func(tmp, dst string) error {
 			calls++
 			if dst == keyPath && calls == 2 {
-				if err := os.Rename(tmp, dst); err != nil {
+				if err := securefile.ReplaceFileDurable(tmp, dst); err != nil {
 					return err
 				}
 				return errors.New("simulated syncDir failure after key overwrite")
 			}
-			return os.Rename(tmp, dst)
+			return securefile.ReplaceFileDurable(tmp, dst)
 		})
 		if err == nil {
 			t.Fatal("expected error")
@@ -341,7 +341,7 @@ func TestWriteCertPairAtomicRollback(t *testing.T) {
 			if calls == 2 {
 				return primaryErr
 			}
-			return os.Rename(tmp, dst)
+			return securefile.ReplaceFileDurable(tmp, dst)
 		})
 		if !errors.Is(err, primaryErr) {
 			t.Fatalf("err = %v, want %v", err, primaryErr)
@@ -375,9 +375,9 @@ func TestWriteCertPairAtomicRollback(t *testing.T) {
 			calls++
 			switch calls {
 			case 1:
-				return os.Rename(tmp, dst)
+				return securefile.ReplaceFileDurable(tmp, dst)
 			case 2:
-				if err := os.Rename(tmp, dst); err != nil {
+				if err := securefile.ReplaceFileDurable(tmp, dst); err != nil {
 					return err
 				}
 				return primaryErr
@@ -418,7 +418,7 @@ func TestWriteCertPairAtomicRollback(t *testing.T) {
 			err := writeCertPairAtomicWith(certPath, keyPath, der, priv, func(tmp, dst string) error {
 				calls++
 				if calls == 1 {
-					return os.Rename(tmp, dst)
+					return securefile.ReplaceFileDurable(tmp, dst)
 				}
 				if err := os.Chmod(dir, 0o500); err != nil {
 					return err

@@ -63,7 +63,7 @@ type Options struct {
 	NoAltScreen   bool
 	NoUpdateCheck bool
 	Updater       UpdateService
-	Autostart     AutostartService
+	Autostart     AutostartOptions
 }
 
 type logEventMsg struct{}
@@ -158,7 +158,7 @@ func NewModel(c Client, opts Options) Model {
 		rttHist:            newSparkHistory(32),
 		daemonDisconnected: c.Disconnected(),
 		startedAt:          time.Now(),
-		autostart:          newAutostartState(opts.Autostart),
+		autostart:          newAutostartState(opts.Autostart, c.AttachMode(), snap),
 	}
 	m.recordSample(snap)
 	return m
@@ -279,6 +279,7 @@ func (m *Model) redactor() *obs.Redactor {
 func (m *Model) refreshAll() {
 	snap := m.client.Snapshot()
 	m.snap = snap
+	m.autostart.syncLiveSnapshot(snap)
 	m.recordSample(snap)
 	m.refreshLogs(m.client.LogStore())
 }

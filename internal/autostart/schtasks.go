@@ -148,6 +148,14 @@ func (b *schtasksBackend) enable(ctx context.Context, cfg resolvedEnableConfig) 
 	}, nil
 }
 
+func (b *schtasksBackend) start(ctx context.Context, _ Status) error {
+	res := b.cfg.runner.Run(ctx, "schtasks.exe", "/Run", "/TN", WindowsTaskName)
+	if res.Err != nil || res.ExitCode != 0 {
+		return formatCmdErr("schtasks /Run", res)
+	}
+	return nil
+}
+
 func (b *schtasksBackend) disable(ctx context.Context) (Status, error) {
 	st, err := b.status(ctx)
 	if err != nil {

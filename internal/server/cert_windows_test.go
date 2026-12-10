@@ -37,42 +37,8 @@ func testShortPathName(t *testing.T, longPath string) string {
 	return windows.UTF16ToString(buf[:n2])
 }
 
-func assertWindows83AliasNormalized(t *testing.T, longDir, shortDir string) {
+func assertWindows83CertLockRejectsAlias(t *testing.T, longDir, shortDir string) {
 	t.Helper()
-
-	longMissing := filepath.Join(longDir, "rdp-broker-83-missing.pem")
-	shortMissing := filepath.Join(shortDir, "rdp-broker-83-missing.pem")
-	canonLong, err := resolveCertAliasPath(longMissing)
-	if err != nil {
-		t.Fatalf("resolveCertAliasPath(%q): %v", longMissing, err)
-	}
-	canonShort, err := resolveCertAliasPath(shortMissing)
-	if err != nil {
-		t.Fatalf("resolveCertAliasPath(%q): %v", shortMissing, err)
-	}
-	if canonLong != canonShort {
-		t.Fatalf("resolveCertAliasPath mismatch: long=%q short=%q", canonLong, canonShort)
-	}
-
-	shortDotDot := shortDir + string(filepath.Separator) + "missing-sub" + string(filepath.Separator) + ".." + string(filepath.Separator) + "rdp-broker-83-missing.pem"
-	canonShortDotDot, err := resolveCertAliasPath(shortDotDot)
-	if err != nil {
-		t.Fatalf("resolveCertAliasPath(%q): %v", shortDotDot, err)
-	}
-	if canonShortDotDot != canonLong {
-		t.Fatalf("resolveCertAliasPath(dotdot) mismatch: long=%q shortDotDot=%q", canonLong, canonShortDotDot)
-	}
-
-	t.Run("relative_short_cwd", func(t *testing.T) {
-		t.Chdir(shortDir)
-		canonRel, err := resolveCertAliasPath("rdp-broker-83-missing.pem")
-		if err != nil {
-			t.Fatalf("resolveCertAliasPath(relative): %v", err)
-		}
-		if canonRel != canonLong {
-			t.Fatalf("resolveCertAliasPath(relative) mismatch: long=%q rel=%q", canonLong, canonRel)
-		}
-	})
 
 	longCert := filepath.Join(longDir, "rdp-broker-83-cert.pem")
 	shortLockKey := filepath.Join(shortDir, "rdp-broker-83-cert.pem.lock")
@@ -84,6 +50,13 @@ func assertWindows83AliasNormalized(t *testing.T, longDir, shortDir string) {
 	if err := validateCertPairPaths(longCert, shortCertKey); err == nil {
 		t.Fatalf("validateCertPairPaths(%q, %q) succeeded, want rejection for 8.3 same-file alias", longCert, shortCertKey)
 	}
+
+	t.Run("relative_short_cwd", func(t *testing.T) {
+		t.Chdir(shortDir)
+		if err := validateCertPairPaths(longCert, "rdp-broker-83-cert.pem"); err == nil {
+			t.Fatalf("validateCertPairPaths(%q, relative 8.3 alias) succeeded, want rejection", longCert)
+		}
+	})
 }
 
 func TestValidateCertPairPathsWindows83Alias(t *testing.T) {
@@ -96,7 +69,7 @@ func TestValidateCertPairPathsWindows83Alias(t *testing.T) {
 		if strings.EqualFold(shortDir, longDir) {
 			t.Skipf("8.3 short names not enabled on temp volume (short=%q long=%q)", shortDir, longDir)
 		}
-		assertWindows83AliasNormalized(t, longDir, shortDir)
+		assertWindows83CertLockRejectsAlias(t, longDir, shortDir)
 	})
 
 	t.Run("program_files_83_alias", func(t *testing.T) {
@@ -111,7 +84,7 @@ func TestValidateCertPairPathsWindows83Alias(t *testing.T) {
 		if strings.EqualFold(shortDir, progFiles) {
 			t.Skipf("8.3 short name not present for %q", progFiles)
 		}
-		assertWindows83AliasNormalized(t, progFiles, shortDir)
+		assertWindows83CertLockRejectsAlias(t, progFiles, shortDir)
 	})
 }
 
@@ -129,24 +102,6 @@ func TestValidateCertPairPathsWindowsLongPath(t *testing.T) {
 
 	certPath := filepath.Join(longDir, "rdp-broker-long-cert.pem")
 	keyPath := filepath.Join(longDir, "rdp-broker-long-key.pem")
-
-	canonCert, err := resolveCertAliasPath(certPath)
-	if err != nil {
-		t.Fatalf("resolveCertAliasPath(%q): %v", certPath, err)
-	}
-	if !strings.HasSuffix(canonCert, `\rdp-broker-long-cert.pem`) {
-		t.Fatalf("unexpected canonical cert path %q", canonCert)
-	}
-	if strings.HasPrefix(canonCert, `\\?\`) {
-		t.Fatalf("canonical cert path %q unexpectedly retained extended-length prefix", canonCert)
-	}
-	canonExtended, err := resolveCertAliasPath(`\\?\` + certPath)
-	if err != nil {
-		t.Fatalf("resolveCertAliasPath(extended %q): %v", certPath, err)
-	}
-	if canonExtended != canonCert {
-		t.Fatalf("resolveCertAliasPath(extended) mismatch: got %q, want %q", canonExtended, canonCert)
-	}
 
 	if err := validateCertPairPaths(certPath, keyPath); err != nil {
 		t.Fatalf("validateCertPairPaths(missing long paths): %v", err)
@@ -216,10 +171,6 @@ func TestValidateCertPairPathsWindowsRestrictedDirDACL(t *testing.T) {
 	if err := os.Mkdir(restrictedDir, 0o700); err != nil {
 		t.Fatalf("Mkdir(%q): %v", restrictedDir, err)
 	}
-	wantResolved, err := filepath.EvalSymlinks(restrictedDir)
-	if err != nil {
-		t.Fatalf("filepath.EvalSymlinks(%q): %v", restrictedDir, err)
-	}
 	shortRestrictedDir := testShortPathName(t, restrictedDir)
 	t.Cleanup(func() {
 		setDirOwnerProtectedDACL(t, restrictedDir, ownerSID, windows.GENERIC_ALL)
@@ -243,25 +194,13 @@ func TestValidateCertPairPathsWindowsRestrictedDirDACL(t *testing.T) {
 		t.Fatalf("expected permission error from os.Open(%q), got: %v", restrictedDir, err)
 	}
 
-	resolved, err := evalExistingPrefix(restrictedDir)
-	if err != nil {
-		t.Fatalf("evalExistingPrefix(%q) under traverse-only DACL: %v", restrictedDir, err)
-	}
-	if !strings.EqualFold(filepath.Clean(resolved), filepath.Clean(wantResolved)) {
-		t.Fatalf("evalExistingPrefix(%q) = %q, want %q", restrictedDir, resolved, wantResolved)
-	}
-	resolvedShort, err := evalExistingPrefix(shortRestrictedDir)
-	if err != nil {
-		t.Fatalf("evalExistingPrefix(short %q) under traverse-only DACL: %v", shortRestrictedDir, err)
-	}
-	if !strings.EqualFold(filepath.Clean(resolvedShort), filepath.Clean(wantResolved)) {
-		t.Fatalf("evalExistingPrefix(short %q) = %q, want %q", shortRestrictedDir, resolvedShort, wantResolved)
-	}
-
 	certPath := filepath.Join(restrictedDir, "cert.pem")
 	keyPath := filepath.Join(restrictedDir, "key.pem")
 	if err := validateCertPairPaths(certPath, keyPath); err != nil {
 		t.Fatalf("validateCertPairPaths under traverse-only DACL: %v", err)
+	}
+	if err := validateCertPairPaths(certPath, filepath.Join(shortRestrictedDir, "cert.pem")); err == nil {
+		t.Fatalf("validateCertPairPaths(short restricted alias) succeeded, want rejection")
 	}
 	if err := validateCertPairPaths(certPath, certPath+".lock"); err == nil {
 		t.Fatalf("validateCertPairPaths(lock collision) unexpectedly succeeded")

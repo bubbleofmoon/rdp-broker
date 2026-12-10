@@ -132,6 +132,13 @@ func (b *systemdBackend) enable(ctx context.Context, cfg resolvedEnableConfig) (
 	}, nil
 }
 
+func (b *systemdBackend) start(ctx context.Context, _ Status) error {
+	if res := b.cfg.runner.Run(ctx, "systemctl", "--user", "restart", LinuxUnitName); res.Err != nil || res.ExitCode != 0 {
+		return formatCmdErr("systemctl --user restart", res)
+	}
+	return nil
+}
+
 func (b *systemdBackend) disable(ctx context.Context) (Status, error) {
 	unitPath, err := b.systemdUnitPath()
 	if err != nil {

@@ -62,6 +62,7 @@ type ClientStatusSnapshot struct {
 	Version           string                 `json:"version,omitempty"`
 	LogLevel          string                 `json:"log_level,omitempty"`
 	Timestamp         time.Time              `json:"timestamp"`
+	StartedAt         time.Time              `json:"started_at"`
 	State             ConnectionState        `json:"state"`
 	StateReason       string                 `json:"state_reason"`
 	ServerAddr        string                 `json:"server_addr"`
@@ -197,6 +198,7 @@ func (c *Client) Snapshot() ClientStatusSnapshot {
 		Version:        version.Version,
 		LogLevel:       logLevel,
 		Timestamp:      now,
+		StartedAt:      c.startedAt,
 		ServerAddr:     serverAddr,
 		SOCKSAddr:      socksAddr,
 		CertPins:       formatCertPins(certPins),

@@ -12,6 +12,7 @@ import (
 
 	tea "github.com/charmbracelet/bubbletea"
 
+	"github.com/bubbleofmoon/rdp-broker/internal/autostart"
 	"github.com/bubbleofmoon/rdp-broker/internal/client"
 	"github.com/bubbleofmoon/rdp-broker/internal/obs"
 	"github.com/bubbleofmoon/rdp-broker/internal/updater"
@@ -1219,8 +1220,8 @@ func TestClientFilterEditingPrecedesPendingConfirmPrompts(t *testing.T) {
 	})
 
 	t.Run("autostart_save_link_prompt_while_filtering_y_then_esc_leaves_filter_prompt_pending", func(t *testing.T) {
-		svc := &fakeAutostartService{
-			info: AutostartInfo{
+		svc := &fakeAutostartManager{
+			status: autostart.Status{
 				Supported:     true,
 				Enabled:       false,
 				Backend:       "systemd --user",
@@ -1242,7 +1243,7 @@ func TestClientFilterEditingPrecedesPendingConfirmPrompts(t *testing.T) {
 			t.Helper()
 			model := NewModel(fc, Options{
 				NoUpdateCheck: true,
-				Autostart:     svc,
+				Autostart:     AutostartOptions{Manager: svc},
 			})
 			next, _ := model.Update(tea.WindowSizeMsg{Width: 110, Height: 34})
 			model = next.(Model)

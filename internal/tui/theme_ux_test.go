@@ -11,6 +11,7 @@ import (
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
 
+	"github.com/bubbleofmoon/rdp-broker/internal/autostart"
 	"github.com/bubbleofmoon/rdp-broker/internal/client"
 	"github.com/bubbleofmoon/rdp-broker/internal/updater"
 )
@@ -247,14 +248,14 @@ func TestToastLifecycleAutoDismissErrorPersistenceAndEsc(t *testing.T) {
 		fu := &fakeUpdateService{
 			checkRes: updater.CheckResult{CurrentVersion: "v1.0.0", LatestVersion: "v1.2.0", UpdateAvailable: true},
 		}
-		fa := &fakeAutostartService{
-			info: AutostartInfo{Supported: true, Backend: "launchd"},
+		fa := &fakeAutostartManager{
+			status: autostart.Status{Supported: true, Backend: "launchd"},
 		}
 		m := NewModel(fc, Options{
 			Version:      "v1.0.0",
 			TickInterval: time.Millisecond,
 			Updater:      fu,
-			Autostart:    fa,
+			Autostart:    AutostartOptions{Manager: fa},
 		})
 		initCmd := m.Init()
 		next, _ := m.Update(tickMsg(t0))
@@ -289,14 +290,14 @@ func TestToastLifecycleAutoDismissErrorPersistenceAndEsc(t *testing.T) {
 		fu2 := &fakeUpdateService{
 			checkRes: updater.CheckResult{CurrentVersion: "v1.0.0", LatestVersion: "v1.0.0", UpdateAvailable: false},
 		}
-		fa2 := &fakeAutostartService{
-			info: AutostartInfo{Supported: true, Backend: "launchd"},
+		fa2 := &fakeAutostartManager{
+			status: autostart.Status{Supported: true, Backend: "launchd"},
 		}
 		m2 := NewModel(fc, Options{
 			Version:       "v1.0.0",
 			NoUpdateCheck: true,
 			Updater:       fu2,
-			Autostart:     fa2,
+			Autostart:     AutostartOptions{Manager: fa2},
 		})
 		next, uCmd := m2.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'u'}})
 		m2 = next.(Model)

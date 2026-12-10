@@ -254,3 +254,21 @@ func TestParseConnectionLinkRejectsDuplicateParamsControlCharsAndNilHandshakeErr
 		t.Fatalf("(*HandshakeError)(nil).Error() = %q, want empty", got)
 	}
 }
+
+func TestParseConnectionLinkStripsLeadingUTF8BOM(t *testing.T) {
+	t.Parallel()
+
+	const pinHex = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+	withBOM := "\xef\xbb\xbf  rdpbroker://bom-psk@203.0.113.10:3389?pin=" + pinHex + "  \n"
+	parsed, err := ParseConnectionLink(withBOM)
+	if err != nil {
+		t.Fatalf("ParseConnectionLink(BOM): %v", err)
+	}
+	if string(parsed.PSK) != "bom-psk" || parsed.ServerAddr != "203.0.113.10:3389" {
+		t.Fatalf("unexpected parsed link: %+v", parsed)
+	}
+
+	if _, err := ParseConnectionLink("\xef\xbb\xbf   \r\n"); err == nil {
+		t.Fatal("expected BOM+whitespace-only link to be rejected")
+	}
+}

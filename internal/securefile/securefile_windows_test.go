@@ -68,16 +68,19 @@ func TestToWinLongPath(t *testing.T) {
 	})
 }
 
-func TestStripWinExtendedPrefixPreservesVolumeGUID(t *testing.T) {
-	vol := `\\?\Volume{01234567-89ab-cdef-0123-456789abcdef}\dir\file.pem`
-	if got := securefile.StripWinExtendedPrefix(vol); got != vol {
-		t.Fatalf("StripWinExtendedPrefix(%q) = %q, want preserved volume GUID path", vol, got)
+func TestResolveAliasPathStripsExtendedDrivePrefix(t *testing.T) {
+	dir := t.TempDir()
+	longDir := `\\?\` + dir
+	got, err := securefile.ResolveAliasPath(longDir)
+	if err != nil {
+		t.Fatalf("ResolveAliasPath(%q): %v", longDir, err)
 	}
-	if got := securefile.StripWinExtendedPrefix(`\\?\C:\dir\file.pem`); got != `C:\dir\file.pem` {
-		t.Fatalf("StripWinExtendedPrefix(drive) = %q, want C:\\dir\\file.pem", got)
+	want, err := securefile.ResolveAliasPath(dir)
+	if err != nil {
+		t.Fatalf("ResolveAliasPath(%q): %v", dir, err)
 	}
-	if got := securefile.StripWinExtendedPrefix(`\\?\UNC\server\share\file.pem`); got != `\\server\share\file.pem` {
-		t.Fatalf("StripWinExtendedPrefix(UNC) = %q, want \\\\server\\share\\file.pem", got)
+	if got != want || strings.HasPrefix(got, `\\?\`) {
+		t.Fatalf("ResolveAliasPath(%q) = %q, want %q without extended prefix", longDir, got, want)
 	}
 }
 
@@ -685,8 +688,8 @@ func TestEnsurePrivateDirWindowsVolumeGUIDNotResolvedUnderCWD(t *testing.T) {
 	rawDir := volGUID + `\private`
 	rawFile := rawDir + `\state.json`
 
-	if got := securefile.StripWinExtendedPrefix(rawFile); got != rawFile {
-		t.Fatalf("StripWinExtendedPrefix(%q) = %q, must preserve volume GUID namespace", rawFile, got)
+	if got, err := securefile.ToWinLongPath(rawFile); err != nil || got != rawFile {
+		t.Fatalf("ToWinLongPath(%q) = (%q, %v), must preserve volume GUID namespace", rawFile, got, err)
 	}
 
 	cwd := t.TempDir()

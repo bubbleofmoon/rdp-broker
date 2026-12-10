@@ -66,6 +66,33 @@ func AcquireFileLock(lockPath string) (*FileLock, error) {
 	return nil, fmt.Errorf("failed to acquire stable lock on %q", cleanPath)
 }
 
+const defaultLockRetryInterval = 10 * time.Millisecond
+
+// AcquireFileLockWait polls AcquireFileLock until it succeeds, fails with a
+// non-contention error, or timeout elapses while contended. When non-nil,
+// preAttempt runs before each attempt and aborts waiting if it returns an error.
+func AcquireFileLockWait(lockPath string, timeout, retryInterval time.Duration, preAttempt func() error) (*FileLock, error) {
+	if retryInterval <= 0 {
+		retryInterval = defaultLockRetryInterval
+	}
+	deadline := time.Now().Add(timeout)
+	for {
+		if preAttempt != nil {
+			if err := preAttempt(); err != nil {
+				return nil, err
+			}
+		}
+		lock, err := AcquireFileLock(lockPath)
+		if err == nil {
+			return lock, nil
+		}
+		if !errors.Is(err, ErrLockContention) || time.Now().After(deadline) {
+			return nil, err
+		}
+		time.Sleep(retryInterval)
+	}
+}
+
 // Release unlocks, closes, and removes the lock file. Release is safe on a nil
 // receiver and idempotent.
 func (l *FileLock) Release() error {

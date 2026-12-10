@@ -517,3 +517,53 @@ func TestRedactEntryMasksHostBeforeSanitizeTerminal(t *testing.T) {
 type errString string
 
 func (e errString) Error() string { return string(e) }
+
+func TestRegisterLinkMalformedUserinfo(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name      string
+		rawLink   string
+		errText   string
+		forbidden []string
+	}{
+		{
+			name:      "nil_psk_control_char_in_userinfo",
+			rawLink:   "rdpbroker://secret-psk-1\x00tail@203.0.113.10:3389",
+			errText:   `parse "rdpbroker://secret-psk-1\x00tail@203.0.113.10:3389": net/url: invalid control character in URL (user secret-psk-1)`,
+			forbidden: []string{"secret-psk-1"},
+		},
+		{
+			name:      "nil_psk_percent_encoded_userinfo",
+			rawLink:   "rdpbroker://sec%20ret-psk-2@bad host:3389",
+			errText:   "invalid userinfo sec%20ret-psk-2 or decoded sec ret-psk-2 in link",
+			forbidden: []string{"sec%20ret-psk-2", "sec ret-psk-2"},
+		},
+		{
+			name:      "nil_psk_multibyte_prefix_before_uppercase_scheme",
+			rawLink:   strings.Repeat("\u0130", 8) + "RDPBROKER://secret-psk-3@203.0.113.10:bad",
+			errText:   "bad port for user secret-psk-3",
+			forbidden: []string{"secret-psk-3"},
+		},
+		{
+			name:      "nil_psk_space_separated_userinfo",
+			rawLink:   "rdpbroker://alpha-token secret-psk-4@203.0.113.10:3389",
+			errText:   "token secret-psk-4 rejected",
+			forbidden: []string{"alpha-token", "secret-psk-4"},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			var r Redactor
+			r.RegisterLink(tc.rawLink, nil)
+			got := r.SanitizeError(errString(tc.errText))
+			for _, bad := range tc.forbidden {
+				if strings.Contains(got, bad) {
+					t.Fatalf("SanitizeError leaked %q in %q", bad, got)
+				}
+			}
+		})
+	}
+}

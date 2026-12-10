@@ -105,20 +105,22 @@ type Client struct {
 	logLimit           int
 	redactor           *obs.Redactor
 
-	reloadMu     sync.Mutex
-	mu           sync.RWMutex
-	httpClient   *http.Client
-	streamClient *http.Client
-	baseURL      string
-	adminAddr    string
-	adminScheme  string
-	certPin      string
-	token        string
-	lastState    RuntimeState
-	lastSeq      uint64
-	cursorGen    uint64
-	disconnected bool
-	lastErr      string
+	reloadMu        sync.Mutex
+	mu              sync.RWMutex
+	httpClient      *http.Client
+	streamClient    *http.Client
+	baseURL         string
+	adminAddr       string
+	adminScheme     string
+	certPin         string
+	token           string
+	lastState       RuntimeState
+	lastSeq         uint64
+	cursorGen       uint64
+	hasSyncedStatus bool
+	lastStartedAt   time.Time
+	disconnected    bool
+	lastErr         string
 }
 
 func verifyConnectionCertPin(pinCheck func([][]byte, [][]*x509.Certificate) error) func(tls.ConnectionState) error {
@@ -429,8 +431,7 @@ func (c *Client) Close() {
 	}
 }
 
-// HasTarget reports whether Client currently has a resolved base URL.
-func (c *Client) HasTarget() bool {
+func (c *Client) hasTarget() bool {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 	return c.baseURL != ""
@@ -451,15 +452,14 @@ func (c *Client) Disconnected() bool {
 	return c.disconnected
 }
 
-// LastError returns the redacted error string recorded by MarkDisconnected.
+// LastError returns the redacted error string recorded by markDisconnected.
 func (c *Client) LastError() string {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 	return c.lastErr
 }
 
-// MarkDisconnected marks Client as disconnected with a redacted error message.
-func (c *Client) MarkDisconnected(err error) {
+func (c *Client) markDisconnected(err error) {
 	msg := c.redactor.SanitizeError(err)
 	c.mu.Lock()
 	c.disconnected = true
@@ -467,26 +467,87 @@ func (c *Client) MarkDisconnected(err error) {
 	c.mu.Unlock()
 }
 
-// MarkConnected clears the disconnected state and last error.
-func (c *Client) MarkConnected() {
+func (c *Client) markConnected() {
 	c.mu.Lock()
 	c.disconnected = false
 	c.lastErr = ""
 	c.mu.Unlock()
 }
 
-// ResetLogCursor resets the incremental since_seq cursor to 0.
-func (c *Client) ResetLogCursor() {
+func (c *Client) resetLogCursor() {
 	c.mu.Lock()
 	c.lastSeq = 0
 	c.cursorGen++
 	c.mu.Unlock()
 }
 
-// ReloadState re-reads the configured RuntimeState file and updates the target
-// address and token if a live process owns the file. It reports whether the
-// target instance or credentials changed.
-func (c *Client) ReloadState() (bool, error) {
+func validateRuntimeToken(raw string) (string, error) {
+	trimmed := strings.TrimSpace(raw)
+	if raw != "" && trimmed == "" {
+		return "", errors.New("runtime state token must not be whitespace-only")
+	}
+	return trimmed, nil
+}
+
+func applyRuntimeStateDefaults(cfg *ClientConfig, st RuntimeState, discoverAddr bool) error {
+	stTok, err := validateRuntimeToken(st.Token)
+	if err != nil {
+		return err
+	}
+	if discoverAddr {
+		cfg.AdminAddr = st.AdminAddr
+		cfg.AdminScheme = st.AdminScheme
+	} else if !strings.Contains(cfg.AdminAddr, "://") && strings.TrimSpace(cfg.AdminScheme) == "" && strings.TrimSpace(st.AdminScheme) != "" {
+		cfg.AdminScheme = strings.TrimSpace(st.AdminScheme)
+	}
+	if !cfg.ExplicitToken && strings.TrimSpace(cfg.Token) == "" {
+		cfg.Token = stTok
+	}
+	if !cfg.ExplicitCertPin && strings.TrimSpace(cfg.CertPin) == "" && strings.TrimSpace(st.CertPin) != "" {
+		cfg.CertPin = strings.TrimSpace(st.CertPin)
+	}
+	return nil
+}
+
+// HydrateClientConfig resolves or enriches ClientConfig from cfg.StateFile.
+// When AdminAddr is empty, it discovers live RuntimeState and enables
+// AllowStateReload; when AdminAddr matches the live state's address, it
+// populates non-explicit Token, CertPin, and AdminScheme while preserving
+// AllowStateReload (clearing StateFile on address mismatch).
+func HydrateClientConfig(cfg ClientConfig) (ClientConfig, error) {
+	out := cfg
+	statePath := strings.TrimSpace(cfg.StateFile)
+	rawAddr := strings.TrimSpace(cfg.AdminAddr)
+	if rawAddr != "" {
+		out.AdminAddr = rawAddr
+		if statePath != "" {
+			if st, err := LookupLiveRuntimeState(statePath); err == nil && sameAdminAddr(st.AdminAddr, rawAddr) {
+				if err := applyRuntimeStateDefaults(&out, st, false); err != nil {
+					return ClientConfig{}, err
+				}
+				out.StateFile = statePath
+			} else {
+				out.StateFile = ""
+			}
+		}
+		return out, nil
+	}
+	if statePath == "" {
+		return ClientConfig{}, errors.New("no runtime state file path configured")
+	}
+	st, err := LookupLiveRuntimeState(statePath)
+	if err != nil {
+		return ClientConfig{}, err
+	}
+	if err := applyRuntimeStateDefaults(&out, st, true); err != nil {
+		return ClientConfig{}, err
+	}
+	out.StateFile = statePath
+	out.AllowStateReload = true
+	return out, nil
+}
+
+func (c *Client) reloadState() (bool, error) {
 	if c.stateFile == "" {
 		return false, errors.New("no state file configured")
 	}
@@ -517,15 +578,15 @@ func (c *Client) ReloadState() (bool, error) {
 
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if !c.allowStateReload && c.adminAddr != "" && !SameAdminAddr(newAddr, c.adminAddr) {
+	if !c.allowStateReload && c.adminAddr != "" && !sameAdminAddr(newAddr, c.adminAddr) {
 		return false, fmt.Errorf("runtime state admin_addr %q does not match %q", newAddr, c.adminAddr)
 	}
 	if !c.allowStateReload && c.adminScheme != "" && newScheme != c.adminScheme {
 		return false, fmt.Errorf("runtime state admin_scheme %q does not match %q", newScheme, c.adminScheme)
 	}
-	stTok := strings.TrimSpace(st.Token)
-	if st.Token != "" && stTok == "" {
-		return false, errors.New("runtime state token must not be whitespace-only")
+	stTok, err := validateRuntimeToken(st.Token)
+	if err != nil {
+		return false, err
 	}
 	st.Token = stTok
 	addrChanged := (c.allowStateReload || c.baseURL == "") && newBase != c.baseURL
@@ -574,10 +635,7 @@ func stripURLSchemeAndSlash(raw string) string {
 	return strings.TrimRight(s, "/")
 }
 
-// SameAdminAddr reports whether two Admin API addresses refer to the same
-// host:port endpoint (normalizing wildcard loopback binds and IPv4-mapped IPv6
-// addresses without equating distinct loopback hosts).
-func SameAdminAddr(a, b string) bool {
+func sameAdminAddr(a, b string) bool {
 	na := NormalizeLoopbackAddr(stripURLSchemeAndSlash(a))
 	nb := NormalizeLoopbackAddr(stripURLSchemeAndSlash(b))
 	if na == "" || nb == "" {
@@ -698,13 +756,6 @@ func closeResponseBody(body io.ReadCloser, drain bool) {
 	_ = body.Close()
 }
 
-// DoJSON performs an HTTP/HTTPS JSON request and decodes a 2xx response into
-// dst when dst is non-nil. Non-2xx responses return *StatusError.
-func (c *Client) DoJSON(ctx context.Context, method, reqPath string, reqBody, dst any) error {
-	_, err := c.doJSON(ctx, method, reqPath, reqBody, dst)
-	return err
-}
-
 func (c *Client) doJSON(ctx context.Context, method, reqPath string, reqBody, dst any) (authSnapshot, error) {
 	if ctx == nil {
 		ctx = context.Background()
@@ -738,13 +789,6 @@ func (c *Client) doJSON(ctx context.Context, method, reqPath string, reqBody, ds
 		return snap, fmt.Errorf("decode admin response: %w", err)
 	}
 	return snap, nil
-}
-
-// PostNDJSON sends a POST JSON request and invokes onLine for each non-empty
-// NDJSON line streamed in the response.
-func (c *Client) PostNDJSON(ctx context.Context, reqPath string, reqBody any, onLine func([]byte) error) error {
-	_, err := c.postNDJSON(ctx, reqPath, reqBody, onLine)
-	return err
 }
 
 func (c *Client) postNDJSON(ctx context.Context, reqPath string, reqBody any, onLine func([]byte) error) (authSnapshot, error) {
@@ -785,9 +829,7 @@ func (c *Client) postNDJSON(ctx context.Context, reqPath string, reqBody any, on
 	return snap, nil
 }
 
-// SyncLogs cursor-polls GET /api/v1/logs?since_seq=...&limit=... into store,
-// detecting daemon restarts and resetting the sequence cursor when needed.
-func (c *Client) SyncLogs(ctx context.Context, store *obs.LogStore) error {
+func (c *Client) syncLogs(ctx context.Context, store *obs.LogStore) error {
 	c.mu.RLock()
 	sinceSeq := c.lastSeq
 	startGen := c.cursorGen
@@ -812,7 +854,7 @@ func (c *Client) SyncLogs(ctx context.Context, store *obs.LogStore) error {
 			entries, _, err = c.fetchLogs(ctx, sinceSeq, limit)
 		}
 		if err != nil {
-			c.MarkDisconnected(err)
+			c.markDisconnected(err)
 			return err
 		}
 		prevSeq := sinceSeq

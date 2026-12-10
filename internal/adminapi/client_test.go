@@ -177,11 +177,11 @@ func TestAdminClientReloadStateAndSyncLogsCursor(t *testing.T) {
 	}
 	defer c.Close()
 
-	if changed, err := c.ReloadState(); err != nil || !changed {
+	if changed, err := c.reloadState(); err != nil || !changed {
 		t.Fatalf("initial ReloadState = (%v, %v), want (true, nil)", changed, err)
 	}
 	store := obs.NewLogStore(obs.LogStoreOptions{LevelString: "info"})
-	if err := c.SyncLogs(context.Background(), store); err != nil {
+	if err := c.syncLogs(context.Background(), store); err != nil {
 		t.Fatalf("SyncLogs #1: %v", err)
 	}
 	if entries := store.Entries(); len(entries) != 2 || entries[0].Message != "boot1-msg1" || entries[1].Message != "boot1-msg2" {
@@ -191,7 +191,7 @@ func TestAdminClientReloadStateAndSyncLogsCursor(t *testing.T) {
 	// Stop server 1 -> SyncLogs fails and marks Disconnected().
 	srv1.Close()
 	_ = lease1.Release()
-	if err := c.SyncLogs(context.Background(), store); err == nil {
+	if err := c.syncLogs(context.Background(), store); err == nil {
 		t.Fatal("expected SyncLogs error after srv1 stopped")
 	}
 	if !c.Disconnected() {
@@ -226,10 +226,10 @@ func TestAdminClientReloadStateAndSyncLogsCursor(t *testing.T) {
 	}
 	defer func() { _ = lease2.Release() }()
 
-	if changed, err := c.ReloadState(); err != nil || !changed {
+	if changed, err := c.reloadState(); err != nil || !changed {
 		t.Fatalf("ReloadState #2 = (%v, %v), want (true, nil)", changed, err)
 	}
-	if err := c.SyncLogs(context.Background(), store); err != nil {
+	if err := c.syncLogs(context.Background(), store); err != nil {
 		t.Fatalf("SyncLogs #2: %v", err)
 	}
 	if c.Disconnected() {
@@ -310,7 +310,7 @@ func TestAdminClientRefusesNonLoopbackPlaintextHTTP(t *testing.T) {
 			}
 			defer c.Close()
 
-			if _, err := c.ReloadState(); err == nil {
+			if _, err := c.reloadState(); err == nil {
 				t.Fatalf("ReloadState(%s) succeeded for non-loopback HTTP, want error", tc.name)
 			}
 			if rtCalled.Load() {
@@ -358,7 +358,7 @@ func TestAdminClientPinnedHTTPSAndRuntimeStateReload(t *testing.T) {
 	}
 	defer c.Close()
 
-	if changed, err := c.ReloadState(); err != nil || !changed {
+	if changed, err := c.reloadState(); err != nil || !changed {
 		t.Fatalf("ReloadState = (%v, %v), want (true, nil)", changed, err)
 	}
 	var resp map[string]string
@@ -572,7 +572,7 @@ func TestAdminClientReloadStateCertPinProvenance(t *testing.T) {
 	if err != nil {
 		t.Fatalf("AcquireRuntimeState #2: %v", err)
 	}
-	if changed, err := cDiscovered.ReloadState(); err != nil || !changed {
+	if changed, err := cDiscovered.reloadState(); err != nil || !changed {
 		t.Fatalf("ReloadState(discovered) = (%v, %v), want (true, nil)", changed, err)
 	}
 	resp = nil
@@ -621,7 +621,7 @@ func TestAdminClientReloadStateCertPinProvenance(t *testing.T) {
 	if err != nil {
 		t.Fatalf("AcquireRuntimeState(explicit #2): %v", err)
 	}
-	if _, err := cExplicit.ReloadState(); err != nil {
+	if _, err := cExplicit.reloadState(); err != nil {
 		t.Fatalf("ReloadState(explicit): %v", err)
 	}
 	if err := cExplicit.DoJSON(context.Background(), http.MethodGet, "/api/v1/status", nil, &resp); err == nil {
@@ -815,7 +815,7 @@ func TestAdminClientReloadStateRebuildsTransportWithBaseTLSConfig(t *testing.T) 
 	}
 	defer c.Close()
 
-	if changed, err := c.ReloadState(); err != nil || !changed {
+	if changed, err := c.reloadState(); err != nil || !changed {
 		t.Fatalf("ReloadState #1 = (%v, %v), want (true, nil)", changed, err)
 	}
 	var resp map[string]string
@@ -846,7 +846,7 @@ func TestAdminClientReloadStateRebuildsTransportWithBaseTLSConfig(t *testing.T) 
 	if err != nil {
 		t.Fatalf("AcquireRuntimeState #2: %v", err)
 	}
-	if changed, err := c.ReloadState(); err != nil || !changed {
+	if changed, err := c.reloadState(); err != nil || !changed {
 		t.Fatalf("ReloadState #2 = (%v, %v), want (true, nil)", changed, err)
 	}
 
@@ -956,13 +956,13 @@ func TestAdminClientExplicitAddrRefreshesMatchingStatePin(t *testing.T) {
 		t.Fatalf("AcquireRuntimeState #2: %v", err)
 	}
 
-	// Before ReloadState, stale pin1 must fail.
-	if err := c.DoJSON(context.Background(), http.MethodGet, "/api/v1/status", nil, &resp); err == nil {
-		t.Fatal("expected DoJSON with stale pin1 to fail after cert rotation")
+	// Before reloadState, raw transport with stale pin1 / old token fails.
+	if _, err := c.doJSON(context.Background(), http.MethodGet, "/api/v1/status", nil, &resp); err == nil {
+		t.Fatal("expected pre-reload doJSON with stale pin1 to fail after cert rotation")
 	}
 
 	// ReloadState refreshes pin2 and token while keeping AdminAddr fixed.
-	if changed, err := c.ReloadState(); err != nil || !changed {
+	if changed, err := c.reloadState(); err != nil || !changed {
 		t.Fatalf("ReloadState(same addr) = (%v, %v), want (true, nil)", changed, err)
 	}
 	resp = nil
@@ -989,7 +989,7 @@ func TestAdminClientExplicitAddrRefreshesMatchingStatePin(t *testing.T) {
 		if err != nil {
 			t.Fatalf("AcquireRuntimeState mismatch %q: %v", mismatchAddr, err)
 		}
-		if _, err := c.ReloadState(); err == nil {
+		if _, err := c.reloadState(); err == nil {
 			t.Fatalf("expected ReloadState to reject mismatched AdminAddr %q when AllowStateReload=false (client=%q)", mismatchAddr, addr)
 		}
 	}
@@ -1114,7 +1114,7 @@ func TestAdminClientPinnedDisablesSessionResumptionOnPinRotation(t *testing.T) {
 	if err != nil {
 		t.Fatalf("AcquireRuntimeState #2: %v", err)
 	}
-	if changed, err := c.ReloadState(); err != nil || !changed {
+	if changed, err := c.reloadState(); err != nil || !changed {
 		t.Fatalf("ReloadState = (%v, %v), want (true, nil)", changed, err)
 	}
 
@@ -1274,7 +1274,7 @@ func TestAdminClientStreamPreservesCheckRedirectAfterPinRotation(t *testing.T) {
 	}
 	defer c.Close()
 
-	if changed, err := c.ReloadState(); err != nil || !changed {
+	if changed, err := c.reloadState(); err != nil || !changed {
 		t.Fatalf("ReloadState #1 = (%v, %v), want (true, nil)", changed, err)
 	}
 	err = c.PostNDJSON(context.Background(), "/api/v1/speedtest", map[string]any{}, nil)
@@ -1298,7 +1298,7 @@ func TestAdminClientStreamPreservesCheckRedirectAfterPinRotation(t *testing.T) {
 	if err != nil {
 		t.Fatalf("AcquireRuntimeState #2: %v", err)
 	}
-	if changed, err := c.ReloadState(); err != nil || !changed {
+	if changed, err := c.reloadState(); err != nil || !changed {
 		t.Fatalf("ReloadState #2 = (%v, %v), want (true, nil)", changed, err)
 	}
 
@@ -1429,13 +1429,13 @@ func TestSyncLogsCommitsCursorPerPageOnLaterPageFailure(t *testing.T) {
 	defer c.Close()
 
 	store := obs.NewLogStore(obs.LogStoreOptions{})
-	if err := c.SyncLogs(context.Background(), store); err == nil {
+	if err := c.syncLogs(context.Background(), store); err == nil {
 		t.Fatal("expected SyncLogs to fail on page 2")
 	}
 	if got := len(store.Entries()); got != 2 {
 		t.Fatalf("entries after page 1 = %d, want 2", got)
 	}
-	if err := c.SyncLogs(context.Background(), store); err != nil {
+	if err := c.syncLogs(context.Background(), store); err != nil {
 		t.Fatalf("second SyncLogs failed: %v", err)
 	}
 	entries := store.Entries()
@@ -1464,8 +1464,8 @@ func TestSameAdminAddr(t *testing.T) {
 		{"", "127.0.0.1:9090", false},
 	}
 	for _, tc := range cases {
-		if got := SameAdminAddr(tc.a, tc.b); got != tc.want {
-			t.Fatalf("SameAdminAddr(%q, %q) = %v, want %v", tc.a, tc.b, got, tc.want)
+		if got := sameAdminAddr(tc.a, tc.b); got != tc.want {
+			t.Fatalf("sameAdminAddr(%q, %q) = %v, want %v", tc.a, tc.b, got, tc.want)
 		}
 	}
 }
@@ -1499,14 +1499,14 @@ func TestAdminClientReloadStateRejectsStaleFileWithLiveNonOwnerPID(t *testing.T)
 	}
 	defer c.Close()
 
-	changed, err := c.ReloadState()
+	changed, err := c.reloadState()
 	if err == nil || changed {
 		t.Fatalf("ReloadState on stale state with live non-owner PID = (%v, %v), want (false, error)", changed, err)
 	}
 	if !errors.Is(err, ErrStaleRuntimeState) {
 		t.Fatalf("ReloadState error = %v, want ErrStaleRuntimeState", err)
 	}
-	if c.HasTarget() {
+	if c.hasTarget() {
 		t.Fatal("expected ReloadState failure not to populate target")
 	}
 	if _, serr := os.Stat(statePath); !errors.Is(serr, os.ErrNotExist) {
@@ -1580,7 +1580,7 @@ func TestAdminClientKeepAliveReusesSingleTCPConnection(t *testing.T) {
 		if err := c.DoJSON(context.Background(), http.MethodGet, "/api/v1/status", nil, &status); err != nil {
 			t.Fatalf("tick %d status: %v", tick, err)
 		}
-		if err := c.SyncLogs(context.Background(), store); err != nil {
+		if err := c.syncLogs(context.Background(), store); err != nil {
 			t.Fatalf("tick %d SyncLogs: %v", tick, err)
 		}
 	}
@@ -1688,7 +1688,7 @@ func TestAdminClientDoJSONWithReloadOn401(t *testing.T) {
 		defer c.Close()
 
 		store := obs.NewLogStore(obs.LogStoreOptions{LevelString: "info"})
-		if err := c.SyncLogs(context.Background(), store); err != nil {
+		if err := c.syncLogs(context.Background(), store); err != nil {
 			t.Fatalf("initial SyncLogs: %v", err)
 		}
 
@@ -1708,7 +1708,7 @@ func TestAdminClientDoJSONWithReloadOn401(t *testing.T) {
 
 		hits.Store(0)
 		var resp map[string]any
-		if err := c.DoJSONWithReload(context.Background(), http.MethodPost, "/api/v1/log-level", map[string]string{"level": "debug"}, &resp); err != nil {
+		if err := c.DoJSON(context.Background(), http.MethodPost, "/api/v1/log-level", map[string]string{"level": "debug"}, &resp); err != nil {
 			t.Fatalf("DoJSONWithReload: %v", err)
 		}
 		if hits.Load() != 2 {
@@ -1719,7 +1719,7 @@ func TestAdminClientDoJSONWithReloadOn401(t *testing.T) {
 		}
 
 		// Cursor must have been reset to 0 on reload.
-		if err := c.SyncLogs(context.Background(), store); err != nil {
+		if err := c.syncLogs(context.Background(), store); err != nil {
 			t.Fatalf("SyncLogs after reload: %v", err)
 		}
 		if len(seenSince) < 2 || seenSince[1] != "0" {
@@ -1764,7 +1764,7 @@ func TestAdminClientDoJSONWithReloadOn401(t *testing.T) {
 		}
 		defer c.Close()
 
-		err = c.DoJSONWithReload(context.Background(), http.MethodGet, "/api/v1/status", nil, nil)
+		err = c.DoJSON(context.Background(), http.MethodGet, "/api/v1/status", nil, nil)
 		if !errors.Is(err, ErrUnauthorized) {
 			t.Fatalf("err = %v, want ErrUnauthorized", err)
 		}
@@ -1804,7 +1804,7 @@ func TestAdminClientDoJSONWithReloadOn401(t *testing.T) {
 		}
 		defer c.Close()
 
-		err = c.DoJSONWithReload(context.Background(), http.MethodGet, "/api/v1/status", nil, nil)
+		err = c.DoJSON(context.Background(), http.MethodGet, "/api/v1/status", nil, nil)
 		if !errors.Is(err, ErrUnauthorized) {
 			t.Fatalf("err = %v, want ErrUnauthorized", err)
 		}
@@ -2002,7 +2002,7 @@ func TestAdminClientConcurrent401ReloadBothSucceed(t *testing.T) {
 		go func() {
 			defer wg.Done()
 			var resp map[string]bool
-			errs <- c.DoJSONWithReload(context.Background(), http.MethodGet, "/api/v1/status", nil, &resp)
+			errs <- c.DoJSON(context.Background(), http.MethodGet, "/api/v1/status", nil, &resp)
 		}()
 	}
 	wg.Wait()
@@ -2196,7 +2196,7 @@ func TestAdminClientSyncStatusAndLogsDoubleRestartReloads401(t *testing.T) {
 
 	// Pre-mark disconnected so SyncStatusAndLogs runs initial ReloadState() (getting tok2 -> instanceChanged=true),
 	// then hits 401 when server restarts again to tok3.
-	c.MarkDisconnected(errors.New("prior disconnect"))
+	c.markDisconnected(errors.New("prior disconnect"))
 
 	snap, err := SyncStatusAndLogs[map[string]string](context.Background(), c, SyncOptions[map[string]string]{
 		FailOnReloadErr: true,
@@ -2324,7 +2324,7 @@ func TestAdminClientNilRedactorStripsLinksAndTerminalEscapes(t *testing.T) {
 	}
 	defer c.Close()
 
-	c.MarkDisconnected(errors.New("err \x1b[31m " + link + "\x07"))
+	c.markDisconnected(errors.New("err \x1b[31m " + link + "\x07"))
 	lastErr := c.LastError()
 	if strings.Contains(lastErr, "rdpbroker://") || strings.Contains(lastErr, "\x1b") || strings.Contains(lastErr, "\x07") {
 		t.Fatalf("MarkDisconnected with nil redactor leaked link or terminal escape: %q", lastErr)
@@ -2413,7 +2413,7 @@ func TestAdminClientReloadStateClosesIdleConnectionsOnSameAddrRestart(t *testing
 	if err != nil {
 		t.Fatalf("AcquireRuntimeState #2: %v", err)
 	}
-	if changed, err := c.ReloadState(); err != nil || !changed {
+	if changed, err := c.reloadState(); err != nil || !changed {
 		t.Fatalf("ReloadState = (%v, %v), want (true, nil)", changed, err)
 	}
 
@@ -2462,17 +2462,17 @@ func TestAdminClientSyncLogsConcurrentResetCursorDoesNotCommitStaleSeq(t *testin
 	store := obs.NewLogStore(obs.LogStoreOptions{})
 	syncErr := make(chan error, 1)
 	go func() {
-		syncErr <- c.SyncLogs(context.Background(), store)
+		syncErr <- c.syncLogs(context.Background(), store)
 	}()
 
 	<-inFetch
-	c.ResetLogCursor()
+	c.resetLogCursor()
 	close(releaseFetch)
 
 	if err := <-syncErr; err != nil {
 		t.Fatalf("first SyncLogs: %v", err)
 	}
-	if err := c.SyncLogs(context.Background(), store); err != nil {
+	if err := c.syncLogs(context.Background(), store); err != nil {
 		t.Fatalf("second SyncLogs: %v", err)
 	}
 
@@ -2540,7 +2540,7 @@ func TestClientCustomHTTPClientWithoutTransportRebuildsPinnedTLSOnReload(t *test
 	}
 	defer c.Close()
 
-	if changed, err := c.ReloadState(); err != nil || !changed {
+	if changed, err := c.reloadState(); err != nil || !changed {
 		t.Fatalf("ReloadState = (%v, %v), want (true, nil)", changed, err)
 	}
 
@@ -2557,5 +2557,157 @@ func TestClientCustomHTTPClientWithoutTransportRebuildsPinnedTLSOnReload(t *test
 		return nil
 	}); err != nil || lines != 1 {
 		t.Fatalf("PostNDJSON with Timeout-only StreamClient = (%d, %v), want (1, nil)", lines, err)
+	}
+}
+
+func TestHydrateClientConfigAndLazyDoJSON(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	statePath := filepath.Join(dir, "hydrate.json")
+	cert, pin := generateTestLeafCert(t, 101)
+
+	h, err := NewHost(HostConfig{
+		Addr:         "127.0.0.1:0",
+		LoopbackOnly: false,
+		Token:        "hydrate-tok-1",
+		TLSConfig:    &tls.Config{Certificates: []tls.Certificate{cert}},
+		RegisterRoutes: func(mux *http.ServeMux) {
+			mux.HandleFunc("/api/v1/status", func(w http.ResponseWriter, r *http.Request) {
+				WriteJSON(w, http.StatusOK, map[string]bool{"ok": true})
+			})
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewHost: %v", err)
+	}
+	if err := h.Start(); err != nil {
+		t.Fatalf("Host.Start: %v", err)
+	}
+	defer func() { _ = h.Close() }()
+
+	lease, err := AcquireRuntimeState(statePath, RuntimeState{
+		PID:         os.Getpid(),
+		AdminAddr:   h.Addr().String(),
+		AdminScheme: "https",
+		CertPin:     pin,
+		Token:       "hydrate-tok-1",
+		StartedAt:   time.Now().UTC(),
+	})
+	if err != nil {
+		t.Fatalf("AcquireRuntimeState: %v", err)
+	}
+	defer func() { _ = lease.Release() }()
+
+	discovered, err := HydrateClientConfig(ClientConfig{StateFile: statePath})
+	if err != nil {
+		t.Fatalf("HydrateClientConfig(state-only): %v", err)
+	}
+	if discovered.AdminAddr != h.Addr().String() || discovered.Token != "hydrate-tok-1" || discovered.CertPin != pin || !discovered.AllowStateReload {
+		t.Fatalf("unexpected discovered config: %+v", discovered)
+	}
+
+	enriched, err := HydrateClientConfig(ClientConfig{AdminAddr: h.Addr().String(), StateFile: statePath})
+	if err != nil {
+		t.Fatalf("HydrateClientConfig(same-addr): %v", err)
+	}
+	if enriched.Token != "hydrate-tok-1" || enriched.CertPin != pin || enriched.StateFile != statePath || enriched.AllowStateReload {
+		t.Fatalf("unexpected enriched config: %+v", enriched)
+	}
+
+	mismatch, err := HydrateClientConfig(ClientConfig{AdminAddr: "127.0.0.1:1", StateFile: statePath})
+	if err != nil {
+		t.Fatalf("HydrateClientConfig(mismatch-addr): %v", err)
+	}
+	if mismatch.Token != "" || mismatch.CertPin != "" || mismatch.StateFile != "" {
+		t.Fatalf("mismatched AdminAddr leaked state credentials: %+v", mismatch)
+	}
+
+	lazyClient, err := NewClient(ClientConfig{
+		StateFile:        statePath,
+		AllowStateReload: true,
+	})
+	if err != nil {
+		t.Fatalf("NewClient(lazy): %v", err)
+	}
+	defer lazyClient.Close()
+
+	var out map[string]bool
+	if err := lazyClient.DoJSON(context.Background(), http.MethodGet, "/api/v1/status", nil, &out); err != nil {
+		t.Fatalf("lazy DoJSON without prior ReloadState: %v", err)
+	}
+	if !out["ok"] {
+		t.Fatalf("lazy DoJSON response = %+v, want ok=true", out)
+	}
+}
+
+func TestSyncStatusAndLogsStartedAtResetsCursorOnSameAddrRestart(t *testing.T) {
+	t.Parallel()
+
+	type snapPayload struct {
+		StartedAt time.Time `json:"started_at"`
+	}
+	var (
+		mu        sync.Mutex
+		startedAt = time.Date(2026, 12, 10, 1, 0, 0, 0, time.UTC)
+		logs      = []obs.LogEntry{
+			{Seq: 1, Time: startedAt, Level: "INFO", Component: "c", Message: "before-restart-1"},
+			{Seq: 2, Time: startedAt, Level: "INFO", Component: "c", Message: "before-restart-2"},
+		}
+		seenSince []string
+	)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		defer mu.Unlock()
+		switch r.URL.Path {
+		case "/api/v1/status":
+			WriteJSON(w, http.StatusOK, snapPayload{StartedAt: startedAt})
+		case "/api/v1/logs":
+			since := r.URL.Query().Get("since_seq")
+			seenSince = append(seenSince, since)
+			WriteJSON(w, http.StatusOK, logs)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	c, err := NewClient(ClientConfig{
+		AdminAddr: strings.TrimPrefix(srv.URL, "http://"),
+		LogLimit:  50,
+	})
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+	defer c.Close()
+
+	store := obs.NewLogStore(obs.LogStoreOptions{})
+	opts := SyncOptions[snapPayload]{
+		LogStore:  store,
+		StartedAt: func(s snapPayload) time.Time { return s.StartedAt },
+	}
+	if _, err := SyncStatusAndLogs(context.Background(), c, opts); err != nil {
+		t.Fatalf("SyncStatusAndLogs #1: %v", err)
+	}
+
+	// Simulate same-address daemon restart: StartedAt advances, log seq restarts at 1.
+	mu.Lock()
+	startedAt = startedAt.Add(5 * time.Second)
+	logs = []obs.LogEntry{{Seq: 1, Time: startedAt, Level: "INFO", Component: "c", Message: "after-restart-1"}}
+	mu.Unlock()
+
+	if _, err := SyncStatusAndLogs(context.Background(), c, opts); err != nil {
+		t.Fatalf("SyncStatusAndLogs #2: %v", err)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(seenSince) < 2 || seenSince[len(seenSince)-1] != "0" {
+		t.Fatalf("seenSince = %v, want last poll since_seq=0 after StartedAt change", seenSince)
+	}
+	entries := store.Entries()
+	if len(entries) != 3 || entries[len(entries)-1].Message != "after-restart-1" {
+		t.Fatalf("entries = %+v, want post-restart log ingested", entries)
 	}
 }

@@ -8,10 +8,10 @@ import (
 	"strings"
 )
 
-// StripWinExtendedPrefix removes a Win32 extended-length drive (`\\?\C:\`) or
+// stripWinExtendedPrefix removes a Win32 extended-length drive (`\\?\C:\`) or
 // UNC (`\\?\UNC\server\share`) prefix while preserving volume GUID paths
 // (`\\?\Volume{...}`).
-func StripWinExtendedPrefix(p string) string {
+func stripWinExtendedPrefix(p string) string {
 	if len(p) >= 8 && strings.EqualFold(p[:8], `\\?\UNC\`) {
 		return `\\` + p[8:]
 	}

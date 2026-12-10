@@ -17,6 +17,7 @@ var (
 	assetTargetPattern   = regexp.MustCompile(`(?i)\brdp-broker-(?:client|server)-([a-z0-9_]+)-([a-z0-9_]+)(?:\.exe)?\b`)
 	envAssignPattern     = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*=`)
 	redirPrefixPattern   = regexp.MustCompile(`^(?:[0-9]+)?(?:>>?|<<?|<&|>&|<>)$`)
+	shellFuncDefPattern  = regexp.MustCompile(`^\s*([A-Za-z_][A-Za-z0-9_]*)\s*\(\s*\)\s*\{`)
 )
 
 type logicalLine struct {
@@ -25,9 +26,63 @@ type logicalLine struct {
 	text      string
 }
 
+type shellFuncDef struct {
+	name      string
+	startIdx  int
+	endIdx    int
+	startLine int
+}
+
+func checkUnusedShellFuncs(path string, lines []logicalLine) []string {
+	var defs []shellFuncDef
+	for i := 0; i < len(lines); i++ {
+		m := shellFuncDefPattern.FindStringSubmatch(lines[i].text)
+		if m == nil {
+			continue
+		}
+		if hasAllowComment(lines[i].raw, "check:allow-unused-func") {
+			continue
+		}
+		endIdx := i
+		for j := i + 1; j < len(lines); j++ {
+			if strings.HasPrefix(lines[j].text, "}") {
+				endIdx = j
+				break
+			}
+			endIdx = j
+		}
+		defs = append(defs, shellFuncDef{
+			name:      m[1],
+			startIdx:  i,
+			endIdx:    endIdx,
+			startLine: lines[i].startLine,
+		})
+		i = endIdx
+	}
+	var errs []string
+	for _, def := range defs {
+		pat := regexp.MustCompile(`\b` + regexp.QuoteMeta(def.name) + `\b`)
+		used := false
+		for i, ll := range lines {
+			if i >= def.startIdx && i <= def.endIdx {
+				continue
+			}
+			if pat.MatchString(ll.text) {
+				used = true
+				break
+			}
+		}
+		if !used {
+			errs = append(errs, fmt.Sprintf("%s:%d: unused shell helper %q (remove it or annotate # check:allow-unused-func)", path, def.startLine, def.name))
+		}
+	}
+	return errs
+}
+
 func checkShellSource(path, src string) []string {
 	lines := joinLogicalShellLines(src)
 	var errs []string
+	errs = append(errs, checkUnusedShellFuncs(path, lines)...)
 	for _, ll := range lines {
 		allowCurl := strings.Contains(ll.raw, "check:allow-curl-redirect") && hasAllowComment(ll.raw, "check:allow-curl-redirect")
 		allowWget := strings.Contains(ll.raw, "check:allow-wget-redirect") && hasAllowComment(ll.raw, "check:allow-wget-redirect")
@@ -582,6 +637,14 @@ func runChecks(installDir, releaseWorkflow string) error {
 
 func runSelfTest() error {
 	goodShell := `
+helper_used() {
+  echo ok
+}
+cleanup() {
+  rm -rf "$tmp"
+}
+trap cleanup EXIT INT TERM
+helper_used
 if has_cmd curl; then
   HTTP_HOP_STATUS="$(curl -q --proto =https -fsSI --retry 3 -D "$hdr" -o /dev/null -w '%{http_code}' "$url")" || rc=$?
   curl -q -l "$url" >/dev/null
@@ -602,6 +665,8 @@ fi
 		name string
 		src  string
 	}{
+		{"unused_helper", "unused_helper() {\n  echo dead\n}\necho live\n"},
+		{"self_recursive_unused", "dead_rec() {\n  dead_rec\n}\necho live\n"},
 		{"bundled_L", `curl -q -fsSL "$url"`},
 		{"long_location", `curl -q --location "$url"`},
 		{"uppercase_Q", `curl -Q --proto =https "$url"`},

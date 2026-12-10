@@ -26,6 +26,10 @@ func (*unsupportedBackend) enable(context.Context, resolvedEnableConfig) (Status
 	return Status{Supported: false}, ErrUnsupported
 }
 
+func (*unsupportedBackend) start(context.Context, Status) error {
+	return ErrUnsupported
+}
+
 func (*unsupportedBackend) disable(context.Context) (Status, error) {
 	return Status{Supported: false}, ErrUnsupported
 }

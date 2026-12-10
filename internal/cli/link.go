@@ -1,7 +1,9 @@
 package cli
 
 import (
+	"errors"
 	"flag"
+	"fmt"
 
 	"github.com/bubbleofmoon/rdp-broker/internal/proto"
 	"github.com/bubbleofmoon/rdp-broker/internal/securefile"
@@ -47,13 +49,24 @@ func ResolveLink(linkFile, linkFlag string, linkExplicit bool) (string, LinkSour
 	if err != nil {
 		return "", LinkSourceNone, err
 	}
+	stripped := proto.TrimConnectionLink(string(raw))
+	if src != secretSourceNone && stripped == "" {
+		switch src {
+		case secretSourceFlag:
+			return "", LinkSourceNone, errors.New("empty -link value")
+		case secretSourceEnv:
+			return "", LinkSourceNone, errors.New("whitespace-only RDP_BROKER_LINK")
+		case secretSourceFile:
+			return "", LinkSourceNone, fmt.Errorf("empty value in -link-file %q", linkFile)
+		}
+	}
 	switch src {
 	case secretSourceFile:
-		return string(raw), LinkSourceFile, nil
+		return stripped, LinkSourceFile, nil
 	case secretSourceFlag:
-		return string(raw), LinkSourceFlag, nil
+		return stripped, LinkSourceFlag, nil
 	case secretSourceEnv:
-		return string(raw), LinkSourceEnv, nil
+		return stripped, LinkSourceEnv, nil
 	default:
 		return "", LinkSourceNone, nil
 	}

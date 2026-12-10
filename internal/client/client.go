@@ -134,6 +134,7 @@ type Client struct {
 	logStore    *obs.LogStore
 	slog        *slog.Logger
 	logger      *log.Logger
+	startedAt   time.Time
 	tunnel      *transport.Tunnel
 	lifecycleMu sync.RWMutex
 	running     bool
@@ -200,10 +201,11 @@ func New(cfg Config) *Client {
 		poolSize = transport.DefaultPoolSize
 	}
 	return &Client{
-		cfg:      cfg,
-		logStore: store,
-		slog:     slogger,
-		logger:   stdLogger,
+		cfg:       cfg,
+		logStore:  store,
+		slog:      slogger,
+		logger:    stdLogger,
+		startedAt: time.Now().UTC(),
 		tunnel: transport.NewTunnel(transport.TunnelOptions{
 			ServerAddr:     cfg.ServerAddr,
 			PSK:            cfg.PSK,

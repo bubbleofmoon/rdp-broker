@@ -3,31 +3,31 @@ package tui
 import (
 	"context"
 	"fmt"
+	"net"
 	"strings"
 	"time"
 
 	tea "github.com/charmbracelet/bubbletea"
 
+	"github.com/bubbleofmoon/rdp-broker/internal/adminapi"
+	"github.com/bubbleofmoon/rdp-broker/internal/autostart"
+	"github.com/bubbleofmoon/rdp-broker/internal/client"
 	"github.com/bubbleofmoon/rdp-broker/internal/obs"
 )
 
-// AutostartInfo describes the client's OS start-on-boot state and whether a
-// connection link file needs to be saved before enabling.
-type AutostartInfo struct {
-	Enabled       bool
-	Supported     bool
-	Backend       string
-	ConfigPath    string
-	NeedsSaveLink bool
-	SaveLinkPath  string
-	BlockedReason string
+// AutostartManager manages OS start-on-boot registration for the client TUI.
+type AutostartManager interface {
+	Apply(ctx context.Context, cfg autostart.Config) (autostart.Status, error)
 }
 
-// AutostartService manages OS start-on-boot registration for the client TUI.
-type AutostartService interface {
-	Status(ctx context.Context) (AutostartInfo, error)
-	Enable(ctx context.Context, saveLink bool) (AutostartInfo, error)
-	Disable(ctx context.Context) (AutostartInfo, error)
+// AutostartOptions configures OS start-on-boot integration in the client TUI.
+type AutostartOptions struct {
+	Manager               AutostartManager
+	LinkFilePath          string
+	CanonicalLink         string
+	SOCKSAddr             string
+	AllowNonLoopbackSOCKS bool
+	Insecure              bool
 }
 
 type autostartPhase int
@@ -39,28 +39,88 @@ const (
 )
 
 type autostartStatusMsg struct {
-	info        AutostartInfo
+	status      autostart.Status
 	err         error
 	toggleAfter bool
 	seq         uint64
 }
 
 type autostartActionMsg struct {
-	info  AutostartInfo
-	toast string
-	err   error
+	status autostart.Status
+	toast  string
+	err    error
+	seq    uint64
 }
 
 type autostartState struct {
-	service   AutostartService
-	loaded    bool
-	statusSeq uint64
-	phase     autostartPhase
-	info      AutostartInfo
+	opts                 AutostartOptions
+	attachMode           bool
+	liveSOCKS            string
+	liveInsecure         bool
+	liveAllowNonLoopback bool
+	loaded               bool
+	statusSeq            uint64
+	phase                autostartPhase
+	status               autostart.Status
 }
 
-func newAutostartState(svc AutostartService) autostartState {
-	return autostartState{service: svc}
+func resolveLiveAutostartParams(opts AutostartOptions, attachMode bool, snap client.ClientStatusSnapshot) (socksAddr string, insecure, allowNonLoopback bool) {
+	socksAddr = strings.TrimSpace(snap.SOCKSAddr)
+	if socksAddr == "" {
+		socksAddr = strings.TrimSpace(opts.SOCKSAddr)
+	}
+	if socksAddr == "" {
+		socksAddr = autostart.DefaultSOCKSAddr
+	}
+	insecure = snap.Insecure
+	if !attachMode && opts.Insecure {
+		insecure = true
+	}
+	allowNonLoopback = opts.AllowNonLoopbackSOCKS
+	if attachMode && !allowNonLoopback {
+		if host, _, err := net.SplitHostPort(socksAddr); err == nil && !adminapi.IsLoopbackHost(host) {
+			allowNonLoopback = true
+		}
+	}
+	return socksAddr, insecure, allowNonLoopback
+}
+
+func newAutostartState(opts AutostartOptions, attachMode bool, snap client.ClientStatusSnapshot) autostartState {
+	socksAddr, insecure, allowNonLoopback := resolveLiveAutostartParams(opts, attachMode, snap)
+	return autostartState{
+		opts:                 opts,
+		attachMode:           attachMode,
+		liveSOCKS:            socksAddr,
+		liveInsecure:         insecure,
+		liveAllowNonLoopback: allowNonLoopback,
+	}
+}
+
+func (a *autostartState) syncLiveSnapshot(snap client.ClientStatusSnapshot) {
+	socksAddr, insecure, allowNonLoopback := resolveLiveAutostartParams(a.opts, a.attachMode, snap)
+	if socksAddr == a.liveSOCKS && insecure == a.liveInsecure && allowNonLoopback == a.liveAllowNonLoopback {
+		return
+	}
+	a.liveSOCKS = socksAddr
+	a.liveInsecure = insecure
+	a.liveAllowNonLoopback = allowNonLoopback
+	a.loaded = false
+	a.statusSeq++
+	if a.phase == autostartConfirmSave {
+		a.phase = autostartIdle
+	}
+}
+
+func (a autostartState) config(mode autostart.Mode, allowSave bool) autostart.Config {
+	return autostart.Config{
+		Mode:                  mode,
+		SOCKSAddr:             a.liveSOCKS,
+		AllowNonLoopbackSOCKS: a.liveAllowNonLoopback,
+		Insecure:              a.liveInsecure,
+		CanonicalLink:         strings.TrimSpace(a.opts.CanonicalLink),
+		LinkFilePath:          strings.TrimSpace(a.opts.LinkFilePath),
+		AllowSave:             allowSave,
+	}
 }
 
 func withAutostartTimeout(ctx context.Context, timeout time.Duration) (context.Context, context.CancelFunc) {
@@ -70,16 +130,18 @@ func withAutostartTimeout(ctx context.Context, timeout time.Duration) (context.C
 	return context.WithTimeout(ctx, timeout)
 }
 
-func fetchAutostartStatusCmd(ctx context.Context, svc AutostartService, timeout time.Duration, toggleAfter bool, seq uint64) tea.Cmd {
-	if svc == nil {
+func (a autostartState) fetchStatusCmd(ctx context.Context, timeout time.Duration, toggleAfter bool, seq uint64) tea.Cmd {
+	mgr := a.opts.Manager
+	if mgr == nil {
 		return nil
 	}
+	cfg := a.config(autostart.ModeStatus, false)
 	return func() tea.Msg {
 		qCtx, cancel := withAutostartTimeout(ctx, timeout)
 		defer cancel()
-		info, err := svc.Status(qCtx)
+		st, err := mgr.Apply(qCtx, cfg)
 		return autostartStatusMsg{
-			info:        info,
+			status:      st,
 			err:         err,
 			toggleAfter: toggleAfter,
 			seq:         seq,
@@ -88,11 +150,11 @@ func fetchAutostartStatusCmd(ctx context.Context, svc AutostartService, timeout 
 }
 
 func (a autostartState) initStatusCmd(ctx context.Context) tea.Cmd {
-	return fetchAutostartStatusCmd(ctx, a.service, 5*time.Second, false, a.statusSeq)
+	return a.fetchStatusCmd(ctx, 5*time.Second, false, a.statusSeq)
 }
 
 func (a autostartState) headerBadge() string {
-	if !a.loaded || !a.info.Supported || !a.info.Enabled {
+	if !a.loaded || !a.status.Supported || !a.status.Enabled {
 		return ""
 	}
 	return badgeBootStyle.Render("BOOT ON")
@@ -102,26 +164,26 @@ func (a autostartState) confirmPrompt() string {
 	if a.phase != autostartConfirmSave {
 		return ""
 	}
-	target := strings.TrimSpace(a.info.SaveLinkPath)
+	target := strings.TrimSpace(a.status.SaveLinkPath)
 	if target == "" {
 		target = "client.link"
 	}
 	return fmt.Sprintf("Save link (0600) to %s & enable start on boot? [y/N]", obs.SanitizeTerminal(target))
 }
 
-func formatEnabledToast(info AutostartInfo) string {
-	if info.Backend != "" && info.ConfigPath != "" {
-		return fmt.Sprintf("Start on boot ON (%s: %s)", info.Backend, info.ConfigPath)
+func formatEnabledToast(st autostart.Status) string {
+	if st.Backend != "" && st.ConfigPath != "" {
+		return fmt.Sprintf("Start on boot ON (%s: %s)", st.Backend, st.ConfigPath)
 	}
-	if info.Backend != "" {
-		return fmt.Sprintf("Start on boot ON (%s)", info.Backend)
+	if st.Backend != "" {
+		return fmt.Sprintf("Start on boot ON (%s)", st.Backend)
 	}
 	return "Start on boot ON"
 }
 
-func formatDisabledToast(info AutostartInfo) string {
-	if info.Backend != "" {
-		return fmt.Sprintf("Start on boot OFF (%s)", info.Backend)
+func formatDisabledToast(st autostart.Status) string {
+	if st.Backend != "" {
+		return fmt.Sprintf("Start on boot OFF (%s)", st.Backend)
 	}
 	return "Start on boot OFF"
 }
@@ -129,19 +191,19 @@ func formatDisabledToast(info AutostartInfo) string {
 // applyCascade runs the single Supported -> Enabled -> BlockedReason -> NeedsSaveLink
 // gating sequence for both preloaded 'b' presses and post-status-refresh completions.
 func (a *autostartState) applyCascade(ctx context.Context, allowConfirm bool) (toastUpdate, tea.Cmd) {
-	if !a.info.Supported {
+	if !a.status.Supported {
 		return toastUpdate{action: toastSet, kind: toastError, msg: "Start on boot unsupported on this platform"}, nil
 	}
-	if a.info.Enabled {
+	if a.status.Enabled {
 		a.statusSeq++
 		a.phase = autostartBusy
 		return toastUpdate{action: toastSet, kind: toastProgress, msg: "Disabling start on boot..."},
-			runAutostartActionCmd(ctx, a.service, (AutostartService).Disable, formatDisabledToast)
+			a.runApplyCmd(ctx, autostart.ModeOff, false, formatDisabledToast, a.statusSeq)
 	}
-	if reason := strings.TrimSpace(a.info.BlockedReason); reason != "" {
+	if reason := strings.TrimSpace(a.status.BlockedReason); reason != "" {
 		return toastUpdate{action: toastSet, kind: toastError, msg: fmt.Sprintf("Start on boot failed: %s", reason)}, nil
 	}
-	if a.info.NeedsSaveLink {
+	if a.status.NeedsSaveLink {
 		if !allowConfirm {
 			return toastUpdate{action: toastSet, kind: toastInfo, msg: "Start on boot deferred while another confirmation prompt is active"}, nil
 		}
@@ -151,13 +213,11 @@ func (a *autostartState) applyCascade(ctx context.Context, allowConfirm bool) (t
 	a.statusSeq++
 	a.phase = autostartBusy
 	return toastUpdate{action: toastSet, kind: toastProgress, msg: "Enabling start on boot..."},
-		runAutostartActionCmd(ctx, a.service, func(svc AutostartService, actCtx context.Context) (AutostartInfo, error) {
-			return svc.Enable(actCtx, false)
-		}, formatEnabledToast)
+		a.runApplyCmd(ctx, autostart.ModeOn, false, formatEnabledToast, a.statusSeq)
 }
 
 func (a *autostartState) trigger(ctx context.Context) (toastUpdate, tea.Cmd) {
-	if a.service == nil {
+	if a.opts.Manager == nil {
 		return toastUpdate{action: toastSet, kind: toastError, msg: "Start on boot unavailable"}, nil
 	}
 	if a.phase == autostartBusy || a.phase == autostartConfirmSave {
@@ -170,7 +230,7 @@ func (a *autostartState) trigger(ctx context.Context) (toastUpdate, tea.Cmd) {
 	a.statusSeq++
 	a.phase = autostartBusy
 	return toastUpdate{action: toastSet, kind: toastProgress, msg: "Checking start on boot..."},
-		fetchAutostartStatusCmd(ctx, a.service, 10*time.Second, true, a.statusSeq)
+		a.fetchStatusCmd(ctx, 10*time.Second, true, a.statusSeq)
 }
 
 func (a *autostartState) handleConfirmKey(ctx context.Context, msg tea.KeyMsg) (bool, toastUpdate, tea.Cmd) {
@@ -182,29 +242,32 @@ func (a *autostartState) handleConfirmKey(ctx context.Context, msg tea.KeyMsg) (
 		a.phase = autostartIdle
 		return true, toastUpdate{action: toastSet, kind: toastInfo, msg: "Start on boot cancelled"}, nil
 	case strings.EqualFold(msg.String(), "y"):
-		if a.service == nil {
+		if a.opts.Manager == nil {
 			a.phase = autostartIdle
 			return true, toastUpdate{action: toastSet, kind: toastError, msg: "Start on boot unavailable"}, nil
 		}
 		a.statusSeq++
 		a.phase = autostartBusy
 		return true, toastUpdate{action: toastSet, kind: toastProgress, msg: "Saving link & enabling start on boot..."},
-			runAutostartActionCmd(ctx, a.service, func(svc AutostartService, actCtx context.Context) (AutostartInfo, error) {
-				return svc.Enable(actCtx, true)
-			}, formatEnabledToast)
+			a.runApplyCmd(ctx, autostart.ModeOn, true, formatEnabledToast, a.statusSeq)
 	default:
 		return true, toastUpdate{}, nil
 	}
 }
 
-func hasAutostartInfo(info AutostartInfo) bool {
-	return info.Supported || info.Backend != "" || info.ConfigPath != "" || info.BlockedReason != "" || info.NeedsSaveLink
+func hasAutostartStatus(st autostart.Status) bool {
+	return st.Supported || st.Backend != "" || st.ConfigPath != "" || st.BlockedReason != "" || st.NeedsSaveLink
 }
 
 func (a *autostartState) handleMsg(ctx context.Context, msg tea.Msg, allowConfirm bool) (bool, toastUpdate, tea.Cmd) {
 	switch m := msg.(type) {
 	case autostartStatusMsg:
 		if m.seq < a.statusSeq {
+			if m.toggleAfter && a.phase == autostartBusy {
+				// Snapshot parameters changed while a toggle-after status check was in flight;
+				// re-dispatch with the current live configuration instead of wedging busy.
+				return true, toastUpdate{}, a.fetchStatusCmd(ctx, 10*time.Second, true, a.statusSeq)
+			}
 			return true, toastUpdate{}, nil
 		}
 		if m.err != nil {
@@ -215,7 +278,7 @@ func (a *autostartState) handleMsg(ctx context.Context, msg tea.Msg, allowConfir
 			return true, toastUpdate{}, nil
 		}
 		a.loaded = true
-		a.info = m.info
+		a.status = m.status
 		if m.toggleAfter {
 			a.phase = autostartIdle
 			upd, cmd := a.applyCascade(ctx, allowConfirm)
@@ -224,11 +287,13 @@ func (a *autostartState) handleMsg(ctx context.Context, msg tea.Msg, allowConfir
 		return true, toastUpdate{}, nil
 
 	case autostartActionMsg:
-		if m.err == nil || hasAutostartInfo(m.info) {
-			a.info = m.info
-			// Manager.Disable does not compute NeedsSaveLink/SaveLinkPath; force a
-			// fresh Status() check on the next 'b' press once disabled.
-			a.loaded = m.info.Enabled
+		if m.seq < a.statusSeq {
+			a.loaded = false
+		} else if m.err == nil || hasAutostartStatus(m.status) {
+			a.status = m.status
+			// Manager disable does not compute NeedsSaveLink/SaveLinkPath; force a
+			// fresh status check on the next 'b' press once disabled.
+			a.loaded = m.status.Enabled
 		}
 		a.phase = autostartIdle
 		if m.err != nil {
@@ -239,22 +304,26 @@ func (a *autostartState) handleMsg(ctx context.Context, msg tea.Msg, allowConfir
 	return false, toastUpdate{}, nil
 }
 
-func runAutostartActionCmd(
+func (a autostartState) runApplyCmd(
 	ctx context.Context,
-	svc AutostartService,
-	action func(AutostartService, context.Context) (AutostartInfo, error),
-	formatToast func(AutostartInfo) string,
+	mode autostart.Mode,
+	allowSave bool,
+	formatToast func(autostart.Status) string,
+	seq uint64,
 ) tea.Cmd {
+	mgr := a.opts.Manager
+	cfg := a.config(mode, allowSave)
 	return func() tea.Msg {
 		actCtx, cancel := withAutostartTimeout(ctx, 10*time.Second)
 		defer cancel()
-		info, err := action(svc, actCtx)
+		st, err := mgr.Apply(actCtx, cfg)
 		if err != nil {
-			return autostartActionMsg{info: info, err: err}
+			return autostartActionMsg{status: st, err: err, seq: seq}
 		}
 		return autostartActionMsg{
-			info:  info,
-			toast: formatToast(info),
+			status: st,
+			toast:  formatToast(st),
+			seq:    seq,
 		}
 	}
 }

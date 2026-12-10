@@ -1,6 +1,6 @@
 //go:build windows
 
-package server
+package securefile
 
 import (
 	"errors"
@@ -8,12 +8,11 @@ import (
 	"os"
 	"path/filepath"
 
-	"github.com/bubbleofmoon/rdp-broker/internal/securefile"
 	"golang.org/x/sys/windows"
 )
 
 func finalPathByHandle(cur string) (string, error) {
-	longCur, err := securefile.ToWinLongPath(cur)
+	longCur, err := ToWinLongPath(cur)
 	if err != nil {
 		return "", err
 	}
@@ -48,7 +47,7 @@ func finalPathByHandle(cur string) (string, error) {
 			return "", errors.New("GetFinalPathNameByHandle returned empty path")
 		}
 		if n < uint32(len(buf)) {
-			return securefile.StripWinExtendedPrefix(windows.UTF16ToString(buf[:n])), nil
+			return stripWinExtendedPrefix(windows.UTF16ToString(buf[:n])), nil
 		}
 		if n > 32768 {
 			return "", fmt.Errorf("resolved path too long (%d UTF-16 units)", n)

@@ -9,6 +9,7 @@ import (
 	"net/url"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"unicode"
@@ -175,8 +176,8 @@ func (r *Redactor) RegisterSecretString(secret string) {
 	r.RegisterSecret([]byte(secret))
 }
 
-// RegisterLink registers a raw connection link, its underlying PSK, and the
-// URL-encoded userinfo form for unconditional redaction.
+// RegisterLink registers a raw connection link, its underlying PSK, and any
+// URL-encoded or malformed embedded URI userinfo forms for unconditional redaction.
 func (r *Redactor) RegisterLink(rawLink string, psk []byte) {
 	if r == nil {
 		return
@@ -187,6 +188,84 @@ func (r *Redactor) RegisterLink(rawLink string, psk []byte) {
 		r.RegisterSecretString(encodedUser)
 	}
 	r.RegisterSecretString(rawLink)
+	trimmed := strings.TrimSpace(rawLink)
+	if trimmed == "" {
+		return
+	}
+	r.RegisterSecretString(trimmed)
+	if quoted := strings.Trim(strconv.Quote(trimmed), `"`); quoted != "" {
+		r.RegisterSecretString(quoted)
+	}
+	if u, err := url.Parse(trimmed); err == nil && u.User != nil {
+		r.RegisterSecretString(u.User.String())
+		r.registerLinkUserinfo(u.User.Username())
+		if pw, ok := u.User.Password(); ok {
+			r.registerLinkUserinfo(pw)
+		}
+	}
+	if idx := indexFoldASCII(trimmed, "rdpbroker://"); idx >= 0 {
+		rest := trimmed[idx+len("rdpbroker://"):]
+		if at := strings.IndexByte(rest, '@'); at > 0 {
+			r.registerLinkUserinfo(rest[:at])
+		}
+	} else if schemeEnd := strings.Index(trimmed, "://"); schemeEnd >= 0 {
+		rest := trimmed[schemeEnd+len("://"):]
+		if at := strings.IndexByte(rest, '@'); at > 0 && strings.IndexAny(rest[:at], "/?#") < 0 {
+			r.registerLinkUserinfo(rest[:at])
+		}
+	}
+}
+
+func (r *Redactor) registerLinkUserinfo(rawUser string) {
+	if rawUser == "" {
+		return
+	}
+	registerParts := func(v string) {
+		if v == "" {
+			return
+		}
+		r.RegisterSecretString(v)
+		if quoted := strings.Trim(strconv.Quote(v), `"`); quoted != "" {
+			r.RegisterSecretString(quoted)
+		}
+		if colon := strings.IndexByte(v, ':'); colon >= 0 {
+			r.RegisterSecretString(v[:colon])
+			r.RegisterSecretString(v[colon+1:])
+		}
+		for _, tok := range strings.FieldsFunc(v, func(ch rune) bool {
+			return unicode.IsSpace(ch) || unicode.IsControl(ch)
+		}) {
+			r.RegisterSecretString(tok)
+		}
+	}
+	registerParts(rawUser)
+	if unescaped, err := url.PathUnescape(rawUser); err == nil && unescaped != "" {
+		registerParts(unescaped)
+	}
+}
+
+func indexFoldASCII(s, lowerNeedle string) int {
+	n := len(lowerNeedle)
+	if n == 0 {
+		return 0
+	}
+	for i := 0; i+n <= len(s); i++ {
+		matched := true
+		for j := 0; j < n; j++ {
+			b := s[i+j]
+			if b >= 'A' && b <= 'Z' {
+				b += 'a' - 'A'
+			}
+			if b != lowerNeedle[j] {
+				matched = false
+				break
+			}
+		}
+		if matched {
+			return i
+		}
+	}
+	return -1
 }
 
 // StripSecrets replaces connection-link URIs, registered secret substrings
@@ -196,20 +275,20 @@ func (r *Redactor) StripSecrets(s string) string {
 		return s
 	}
 	out := s
+	var subs, shorts []string
+	if r != nil {
+		r.mu.RLock()
+		subs = r.subSecrets
+		shorts = r.shortSecrets
+		r.mu.RUnlock()
+		for _, sec := range subs {
+			if strings.Contains(out, sec) {
+				out = strings.ReplaceAll(out, sec, RedactedPlaceholder)
+			}
+		}
+	}
 	if strings.Contains(out, "://") {
 		out = connectionLinkPattern.ReplaceAllString(out, RedactedPlaceholder)
-	}
-	if r == nil {
-		return out
-	}
-	r.mu.RLock()
-	subs := r.subSecrets
-	shorts := r.shortSecrets
-	r.mu.RUnlock()
-	for _, sec := range subs {
-		if strings.Contains(out, sec) {
-			out = strings.ReplaceAll(out, sec, RedactedPlaceholder)
-		}
 	}
 	for _, sec := range shorts {
 		if strings.Contains(out, sec) {

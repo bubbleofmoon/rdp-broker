@@ -128,15 +128,8 @@ func parseServerCLI(args []string, errOut io.Writer) (serverCLIOptions, error) {
 	})
 
 	if *doUpdate {
-		for _, incompatible := range []string{
-			"attach", "print-link", "listen", "public-host", "fallback",
-			"psk", "psk-file", "cert", "key",
-			"allow-private", "replay-file", "admin", "admin-token", "admin-token-file",
-			"admin-cert-pin", "state-file", "pprof", "tui", "log-level", "no-update-check",
-		} {
-			if visited[incompatible] {
-				return serverCLIOptions{}, fmt.Errorf("-update cannot be combined with -%s", incompatible)
-			}
+		if err := cli.RequireOnlyFlags(visited, "-update", "update"); err != nil {
+			return serverCLIOptions{}, err
 		}
 		return serverCLIOptions{Update: true}, nil
 	}
@@ -144,14 +137,8 @@ func parseServerCLI(args []string, errOut io.Writer) (serverCLIOptions, error) {
 		return serverCLIOptions{}, errors.New("-print-link requires a non-empty host[:port]")
 	}
 	if visited["print-link"] {
-		for _, incompatible := range []string{
-			"tui", "admin", "admin-token", "admin-token-file", "pprof",
-			"state-file", "replay-file", "fallback", "allow-private",
-			"public-host", "no-update-check", "log-level",
-		} {
-			if visited[incompatible] {
-				return serverCLIOptions{}, fmt.Errorf("-print-link cannot be combined with -%s", incompatible)
-			}
+		if err := cli.RequireOnlyFlags(visited, "-print-link", "print-link", "listen", "psk", "psk-file", "cert", "key"); err != nil {
+			return serverCLIOptions{}, err
 		}
 	}
 
@@ -169,14 +156,13 @@ func parseServerCLI(args []string, errOut io.Writer) (serverCLIOptions, error) {
 	trimmedStateFile := strings.TrimSpace(*stateFile)
 
 	if *attach {
-		for _, incompatible := range []string{
-			"print-link", "listen", "public-host", "fallback",
-			"psk", "psk-file", "cert", "key",
-			"allow-private", "replay-file", "log-level", "pprof",
-		} {
-			if visited[incompatible] {
-				return serverCLIOptions{}, fmt.Errorf("-attach cannot be combined with -%s", incompatible)
-			}
+		if err := cli.RequireOnlyFlags(
+			visited,
+			"-attach",
+			"attach", "admin", "admin-token", "admin-token-file",
+			"admin-cert-pin", "state-file", "no-update-check", "tui",
+		); err != nil {
+			return serverCLIOptions{}, err
 		}
 		if tuiMode == tui.ModeOff {
 			return serverCLIOptions{}, errors.New("-attach cannot be combined with -tui=off")
@@ -472,38 +458,22 @@ func runServerAttach(opts serverCLIOptions, stdout, stderr io.Writer, sigCh <-ch
 }
 
 func resolveAttachRemoteConfig(opts serverCLIOptions) (adminapi.ClientConfig, error) {
-	if opts.AttachAdminExplicit {
-		cfg := adminapi.ClientConfig{
-			AdminAddr:       opts.Config.AdminAddr,
-			CertPin:         opts.AttachCertPin,
-			ExplicitCertPin: opts.AttachCertPin != "",
-			Token:           opts.AttachToken,
-			ExplicitToken:   opts.AttachTokenExplicit,
-		}
-		if !opts.AttachStateDisabled && opts.AttachStatePath != "" {
-			if st, err := adminapi.LookupLiveRuntimeState(opts.AttachStatePath); err == nil &&
-				adminapi.SameAdminAddr(st.AdminAddr, cfg.AdminAddr) {
-				if cfg.Token == "" && !cfg.ExplicitToken {
-					cfg.Token = st.Token
-				}
-				if cfg.CertPin == "" && !cfg.ExplicitCertPin && st.CertPin != "" {
-					cfg.CertPin = st.CertPin
-				}
-				if !strings.Contains(cfg.AdminAddr, "://") && st.AdminScheme != "" {
-					cfg.AdminScheme = st.AdminScheme
-				}
-				cfg.StateFile = opts.AttachStatePath
-			}
-		}
-		return cfg, nil
+	cfg := adminapi.ClientConfig{
+		AdminAddr:       opts.Config.AdminAddr,
+		CertPin:         opts.AttachCertPin,
+		ExplicitCertPin: opts.AttachCertPin != "",
+		Token:           opts.AttachToken,
+		ExplicitToken:   opts.AttachTokenExplicit,
 	}
-
-	statePath := opts.AttachStatePath
-	if statePath == "" {
+	if !opts.AttachStateDisabled {
+		cfg.StateFile = opts.AttachStatePath
+	}
+	if !opts.AttachAdminExplicit && opts.AttachStatePath == "" {
 		return adminapi.ClientConfig{}, errors.New("no running server state file path configured")
 	}
-	st, err := adminapi.LookupLiveRuntimeState(statePath)
+	hydrated, err := adminapi.HydrateClientConfig(cfg)
 	if err != nil {
+		statePath := opts.AttachStatePath
 		switch {
 		case errors.Is(err, adminapi.ErrNoRuntimeState):
 			return adminapi.ClientConfig{}, fmt.Errorf("no running server found at %q (start server with -admin or pass -admin <addr>)", statePath)
@@ -513,25 +483,7 @@ func resolveAttachRemoteConfig(opts serverCLIOptions) (adminapi.ClientConfig, er
 			return adminapi.ClientConfig{}, fmt.Errorf("check runtime state %q: %w", statePath, err)
 		}
 	}
-	token := st.Token
-	if opts.AttachTokenExplicit {
-		token = opts.AttachToken
-	}
-	certPin := st.CertPin
-	certPinExplicit := opts.AttachCertPin != ""
-	if certPinExplicit {
-		certPin = opts.AttachCertPin
-	}
-	return adminapi.ClientConfig{
-		AdminAddr:        st.AdminAddr,
-		AdminScheme:      st.AdminScheme,
-		CertPin:          certPin,
-		ExplicitCertPin:  certPinExplicit,
-		Token:            token,
-		ExplicitToken:    opts.AttachTokenExplicit,
-		StateFile:        statePath,
-		AllowStateReload: true,
-	}, nil
+	return hydrated, nil
 }
 
 func main() {

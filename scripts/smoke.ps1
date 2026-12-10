@@ -1203,9 +1203,10 @@ func runSchtasksShim() {
     if ($schLogRaw -match 'smoke-v3-acl-psk|rdpbroker://' -or $schXmlRaw -match 'smoke-v3-acl-psk|rdpbroker://') {
         throw "autostart task or schtasks argv leaked PSK"
     }
-    # Explicit missing -LinkFile with -Autostart must fail closed rather than falling back to default client.link.
+    # Explicit missing -LinkFile with -Autostart must fail closed even when ambient RDP_BROKER_LINK is set.
     $missingCustomLink = Join-Path $instRoot "does-not-exist.link"
     $missingFailed = $false
+    $env:RDP_BROKER_LINK = $printedLink
     try {
         & $installScript -Binary $clientExe -InstallDir $instDir -Autostart -LinkFile $missingCustomLink *>$null
     }
@@ -1213,10 +1214,28 @@ func runSchtasksShim() {
         $missingFailed = $true
     }
     finally {
+        Remove-Item Env:RDP_BROKER_LINK -ErrorAction SilentlyContinue
         $global:LASTEXITCODE = 0
     }
-    if (-not $missingFailed) {
-        throw "install-client.ps1 -Autostart with missing explicit -LinkFile unexpectedly succeeded"
+    if (-not $missingFailed -or (Test-Path $missingCustomLink)) {
+        throw "install-client.ps1 -Autostart with missing explicit -LinkFile unexpectedly succeeded or created $missingCustomLink"
+    }
+
+    # Whitespace/BOM-only RDP_BROKER_LINK with -Autostart must fail closed instead of falling back to existing client.link.
+    $blankLinkFailed = $false
+    $env:RDP_BROKER_LINK = "$([char]0xFEFF)   "
+    try {
+        & $installScript -Binary $clientExe -InstallDir $instDir -Autostart *>$null
+    }
+    catch {
+        $blankLinkFailed = $true
+    }
+    finally {
+        Remove-Item Env:RDP_BROKER_LINK -ErrorAction SilentlyContinue
+        $global:LASTEXITCODE = 0
+    }
+    if (-not $blankLinkFailed) {
+        throw "install-client.ps1 -Autostart with whitespace/BOM-only RDP_BROKER_LINK unexpectedly succeeded"
     }
     & $installScript -InstallDir $instDir -Uninstall -Purge | Out-Null
     if ($LASTEXITCODE -ne 0 -or (Test-Path $installedExe) -or (Test-Path $installedConfDir) -or (Test-Path $schState)) {
@@ -1381,9 +1400,18 @@ if grep -qE 'smoke-v3-acl-psk|rdpbroker://' "$UNIT_FILE" "$SMOKE_SYSTEMCTL_LOG";
 fi
 grep -q '^argv:--user restart rdp-broker-client\.service$' "$SMOKE_SYSTEMCTL_LOG"
 
-# Explicit missing --link-file with --autostart must fail closed rather than falling back to default client.link.
-if sh "$INSTALL_SH" --binary "$LINUX_BIN" --install-dir "$BIN_DIR" --autostart --link-file "$WORK/does-not-exist.link" >/dev/null 2>&1; then
+# Explicit missing --link-file with --autostart must fail closed even when ambient RDP_BROKER_LINK is set.
+MISSING_EXPLICIT_LINK="$WORK/does-not-exist.link"
+if RDP_BROKER_LINK="$LINK_VAL" sh "$INSTALL_SH" --binary "$LINUX_BIN" --install-dir "$BIN_DIR" --autostart --link-file "$MISSING_EXPLICIT_LINK" >/dev/null 2>&1; then
   echo "install-client.sh --autostart with missing explicit --link-file unexpectedly succeeded" >&2
+  exit 1
+fi
+[ ! -e "$MISSING_EXPLICIT_LINK" ] || { echo "install-client.sh unexpectedly created $MISSING_EXPLICIT_LINK" >&2; exit 1; }
+
+# Whitespace/BOM-only RDP_BROKER_LINK with --autostart must fail closed rather than falling back to default client.link.
+BOM_WS_LINK="$(printf '\357\273\277   ')"
+if RDP_BROKER_LINK="$BOM_WS_LINK" sh "$INSTALL_SH" --binary "$LINUX_BIN" --install-dir "$BIN_DIR" --autostart >/dev/null 2>&1; then
+  echo "install-client.sh --autostart with whitespace/BOM-only RDP_BROKER_LINK unexpectedly succeeded" >&2
   exit 1
 fi
 

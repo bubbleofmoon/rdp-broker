@@ -15,7 +15,6 @@ UNINSTALL=0
 PURGE=0
 TMP_DIR=""
 STAGE_BIN=""
-TMP_LINK=""
 
 usage() {
   cat <<'EOF'
@@ -459,7 +458,7 @@ default_config_dir() {
 }
 
 cleanup() {
-  rm -rf "$TMP_DIR" "$STAGE_BIN" "$TMP_LINK"
+  rm -rf "$TMP_DIR" "$STAGE_BIN"
 }
 
 find_installed_client_bin() {
@@ -474,155 +473,19 @@ find_installed_client_bin() {
 }
 
 trim_link_value() {
-  printf '%s' "$1" | tr -d '\r' | sed 's/^[[:space:]]*//;s/[[:space:]]*$//'
-}
-
-validate_link_syntax() {
-  val="$1"
-  [ -n "$val" ] || die "connection link is empty"
-  case "$val" in
-    *[[:space:]]*)
-      die "connection link must be a single line without whitespace" ;;
-  esac
-  cleaned="$(printf '%s' "$val" | tr -d '[:cntrl:]')"
-  [ "$cleaned" = "$val" ] || die "connection link contains invalid control characters"
-  lower_prefix="$(printf '%.12s' "$val" | tr '[:upper:]' '[:lower:]')"
-  case "$lower_prefix" in
-    rdpbroker://) ;;
-    *) die "connection link must start with rdpbroker://" ;;
-  esac
-  rest="${val#????????????}"
-  before_frag="${rest%%#*}"
-  authority="${before_frag%%\?*}"
-  case "$authority" in
-    */*)
-      path_part="${authority#*/}"
-      [ -z "$path_part" ] || die "connection link must not contain a path"
-      authority="${authority%%/*}"
-      ;;
-  esac
-  case "$authority" in
-    ?*@?*:?*) ;;
-    *) die "connection link must have <psk>@<host>:<port> authority" ;;
-  esac
-  hostport="${authority##*@}"
-  case "$hostport" in
-    \[*)
-      case "$hostport" in
-        \[?*\]:?*)
-          rest_after_close="${hostport#*\]}"
-          case "$rest_after_close" in
-            :?*) port="${rest_after_close#:}" ;;
-            *) die "connection link bracketed IPv6 server must be [<host>]:<port>" ;;
-          esac
-          host="${hostport%]:*}]"
-          host_inner="${host#\[}"
-          host_inner="${host_inner%\]}"
-          case "$host_inner" in
-            *\[*|*\]*) die "connection link has malformed bracketed host" ;;
-          esac
-          ;;
-        *) die "connection link bracketed IPv6 server must be [<host>]:<port>" ;;
-      esac
-      ;;
-    *)
-      port="${hostport##*:}"
-      host="${hostport%:*}"
-      case "$host" in
-        *:*|*\[*|*\]*) die "connection link IPv6 host must be enclosed in brackets: [$host]:$port" ;;
-      esac
-      ;;
-  esac
-  [ -n "$host" ] || die "connection link missing server host"
-  case "$port" in
-    ''|*[!0-9]*) die "connection link port must be numeric" ;;
-  esac
-  [ "$port" -ge 1 ] && [ "$port" -le 65535 ] || die "connection link port out of range: $port"
-  case "$before_frag" in
-    *\?*) query="${before_frag#*\?}" ;;
-    *) die "connection link must include a non-empty pin= query parameter" ;;
-  esac
-  pin_val=""
-  seen_pin=0
-  seen_sni=0
-  had_noglob=0
-  case $- in *f*) had_noglob=1 ;; esac
-  set -f
-  old_ifs="$IFS"
-  IFS='&'
-  for kv in $query; do
-    case "$kv" in
-      pin=*)
-        [ "$seen_pin" -eq 0 ] || { IFS="$old_ifs"; [ "$had_noglob" -eq 1 ] || set +f; die "connection link contains duplicate pin= query parameter"; }
-        seen_pin=1
-        pin_val="${kv#pin=}"
-        [ -n "$pin_val" ] || { IFS="$old_ifs"; [ "$had_noglob" -eq 1 ] || set +f; die "connection link pin= parameter cannot be empty"; }
-        ;;
-      sni=*)
-        [ "$seen_sni" -eq 0 ] || { IFS="$old_ifs"; [ "$had_noglob" -eq 1 ] || set +f; die "connection link contains duplicate sni= query parameter"; }
-        seen_sni=1
-        sni_val="${kv#sni=}"
-        if [ -n "$sni_val" ]; then
-          case "$sni_val" in
-            *[[:space:]]*)
-              IFS="$old_ifs"
-              [ "$had_noglob" -eq 1 ] || set +f
-              die "connection link sni= parameter cannot contain whitespace"
-              ;;
-          esac
-          sni_cleaned="$(printf '%s' "$sni_val" | tr -d '[:cntrl:]')"
-          [ "$sni_cleaned" = "$sni_val" ] || { IFS="$old_ifs"; [ "$had_noglob" -eq 1 ] || set +f; die "connection link sni= parameter contains invalid control characters"; }
-        fi
-        ;;
-      *=*)
-        IFS="$old_ifs"
-        [ "$had_noglob" -eq 1 ] || set +f
-        die "connection link contains unsupported query parameter: ${kv%%=*}"
-        ;;
-      *)
-        IFS="$old_ifs"
-        [ "$had_noglob" -eq 1 ] || set +f
-        die "connection link contains malformed query parameter"
-        ;;
-    esac
-  done
-  IFS="$old_ifs"
-  if [ "$had_noglob" -eq 0 ]; then
-    set +f
-  fi
-  [ -n "$pin_val" ] || die "connection link must include a non-empty pin= query parameter"
-  had_noglob=0
-  case $- in *f*) had_noglob=1 ;; esac
-  set -f
-  old_ifs="$IFS"
-  IFS=','
-  for p in $pin_val; do
-    p_norm="$(printf '%s' "$p" | tr '[:upper:]' '[:lower:]')"
-    p_norm="${p_norm#sha256:}"
-    if [ "${#p_norm}" -ne 64 ]; then
-      IFS="$old_ifs"
-      [ "$had_noglob" -eq 1 ] || set +f
-      die "connection link pin must be 64 hex chars"
-    fi
-    case "$p_norm" in
-      *[!0-9a-f]*)
-        IFS="$old_ifs"
-        [ "$had_noglob" -eq 1 ] || set +f
-        die "connection link pin must be hexadecimal"
-        ;;
-    esac
-  done
-  IFS="$old_ifs"
-  if [ "$had_noglob" -eq 0 ]; then
-    set +f
-  fi
+  tlv_bom="$(printf '\357\273\277')"
+  tlv_val="$(printf '%s' "$1" | tr -d '\r' | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
+  tlv_val="${tlv_val#"$tlv_bom"}"
+  printf '%s' "$tlv_val" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//'
 }
 
 read_link_from_stdin() {
   if ! IFS= read -r raw_link; then
     [ -n "${raw_link:-}" ] || die "failed to read connection link from stdin"
   fi
-  trim_link_value "$raw_link"
+  trimmed_stdin="$(trim_link_value "$raw_link")"
+  [ -n "$trimmed_stdin" ] || die "connection link is empty"
+  printf '%s' "$trimmed_stdin"
 }
 
 prompt_link_tty() {
@@ -721,20 +584,8 @@ check_safe_unix_dir() {
   check_unix_dir_safety "$1" "${2:-0}" "${3:-0}" || die "$SAFE_DIR_ERR"
 }
 
-fsync_path() {
-  p="$1"
-  if has_cmd python3; then
-    python3 -c 'import os,sys; fd=os.open(sys.argv[1], os.O_RDONLY); os.fsync(fd); os.close(fd)' "$p" >/dev/null 2>&1 || true
-  elif has_cmd perl; then
-    perl -MPOSIX -e 'open my $fh, "<", $ARGV[0] or exit 0; POSIX::fsync(fileno($fh)); close $fh' "$p" >/dev/null 2>&1 || true
-  elif has_cmd sync; then
-    sync >/dev/null 2>&1 || true
-  fi
-}
-
-ensure_safe_unix_dir_walk() {
+ensure_safe_install_dir() {
   walk_raw_dir="$1"
-  walk_mode="$2"
   case "$walk_raw_dir" in
     /*) ;;
     .) walk_raw_dir="$(pwd -P)" ;;
@@ -746,21 +597,6 @@ ensure_safe_unix_dir_walk() {
       *) break ;;
     esac
   done
-  if [ "$walk_mode" = "link" ]; then
-    for shared_root in "/" "/tmp" "/var" "/etc" "${HOME:-}" "${XDG_CONFIG_HOME:-}"; do
-      [ -n "$shared_root" ] || continue
-      if [ "$walk_raw_dir" = "$shared_root" ]; then
-        die "refusing to place link file directly inside shared root directory: $walk_raw_dir"
-      fi
-    done
-    walk_allow_root=0
-    walk_umask=077
-    walk_mode_bits=0700
-  else
-    walk_allow_root=1
-    walk_umask=022
-    walk_mode_bits=0755
-  fi
   check_safe_unix_dir "/" 0 0
   walk_cur="/"
   walk_last_eff=0
@@ -781,7 +617,6 @@ ensure_safe_unix_dir_walk() {
   done
   [ "$walk_last_eff" -gt 0 ] || die "refusing root directory: $walk_raw_dir"
   walk_idx=0
-  walk_created_leaf=0
   walk_rem="${walk_raw_dir#/}"
   while [ -n "$walk_rem" ]; do
     walk_seg="${walk_rem%%/*}"
@@ -803,11 +638,8 @@ ensure_safe_unix_dir_walk() {
       walk_is_leaf=1
     fi
     if [ ! -L "$walk_next" ] && [ ! -e "$walk_next" ]; then
-      if (umask "$walk_umask" && mkdir "$walk_next" 2>/dev/null); then
-        chmod "$walk_mode_bits" "$walk_next" || die "failed to chmod directory: $walk_next"
-        if [ "$walk_is_leaf" -eq 1 ]; then
-          walk_created_leaf=1
-        fi
+      if (umask 022 && mkdir "$walk_next" 2>/dev/null); then
+        chmod 0755 "$walk_next" || die "failed to chmod directory: $walk_next"
         walk_cur="$walk_next"
         continue
       fi
@@ -821,7 +653,7 @@ ensure_safe_unix_dir_walk() {
       check_safe_unix_dir "$walk_cur" 0 0
     elif [ -e "$walk_next" ]; then
       if [ "$walk_is_leaf" -eq 1 ]; then
-        check_safe_unix_dir "$walk_next" 1 "$walk_allow_root"
+        check_safe_unix_dir "$walk_next" 1 1
       else
         check_safe_unix_dir "$walk_next" 0 0
       fi
@@ -831,47 +663,8 @@ ensure_safe_unix_dir_walk() {
     fi
   done
   [ ! -L "$walk_cur" ] && [ -d "$walk_cur" ] || die "refusing non-directory or symlink: $walk_cur"
-  check_safe_unix_dir "$walk_cur" 1 "$walk_allow_root"
-  if [ "$walk_mode" = "link" ] && [ "$walk_created_leaf" -eq 1 ]; then
-    leaf_perm10="$(printf '%.10s' "$(ls -ld "$walk_cur" | awk '{print $1}')")"
-    [ "$leaf_perm10" = "drwx------" ] || die "failed to enforce 0700 permissions on link directory: $walk_cur ($leaf_perm10)"
-  fi
+  check_safe_unix_dir "$walk_cur" 1 1
   printf '%s' "$walk_cur"
-}
-
-ensure_private_link_dir() {
-  ensure_safe_unix_dir_walk "$1" "link"
-}
-
-ensure_safe_install_dir() {
-  ensure_safe_unix_dir_walk "$1" "install"
-}
-
-save_owner_only_link_file() {
-  target="$1"
-  raw_val="$2"
-  trimmed="$(trim_link_value "$raw_val")"
-  validate_link_syntax "$trimmed"
-
-  [ ! -L "$target" ] || die "refusing to write link file through symlink: $target"
-  if [ -e "$target" ] && [ ! -f "$target" ]; then
-    die "link file path is not a regular file: $target"
-  fi
-
-  link_dir="$(dirname "$target")"
-  safe_dir="$(ensure_private_link_dir "$link_dir")"
-  safe_target="$safe_dir/$(basename "$target")"
-
-  [ ! -L "$safe_target" ] || die "refusing to write link file through symlink: $safe_target"
-  TMP_LINK="$(umask 077 && mktemp "$safe_dir/.client.link.tmp.XXXXXX")"
-  chmod 0600 "$TMP_LINK"
-  printf '%s\n' "$trimmed" > "$TMP_LINK"
-  fsync_path "$TMP_LINK"
-  [ ! -L "$safe_target" ] || die "refusing to write link file through symlink: $safe_target"
-  mv -f "$TMP_LINK" "$safe_target"
-  TMP_LINK=""
-  [ ! -L "$safe_target" ] && [ -f "$safe_target" ] || die "link target replaced by non-regular file: $safe_target"
-  fsync_path "$safe_dir"
 }
 
 while [ "$#" -gt 0 ]; do
@@ -1006,45 +799,40 @@ log "Installed $BIN_PATH ($("$BIN_PATH" -version))"
 LINK_VALUE=""
 if [ "$LINK_STDIN" -eq 1 ]; then
   LINK_VALUE="$(read_link_from_stdin)"
-elif [ "$ENABLE_AUTOSTART" -eq 1 ] && [ -n "${RDP_BROKER_LINK:-}" ]; then
+elif [ "$ENABLE_AUTOSTART" -eq 1 ] && [ "$EXPLICIT_LINK_FILE" -eq 0 ] && [ -n "${RDP_BROKER_LINK:-}" ]; then
   LINK_VALUE="$(trim_link_value "$RDP_BROKER_LINK")"
-elif [ "$ENABLE_AUTOSTART" -eq 1 ] && [ ! -s "$LINK_FILE" ]; then
+  [ -n "$LINK_VALUE" ] || die "RDP_BROKER_LINK must not be whitespace-only"
+elif [ "$ENABLE_AUTOSTART" -eq 1 ] && [ "$EXPLICIT_LINK_FILE" -eq 0 ] && [ ! -s "$LINK_FILE" ]; then
   LINK_VALUE="$(prompt_link_tty)"
 fi
 
-if [ "$ENABLE_AUTOSTART" -eq 1 ] && [ "$EXPLICIT_LINK_FILE" -eq 0 ]; then
-  # Delegate default client.link validation and creation to rdp-broker-client -autostart=on
-  # via RDP_BROKER_LINK env (never argv) so securefile + proto.ParseConnectionLink own persistence.
-  if [ -n "$LINK_VALUE" ]; then
-    validate_link_syntax "$LINK_VALUE"
-    RDP_BROKER_LINK="$LINK_VALUE" "$BIN_PATH" -autostart=on -socks "$SOCKS_ADDR"
-  else
-    "$BIN_PATH" -autostart=on -socks "$SOCKS_ADDR"
-  fi
-else
-  if [ -n "$LINK_VALUE" ]; then
-    save_owner_only_link_file "$LINK_FILE" "$LINK_VALUE"
-    log "Saved connection link to $LINK_FILE (0600)"
-  fi
-  if [ "$ENABLE_AUTOSTART" -eq 1 ]; then
-    "$BIN_PATH" -autostart=on -link-file "$LINK_FILE" -socks "$SOCKS_ADDR"
-  fi
+TARGET_MODE=""
+if [ "$START_NOW" -eq 1 ]; then
+  TARGET_MODE="start"
+elif [ "$ENABLE_AUTOSTART" -eq 1 ]; then
+  TARGET_MODE="on"
 fi
 
-if [ "$START_NOW" -eq 1 ]; then
-  AUTOSTART_STATUS="$("$BIN_PATH" -autostart=status)"
-  SERVICE_CONFIG="$(printf '%s\n' "$AUTOSTART_STATUS" | sed -n 's/^autostart: enabled (.*, config=\(.*\))$/\1/p')"
-  [ -n "$SERVICE_CONFIG" ] || die "failed to determine autostart service config from: $AUTOSTART_STATUS"
-  if [ "$GOOS" = "darwin" ]; then
-    SERVICE_LABEL="$(basename "$SERVICE_CONFIG" .plist)"
-    GUI_DOMAIN="gui/$(id -u)"
-    launchctl bootout "$GUI_DOMAIN/$SERVICE_LABEL" >/dev/null 2>&1 || true
-    launchctl bootstrap "$GUI_DOMAIN" "$SERVICE_CONFIG"
-    log "Started launchd service ($SERVICE_CONFIG)"
+if [ -n "$LINK_VALUE" ] && { [ "$EXPLICIT_LINK_FILE" -eq 1 ] || [ -z "$TARGET_MODE" ]; }; then
+  if [ "$EXPLICIT_LINK_FILE" -eq 1 ]; then
+    RDP_BROKER_LINK="$LINK_VALUE" "$BIN_PATH" -autostart=save-link -link-file "$LINK_FILE"
   else
-    UNIT_NAME="$(basename "$SERVICE_CONFIG")"
-    systemctl --user restart "$UNIT_NAME"
-    log "Started systemd --user service ($UNIT_NAME)"
+    RDP_BROKER_LINK="$LINK_VALUE" "$BIN_PATH" -autostart=save-link
+  fi
+  log "Saved connection link to $LINK_FILE (0600)"
+  LINK_VALUE=""
+fi
+
+if [ -n "$TARGET_MODE" ]; then
+  if [ -n "$LINK_VALUE" ]; then
+    RDP_BROKER_LINK="$LINK_VALUE" "$BIN_PATH" -autostart="$TARGET_MODE" -socks "$SOCKS_ADDR"
+  elif [ "$EXPLICIT_LINK_FILE" -eq 1 ]; then
+    (unset RDP_BROKER_LINK; "$BIN_PATH" -autostart="$TARGET_MODE" -link-file "$LINK_FILE" -socks "$SOCKS_ADDR")
+  else
+    (unset RDP_BROKER_LINK; "$BIN_PATH" -autostart="$TARGET_MODE" -socks "$SOCKS_ADDR")
+  fi
+  if [ "$START_NOW" -eq 1 ]; then
+    log "Enabled autostart and started client service"
   fi
 fi
 

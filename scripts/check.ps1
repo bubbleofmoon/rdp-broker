@@ -104,7 +104,7 @@ function Invoke-WSLRaceTests {
     }
     $targetArgs = ($Targets -join " ")
     Write-Host "[check] go test -race -count=1 (via WSL: $targetArgs)"
-    $raceScript = 'export PATH="/usr/local/go/bin:$HOME/go/bin:$HOME/.local/go/bin:$PATH" && cd "$1" && shift && go test -race -count=1 "$@"'
+    $raceScript = 'export PATH="/usr/local/go/bin:$HOME/go/bin:$HOME/.local/go/bin:$PATH" && cd "$1" && shift && go test -race -timeout=240s -count=1 "$@"'
     & wsl -e bash -lc $raceScript bash $wslPath @Targets
     if ($LASTEXITCODE -ne 0) { throw "WSL go test -race failed with exit $LASTEXITCODE" }
 }
@@ -164,7 +164,7 @@ trap 'rm -f "$tmpbin"' EXIT
 cp "$2" "$tmpbin"
 chmod +x "$tmpbin"
 cd "$3"
-"$tmpbin" -test.count=1
+"$tmpbin" -test.count=1 -test.timeout=120s
 '@
             [System.IO.File]::WriteAllText($wslRunnerWin, ($bashScript -replace "`r`n", "`n"), (New-Object System.Text.UTF8Encoding($false)))
             $wslRunnerPath = (& wsl -e wslpath -a ($wslRunnerWin -replace '\\', '/')).Trim()
@@ -257,6 +257,25 @@ foreach ($psFile in $psFiles) {
         if ($bt.Extent.StartScriptPosition.Line -notmatch '#\s*check:allow-io-filesystemrights') {
             Write-Host "$($psFile.FullName):$($bt.Extent.StartLineNumber): $($bt.Extent.Text)"
             throw "invalid System.IO FileSystemRights type reference in $($psFile.Name) (use System.Security.AccessControl.FileSystemRights)"
+        }
+    }
+    if ((Test-Path $installContribDir) -and $psFile.DirectoryName -ieq $installContribDir) {
+        $fnDefs = $psAst.FindAll({ param($node) $node -is [System.Management.Automation.Language.FunctionDefinitionAst] }, $true)
+        $cmdAsts = $psAst.FindAll({ param($node) $node -is [System.Management.Automation.Language.CommandAst] }, $true)
+        foreach ($fnDef in $fnDefs) {
+            if ($fnDef.Extent.StartScriptPosition.Line -match '#\s*check:allow-unused-func') { continue }
+            $usedOutsideSelf = $false
+            foreach ($cmdAst in $cmdAsts) {
+                $cmdName = $cmdAst.GetCommandName()
+                if (-not $cmdName -or $cmdName -ine $fnDef.Name) { continue }
+                if ($cmdAst.Extent.StartOffset -lt $fnDef.Extent.StartOffset -or $cmdAst.Extent.EndOffset -gt $fnDef.Extent.EndOffset) {
+                    $usedOutsideSelf = $true
+                    break
+                }
+            }
+            if (-not $usedOutsideSelf) {
+                throw "unused function '$($fnDef.Name)' in $($psFile.Name):$($fnDef.Extent.StartLineNumber) (remove it or annotate # check:allow-unused-func)"
+            }
         }
     }
 }
@@ -531,8 +550,8 @@ try {
             $savedCgo = $env:CGO_ENABLED
             $env:CGO_ENABLED = "1"
             try {
-                Write-Host "[check] go test -race -count=1 ($($raceTargets -join ' '))"
-                & go test -race -count=1 @raceTargets
+                Write-Host "[check] go test -race -timeout=240s -count=1 ($($raceTargets -join ' '))"
+                & go test -race -timeout=240s -count=1 @raceTargets
                 if ($LASTEXITCODE -ne 0) { throw "go test -race failed with exit $LASTEXITCODE" }
             }
             finally {
@@ -545,14 +564,14 @@ try {
         }
     } elseif (-not [string]::IsNullOrWhiteSpace($E2E)) {
         if ($Fast) {
-            Write-Host "[check] go test -count=1 (unit packages)"
-            Invoke-GoTestWithTimingWarn -TestArgs (@("test", "-count=1") + $unitPkgs)
+            Write-Host "[check] go test -count=1 -timeout=120s (unit packages)"
+            Invoke-GoTestWithTimingWarn -TestArgs (@("test", "-count=1", "-timeout=120s") + $unitPkgs)
         }
-        Write-Host "[check] go test -count=1 ./internal/e2e -run $E2E"
-        Invoke-GoTestWithTimingWarn -TestArgs @("test", "-count=1", "./internal/e2e", "-run", $E2E) -RequireTests
+        Write-Host "[check] go test -count=1 -timeout=240s ./internal/e2e -run $E2E"
+        Invoke-GoTestWithTimingWarn -TestArgs @("test", "-count=1", "-timeout=240s", "./internal/e2e", "-run", $E2E) -RequireTests
     } elseif (($Pkg.Count -gt 0 -or -not [string]::IsNullOrWhiteSpace($Run)) -and [string]::IsNullOrWhiteSpace($E2E)) {
         $targetPkgs = if ($Pkg.Count -gt 0) { $Pkg } else { @("./...") }
-        $targetedArgs = @("test", "-count=1")
+        $targetedArgs = @("test", "-count=1", "-timeout=120s")
         $hasRun = -not [string]::IsNullOrWhiteSpace($Run)
         if ($hasRun) {
             $targetedArgs += @("-v", "-run", $Run)
@@ -561,15 +580,15 @@ try {
         Write-Host "[check] go $($targetedArgs -join ' ')"
         Invoke-GoTestWithTimingWarn -TestArgs $targetedArgs -RequireTests:$hasRun
     } elseif ($Fast -and -not $Linux) {
-        Write-Host "[check] go test -count=1 (unit packages)"
-        Invoke-GoTestWithTimingWarn -TestArgs (@("test", "-count=1") + $unitPkgs)
+        Write-Host "[check] go test -count=1 -timeout=120s (unit packages)"
+        Invoke-GoTestWithTimingWarn -TestArgs (@("test", "-count=1", "-timeout=120s") + $unitPkgs)
     } elseif ($LintOnly -and -not $Fuzz -and -not $Smoke -and -not $Linux) {
         Write-Host "[check] lint-only mode: static checks passed"
     } elseif ($Linux -and -not $Smoke -and -not $Fuzz) {
         Write-Host "[check] -Linux mode: skipping host go test in favor of WSL Linux unit tests"
     } elseif (-not $Fuzz -or $Smoke) {
-        Write-Host "[check] go test -count=1 ./..."
-        Invoke-GoTestWithTimingWarn -TestArgs @("test", "-count=1", "./...")
+        Write-Host "[check] go test -count=1 -timeout=240s ./..."
+        Invoke-GoTestWithTimingWarn -TestArgs @("test", "-count=1", "-timeout=240s", "./...")
     }
 
     if ($Linux) {

@@ -10,51 +10,51 @@ import (
 
 	tea "github.com/charmbracelet/bubbletea"
 
+	"github.com/bubbleofmoon/rdp-broker/internal/autostart"
 	"github.com/bubbleofmoon/rdp-broker/internal/client"
 )
 
-type fakeAutostartService struct {
+type fakeAutostartManager struct {
 	mu          sync.Mutex
-	info        AutostartInfo
+	status      autostart.Status
 	statusErr   error
 	enableErr   error
 	disableErr  error
 	statusCnt   int
 	enableCalls []bool
 	disableCnt  int
+	calls       []autostart.Config
 }
 
-func (f *fakeAutostartService) Status(context.Context) (AutostartInfo, error) {
+func (f *fakeAutostartManager) Apply(_ context.Context, cfg autostart.Config) (autostart.Status, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	f.statusCnt++
-	if f.statusErr != nil {
-		return AutostartInfo{}, f.statusErr
+	f.calls = append(f.calls, cfg)
+	switch cfg.Mode {
+	case autostart.ModeStatus:
+		f.statusCnt++
+		if f.statusErr != nil {
+			return autostart.Status{}, f.statusErr
+		}
+		return f.status, nil
+	case autostart.ModeOn:
+		f.enableCalls = append(f.enableCalls, cfg.AllowSave)
+		if f.enableErr != nil {
+			return f.status, f.enableErr
+		}
+		f.status.Enabled = true
+		f.status.NeedsSaveLink = false
+		return f.status, nil
+	case autostart.ModeOff:
+		f.disableCnt++
+		if f.disableErr != nil {
+			return f.status, f.disableErr
+		}
+		f.status.Enabled = false
+		return f.status, nil
+	default:
+		return f.status, nil
 	}
-	return f.info, nil
-}
-
-func (f *fakeAutostartService) Enable(_ context.Context, saveLink bool) (AutostartInfo, error) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	f.enableCalls = append(f.enableCalls, saveLink)
-	if f.enableErr != nil {
-		return f.info, f.enableErr
-	}
-	f.info.Enabled = true
-	f.info.NeedsSaveLink = false
-	return f.info, nil
-}
-
-func (f *fakeAutostartService) Disable(context.Context) (AutostartInfo, error) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	f.disableCnt++
-	if f.disableErr != nil {
-		return f.info, f.disableErr
-	}
-	f.info.Enabled = false
-	return f.info, nil
 }
 
 func driveAutostartCmd(t *testing.T, m Model, cmd tea.Cmd) Model {
@@ -85,11 +85,13 @@ func driveAutostartCmd(t *testing.T, m Model, cmd tea.Cmd) Model {
 	return m
 }
 
-func newAutostartTestModel(fc *fakeClient, svc AutostartService) Model {
+func newAutostartTestModel(fc *fakeClient, mgr AutostartManager) Model {
 	return NewModel(fc, Options{
 		TickInterval:  time.Millisecond,
 		NoUpdateCheck: true,
-		Autostart:     svc,
+		Autostart: AutostartOptions{
+			Manager: mgr,
+		},
 	})
 }
 
@@ -102,8 +104,8 @@ func TestAutostartTUIBadgeAndToggle(t *testing.T) {
 			ServerAddr: "203.0.113.10:3389",
 			SOCKSAddr:  "127.0.0.1:1080",
 		})
-		svc := &fakeAutostartService{
-			info: AutostartInfo{
+		svc := &fakeAutostartManager{
+			status: autostart.Status{
 				Supported:  true,
 				Enabled:    false,
 				Backend:    "launchd",
@@ -152,8 +154,8 @@ func TestAutostartTUIBadgeAndToggle(t *testing.T) {
 			ServerAddr: "203.0.113.10:3389",
 			SOCKSAddr:  "127.0.0.1:1080",
 		})
-		svc := &fakeAutostartService{
-			info: AutostartInfo{
+		svc := &fakeAutostartManager{
+			status: autostart.Status{
 				Supported:  true,
 				Enabled:    false,
 				Backend:    "systemd --user",
@@ -196,8 +198,8 @@ func TestAutostartTUISaveLinkConfirmAndBlocked(t *testing.T) {
 		}
 
 		t.Run("save_link_confirm_and_cancel/"+mode, func(t *testing.T) {
-			svc := &fakeAutostartService{
-				info: AutostartInfo{
+			svc := &fakeAutostartManager{
+				status: autostart.Status{
 					Supported:     true,
 					Enabled:       false,
 					Backend:       "systemd --user",
@@ -258,8 +260,8 @@ func TestAutostartTUISaveLinkConfirmAndBlocked(t *testing.T) {
 		})
 
 		t.Run("unsupported_platform_same_toast/"+mode, func(t *testing.T) {
-			svc := &fakeAutostartService{
-				info: AutostartInfo{
+			svc := &fakeAutostartManager{
+				status: autostart.Status{
 					Supported:     false,
 					Enabled:       true,
 					BlockedReason: "should not be reached",
@@ -289,8 +291,8 @@ func TestAutostartTUISaveLinkConfirmAndBlocked(t *testing.T) {
 			})
 			fcSec.LogStore().Redactor().RegisterSecretString(secretPSK)
 
-			svc := &fakeAutostartService{
-				info: AutostartInfo{
+			svc := &fakeAutostartManager{
+				status: autostart.Status{
 					Supported:     true,
 					Enabled:       false,
 					NeedsSaveLink: true,
@@ -330,8 +332,8 @@ func TestAutostartTUISaveLinkConfirmAndBlocked(t *testing.T) {
 		})
 
 		t.Run("enabled_precedes_blocked_and_save_link/"+mode, func(t *testing.T) {
-			svc := &fakeAutostartService{
-				info: AutostartInfo{
+			svc := &fakeAutostartManager{
+				status: autostart.Status{
 					Supported:     true,
 					Enabled:       true,
 					Backend:       "schtasks",
@@ -355,8 +357,8 @@ func TestAutostartTUISaveLinkConfirmAndBlocked(t *testing.T) {
 	}
 
 	t.Run("enable_error_status_error_and_help", func(t *testing.T) {
-		svc := &fakeAutostartService{
-			info: AutostartInfo{
+		svc := &fakeAutostartManager{
+			status: autostart.Status{
 				Supported: true,
 				Enabled:   false,
 			},
@@ -371,7 +373,7 @@ func TestAutostartTUISaveLinkConfirmAndBlocked(t *testing.T) {
 		}
 
 		// Status error on unpreloaded 'b'.
-		errSvc := &fakeAutostartService{statusErr: errors.New("schtasks denied")}
+		errSvc := &fakeAutostartManager{statusErr: errors.New("schtasks denied")}
 		mErr := newAutostartTestModel(fc, errSvc)
 		next, cmd = mErr.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'b'}})
 		mErr = driveAutostartCmd(t, next.(Model), cmd)
@@ -387,4 +389,111 @@ func TestAutostartTUISaveLinkConfirmAndBlocked(t *testing.T) {
 			t.Fatalf("missing boot binding in help/footer:\n%s", view)
 		}
 	})
+}
+
+func TestAutostartTUIAttachLiveSnapshotInvalidation(t *testing.T) {
+	t.Parallel()
+
+	fc := newFakeAttachClient(client.ClientStatusSnapshot{
+		State:      client.StateConnected,
+		ServerAddr: "203.0.113.10:3389",
+		SOCKSAddr:  "127.0.0.1:1080",
+		Insecure:   false,
+	})
+	mgr := &fakeAutostartManager{
+		status: autostart.Status{
+			Supported:     true,
+			Enabled:       false,
+			Backend:       "systemd --user",
+			NeedsSaveLink: true,
+			SaveLinkPath:  "/home/alice/.config/rdp-broker/client.link",
+		},
+	}
+	m := NewModel(fc, Options{
+		TickInterval:  time.Millisecond,
+		NoUpdateCheck: true,
+		Autostart: AutostartOptions{
+			Manager: mgr,
+		},
+	})
+	m = driveAutostartCmd(t, m, m.Init())
+
+	// Pressing 'b' opens confirm-save prompt using initial snapshot.
+	next, cmd := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'b'}})
+	m = driveAutostartCmd(t, next.(Model), cmd)
+	if !strings.Contains(footerToastLine(m.View()), "Save link (0600)") {
+		t.Fatalf("expected save-link confirm prompt, got:\n%s", m.View())
+	}
+
+	// Daemon snapshot changes SOCKSAddr + Insecure on live attach sync.
+	fc.setSnapshot(client.ClientStatusSnapshot{
+		State:      client.StateConnected,
+		ServerAddr: "203.0.113.10:3389",
+		SOCKSAddr:  "0.0.0.0:1085",
+		Insecure:   true,
+	})
+	m = applyAttachTick(t, m)
+
+	// Stale confirm prompt must be invalidated and subsequent 'b' must query
+	// Manager.Apply with live Insecure=true and SOCKSAddr="0.0.0.0:1085".
+	if strings.Contains(footerToastLine(m.View()), "Save link (0600)") {
+		t.Fatalf("expected stale save-link prompt invalidated after snapshot change:\n%s", m.View())
+	}
+	prevCalls := len(mgr.calls)
+	next, cmd = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'b'}})
+	m = driveAutostartCmd(t, next.(Model), cmd)
+	if len(mgr.calls) <= prevCalls {
+		t.Fatalf("expected invalidated autostart cache to re-query Manager.Apply")
+	}
+	last := mgr.calls[len(mgr.calls)-1]
+	if !last.Insecure || last.SOCKSAddr != "0.0.0.0:1085" || !last.AllowNonLoopbackSOCKS {
+		t.Fatalf("unexpected live autostart.Config = %+v, want Insecure=true SOCKSAddr=0.0.0.0:1085 AllowNonLoopbackSOCKS=true", last)
+	}
+}
+
+func TestAutostartTUIStaleStatusAfterSnapshotChangeDoesNotWedgeBusy(t *testing.T) {
+	t.Parallel()
+
+	fc := newFakeAttachClient(client.ClientStatusSnapshot{
+		State:      client.StateConnected,
+		ServerAddr: "203.0.113.10:3389",
+		SOCKSAddr:  "127.0.0.1:1080",
+	})
+	mgr := &fakeAutostartManager{
+		status: autostart.Status{
+			Supported: true,
+			Enabled:   false,
+			Backend:   "systemd --user",
+		},
+	}
+	m := NewModel(fc, Options{
+		TickInterval:  time.Millisecond,
+		NoUpdateCheck: true,
+		Autostart:     AutostartOptions{Manager: mgr},
+	})
+
+	// User triggers 'b' before Init status completes -> dispatches seq=1 status check.
+	next, cmd := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'b'}})
+	m = next.(Model)
+	staleMsg := cmd()
+
+	// Before staleMsg is delivered, attach snapshot updates SOCKSAddr -> statusSeq bumps.
+	fc.setSnapshot(client.ClientStatusSnapshot{
+		State:      client.StateConnected,
+		ServerAddr: "203.0.113.10:3389",
+		SOCKSAddr:  "127.0.0.1:1099",
+	})
+	m = applyAttachTick(t, m)
+
+	// Delivering staleMsg must re-dispatch with current live config rather than wedging busy.
+	next, reCmd := m.Update(staleMsg)
+	m = driveAutostartCmd(t, next.(Model), reCmd)
+
+	if m.autostart.phase != autostartIdle {
+		t.Fatalf("autostart.phase = %v, want autostartIdle after stale status refresh", m.autostart.phase)
+	}
+	last := mgr.calls[len(mgr.calls)-1]
+	if last.Mode != autostart.ModeOn || last.SOCKSAddr != "127.0.0.1:1099" {
+		t.Fatalf("expected re-dispatched toggle with updated SOCKSAddr=127.0.0.1:1099, got %+v", last)
+	}
 }

@@ -28,16 +28,12 @@ func IsRemoteAuthError(err error) bool {
 
 // RemoteServerBackend implements ServerBackend against a remote server Admin API.
 type RemoteServerBackend struct {
-	syncMu    sync.Mutex
-	mu        sync.Mutex
-	stateFile string
-	timeout   time.Duration
-	api       *adminapi.Client
-	logStore  *obs.LogStore
-	snap      server.ServerStatusSnapshot
-
-	serverStartedAt time.Time
-	hasAttached     bool
+	syncMu   sync.Mutex
+	mu       sync.Mutex
+	timeout  time.Duration
+	api      *adminapi.Client
+	logStore *obs.LogStore
+	snap     server.ServerStatusSnapshot
 }
 
 func isLoopbackAdminEndpoint(raw string) bool {
@@ -90,10 +86,9 @@ func NewRemoteServerBackend(cfg adminapi.ClientConfig) (*RemoteServerBackend, er
 		return nil, errors.New("non-loopback remote server attach requires Token or StateFile")
 	}
 	return &RemoteServerBackend{
-		stateFile: strings.TrimSpace(cfg.StateFile),
-		timeout:   apiCfg.Timeout,
-		api:       api,
-		logStore:  store,
+		timeout:  apiCfg.Timeout,
+		api:      api,
+		logStore: store,
 	}, nil
 }
 
@@ -152,7 +147,7 @@ func (b *RemoteServerBackend) BuildConnectionLink(hostOverride string) (string, 
 		Link       string `json:"link"`
 		PublicHost string `json:"public_host"`
 	}
-	err := b.api.DoJSONWithReload(ctx, http.MethodPost, "/api/v1/link", map[string]string{
+	err := b.api.DoJSON(ctx, http.MethodPost, "/api/v1/link", map[string]string{
 		"host": strings.TrimSpace(hostOverride),
 	}, &resp)
 	if err != nil {
@@ -174,25 +169,13 @@ func (b *RemoteServerBackend) Sync(ctx context.Context) error {
 	b.syncMu.Lock()
 	defer b.syncMu.Unlock()
 
-	b.mu.Lock()
-	prevStartedAt := b.serverStartedAt
-	hasAttached := b.hasAttached
-	b.mu.Unlock()
-
 	reqCtx, cancel := context.WithTimeout(ctx, b.timeout)
 	defer cancel()
 
 	snap, err := adminapi.SyncStatusAndLogs[server.ServerStatusSnapshot](reqCtx, b.api, adminapi.SyncOptions[server.ServerStatusSnapshot]{
-		LogStore: b.logStore,
-		MapErr:   mapRemoteServerError,
-		OnStatus: func(s server.ServerStatusSnapshot) {
-			if hasAttached && !s.StartedAt.IsZero() && !prevStartedAt.IsZero() && !s.StartedAt.Equal(prevStartedAt) {
-				b.api.ResetLogCursor()
-				if b.stateFile != "" {
-					_, _ = b.api.ReloadState()
-				}
-			}
-		},
+		LogStore:  b.logStore,
+		MapErr:    mapRemoteServerError,
+		StartedAt: func(s server.ServerStatusSnapshot) time.Time { return s.StartedAt },
 	})
 	if err != nil {
 		return err
@@ -200,8 +183,6 @@ func (b *RemoteServerBackend) Sync(ctx context.Context) error {
 
 	b.mu.Lock()
 	b.snap = snap
-	b.serverStartedAt = snap.StartedAt
-	b.hasAttached = true
 	b.mu.Unlock()
 
 	if strings.TrimSpace(snap.LogLevel) != "" {

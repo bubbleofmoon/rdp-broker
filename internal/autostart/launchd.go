@@ -129,6 +129,23 @@ func (b *launchdBackend) enable(ctx context.Context, cfg resolvedEnableConfig) (
 	}, nil
 }
 
+func (b *launchdBackend) start(ctx context.Context, st Status) error {
+	plistPath := strings.TrimSpace(st.ConfigPath)
+	if plistPath == "" {
+		var err error
+		plistPath, err = b.launchdPlistPath()
+		if err != nil {
+			return err
+		}
+	}
+	domain := fmt.Sprintf("gui/%s", b.cfg.resolveUID())
+	_ = b.cfg.runner.Run(ctx, "launchctl", "bootout", b.launchdDomainTarget())
+	if res := b.cfg.runner.Run(ctx, "launchctl", "bootstrap", domain, plistPath); res.Err != nil || res.ExitCode != 0 {
+		return formatCmdErr("launchctl bootstrap", res)
+	}
+	return nil
+}
+
 func (b *launchdBackend) disable(ctx context.Context) (Status, error) {
 	plistPath, err := b.launchdPlistPath()
 	if err != nil {

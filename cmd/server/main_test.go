@@ -1650,6 +1650,8 @@ func TestServerCLIRejectsEmptyPrintLinkAndUpdateFlagCombos(t *testing.T) {
 		{"-update", "-tui=off"},
 		{"-psk", "test-psk", "-print-link", "1.2.3.4", "-admin", "127.0.0.1:9090"},
 		{"-psk", "test-psk", "-print-link", "1.2.3.4", "-tui=on"},
+		{"-psk", "test-psk", "-print-link", "1.2.3.4", "-admin-cert-pin", "sha256:ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"},
+		{"-psk", "test-psk", "-print-link", "1.2.3.4", "-admin-cert-pin="},
 	} {
 		if _, err := parseServerCLI(bad, io.Discard); err == nil {
 			t.Fatalf("parseServerCLI(%v) succeeded, want error", bad)

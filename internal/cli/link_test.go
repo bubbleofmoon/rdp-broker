@@ -107,4 +107,26 @@ func TestResolveLinkPrecedenceAndErrors(t *testing.T) {
 			}
 		}
 	})
+
+	t.Run("strips_leading_utf8_bom_across_sources", func(t *testing.T) {
+		const wantLink = "rdpbroker://bom@1.2.3.4:3389?pin=0123"
+		t.Setenv(EnvLink, "\xef\xbb\xbf"+wantLink+"\r\n")
+		got, src, err := ResolveLink("", "", false)
+		if err != nil || src != LinkSourceEnv || got != wantLink {
+			t.Fatalf("ResolveLink(env BOM) = (%q, %v, %v), want (%q, LinkSourceEnv, nil)", got, src, err, wantLink)
+		}
+
+		bomFile := filepath.Join(t.TempDir(), "bom.link")
+		if err := securefile.WriteOwnerOnlyFile(bomFile, []byte("\xef\xbb\xbf"+wantLink+"\n")); err != nil {
+			t.Fatal(err)
+		}
+		got, src, err = ResolveLink(bomFile, "", false)
+		if err != nil || src != LinkSourceFile || got != wantLink {
+			t.Fatalf("ResolveLink(file BOM) = (%q, %v, %v), want (%q, LinkSourceFile, nil)", got, src, err, wantLink)
+		}
+
+		if _, _, err := ResolveLink("", "\xef\xbb\xbf  ", true); err == nil {
+			t.Fatal("expected explicit BOM-only -link to fail closed")
+		}
+	})
 }

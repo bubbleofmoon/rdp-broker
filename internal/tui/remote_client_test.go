@@ -505,3 +505,80 @@ func TestNewRemoteClientRejectsWhitespaceTokenWithStateFile(t *testing.T) {
 		t.Fatal("expected NewRemoteClient to reject whitespace-only Token when StateFile is set")
 	}
 }
+
+func TestRemoteClientRestartSameAddrResetsLogCursorViaStartedAt(t *testing.T) {
+	t.Parallel()
+
+	const tok = "same-addr-restart-tok"
+	var (
+		mu        sync.Mutex
+		startedAt = time.Date(2026, 12, 10, 2, 0, 0, 0, time.UTC)
+		logs      = []obs.LogEntry{
+			{Seq: 1, Time: startedAt, Level: "INFO", Component: "client", Message: "boot-one"},
+			{Seq: 2, Time: startedAt, Level: "INFO", Component: "client", Message: "boot-two"},
+		}
+		seenSince []string
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer "+tok {
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		switch r.URL.Path {
+		case "/api/v1/status":
+			adminapi.WriteJSON(w, http.StatusOK, client.ClientStatusSnapshot{
+				Version:   "v1.0.0",
+				State:     client.StateConnected,
+				StartedAt: startedAt,
+			})
+		case "/api/v1/logs":
+			since := r.URL.Query().Get("since_seq")
+			seenSince = append(seenSince, since)
+			var out []obs.LogEntry
+			for _, e := range logs {
+				if since == "" || since == "0" || e.Seq > 2 {
+					out = append(out, e)
+				}
+			}
+			adminapi.WriteJSON(w, http.StatusOK, out)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	rc, err := NewRemoteClient(adminapi.ClientConfig{
+		AdminAddr: strings.TrimPrefix(srv.URL, "http://"),
+		Token:     tok,
+		LogLimit:  50,
+	})
+	if err != nil {
+		t.Fatalf("NewRemoteClient: %v", err)
+	}
+	defer rc.Close()
+
+	if err := rc.Sync(context.Background()); err != nil {
+		t.Fatalf("Sync #1: %v", err)
+	}
+
+	mu.Lock()
+	startedAt = startedAt.Add(10 * time.Second)
+	logs = []obs.LogEntry{{Seq: 1, Time: startedAt, Level: "INFO", Component: "client", Message: "restarted-seq-one"}}
+	mu.Unlock()
+
+	if err := rc.Sync(context.Background()); err != nil {
+		t.Fatalf("Sync #2: %v", err)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(seenSince) != 2 || seenSince[1] != "0" {
+		t.Fatalf("seenSince = %v, want since_seq=0 on same-addr daemon restart", seenSince)
+	}
+	entries := rc.LogStore().Entries()
+	if len(entries) != 3 || entries[2].Message != "restarted-seq-one" {
+		t.Fatalf("entries = %+v, want restarted-seq-one ingested", entries)
+	}
+}

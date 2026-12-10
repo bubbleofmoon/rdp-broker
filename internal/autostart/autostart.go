@@ -53,14 +53,16 @@ var (
 type Mode string
 
 const (
-	ModeUnset  Mode = ""
-	ModeOn     Mode = "on"
-	ModeOff    Mode = "off"
-	ModeStatus Mode = "status"
+	ModeUnset    Mode = ""
+	ModeOn       Mode = "on"
+	ModeOff      Mode = "off"
+	ModeStatus   Mode = "status"
+	ModeStart    Mode = "start"
+	ModeSaveLink Mode = "save-link"
 )
 
 // ParseMode validates and normalizes an autostart mode string ("on", "off",
-// "status", or empty for ModeUnset).
+// "status", "start", "save-link", or empty for ModeUnset).
 func ParseMode(raw string) (Mode, error) {
 	switch strings.ToLower(strings.TrimSpace(raw)) {
 	case "":
@@ -71,8 +73,12 @@ func ParseMode(raw string) (Mode, error) {
 		return ModeOff, nil
 	case string(ModeStatus):
 		return ModeStatus, nil
+	case string(ModeStart):
+		return ModeStart, nil
+	case string(ModeSaveLink):
+		return ModeSaveLink, nil
 	default:
-		return "", fmt.Errorf("%w: invalid -autostart %q (want on, off, or status)", ErrInvalidConfig, raw)
+		return "", fmt.Errorf("%w: invalid -autostart %q (want on, off, status, start, or save-link)", ErrInvalidConfig, raw)
 	}
 }
 
@@ -93,7 +99,7 @@ type Config struct {
 // or disk state.
 func (c Config) Validate() error {
 	switch c.Mode {
-	case ModeOn, ModeOff, ModeStatus:
+	case ModeOn, ModeOff, ModeStatus, ModeStart, ModeSaveLink:
 	default:
 		return fmt.Errorf("%w: invalid autostart mode %q", ErrInvalidConfig, c.Mode)
 	}
@@ -105,14 +111,17 @@ func (c Config) Validate() error {
 	}
 	if canonical := strings.TrimSpace(c.CanonicalLink); canonical != "" {
 		if _, err := proto.ParseConnectionLink(canonical); err != nil {
-			return fmt.Errorf("%w: invalid canonical connection link: %s", ErrInvalidConfig, sanitizeLinkError(err, canonical))
+			return fmt.Errorf("%w: invalid canonical connection link: %s", ErrInvalidConfig, redactLinkError(err, canonical))
 		}
 	}
 
-	if c.Mode == ModeOn {
-		if c.Insecure {
-			return ErrInsecureUnsupported
-		}
+	if c.Insecure && (c.Mode == ModeOn || c.Mode == ModeStart || c.Mode == ModeSaveLink) {
+		return ErrInsecureUnsupported
+	}
+	if c.Mode == ModeSaveLink && strings.TrimSpace(c.CanonicalLink) == "" {
+		return ErrLinkRequired
+	}
+	if c.Mode == ModeOn || c.Mode == ModeStart {
 		if _, err := normalizeSOCKSAddr(c.SOCKSAddr, c.AllowNonLoopbackSOCKS); err != nil {
 			return err
 		}
@@ -261,6 +270,7 @@ type backend interface {
 	candidateLinkFilePaths() []string
 	status(ctx context.Context) (Status, error)
 	enable(ctx context.Context, cfg resolvedEnableConfig) (Status, error)
+	start(ctx context.Context, st Status) error
 	disable(ctx context.Context) (Status, error)
 }
 
@@ -383,60 +393,17 @@ func (m *Manager) findExistingLink() (string, proto.ConnectionLink, error) {
 	return "", proto.ConnectionLink{}, os.ErrNotExist
 }
 
-func sanitizeLinkError(err error, rawLink string) string {
+func redactLinkError(err error, rawLink string) string {
 	if err == nil {
 		return ""
 	}
 	var r obs.Redactor
-	trimmed := strings.TrimSpace(rawLink)
-	if trimmed != "" {
-		r.RegisterSecretString(trimmed)
-		if u, perr := url.Parse(trimmed); perr == nil && u.User != nil {
-			r.RegisterSecretString(u.User.Username())
-			if pw, ok := u.User.Password(); ok {
-				r.RegisterSecretString(pw)
-			}
-		}
-		if idx := indexFoldASCII(trimmed, "rdpbroker://"); idx >= 0 {
-			rest := trimmed[idx+len("rdpbroker://"):]
-			if at := strings.IndexByte(rest, '@'); at > 0 {
-				r.RegisterSecretString(rest[:at])
-			}
-		}
-	}
-	msg := err.Error()
-	if trimmed != "" {
-		msg = strings.ReplaceAll(msg, trimmed, obs.RedactedPlaceholder)
-	}
+	r.RegisterLink(rawLink, nil)
 	var ue *url.Error
 	if errors.As(err, &ue) && ue.URL != "" {
-		msg = strings.ReplaceAll(msg, ue.URL, obs.RedactedPlaceholder)
+		r.RegisterLink(ue.URL, nil)
 	}
-	return obs.SanitizeTerminal(r.StripSecrets(msg))
-}
-
-func indexFoldASCII(s, lowerNeedle string) int {
-	n := len(lowerNeedle)
-	if n == 0 {
-		return 0
-	}
-	for i := 0; i+n <= len(s); i++ {
-		matched := true
-		for j := 0; j < n; j++ {
-			b := s[i+j]
-			if b >= 'A' && b <= 'Z' {
-				b += 'a' - 'A'
-			}
-			if b != lowerNeedle[j] {
-				matched = false
-				break
-			}
-		}
-		if matched {
-			return i
-		}
-	}
-	return -1
+	return r.SanitizeError(err)
 }
 
 func normalizeLinkFilePath(rawPath string) (string, error) {
@@ -467,12 +434,12 @@ func singleLinkCandidate(fn func() (string, error)) []string {
 // DefaultLinkFilePath when path is empty) with 0600 / owner-only ACLs, and
 // returns the resolved file path.
 func (m *Manager) SaveLinkFile(path, rawLink string) (string, error) {
-	trimmed := strings.TrimSpace(rawLink)
+	trimmed := proto.TrimConnectionLink(rawLink)
 	if int64(len(trimmed)+1) > proto.MaxLinkFileBytes {
 		return "", fmt.Errorf("%w: connection link exceeds maximum size (%d bytes)", ErrInvalidConfig, proto.MaxLinkFileBytes)
 	}
 	if _, err := proto.ParseConnectionLink(trimmed); err != nil {
-		return "", fmt.Errorf("%w: %s", ErrInvalidConfig, sanitizeLinkError(err, trimmed))
+		return "", fmt.Errorf("%w: %s", ErrInvalidConfig, redactLinkError(err, trimmed))
 	}
 	target := strings.TrimSpace(path)
 	if target == "" {
@@ -510,13 +477,13 @@ func (m *Manager) readAndValidateLinkFile(path string) (string, proto.Connection
 	}
 	parsed, err := proto.ParseConnectionLink(string(data))
 	if err != nil {
-		return "", proto.ConnectionLink{}, fmt.Errorf("%w: invalid link in %q: %s", ErrInvalidConfig, abs, sanitizeLinkError(err, string(data)))
+		return "", proto.ConnectionLink{}, fmt.Errorf("%w: invalid link in %q: %s", ErrInvalidConfig, abs, redactLinkError(err, string(data)))
 	}
 	return abs, parsed, nil
 }
 
-// Apply validates cfg and executes the requested ModeStatus, ModeOn, or ModeOff
-// operation, owning link-file resolution and consent checks once.
+// Apply validates cfg and executes the requested autostart operation, owning
+// link-file resolution and consent checks once.
 func (m *Manager) Apply(ctx context.Context, cfg Config) (Status, error) {
 	if err := cfg.Validate(); err != nil {
 		return Status{}, err
@@ -524,13 +491,40 @@ func (m *Manager) Apply(ctx context.Context, cfg Config) (Status, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	if cfg.Mode == ModeStatus {
+	switch cfg.Mode {
+	case ModeStatus:
 		return m.statusForConfig(ctx, cfg)
-	}
-	if cfg.Mode == ModeOn {
+	case ModeSaveLink:
+		return m.saveLinkForConfig(cfg)
+	case ModeOn:
 		return m.enableForConfig(ctx, cfg)
+	case ModeStart:
+		st, err := m.enableForConfig(ctx, cfg)
+		if err != nil {
+			return Status{}, err
+		}
+		if err := m.backend.start(ctx, st); err != nil {
+			return Status{}, err
+		}
+		return st, nil
+	default:
+		return m.Disable(ctx)
 	}
-	return m.Disable(ctx)
+}
+
+func (m *Manager) saveLinkForConfig(cfg Config) (Status, error) {
+	if strings.TrimSpace(cfg.CanonicalLink) == "" {
+		return Status{}, ErrLinkRequired
+	}
+	saved, err := m.SaveLinkFile(cfg.LinkFilePath, cfg.CanonicalLink)
+	if err != nil {
+		return Status{}, err
+	}
+	return Status{
+		Supported:    m.backend.supported(),
+		LinkFile:     saved,
+		SaveLinkPath: saved,
+	}, nil
 }
 
 // Status reports whether start-on-boot is currently registered/enabled on this host.
@@ -599,7 +593,7 @@ func (m *Manager) statusForConfig(ctx context.Context, cfg Config) (Status, erro
 	if canonical := strings.TrimSpace(cfg.CanonicalLink); canonical != "" {
 		memLink, err := proto.ParseConnectionLink(canonical)
 		if err != nil {
-			st.BlockedReason = sanitizeLinkError(err, canonical)
+			st.BlockedReason = redactLinkError(err, canonical)
 			return st, nil
 		}
 		if hasExisting && existingLink.Equal(memLink) {
@@ -668,7 +662,7 @@ func (m *Manager) resolveEnableLinkFile(cfg Config) (string, error) {
 	if canonical := strings.TrimSpace(cfg.CanonicalLink); canonical != "" {
 		memLink, err := proto.ParseConnectionLink(canonical)
 		if err != nil {
-			return "", fmt.Errorf("%w: %s", ErrInvalidConfig, sanitizeLinkError(err, canonical))
+			return "", fmt.Errorf("%w: %s", ErrInvalidConfig, redactLinkError(err, canonical))
 		}
 		existingPath, existingLink, findErr := m.findExistingLink()
 		if findErr != nil && !errors.Is(findErr, os.ErrNotExist) {
