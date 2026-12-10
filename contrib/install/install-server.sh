@@ -726,7 +726,7 @@ configure_xrdp_ini() {
   ini="/etc/xrdp/xrdp.ini"
   [ ! -L "$ini" ] || die "refusing symlink xrdp config: $ini"
   [ -f "$ini" ] || die "$ini not found after installing xrdp"
-  tmp_ini="$(umask 022 && mktemp "${ini}.rdp-broker.tmp.XXXXXX")"
+  tmp_ini="$(umask 022 && mktemp "${ini}.rdp-broker.tmp.XXXXXX")" # check:allow-bare-mktemp ($ini is an absolute /etc/xrdp path)
   awk '
     BEGIN { in_globals=0; found_globals=0; set_port=0; set_sec=0 }
     { sub(/\r$/, "") }
@@ -1146,7 +1146,7 @@ fi
 
 check_safe_root_dir /etc/systemd/system
 [ ! -L "$SERVICE_PATH" ] || die "refusing symlink service file: $SERVICE_PATH"
-TMP_SVC="$(umask 022 && mktemp "${SERVICE_PATH}.tmp.XXXXXX")"
+TMP_SVC="$(umask 022 && mktemp "${SERVICE_PATH}.tmp.XXXXXX")" # check:allow-bare-mktemp ($SERVICE_PATH is rooted under /etc/systemd/system)
 {
   printf '[Unit]\n'
   printf 'Description=rdp-broker server\n'

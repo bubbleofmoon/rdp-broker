@@ -107,6 +107,20 @@ func checkShellSource(path, src string) []string {
 				if reason := validateWgetCommand(argv); reason != "" {
 					errs = append(errs, fmt.Sprintf("%s:%d: %s", path, ll.startLine, reason))
 				}
+			case "python", "python3":
+				if strings.Contains(ll.raw, "check:allow-unisolated-python") && hasAllowComment(ll.raw, "check:allow-unisolated-python") {
+					continue
+				}
+				if reason := validatePythonCommand(argv); reason != "" {
+					errs = append(errs, fmt.Sprintf("%s:%d: %s", path, ll.startLine, reason))
+				}
+			case "mktemp":
+				if strings.Contains(ll.raw, "check:allow-bare-mktemp") && hasAllowComment(ll.raw, "check:allow-bare-mktemp") {
+					continue
+				}
+				if reason := validateMktempCommand(argv); reason != "" {
+					errs = append(errs, fmt.Sprintf("%s:%d: %s", path, ll.startLine, reason))
+				}
 			}
 		}
 	}
@@ -510,6 +524,82 @@ func validateWgetCommand(argv []string) string {
 	return ""
 }
 
+func pythonFlagTakesValue(tok string) bool {
+	switch tok {
+	case "-W", "-X", "-Q", "--check-hash-based-pycs":
+		return true
+	default:
+		return false
+	}
+}
+
+func validatePythonCommand(argv []string) string {
+	for i := 1; i < len(argv); i++ {
+		tok := argv[i]
+		if tok == "--help" || tok == "-h" || tok == "--version" || tok == "-V" {
+			return ""
+		}
+		if tok == "--" || tok == "-" || !strings.HasPrefix(tok, "-") {
+			break
+		}
+		if tok == "-I" {
+			return ""
+		}
+		if !strings.HasPrefix(tok, "--") && strings.ContainsRune(tok[1:], 'I') {
+			return ""
+		}
+		if tok == "-c" || tok == "-m" {
+			break
+		}
+		if pythonFlagTakesValue(tok) {
+			i++
+		}
+	}
+	return fmt.Sprintf("python invocation must pass -I (isolated mode) to exclude cwd from sys.path (got %q)", strings.Join(argv, " "))
+}
+
+func validateMktempCommand(argv []string) string {
+	hasParentDir := false
+	hasTemplateSlash := false
+	pastFlags := false
+	for i := 1; i < len(argv); i++ {
+		tok := argv[i]
+		if !pastFlags && (tok == "--help" || tok == "--version") {
+			return ""
+		}
+		if !pastFlags && tok == "--" {
+			pastFlags = true
+			continue
+		}
+		if !pastFlags && strings.HasPrefix(tok, "-") && len(tok) > 1 {
+			if tok == "-p" {
+				if i+1 < len(argv) && strings.TrimSpace(argv[i+1]) != "" {
+					hasParentDir = true
+				}
+				i++
+				continue
+			}
+			if strings.HasPrefix(tok, "--tmpdir=") {
+				if strings.TrimSpace(strings.TrimPrefix(tok, "--tmpdir=")) != "" {
+					hasParentDir = true
+				}
+				continue
+			}
+			if tok == "--suffix" {
+				i++
+			}
+			continue
+		}
+		if strings.ContainsRune(tok, '/') {
+			hasTemplateSlash = true
+		}
+	}
+	if hasParentDir || hasTemplateSlash {
+		return ""
+	}
+	return fmt.Sprintf("mktemp invocation must specify an explicit parent directory (-p/--tmpdir= or template with '/') instead of trusting ambient TMPDIR (got %q)", strings.Join(argv, " "))
+}
+
 func parseReleaseTargets(yamlSrc string) (map[string]struct{}, error) {
 	targets := make(map[string]struct{})
 	norm := strings.ReplaceAll(yamlSrc, "\r\n", "\n")
@@ -656,6 +746,11 @@ elif has_cmd wget; then
     --max-redirect=0 \
     -O "$dest" "$url" 2>"$hdr" || rc=$?
 fi
+python3 -I - <<'PY'
+print("ok")
+PY
+d="$(mktemp -d "$parent/dir.XXXXXX")"
+f="$(mktemp -p "$parent" file.XXXXXX")"
 `
 	if errs := checkShellSource("good.sh", goodShell); len(errs) != 0 {
 		return fmt.Errorf("self-test unexpected failure on good shell: %v", errs)
@@ -674,6 +769,10 @@ fi
 		{"curl_with_die_on_line", `curl "$url" || die "download failed"`},
 		{"curl_in_subshell_no_q", `out="$(curl -fsS "$url")"`},
 		{"wget_missing_max_redirect", `wget -q --https-only "$url"`},
+		{"python3_unisolated_stdin", `python3 -`},
+		{"python3_unisolated_I_after_stdin", `python3 - -I`},
+		{"mktemp_bare", `TMP_DIR="$(mktemp -d)"`},
+		{"mktemp_t_flag", `TMP_FILE="$(mktemp -t rdp.XXXXXX)"`},
 	}
 	for _, tc := range badShellCases {
 		if errs := checkShellSource(tc.name+".sh", tc.src); len(errs) == 0 {

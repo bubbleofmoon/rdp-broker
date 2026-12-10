@@ -525,6 +525,15 @@ try {
         throw "throwaway obs.NewLogStore(...).Redactor() allocation found (use &obs.Redactor{} directly or annotate // check:allow-throwaway-logstore)"
     }
 
+    Write-Host "[check] cross-platform syscall socket-errno check"
+    $errnoHits = Get-ChildItem -Path $modDir -Include "*.go" -Exclude "*_test.go","*_unix.go","*_linux.go","*_darwin.go","*_windows.go" -Recurse |
+        Select-String -Pattern '\bsyscall\.E(?:NOTSOCK|BADF|INVAL|OPNOTSUPP|ACCES)\b' |
+        Where-Object { $_.Line -notmatch '//\s*check:allow-syscall-errno' }
+    if ($errnoHits) {
+        $errnoHits | ForEach-Object { Write-Host "$($_.Path):$($_.LineNumber): $($_.Line.Trim())" }
+        throw "POSIX-only syscall socket errno found in OS-agnostic code (handle Windows WSA* errors via internal/transport or annotate // check:allow-syscall-errno)"
+    }
+
     $unitPkgs = @(& go list ./... | Where-Object { $_ -notmatch '/internal/e2e($|/)' })
     if ($LASTEXITCODE -ne 0 -or $unitPkgs.Count -eq 0) {
         throw "go list ./... failed to resolve unit packages"
