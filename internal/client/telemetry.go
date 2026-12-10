@@ -59,31 +59,32 @@ type SOCKS5ErrorCounters struct {
 // ClientStatusSnapshot is a thread-safe, point-in-time telemetry snapshot of
 // an rdp-broker client.
 type ClientStatusSnapshot struct {
-	Version           string                 `json:"version,omitempty"`
-	LogLevel          string                 `json:"log_level,omitempty"`
-	Timestamp         time.Time              `json:"timestamp"`
-	StartedAt         time.Time              `json:"started_at"`
-	State             ConnectionState        `json:"state"`
-	StateReason       string                 `json:"state_reason"`
-	ServerAddr        string                 `json:"server_addr"`
-	SOCKSAddr         string                 `json:"socks_addr,omitempty"`
-	CertPins          []string               `json:"cert_pins,omitempty"`
-	Insecure          bool                   `json:"insecure,omitempty"`
-	SessionID         uint32                 `json:"session_id,omitempty"`
-	SessionIDHex      string                 `json:"session_id_hex,omitempty"`
-	ConnectedAt       time.Time              `json:"connected_at,omitempty"`
-	TCPRTT            time.Duration          `json:"tcp_rtt,omitempty"`
-	ActiveStreams     int                    `json:"active_streams"`
-	TotalStreams      uint64                 `json:"total_streams"`
-	Streams           []StreamSnapshot       `json:"streams,omitempty"`
-	RecentStreams     []RecentStreamSnapshot `json:"recent_streams,omitempty"`
-	BytesTX           uint64                 `json:"bytes_tx"`
-	BytesRX           uint64                 `json:"bytes_rx"`
-	ReconnectCount    uint64                 `json:"reconnect_count"`
-	SOCKS5Errors      SOCKS5ErrorCounters    `json:"socks5_errors"`
-	LastError         string                 `json:"last_error,omitempty"`
-	LastErrorCategory proto.ErrorCategory    `json:"last_error_category,omitempty"`
-	LastErrorAt       time.Time              `json:"last_error_at,omitempty"`
+	Version               string                 `json:"version,omitempty"`
+	LogLevel              string                 `json:"log_level,omitempty"`
+	Timestamp             time.Time              `json:"timestamp"`
+	StartedAt             time.Time              `json:"started_at"`
+	State                 ConnectionState        `json:"state"`
+	StateReason           string                 `json:"state_reason"`
+	ServerAddr            string                 `json:"server_addr"`
+	SOCKSAddr             string                 `json:"socks_addr,omitempty"`
+	AllowNonLoopbackSOCKS bool                   `json:"allow_non_loopback_socks,omitempty"`
+	CertPins              []string               `json:"cert_pins,omitempty"`
+	Insecure              bool                   `json:"insecure,omitempty"`
+	SessionID             uint32                 `json:"session_id,omitempty"`
+	SessionIDHex          string                 `json:"session_id_hex,omitempty"`
+	ConnectedAt           time.Time              `json:"connected_at,omitempty"`
+	TCPRTT                time.Duration          `json:"tcp_rtt,omitempty"`
+	ActiveStreams         int                    `json:"active_streams"`
+	TotalStreams          uint64                 `json:"total_streams"`
+	Streams               []StreamSnapshot       `json:"streams,omitempty"`
+	RecentStreams         []RecentStreamSnapshot `json:"recent_streams,omitempty"`
+	BytesTX               uint64                 `json:"bytes_tx"`
+	BytesRX               uint64                 `json:"bytes_rx"`
+	ReconnectCount        uint64                 `json:"reconnect_count"`
+	SOCKS5Errors          SOCKS5ErrorCounters    `json:"socks5_errors"`
+	LastError             string                 `json:"last_error,omitempty"`
+	LastErrorCategory     proto.ErrorCategory    `json:"last_error_category,omitempty"`
+	LastErrorAt           time.Time              `json:"last_error_at,omitempty"`
 }
 
 // Redacted returns a copy of the snapshot with registered secrets stripped and,
@@ -145,6 +146,7 @@ func (c *Client) Snapshot() ClientStatusSnapshot {
 	c.cfgMu.Lock()
 	serverAddr := c.cfg.ServerAddr
 	cfgSOCKSAddr := c.cfg.SOCKSAddr
+	allowNonLoopbackSOCKS := c.cfg.AllowNonLoopbackSOCKS
 	certPins := c.cfg.CertPins
 	insecure := c.cfg.Insecure
 	cfgLogLevel := c.cfg.LogLevel
@@ -195,21 +197,22 @@ func (c *Client) Snapshot() ClientStatusSnapshot {
 	}
 
 	snap := ClientStatusSnapshot{
-		Version:        version.Version,
-		LogLevel:       logLevel,
-		Timestamp:      now,
-		StartedAt:      c.startedAt,
-		ServerAddr:     serverAddr,
-		SOCKSAddr:      socksAddr,
-		CertPins:       formatCertPins(certPins),
-		Insecure:       insecure,
-		ActiveStreams:  len(streams),
-		TotalStreams:   c.totalStreams.Load(),
-		Streams:        streams,
-		RecentStreams:  recent,
-		BytesTX:        c.bytesTX.Load(),
-		BytesRX:        c.bytesRX.Load(),
-		ReconnectCount: st.ReconnectCount,
+		Version:               version.Version,
+		LogLevel:              logLevel,
+		Timestamp:             now,
+		StartedAt:             c.startedAt,
+		ServerAddr:            serverAddr,
+		SOCKSAddr:             socksAddr,
+		AllowNonLoopbackSOCKS: allowNonLoopbackSOCKS,
+		CertPins:              formatCertPins(certPins),
+		Insecure:              insecure,
+		ActiveStreams:         len(streams),
+		TotalStreams:          c.totalStreams.Load(),
+		Streams:               streams,
+		RecentStreams:         recent,
+		BytesTX:               c.bytesTX.Load(),
+		BytesRX:               c.bytesRX.Load(),
+		ReconnectCount:        st.ReconnectCount,
 		SOCKS5Errors: SOCKS5ErrorCounters{
 			Handshake:         c.socksHandshakeErrs.Load(),
 			TargetUnreachable: c.socksTargetErrs.Load(),

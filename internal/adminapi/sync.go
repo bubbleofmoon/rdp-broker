@@ -85,6 +85,17 @@ func (c *Client) handleObservedStartedAt(observed time.Time) {
 	}
 }
 
+func (c *Client) doWithUnauthorizedRetry(fn func() (authSnapshot, error)) error {
+	if err := c.ensureTargetLoaded(); err != nil {
+		return err
+	}
+	used, err := fn()
+	if err != nil && errors.Is(err, ErrUnauthorized) && c.reloadStateForUnauthorized(used) {
+		_, err = fn()
+	}
+	return err
+}
+
 // DoJSON performs an HTTP/HTTPS JSON request and decodes a 2xx response into
 // dst when dst is non-nil. If Client has no resolved target yet and StateFile
 // is configured, it hydrates target state lazily first, and on HTTP 401
@@ -92,28 +103,18 @@ func (c *Client) handleObservedStartedAt(observed time.Time) {
 // reloads the live runtime state file and retries once if the target or
 // credentials changed. Non-2xx responses return *StatusError.
 func (c *Client) DoJSON(ctx context.Context, method, reqPath string, reqBody, dst any) error {
-	if err := c.ensureTargetLoaded(); err != nil {
-		return err
-	}
-	used, err := c.doJSON(ctx, method, reqPath, reqBody, dst)
-	if err != nil && errors.Is(err, ErrUnauthorized) && c.reloadStateForUnauthorized(used) {
-		_, err = c.doJSON(ctx, method, reqPath, reqBody, dst)
-	}
-	return err
+	return c.doWithUnauthorizedRetry(func() (authSnapshot, error) {
+		return c.doJSON(ctx, method, reqPath, reqBody, dst)
+	})
 }
 
 // PostNDJSON sends a POST JSON request and invokes onLine for each non-empty
 // NDJSON line streamed in the response, lazily hydrating target state when
 // configured and reloading/retrying once on HTTP 401 Unauthorized.
 func (c *Client) PostNDJSON(ctx context.Context, reqPath string, reqBody any, onLine func([]byte) error) error {
-	if err := c.ensureTargetLoaded(); err != nil {
-		return err
-	}
-	used, err := c.postNDJSON(ctx, reqPath, reqBody, onLine)
-	if err != nil && errors.Is(err, ErrUnauthorized) && c.reloadStateForUnauthorized(used) {
-		_, err = c.postNDJSON(ctx, reqPath, reqBody, onLine)
-	}
-	return err
+	return c.doWithUnauthorizedRetry(func() (authSnapshot, error) {
+		return c.postNDJSON(ctx, reqPath, reqBody, onLine)
+	})
 }
 
 // SyncStatusAndLogs performs one attach-session sync tick: reloading live

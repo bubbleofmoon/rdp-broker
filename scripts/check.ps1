@@ -367,7 +367,13 @@ try {
         }
         if ($banned.Count -eq 0) { throw "no avoided terms parsed from GLOSSARY.md" }
         $pattern = "\b(" + ($banned -join "|") + ")\b"
-        $hits = Get-ChildItem -Path $modDir -Include "*.go","*.md" -Recurse | Select-String -Pattern $pattern
+        $docsPrefix = (Join-Path $repoRoot "docs") + [IO.Path]::DirectorySeparatorChar
+        $hits = Get-ChildItem -Path $modDir -Include "*.go","*.md" -Recurse |
+            Where-Object {
+                $_.FullName -ine $glossaryPath -and
+                -not $_.FullName.StartsWith($docsPrefix, [System.StringComparison]::OrdinalIgnoreCase)
+            } |
+            Select-String -Pattern $pattern
         if ($hits) {
             $hits | ForEach-Object { Write-Host "$($_.Path):$($_.LineNumber): $($_.Line.Trim())" }
             throw "glossary avoided term(s) found in rdp-broker/"

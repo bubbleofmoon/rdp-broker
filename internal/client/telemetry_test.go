@@ -2,6 +2,7 @@ package client
 
 import (
 	"context"
+	"encoding/json"
 	"io"
 	"log"
 	"log/slog"
@@ -225,5 +226,69 @@ func TestClientCountersCacheLineSeparated(t *testing.T) {
 	}
 	if sDiff < 64 {
 		t.Fatalf("activeStream.bytesTX (%d) and activeStream.bytesRX (%d) separated by %d bytes, want >= 64", sTX, sRX, sDiff)
+	}
+}
+
+func TestClientSnapshotAllowNonLoopbackSOCKS(t *testing.T) {
+	t.Parallel()
+
+	deadLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	deadAddr := deadLn.Addr().String()
+	_ = deadLn.Close()
+
+	clLoopback := New(Config{
+		ServerAddr: deadAddr,
+		SOCKSAddr:  "127.0.0.1:0",
+		PSK:        []byte("snapshot-loopback-psk"),
+		Insecure:   true,
+		Logger:     log.New(io.Discard, "", 0),
+	})
+	defer clLoopback.Close()
+
+	snapFalse := clLoopback.Snapshot()
+	if snapFalse.AllowNonLoopbackSOCKS {
+		t.Fatal("Snapshot().AllowNonLoopbackSOCKS = true, want false")
+	}
+	rawFalse, err := json.Marshal(snapFalse)
+	if err != nil {
+		t.Fatalf("json.Marshal(snapFalse): %v", err)
+	}
+	if strings.Contains(string(rawFalse), "allow_non_loopback_socks") {
+		t.Fatalf("JSON unexpectedly included allow_non_loopback_socks when false: %s", rawFalse)
+	}
+
+	clOptIn := New(Config{
+		ServerAddr:            deadAddr,
+		SOCKSAddr:             "127.0.0.1:0",
+		AllowNonLoopbackSOCKS: true,
+		PSK:                   []byte("snapshot-optin-psk"),
+		Insecure:              true,
+		Logger:                log.New(io.Discard, "", 0),
+	})
+	defer clOptIn.Close()
+
+	snapTrue := clOptIn.Snapshot()
+	if !snapTrue.AllowNonLoopbackSOCKS {
+		t.Fatal("Snapshot().AllowNonLoopbackSOCKS = false, want true")
+	}
+	if !snapTrue.Redacted(&obs.Redactor{}, true).AllowNonLoopbackSOCKS {
+		t.Fatal("Redacted(..., true).AllowNonLoopbackSOCKS = false, want true")
+	}
+	rawTrue, err := json.Marshal(snapTrue)
+	if err != nil {
+		t.Fatalf("json.Marshal(snapTrue): %v", err)
+	}
+	if !strings.Contains(string(rawTrue), `"allow_non_loopback_socks":true`) {
+		t.Fatalf("JSON missing allow_non_loopback_socks:true: %s", rawTrue)
+	}
+	var decoded ClientStatusSnapshot
+	if err := json.Unmarshal(rawTrue, &decoded); err != nil {
+		t.Fatalf("json.Unmarshal(rawTrue): %v", err)
+	}
+	if !decoded.AllowNonLoopbackSOCKS {
+		t.Fatal("decoded.AllowNonLoopbackSOCKS = false, want true")
 	}
 }

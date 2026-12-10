@@ -2711,3 +2711,180 @@ func TestSyncStatusAndLogsStartedAtResetsCursorOnSameAddrRestart(t *testing.T) {
 		t.Fatalf("entries = %+v, want post-restart log ingested", entries)
 	}
 }
+
+func TestAdminClientDoJSONAndPostNDJSONLazyLoadAnd401Retry(t *testing.T) {
+	t.Parallel()
+
+	var (
+		mu       sync.Mutex
+		validTok = "lazy-tok-1"
+		jsonHits atomic.Int32
+		ndHits   atomic.Int32
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/v1/status":
+			jsonHits.Add(1)
+		case "/api/v1/stream":
+			ndHits.Add(1)
+		}
+		mu.Lock()
+		tok := validTok
+		mu.Unlock()
+		if r.Header.Get("Authorization") != "Bearer "+tok {
+			WriteError(w, http.StatusUnauthorized, "unauthorized")
+			return
+		}
+		switch r.URL.Path {
+		case "/api/v1/status":
+			WriteJSON(w, http.StatusOK, map[string]string{"tok": tok})
+		case "/api/v1/stream":
+			w.Header().Set("Content-Type", "application/x-ndjson")
+			_, _ = w.Write([]byte(`{"tok":"` + tok + `"}` + "\n"))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	adminAddr := strings.TrimPrefix(srv.URL, "http://")
+	statePath := filepath.Join(t.TempDir(), ClientStateFile)
+	lease, err := AcquireRuntimeState(statePath, RuntimeState{
+		PID:       os.Getpid(),
+		AdminAddr: adminAddr,
+		Token:     "lazy-tok-1",
+		StartedAt: time.Now().UTC(),
+	})
+	if err != nil {
+		t.Fatalf("AcquireRuntimeState #1: %v", err)
+	}
+	defer func() { _ = lease.Release() }()
+
+	// 1. Both DoJSON and PostNDJSON lazily hydrate state on first call without prior reloadState.
+	cLazyJSON, err := NewClient(ClientConfig{StateFile: statePath, AllowStateReload: true})
+	if err != nil {
+		t.Fatalf("NewClient(lazyJSON): %v", err)
+	}
+	defer cLazyJSON.Close()
+
+	var statusResp map[string]string
+	if err := cLazyJSON.DoJSON(context.Background(), http.MethodGet, "/api/v1/status", nil, &statusResp); err != nil || statusResp["tok"] != "lazy-tok-1" {
+		t.Fatalf("lazy DoJSON = (%+v, %v), want tok=lazy-tok-1", statusResp, err)
+	}
+
+	cLazyND, err := NewClient(ClientConfig{StateFile: statePath, AllowStateReload: true})
+	if err != nil {
+		t.Fatalf("NewClient(lazyND): %v", err)
+	}
+	defer cLazyND.Close()
+
+	var ndTok string
+	if err := cLazyND.PostNDJSON(context.Background(), "/api/v1/stream", nil, func(line []byte) error {
+		var m map[string]string
+		if err := json.Unmarshal(line, &m); err != nil {
+			return err
+		}
+		ndTok = m["tok"]
+		return nil
+	}); err != nil || ndTok != "lazy-tok-1" {
+		t.Fatalf("lazy PostNDJSON = (%q, %v), want lazy-tok-1", ndTok, err)
+	}
+
+	// 2. Token rotates on server + state file -> both DoJSON and PostNDJSON reload on 401 and retry once.
+	mu.Lock()
+	validTok = "lazy-tok-2"
+	mu.Unlock()
+	_ = lease.Release()
+	lease, err = AcquireRuntimeState(statePath, RuntimeState{
+		PID:       os.Getpid(),
+		AdminAddr: adminAddr,
+		Token:     "lazy-tok-2",
+		StartedAt: time.Now().UTC().Add(time.Second),
+	})
+	if err != nil {
+		t.Fatalf("AcquireRuntimeState #2: %v", err)
+	}
+
+	jsonHits.Store(0)
+	statusResp = nil
+	if err := cLazyJSON.DoJSON(context.Background(), http.MethodGet, "/api/v1/status", nil, &statusResp); err != nil || statusResp["tok"] != "lazy-tok-2" {
+		t.Fatalf("401-retry DoJSON = (%+v, %v), want tok=lazy-tok-2", statusResp, err)
+	}
+	if got := jsonHits.Load(); got != 2 {
+		t.Fatalf("DoJSON request count on 401 retry = %d, want 2", got)
+	}
+
+	ndHits.Store(0)
+	ndTok = ""
+	if err := cLazyND.PostNDJSON(context.Background(), "/api/v1/stream", nil, func(line []byte) error {
+		var m map[string]string
+		if err := json.Unmarshal(line, &m); err != nil {
+			return err
+		}
+		ndTok = m["tok"]
+		return nil
+	}); err != nil || ndTok != "lazy-tok-2" {
+		t.Fatalf("401-retry PostNDJSON = (%q, %v), want lazy-tok-2", ndTok, err)
+	}
+	if got := ndHits.Load(); got != 2 {
+		t.Fatalf("PostNDJSON request count on 401 retry = %d, want 2", got)
+	}
+
+	// 3. Negative: unchanged state token does NOT retry a second time.
+	mu.Lock()
+	validTok = "lazy-tok-3"
+	mu.Unlock()
+	jsonHits.Store(0)
+	if err := cLazyJSON.DoJSON(context.Background(), http.MethodGet, "/api/v1/status", nil, &statusResp); !errors.Is(err, ErrUnauthorized) {
+		t.Fatalf("DoJSON(unchanged state) err = %v, want ErrUnauthorized", err)
+	}
+	if got := jsonHits.Load(); got != 1 {
+		t.Fatalf("DoJSON(unchanged state) request count = %d, want 1", got)
+	}
+
+	ndHits.Store(0)
+	if err := cLazyND.PostNDJSON(context.Background(), "/api/v1/stream", nil, nil); !errors.Is(err, ErrUnauthorized) {
+		t.Fatalf("PostNDJSON(unchanged state) err = %v, want ErrUnauthorized", err)
+	}
+	if got := ndHits.Load(); got != 1 {
+		t.Fatalf("PostNDJSON(unchanged state) request count = %d, want 1", got)
+	}
+
+	// 4. Negative: ExplicitToken client does NOT reload or retry on 401 even when state file has valid token.
+	_ = lease.Release()
+	lease, err = AcquireRuntimeState(statePath, RuntimeState{
+		PID:       os.Getpid(),
+		AdminAddr: adminAddr,
+		Token:     "lazy-tok-3",
+		StartedAt: time.Now().UTC().Add(2 * time.Second),
+	})
+	if err != nil {
+		t.Fatalf("AcquireRuntimeState #3: %v", err)
+	}
+	cExplicit, err := NewClient(ClientConfig{
+		AdminAddr:     adminAddr,
+		Token:         "stale-explicit-tok",
+		ExplicitToken: true,
+		StateFile:     statePath,
+	})
+	if err != nil {
+		t.Fatalf("NewClient(explicit): %v", err)
+	}
+	defer cExplicit.Close()
+
+	jsonHits.Store(0)
+	if err := cExplicit.DoJSON(context.Background(), http.MethodGet, "/api/v1/status", nil, &statusResp); !errors.Is(err, ErrUnauthorized) {
+		t.Fatalf("DoJSON(explicit) err = %v, want ErrUnauthorized", err)
+	}
+	if got := jsonHits.Load(); got != 1 {
+		t.Fatalf("DoJSON(explicit) request count = %d, want 1", got)
+	}
+
+	ndHits.Store(0)
+	if err := cExplicit.PostNDJSON(context.Background(), "/api/v1/stream", nil, nil); !errors.Is(err, ErrUnauthorized) {
+		t.Fatalf("PostNDJSON(explicit) err = %v, want ErrUnauthorized", err)
+	}
+	if got := ndHits.Load(); got != 1 {
+		t.Fatalf("PostNDJSON(explicit) request count = %d, want 1", got)
+	}
+}

@@ -1711,13 +1711,15 @@ func TestClientCLIAutostartAndAdapter(t *testing.T) {
 	// Attach mode without saved link shows BlockedReason.
 	const attachTok = "attach-autostart-test-tok"
 	var daemonSOCKS atomic.Value
+	var daemonAllowNonLoopback atomic.Bool
 	daemonSOCKS.Store("127.0.0.1:1080")
 	daemonSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/api/v1/status":
 			_ = json.NewEncoder(w).Encode(client.ClientStatusSnapshot{
-				State:     client.StateConnected,
-				SOCKSAddr: daemonSOCKS.Load().(string),
+				State:                 client.StateConnected,
+				SOCKSAddr:             daemonSOCKS.Load().(string),
+				AllowNonLoopbackSOCKS: daemonAllowNonLoopback.Load(),
 			})
 		case "/api/v1/logs":
 			_ = json.NewEncoder(w).Encode([]any{})
@@ -1760,8 +1762,10 @@ func TestClientCLIAutostartAndAdapter(t *testing.T) {
 		t.Fatalf("attach empty link TUI flow exited %d; stderr=%s", code, errBuf.String())
 	}
 
-	// Attach mode preserves non-loopback SOCKS opt-in from live daemon snapshot (#34).
+	// Attach mode fails closed when daemon snapshot reports non-loopback SOCKSAddr
+	// without AllowNonLoopbackSOCKS=true, and preserves opt-in when snapshot sets it.
 	daemonSOCKS.Store("0.0.0.0:1080")
+	daemonAllowNonLoopback.Store(false)
 	runnerAttachNonLoop := &fakeAutostartRunner{}
 	mgrAttach := autostart.New(autostart.Options{
 		OS:        "windows",
@@ -1774,37 +1778,52 @@ func TestClientCLIAutostartAndAdapter(t *testing.T) {
 	if _, err := mgrAttach.SaveLinkFile("", sampleLink); err != nil {
 		t.Fatal(err)
 	}
+	driveAutostartPressB := func(ctx context.Context, tc tui.Client, opts tui.Options) error {
+		// Drive real tui.Model in attach mode to verify SOCKSAddr / AllowNonLoopbackSOCKS flow end-to-end.
+		opts.TickInterval = time.Hour
+		opts.NoUpdateCheck = true
+		m := tui.NewModel(tc, opts)
+		var drive func(tea.Cmd)
+		drive = func(c tea.Cmd) {
+			if c == nil {
+				return
+			}
+			msg := c()
+			if msg == nil {
+				return
+			}
+			if batch, ok := msg.(tea.BatchMsg); ok {
+				for _, sub := range batch {
+					drive(sub)
+				}
+				return
+			}
+			next, nextCmd := m.Update(msg)
+			m = next.(tui.Model)
+			drive(nextCmd)
+		}
+		next, cmd := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'b'}})
+		m = next.(tui.Model)
+		drive(cmd)
+		return nil
+	}
+
+	out.Reset()
+	errBuf.Reset()
+	if code := runClientWithDeps([]string{"-attach", "-state-file=", "-admin", adminAddr, "-admin-token", attachTok}, &out, &errBuf, nil, clientRunnerDeps{
+		newAutostart: func() *autostart.Manager { return mgrAttach },
+		runTUI:       driveAutostartPressB,
+	}); code != 0 {
+		t.Fatalf("attach non-loopback fail-closed TUI flow exited %d; stderr=%s", code, errBuf.String())
+	}
+	if runnerAttachNonLoop.lastTaskXML != "" {
+		t.Fatalf("expected fail-closed attach without AllowNonLoopbackSOCKS not to register task:\n%s", runnerAttachNonLoop.lastTaskXML)
+	}
+
+	daemonAllowNonLoopback.Store(true)
 	depsAttachNonLoop := clientRunnerDeps{
 		newAutostart: func() *autostart.Manager { return mgrAttach },
-		runTUI: func(ctx context.Context, tc tui.Client, opts tui.Options) error {
-			// Drive real tui.Model in attach mode to verify SOCKSAddr / AllowNonLoopbackSOCKS flow end-to-end.
-			opts.TickInterval = time.Hour
-			opts.NoUpdateCheck = true
-			m := tui.NewModel(tc, opts)
-			var drive func(tea.Cmd)
-			drive = func(c tea.Cmd) {
-				if c == nil {
-					return
-				}
-				msg := c()
-				if msg == nil {
-					return
-				}
-				if batch, ok := msg.(tea.BatchMsg); ok {
-					for _, sub := range batch {
-						drive(sub)
-					}
-					return
-				}
-				next, nextCmd := m.Update(msg)
-				m = next.(tui.Model)
-				drive(nextCmd)
-			}
-			next, cmd := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'b'}})
-			m = next.(tui.Model)
-			drive(cmd)
-			return nil
-		},
+		runTUI:       driveAutostartPressB,
 	}
 	out.Reset()
 	errBuf.Reset()

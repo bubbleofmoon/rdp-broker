@@ -427,10 +427,11 @@ func TestAutostartTUIAttachLiveSnapshotInvalidation(t *testing.T) {
 
 	// Daemon snapshot changes SOCKSAddr + Insecure on live attach sync.
 	fc.setSnapshot(client.ClientStatusSnapshot{
-		State:      client.StateConnected,
-		ServerAddr: "203.0.113.10:3389",
-		SOCKSAddr:  "0.0.0.0:1085",
-		Insecure:   true,
+		State:                 client.StateConnected,
+		ServerAddr:            "203.0.113.10:3389",
+		SOCKSAddr:             "0.0.0.0:1085",
+		AllowNonLoopbackSOCKS: true,
+		Insecure:              true,
 	})
 	m = applyAttachTick(t, m)
 
@@ -495,5 +496,63 @@ func TestAutostartTUIStaleStatusAfterSnapshotChangeDoesNotWedgeBusy(t *testing.T
 	last := mgr.calls[len(mgr.calls)-1]
 	if last.Mode != autostart.ModeOn || last.SOCKSAddr != "127.0.0.1:1099" {
 		t.Fatalf("expected re-dispatched toggle with updated SOCKSAddr=127.0.0.1:1099, got %+v", last)
+	}
+}
+
+func TestAutostartTUIAttachUsesSnapshotAllowNonLoopbackSOCKS(t *testing.T) {
+	t.Parallel()
+
+	fc := newFakeAttachClient(client.ClientStatusSnapshot{
+		State:                 client.StateConnected,
+		ServerAddr:            "203.0.113.10:3389",
+		SOCKSAddr:             "0.0.0.0:1085",
+		AllowNonLoopbackSOCKS: false,
+	})
+	mgr := &fakeAutostartManager{
+		status: autostart.Status{
+			Supported: true,
+			Enabled:   false,
+			Backend:   "systemd --user",
+		},
+	}
+	m := NewModel(fc, Options{
+		TickInterval:  time.Millisecond,
+		NoUpdateCheck: true,
+		Autostart: AutostartOptions{
+			Manager:               mgr,
+			AllowNonLoopbackSOCKS: true, // local CLI opt-in must NOT leak onto attach snapshot
+		},
+	})
+	m = driveAutostartCmd(t, m, m.Init())
+
+	next, cmd := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'b'}})
+	m = driveAutostartCmd(t, next.(Model), cmd)
+	if len(mgr.calls) == 0 {
+		t.Fatal("expected Manager.Apply call on 'b'")
+	}
+	first := mgr.calls[len(mgr.calls)-1]
+	if first.AllowNonLoopbackSOCKS {
+		t.Fatalf("attach mode inferred AllowNonLoopbackSOCKS=true from non-loopback SOCKSAddr: %+v", first)
+	}
+
+	// Flipping AllowNonLoopbackSOCKS on the live daemon snapshot (with unchanged SOCKSAddr)
+	// must invalidate cached status and propagate AllowNonLoopbackSOCKS=true.
+	fc.setSnapshot(client.ClientStatusSnapshot{
+		State:                 client.StateConnected,
+		ServerAddr:            "203.0.113.10:3389",
+		SOCKSAddr:             "0.0.0.0:1085",
+		AllowNonLoopbackSOCKS: true,
+	})
+	m = applyAttachTick(t, m)
+
+	prevCalls := len(mgr.calls)
+	next, cmd = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'b'}})
+	m = driveAutostartCmd(t, next.(Model), cmd)
+	newCalls := mgr.calls[prevCalls:]
+	if len(newCalls) != 2 || newCalls[0].Mode != autostart.ModeStatus || newCalls[1].Mode != autostart.ModeOff {
+		t.Fatalf("expected live AllowNonLoopbackSOCKS change to invalidate cache and dispatch [status, off], got %+v", newCalls)
+	}
+	if !newCalls[0].AllowNonLoopbackSOCKS || !newCalls[1].AllowNonLoopbackSOCKS || newCalls[1].SOCKSAddr != "0.0.0.0:1085" {
+		t.Fatalf("expected AllowNonLoopbackSOCKS=true on refreshed status and action, got %+v", newCalls)
 	}
 }

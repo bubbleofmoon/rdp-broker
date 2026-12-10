@@ -3,13 +3,11 @@ package tui
 import (
 	"context"
 	"fmt"
-	"net"
 	"strings"
 	"time"
 
 	tea "github.com/charmbracelet/bubbletea"
 
-	"github.com/bubbleofmoon/rdp-broker/internal/adminapi"
 	"github.com/bubbleofmoon/rdp-broker/internal/autostart"
 	"github.com/bubbleofmoon/rdp-broker/internal/client"
 	"github.com/bubbleofmoon/rdp-broker/internal/obs"
@@ -76,11 +74,9 @@ func resolveLiveAutostartParams(opts AutostartOptions, attachMode bool, snap cli
 	if !attachMode && opts.Insecure {
 		insecure = true
 	}
-	allowNonLoopback = opts.AllowNonLoopbackSOCKS
-	if attachMode && !allowNonLoopback {
-		if host, _, err := net.SplitHostPort(socksAddr); err == nil && !adminapi.IsLoopbackHost(host) {
-			allowNonLoopback = true
-		}
+	allowNonLoopback = snap.AllowNonLoopbackSOCKS
+	if !attachMode && opts.AllowNonLoopbackSOCKS {
+		allowNonLoopback = true
 	}
 	return socksAddr, insecure, allowNonLoopback
 }
