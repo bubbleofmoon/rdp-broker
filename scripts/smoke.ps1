@@ -403,7 +403,13 @@ func runAdminRequest() {
 		Body                    string
 		ExpectIdentityRejection bool
 	}
-	if err := json.NewDecoder(io.LimitReader(os.Stdin, 1<<20)).Decode(&in); err != nil {
+	// .NET Framework's Process.Start can write the console encoding's
+	// UTF-8 preamble before StandardInput.BaseStream is accessible.
+	raw, err := io.ReadAll(io.LimitReader(os.Stdin, (1<<20)+1))
+	if err != nil || len(raw) > 1<<20 {
+		fatalf("failed to read bounded admin request")
+	}
+	if err := json.Unmarshal(bytes.TrimPrefix(raw, []byte{0xef,0xbb,0xbf}), &in); err != nil {
 		fatalf("invalid admin request input (%T)", err)
 	}
 	if !strings.HasPrefix(in.URI, "https://") || len(in.CertPin) != len("sha256:")+64 {
