@@ -21,7 +21,13 @@ import (
 // empty installation directory so it cannot dispatch to an actual daemon.
 func uninstallFixture(t *testing.T) (string, string) {
 	t.Helper()
-	root := testutil.ExecutableDir(t)
+	// The secure-file module returns physical paths. Match its view of
+	// macOS /var → /private/var and Windows short aliases before checking
+	// that the cache is local to the isolated test home.
+	root, err := filepath.EvalSymlinks(testutil.ExecutableDir(t))
+	if err != nil {
+		t.Fatal(err)
+	}
 	for name, leaf := range map[string]string{
 		"HOME": "home", "USERPROFILE": "home", "APPDATA": "roaming", "LOCALAPPDATA": "local",
 		"XDG_CACHE_HOME": "xdg cache", "XDG_CONFIG_HOME": "config",
