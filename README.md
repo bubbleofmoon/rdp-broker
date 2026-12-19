@@ -1,19 +1,43 @@
 # rdp-broker
 
-Manage private connections between your devices from a terminal. Create a connection link on a server you control, then use it on another device to route local applications through that server.
+Create a private connection link on a server you control. Import it on another device to route local applications through that server. The same command opens both dashboards.
 
-[Download the latest release](https://github.com/bubbleofmoon/rdp-broker/releases/latest) · [Setup guide](REFERENCE.md#run--deploy) · [Background services](contrib/services/README.md)
+## Install
 
-## Connect two devices
+**Windows** · PowerShell
 
-1. **On the server**, open the dashboard and press `c` to copy the connection link. Press `v` to inspect it and `h` to set the public host if needed.
-2. **On your device**, load the link using the [client instructions](REFERENCE.md#3-client-one-line-share-link-or-explicit-pin). Point your application at `127.0.0.1:1080`.
-3. **Check the connection** in the dashboard. Press `d` for diagnostics or `?` for shortcuts.
+```powershell
+irm https://github.com/bubbleofmoon/rdp-broker/releases/latest/download/install.ps1 | iex
+```
 
-Keep connection links private. Anyone with a link can use that connection.
+**Linux** · Bash
 
-## Platforms
+```bash
+curl -fsSL https://github.com/bubbleofmoon/rdp-broker/releases/latest/download/install.sh | bash
+```
 
-Windows, Linux and macOS. The [technical reference](REFERENCE.md) covers networking, verification, configuration and building from source.
+These commands trust the downloaded installer. It verifies the release and file hashes. [Read the verification guide](REFERENCE.md#verified-installation) to check the script first or install offline.
 
-[MIT license](LICENSE)
+Open a new terminal on Linux if the installer updated PATH. [Upgrading from v0.5 or earlier?](REFERENCE.md#upgrade-from-the-split-executables)
+
+## Open
+
+```
+rdp-broker
+```
+
+1. **On the server**, choose **Create a link**, enter the public host and confirm the TCP port. Choose **systemd** on Linux to keep it running after logout. Press **c** to copy the private link.
+2. **On your computer**, paste the link and press **Enter** to review it. Press **y** to save and connect, or **Enter** to connect once. Use the local address shown in the dashboard.
+
+On Windows, saving a link requests permission to install a background service. Decline the prompt to run at sign-in instead. Keep the link private. Anyone with it can use your connection.
+
+| Key | Action |
+| --- | --- |
+| `,` | Edit the link, host or port |
+| `u` | Check for an update and confirm installation |
+| `q` | Detach from a background service or stop a foreground session |
+| `?` | Show shortcuts |
+
+To uninstall, open settings with `,` and press **Shift+D**. Confirming removes the app, its background registration, saved connections and keys.
+
+[Downloads](https://github.com/bubbleofmoon/rdp-broker/releases/latest) · [Service setup](contrib/services/README.md) · [Technical reference](REFERENCE.md) · [License](LICENSE)
