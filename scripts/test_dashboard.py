@@ -214,6 +214,8 @@ def create_and_reopen():
     # Server output is synchronized with clipboard writes. The wrapper must
     # still report the true terminal size instead of the model's 100x32 default.
     with Dashboard(rows=24, cols=80) as ui:
+        ui.wait(b"\x1b[?1006h")
+        ui.wait(b"BBR   System default")
         ui.wait(b"[,] settings")
         ui.click(6, 23)
         ui.wait(b"Type to filter")

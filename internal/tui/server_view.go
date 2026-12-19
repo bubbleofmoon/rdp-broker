@@ -2,6 +2,7 @@ package tui
 
 import (
 	"fmt"
+	"runtime"
 	"strings"
 	"time"
 
@@ -144,10 +145,13 @@ func (m ServerModel) renderTelemetry(snap server.ServerStatusSnapshot, innerW in
 		truncateRunes(line2, innerW),
 		truncateRunes(line3, innerW),
 	}, "\n")
-	if snap.BBRRequested {
-		msg := "TCP control   BBR"
-		if snap.BBRUnavailable {
+	if runtime.GOOS == "linux" || snap.BBRRequested {
+		msg := "BBR   System default"
+		switch {
+		case snap.BBRUnavailable:
 			msg = "BBR unavailable • using system TCP settings"
+		case snap.BBRRequested:
+			msg = "BBR   Enabled for new connections"
 		}
 		content += "\n" + truncateRunes(msg, innerW)
 	}

@@ -160,3 +160,24 @@ func TestBBRSearchOpensServerSettings(t *testing.T) {
 		t.Fatal("did not return to the settings owner")
 	}
 }
+
+func TestServerDashboardShowsBBRPolicyAtRest(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("Linux server setting")
+	}
+	for _, tc := range []struct {
+		request, unavailable bool
+		want                 string
+	}{
+		{false, false, "BBR   System default"},
+		{true, false, "BBR   Enabled"},
+		{true, true, "BBR unavailable"},
+	} {
+		snapshot := testServerSnapshot()
+		snapshot.BBRRequested, snapshot.BBRUnavailable = tc.request, tc.unavailable
+		model := NewServerModel(newFakeServerBackend(snapshot, "demo"), Options{NoUpdateCheck: true})
+		if !strings.Contains(model.View(), tc.want) {
+			t.Errorf("missing %q before opening Actions", tc.want)
+		}
+	}
+}

@@ -58,6 +58,9 @@ ln -s "$work/unrelated" "$HOME/.local/bin"
 sh contrib/install/install-client.sh --uninstall-user-data
 test -f "$work/unrelated/.rdp-broker.install"
 test ! -e "$HOME/.cache/rdp-broker/update-check.json"
+printf '{}' > "$HOME/.cache/rdp-broker/update-check.json"
+bash contrib/install/install-client.sh --uninstall-user-data
+test ! -e "$HOME/.cache/rdp-broker/update-check.json"
 test "$(cat "$HOME/.cache/rdp-broker/sibling")" = keep
 test ! -e "$XDG_CONFIG_HOME/rdp-broker"
 test -s "$work/external.psk"
