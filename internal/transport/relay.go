@@ -17,11 +17,13 @@ var relayBufPool = sync.Pool{
 	},
 }
 
-// RelayOptions configures optional idle-timeout, post-EOF half-close drain
+// RelayOptions configures optional idle-timeout, post-EOF stall
 // timeout, and per-direction byte-count callbacks for bidirectional stream
 // relaying.
 type RelayOptions struct {
-	IdleTimeout      time.Duration
+	IdleTimeout time.Duration
+	// HalfCloseTimeout limits inactivity after the first EOF. A peer may
+	// continue to send a response for longer than this interval.
 	HalfCloseTimeout time.Duration
 	OnAToB           func(n int64)
 	OnBToA           func(n int64)
@@ -75,31 +77,17 @@ func (o RelayOptions) Relay(a, b net.Conn) {
 		}
 	}
 
-	var (
-		armHalfCloseOnce sync.Once
-		hcMu             sync.Mutex
-		hcTimer          *time.Timer
-	)
-	onFirstEOF := func() {
-		if o.HalfCloseTimeout <= 0 {
-			return
+	onFirstEOF := func() {}
+	if o.HalfCloseTimeout > 0 {
+		guard := &drainGuard{limit: o.HalfCloseTimeout}
+		onFirstEOF = func() { guard.start(a, b) }
+		defer guard.stop()
+		refreshIdle := bump
+		bump = func() {
+			refreshIdle()
+			guard.progress()
 		}
-		armHalfCloseOnce.Do(func() {
-			hcMu.Lock()
-			hcTimer = time.AfterFunc(o.HalfCloseTimeout, func() {
-				_ = a.Close()
-				_ = b.Close()
-			})
-			hcMu.Unlock()
-		})
 	}
-	defer func() {
-		hcMu.Lock()
-		if hcTimer != nil {
-			hcTimer.Stop()
-		}
-		hcMu.Unlock()
-	}()
 
 	var wg sync.WaitGroup
 	wg.Add(2)
@@ -112,6 +100,59 @@ func (o RelayOptions) Relay(a, b net.Conn) {
 		relayHalf(a, b, bump, onFirstEOF, o.OnBToA)
 	}()
 	wg.Wait()
+}
+
+// Only pay for the timer after half-close. The callback checks progress
+// under the same lock, so an old firing cannot cut off a live response.
+type drainGuard struct {
+	limit   time.Duration
+	started atomic.Bool
+	mu      sync.Mutex
+	timer   *time.Timer
+	last    time.Time
+}
+
+func (g *drainGuard) start(a, b net.Conn) {
+	if !g.started.CompareAndSwap(false, true) {
+		return
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.last = time.Now()
+	g.timer = time.AfterFunc(g.limit, func() {
+		g.mu.Lock()
+		if g.timer == nil {
+			g.mu.Unlock()
+			return
+		}
+		if remaining := g.limit - time.Since(g.last); remaining > 0 {
+			g.timer.Reset(remaining)
+			g.mu.Unlock()
+			return
+		}
+		g.timer = nil
+		g.mu.Unlock()
+		_ = a.Close()
+		_ = b.Close()
+	})
+}
+
+func (g *drainGuard) progress() {
+	if !g.started.Load() {
+		return
+	}
+	g.mu.Lock()
+	g.last = time.Now()
+	g.mu.Unlock()
+}
+
+func (g *drainGuard) stop() {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.timer != nil {
+		g.timer.Stop()
+		g.timer = nil
+	}
 }
 
 func relayHalf(dst, src net.Conn, bump, onFirstEOF func(), onBytes func(int64)) {

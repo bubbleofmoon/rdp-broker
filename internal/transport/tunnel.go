@@ -193,13 +193,19 @@ const (
 	dialOriginScale
 )
 
-type dialAttempt struct {
+// The result becomes immutable when done closes. A caller may be waiting
+// on its own dial or on the next completion anywhere in the pool.
+type dialResult struct {
 	done        chan struct{}
-	origin      dialOrigin
-	slotIdx     int
-	cancel      context.CancelFunc
-	ctxCanceled bool
 	err         error
+	ctxCanceled bool
+}
+
+type dialAttempt struct {
+	dialResult
+	origin  dialOrigin
+	slotIdx int
+	cancel  context.CancelFunc
 }
 
 // Tunnel coalesces cold starts, owns a bounded pool of TCP sessions, and
@@ -217,7 +223,7 @@ type Tunnel struct {
 	closed         bool
 	connecting     bool
 	slots          []*poolSlot
-	poolChanged    chan struct{}
+	nextDial       *dialResult
 	maintenance    bool
 	scaleRetryAt   time.Time
 	rrCursor       int
@@ -406,6 +412,7 @@ func (t *Tunnel) isClosed() bool {
 }
 
 func (t *Tunnel) drainSlotsLocked() []*ClientSession {
+	t.notifyPoolLocked(net.ErrClosed, true)
 	var stale []*ClientSession
 	for i, slot := range t.slots {
 		if slot == nil {
@@ -452,7 +459,10 @@ func (t *Tunnel) hasHealthySlotLocked() bool {
 
 func (t *Tunnel) startDialLocked(slotIdx int, origin dialOrigin) *dialAttempt {
 	ctx, cancel := context.WithCancel(t.ctx)
-	attempt := &dialAttempt{done: make(chan struct{}), origin: origin, slotIdx: slotIdx, cancel: cancel}
+	attempt := &dialAttempt{
+		dialResult: dialResult{done: make(chan struct{})},
+		origin:     origin, slotIdx: slotIdx, cancel: cancel,
+	}
 	t.slots[slotIdx] = &poolSlot{dial: attempt}
 	if origin != dialOriginScale {
 		t.connecting = true
@@ -491,7 +501,6 @@ func (t *Tunnel) runDialAttempt(attempt *dialAttempt, attemptCtx context.Context
 	slot := t.slots[attempt.slotIdx]
 	current := slot != nil && slot.dial == attempt
 	if current {
-		t.notifyPoolLocked()
 		slot.dial = nil
 		if attempt.origin != dialOriginScale {
 			t.connecting = false
@@ -526,6 +535,9 @@ func (t *Tunnel) runDialAttempt(attempt *dialAttempt, attemptCtx context.Context
 			t.lastErrorCat = errCat
 			t.lastErrorAt = time.Now()
 		}
+		if current {
+			t.notifyPoolLocked(err, attempt.ctxCanceled)
+		}
 		t.mu.Unlock()
 		if s != nil {
 			_ = s.Close()
@@ -549,8 +561,8 @@ func (t *Tunnel) runDialAttempt(attempt *dialAttempt, attemptCtx context.Context
 	t.lastError = ""
 	t.lastErrorCat = ""
 	t.lastErrorAt = time.Time{}
+	t.notifyPoolLocked(nil, false)
 	t.mu.Unlock()
-
 }
 
 func (t *Tunnel) dialDefault(ctx context.Context) (*ClientSession, proto.ErrorCategory, error) {

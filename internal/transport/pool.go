@@ -174,6 +174,7 @@ func (t *Tunnel) reserveLocked(idx int) *poolSlot {
 // scale-up budget. Slow speculative connections may finish in the background.
 func (t *Tunnel) acquireSession(ctx, caller context.Context, allowScale bool, avoid *poolSlot) (*poolSlot, error) {
 	var until time.Time
+	var failed error
 	for {
 		if ctx.Err() != nil {
 			return nil, t.waitContextError(ctx, caller)
@@ -186,11 +187,15 @@ func (t *Tunnel) acquireSession(ctx, caller context.Context, allowScale bool, av
 		stale := t.evictClosedLocked()
 		now := time.Now()
 		choice := t.inspectPoolLocked(now, avoid)
-		var changed <-chan struct{}
 		attempt := choice.wait
 		scaling := choice.best >= 0
 		if !scaling {
 			if attempt == nil {
+				if failed != nil {
+					t.mu.Unlock()
+					t.retireSessions(stale)
+					return nil, failed
+				}
 				attempt = t.startDialLocked(0, dialOriginDemand)
 			}
 		} else {
@@ -204,13 +209,6 @@ func (t *Tunnel) acquireSession(ctx, caller context.Context, allowScale bool, av
 			canWait := allowScale && busy && now.Before(until) && !now.Before(t.scaleRetryAt)
 			if canWait && choice.free >= 0 && choice.dialing < maxParallelScale {
 				attempt = t.startDialLocked(choice.free, dialOriginScale)
-			} else if canWait && choice.dialing > 1 {
-				// A queued caller can use whichever speculative dial finishes
-				// first instead of waiting behind one particular slow socket.
-				if t.poolChanged == nil {
-					t.poolChanged = make(chan struct{})
-				}
-				changed = t.poolChanged
 			}
 			if !canWait || attempt == nil {
 				slot := t.reserveLocked(choice.best)
@@ -218,6 +216,15 @@ func (t *Tunnel) acquireSession(ctx, caller context.Context, allowScale bool, av
 				t.retireSessions(stale)
 				return slot, nil
 			}
+		}
+		// Waiters joining multiple existing dials must wake on the first
+		// completion, even if the last established session just died.
+		wait := &attempt.dialResult
+		if choice.dialing > 1 && attempt == choice.wait {
+			if t.nextDial == nil {
+				t.nextDial = &dialResult{done: make(chan struct{})}
+			}
+			wait = t.nextDial
 		}
 		t.mu.Unlock()
 		t.retireSessions(stale)
@@ -234,28 +241,29 @@ func (t *Tunnel) acquireSession(ctx, caller context.Context, allowScale bool, av
 				timer.Stop()
 			}
 			return nil, t.waitContextError(ctx, caller)
-		case <-changed:
-			timer.Stop()
 		case <-timeout:
 			allowScale = false
-		case <-attempt.done:
+		case <-wait.done:
 			if timer != nil {
 				timer.Stop()
 			}
-			if attempt.err != nil {
-				if !scaling || attempt.ctxCanceled {
-					return nil, attempt.err
+			if wait.err != nil {
+				if wait.ctxCanceled || (!scaling && wait == &attempt.dialResult) {
+					return nil, wait.err
 				}
-				allowScale = false
+				// Recheck successes and remaining attempts first. If the whole
+				// group failed, do not launch another round for this request.
+				failed, allowScale = wait.err, false
 			}
 		}
 	}
 }
 
-func (t *Tunnel) notifyPoolLocked() {
-	if t.poolChanged != nil {
-		close(t.poolChanged)
-		t.poolChanged = nil
+func (t *Tunnel) notifyPoolLocked(err error, canceled bool) {
+	if wait := t.nextDial; wait != nil {
+		wait.err, wait.ctxCanceled = err, canceled
+		close(wait.done)
+		t.nextDial = nil
 	}
 }
 

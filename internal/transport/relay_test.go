@@ -407,29 +407,48 @@ func TestRelayIdleDeadlinesMonotonicAcrossSides(t *testing.T) {
 	}
 }
 
-func TestRelayHalfCloseTimeoutClosesStalledReverseDirection(t *testing.T) {
-	t.Parallel()
-
-	a, aPeer := net.Pipe()
-	b, bPeer := net.Pipe()
-	defer aPeer.Close()
-	defer bPeer.Close()
-
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		RelayOptions{
-			HalfCloseTimeout: 80 * time.Millisecond,
-		}.Relay(a, b)
-	}()
-
-	// aPeer closes immediately (triggering EOF on A->B and arming HalfCloseTimeout)
-	// while bPeer never writes or closes. Relay must still unblock promptly.
-	_ = aPeer.Close()
-
-	select {
-	case <-done:
-	case <-time.After(2 * time.Second):
-		t.Fatal("Relay hung on half-closed peer despite HalfCloseTimeout")
+func TestRelayHalfCloseWaitsForReverseProgress(t *testing.T) {
+	for _, idle := range []time.Duration{0, 10 * time.Second} {
+		t.Run(idle.String(), func(t *testing.T) {
+			t.Parallel()
+			// net.Pipe has no CloseWrite and would close the other end
+			// immediately. Use real TCP so the reverse direction stays open.
+			aPeer, a := tcpRelayPair(t)
+			b, bPeer := tcpRelayPair(t)
+			deadline := time.Now().Add(8 * time.Second)
+			_ = aPeer.SetDeadline(deadline)
+			_ = bPeer.SetDeadline(deadline)
+			const stall = 500 * time.Millisecond
+			done := make(chan struct{})
+			go func() { defer close(done); RelayOptions{IdleTimeout: idle, HalfCloseTimeout: stall}.Relay(a, b) }()
+			if err := aPeer.(*net.TCPConn).CloseWrite(); err != nil {
+				t.Fatal(err)
+			}
+			var one [1]byte
+			if _, err := bPeer.Read(one[:]); err != io.EOF {
+				t.Fatalf("request side EOF = %v", err)
+			}
+			// Activity outlasts the guard. The connection must then close when
+			// the reverse side becomes silent, even if normal idle expiry is off.
+			for i := range 21 {
+				if _, err := bPeer.Write([]byte{byte(i)}); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := io.ReadFull(aPeer, one[:]); err != nil || one[0] != byte(i) {
+					t.Fatalf("active reverse payload %d: %v", i, err)
+				}
+				time.Sleep(stall / 10)
+			}
+			select {
+			case <-done:
+				t.Fatal("active reverse transfer closed too early")
+			case <-time.After(stall / 3):
+			}
+			select {
+			case <-done:
+			case <-time.After(3 * time.Second):
+				t.Fatal("stalled response did not close")
+			}
+		})
 	}
 }

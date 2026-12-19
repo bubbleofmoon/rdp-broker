@@ -1,15 +1,20 @@
 package transport
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"io"
 	"log/slog"
 	"net"
+	"os"
+	"os/exec"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/bubbleofmoon/rdp-broker/internal/proto"
@@ -17,133 +22,160 @@ import (
 
 var poolTestAddr = []byte{1, 127, 0, 0, 1, 0, 80}
 
+// smux and the open queue reuse channels in global sync.Pools. A channel
+// cannot cross a synctest clock, so run each virtual-time scenario in its
+// own test process. This exercises the production timers without hooks.
+func withPoolClock(t *testing.T, run func(*testing.T)) {
+	t.Helper()
+	const key = "RDP_BROKER_TEST_POOL_CLOCK"
+	if os.Getenv(key) == t.Name() {
+		synctest.Test(t, run)
+		return
+	}
+	pattern := "^" + strings.ReplaceAll(t.Name(), "/", "$/^") + "$"
+	child := exec.CommandContext(t.Context(), os.Args[0], "-test.run", pattern, "-test.timeout=30s", "-test.v")
+	child.Env = append(os.Environ(), key+"="+t.Name())
+	if out, err := child.CombinedOutput(); err != nil || !bytes.Contains(out, []byte("--- PASS: "+t.Name()+" ")) {
+		t.Fatalf("pool clock scenario %s: %v\n%s", t.Name(), err, out)
+	}
+}
+
 func TestPoolBurstAndIdleCollection(t *testing.T) {
 	if extraSessionIdle != 5*time.Minute || DefaultPoolSize != 8 || MaxPoolSize != 16 {
 		t.Fatal("unexpected pool defaults")
 	}
 	for _, limit := range []int{8, 16} {
 		t.Run(strconv.Itoa(limit), func(t *testing.T) {
-			var calls, pending, peak atomic.Int32
-			barrier := make(chan struct{})
-			var once sync.Once
-			tun := NewTunnel(TunnelOptions{PoolSize: limit, Logger: slog.New(slog.DiscardHandler), DialSession: func(ctx context.Context) (*ClientSession, proto.ErrorCategory, error) {
-				id := calls.Add(1)
-				n := pending.Add(1)
-				defer pending.Add(-1)
-				for {
-					old := peak.Load()
-					if old >= n || peak.CompareAndSwap(old, n) {
-						break
+			withPoolClock(t, func(t *testing.T) {
+				var calls, pending, peak atomic.Int32
+				barrier := make(chan struct{})
+				var once sync.Once
+				tun := NewTunnel(TunnelOptions{PoolSize: limit, Logger: slog.New(slog.DiscardHandler), DialSession: func(ctx context.Context) (*ClientSession, proto.ErrorCategory, error) {
+					id := calls.Add(1)
+					n := pending.Add(1)
+					defer pending.Add(-1)
+					for {
+						old := peak.Load()
+						if old >= n || peak.CompareAndSwap(old, n) {
+							break
+						}
+					}
+					if id > 1 {
+						if n == maxParallelScale {
+							once.Do(func() { close(barrier) })
+						}
+						select {
+						case <-barrier:
+						case <-ctx.Done():
+							return nil, "", ctx.Err()
+						}
+					}
+					return newTestEchoPipeSession(t, uint32(id), nil).cs, "", nil
+				}})
+				defer tun.Close()
+				ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
+				defer cancel()
+				var wg sync.WaitGroup
+				conns := make([]net.Conn, limit*2)
+				for i := range conns {
+					wg.Go(func() {
+						conn, err := tun.OpenProxyStream(ctx, poolTestAddr)
+						if err != nil {
+							t.Errorf("burst stream %d: %v", i, err)
+							return
+						}
+						conns[i] = conn
+					})
+				}
+				wg.Wait()
+				if t.Failed() {
+					return
+				}
+				if st := tun.Status(); st.PoolActive != limit || st.PoolSize != limit || int(calls.Load()) != limit || peak.Load() != maxParallelScale {
+					t.Fatalf("active/limit %d/%d dials %d peak %d", st.PoolActive, st.PoolSize, calls.Load(), peak.Load())
+				}
+				for i, conn := range conns {
+					if i != 0 {
+						_ = conn.Close()
 					}
 				}
-				if id > 1 {
-					if n == maxParallelScale {
-						once.Do(func() { close(barrier) })
-					}
-					select {
-					case <-barrier:
-					case <-ctx.Done():
-						return nil, "", ctx.Err()
-					}
+				time.Sleep(4 * time.Minute)
+				synctest.Wait()
+				if tun.Status().PoolActive != limit {
+					t.Fatal("collected idle sessions too soon")
 				}
-				return newTestEchoPipeSession(t, uint32(id), nil).cs, "", nil
-			}})
-			defer tun.Close()
-			ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
-			defer cancel()
-			var wg sync.WaitGroup
-			conns := make([]net.Conn, limit*2)
-			for i := range conns {
-				wg.Go(func() {
-					conn, err := tun.OpenProxyStream(ctx, poolTestAddr)
-					if err != nil {
-						t.Errorf("burst stream %d: %v", i, err)
-						return
-					}
-					conns[i] = conn
-				})
-			}
-			wg.Wait()
-			if t.Failed() {
-				return
-			}
-			if st := tun.Status(); st.PoolActive != limit || st.PoolSize != limit || int(calls.Load()) != limit || peak.Load() != maxParallelScale {
-				t.Fatalf("active/limit %d/%d dials %d peak %d", st.PoolActive, st.PoolSize, calls.Load(), peak.Load())
-			}
-			for i, conn := range conns {
-				if i != 0 {
-					_ = conn.Close()
+				time.Sleep(time.Minute)
+				synctest.Wait()
+				if tun.Status().PoolActive != 1 {
+					t.Fatal("did not shrink to the one active session")
 				}
-			}
-			now := time.Now()
-			tun.pruneIdle(now.Add(4 * time.Minute))
-			if tun.Status().PoolActive != limit {
-				t.Fatal("collected idle sessions too soon")
-			}
-			tun.pruneIdle(now.Add(5 * time.Minute))
-			if tun.Status().PoolActive != 1 {
-				t.Fatal("did not shrink to the one active session")
-			}
-			if _, err := conns[0].Write([]byte("ok")); err != nil {
-				t.Fatal(err)
-			}
-			var buf [2]byte
-			if _, err := io.ReadFull(conns[0], buf[:]); err != nil || string(buf[:]) != "ok" {
-				t.Fatalf("busy stream lost after pruning: %v", err)
-			}
-			next, err := tun.OpenProxyStream(ctx, poolTestAddr)
-			if err != nil || tun.Status().PoolActive != 2 {
-				t.Fatalf("did not grow again: %v", err)
-			}
-			_ = next.Close()
-			_ = conns[0].Close()
-			tun.pruneIdle(time.Now().Add(6 * time.Minute))
-			if tun.Status().PoolActive != 1 {
-				t.Fatal("fully idle client must keep one healthy session")
-			}
+				if _, err := conns[0].Write([]byte("ok")); err != nil {
+					t.Fatal(err)
+				}
+				var buf [2]byte
+				if _, err := io.ReadFull(conns[0], buf[:]); err != nil || string(buf[:]) != "ok" {
+					t.Fatalf("busy stream lost after pruning: %v", err)
+				}
+				next, err := tun.OpenProxyStream(t.Context(), poolTestAddr)
+				if err != nil || tun.Status().PoolActive != 2 {
+					t.Fatalf("did not grow again: %v", err)
+				}
+				_ = next.Close()
+				_ = conns[0].Close()
+				time.Sleep(5 * time.Minute)
+				synctest.Wait()
+				if tun.Status().PoolActive != 1 {
+					t.Fatal("fully idle client must keep one healthy session")
+				}
+			})
 		})
 	}
 }
 
 func TestPoolPrefersQuietSessionForNewStream(t *testing.T) {
-	var calls atomic.Uint32
-	tun := NewTunnel(TunnelOptions{PoolSize: 2, DialSession: func(context.Context) (*ClientSession, proto.ErrorCategory, error) {
-		return newTestEchoPipeSession(t, calls.Add(1), nil).cs, "", nil
-	}})
-	defer tun.Close()
-	open := func() *pooledStream {
-		c, err := tun.OpenProxyStream(context.Background(), poolTestAddr)
-		if err != nil {
+	withPoolClock(t, func(t *testing.T) {
+		var calls atomic.Uint32
+		tun := NewTunnel(TunnelOptions{PoolSize: 2, DialSession: func(context.Context) (*ClientSession, proto.ErrorCategory, error) {
+			return newTestEchoPipeSession(t, calls.Add(1), nil).cs, "", nil
+		}})
+		defer tun.Close()
+		open := func() net.Conn {
+			c, err := tun.OpenProxyStream(context.Background(), poolTestAddr)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = c.Close() })
+			return c
+		}
+		a, b := open(), open()
+		if SessionForStream(a) == SessionForStream(b) {
+			t.Fatal("did not expand pool")
+		}
+		buf := make([]byte, 32<<10)
+		for range 8 {
+			if _, err := a.Write(buf); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := io.ReadFull(a, buf); err != nil {
+				t.Fatal(err)
+			}
+		}
+		c := open()
+		if SessionForStream(c) != SessionForStream(b) {
+			t.Fatal("new stream assigned to busy session")
+		}
+		_ = c.Close()
+		time.Sleep(2 * time.Second)
+		if SessionForStream(open()) != SessionForStream(a) {
+			t.Fatal("stale load continued to penalize a session")
+		}
+		if err := a.(interface{ CloseWrite() error }).CloseWrite(); err != nil {
 			t.Fatal(err)
 		}
-		t.Cleanup(func() { _ = c.Close() })
-		return c.(*pooledStream)
-	}
-	a, b := open(), open()
-	if a.slot == b.slot {
-		t.Fatal("did not expand pool")
-	}
-	buf := make([]byte, 32<<10)
-	for range 8 {
-		if _, err := a.Write(buf); err != nil {
-			t.Fatal(err)
+		if _, err := a.Read(buf); !errors.Is(err, io.EOF) {
+			t.Fatalf("expected EOF, got %v", err)
 		}
-		if _, err := io.ReadFull(a, buf); err != nil {
-			t.Fatal(err)
-		}
-	}
-	if open().slot != b.slot {
-		t.Fatal("new stream assigned to busy session")
-	}
-	if a.slot.traffic.sample(time.Now().Add(2*time.Second), 0) != 0 {
-		t.Fatal("stale load continued to penalize a session")
-	}
-	if err := a.CloseWrite(); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := a.Read(buf); !errors.Is(err, io.EOF) {
-		t.Fatalf("expected EOF, got %v", err)
-	}
+	})
 }
 
 func TestParallelPoolDialsCanceledByClose(t *testing.T) {
@@ -190,21 +222,26 @@ func TestParallelPoolDialsCanceledByClose(t *testing.T) {
 func TestBusyOpenQueueRetriesBeforeTargetSubmission(t *testing.T) {
 	t.Parallel()
 	var submissions, attempts atomic.Int32
-	// Give the first healthy mux a queue without a reader. It must never
-	// receive a target header if the request times out in the local queue.
+	// Block the first socket's writes before the mux submits a target.
+	unblock := make(chan struct{})
 	tun := NewTunnel(TunnelOptions{PoolSize: 2, DialSession: func(ctx context.Context) (*ClientSession, proto.ErrorCategory, error) {
 		id := attempts.Add(1)
-		ps := newTestEchoPipeSession(t, uint32(id), func(conn net.Conn, _ string) {
+		onStream := func(conn net.Conn, _ string) {
 			defer conn.Close()
 			submissions.Add(1)
 			_ = proto.WriteProxyDialStatus(conn, true)
-		})
-		if id == 1 {
-			return &ClientSession{tcpMux: ps.cs.tcpMux, closed: make(chan struct{}), openCh: make(chan *openReq)}, "", nil
 		}
+		c, s := net.Pipe()
+		if id == 1 {
+			blocked := &stallWriteConn{Conn: c, unblock: unblock}
+			blocked.stall.Store(true)
+			c = blocked
+		}
+		ps := newTestSessionOnPipe(t, uint32(id), onStream, c, s)
 		return ps.cs, "", nil
 	}})
 	defer tun.Close()
+	defer close(unblock)
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	c, err := tun.OpenProxyStream(ctx, poolTestAddr)
@@ -279,5 +316,127 @@ func TestCompletedTransferDoesNotBiasFollowingBurst(t *testing.T) {
 	first, second := opened[0].Load()-1, opened[1].Load()
 	if first != 2 || second != 2 {
 		t.Fatalf("four downloads split %d and %d after warming one idle socket", first, second)
+	}
+}
+
+func TestPoolRecoversWhileMultipleDialsArePending(t *testing.T) {
+	for _, scenario := range []string{"ready-first", "failure-first", "all-fail", "cancel", "reconnect", "close"} {
+		t.Run(scenario, func(t *testing.T) {
+			withPoolClock(t, func(t *testing.T) {
+				var dials atomic.Int32
+				original := newTestEchoPipeSession(t, 1, nil)
+				fast := newTestEchoPipeSession(t, 2, nil)
+				first, second := make(chan struct{}), make(chan struct{})
+				refused := errors.New("controlled dial failure")
+				tun := NewTunnel(TunnelOptions{PoolSize: 3, Logger: slog.New(slog.DiscardHandler), DialSession: func(ctx context.Context) (*ClientSession, proto.ErrorCategory, error) {
+					switch dials.Add(1) {
+					case 1:
+						return original.cs, "", nil
+					case 2:
+						select {
+						case <-first:
+							if scenario == "all-fail" {
+								return nil, proto.ErrCatTCPDial, refused
+							}
+							return fast.cs, "", nil
+						case <-ctx.Done():
+							return nil, "", ctx.Err()
+						}
+					case 3:
+						select {
+						case <-second:
+							return nil, proto.ErrCatTCPDial, refused
+						case <-ctx.Done():
+							return nil, "", ctx.Err()
+						}
+					case 4:
+						if scenario == "reconnect" {
+							return newTestEchoPipeSession(t, 4, nil).cs, "", nil
+						}
+					}
+					return nil, "", errors.New("unexpected additional dial")
+				}})
+				defer tun.Close()
+				warm, err := tun.OpenProxyStream(t.Context(), poolTestAddr)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer warm.Close()
+				// Let two callers trigger speculative dials, then leave the dials
+				// in progress while the last established session goes away.
+				for range 2 {
+					ctx, cancel := context.WithCancel(t.Context())
+					go func() {
+						conn, _ := tun.OpenProxyStream(ctx, poolTestAddr)
+						if conn != nil {
+							_ = conn.Close()
+						}
+					}()
+					synctest.Wait()
+					cancel()
+					synctest.Wait()
+				}
+				if dials.Load() != 3 {
+					t.Fatal("expected two speculative dials")
+				}
+				_ = original.cs.Close()
+				synctest.Wait()
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				result := make(chan error, 1)
+				go func() {
+					c, err := tun.OpenProxyStream(ctx, poolTestAddr)
+					if err == nil {
+						_ = c.Close()
+					}
+					result <- err
+				}()
+				synctest.Wait()
+				var want error
+				switch scenario {
+				case "ready-first":
+					close(first)
+				case "failure-first":
+					close(second)
+					synctest.Wait()
+					select {
+					case <-result:
+						t.Fatal("failed before the other dial finished")
+					default:
+					}
+					close(first)
+				case "all-fail":
+					close(first)
+					close(second)
+					want = refused
+				case "cancel":
+					cancel()
+					want = context.Canceled
+				case "reconnect":
+					if err := tun.Reconnect(); err != nil {
+						t.Fatal(err)
+					}
+					want = net.ErrClosed
+				case "close":
+					tun.Close()
+					want = net.ErrClosed
+				}
+				synctest.Wait()
+				select {
+				case got := <-result:
+					if !errors.Is(got, want) {
+						t.Fatalf("request returned %v, want %v", got, want)
+					}
+				default:
+					t.Fatal("request still blocked after outcome was known")
+				}
+				if got := fast.streamCount.Load(); (want == nil && got != 1) || (want != nil && got != 0) {
+					t.Fatalf("submitted %d target requests", got)
+				}
+				if scenario != "reconnect" && dials.Load() != 3 {
+					t.Fatal("launched another dial after terminal result")
+				}
+			})
+		})
 	}
 }

@@ -565,6 +565,11 @@ type testPipeSession struct {
 func newTestEchoPipeSession(t *testing.T, id uint32, onStream func(stream net.Conn, target string)) *testPipeSession {
 	t.Helper()
 	cConn, sConn := net.Pipe()
+	return newTestSessionOnPipe(t, id, onStream, cConn, sConn)
+}
+
+func newTestSessionOnPipe(t *testing.T, id uint32, onStream func(net.Conn, string), cConn, sConn net.Conn) *testPipeSession {
+	t.Helper()
 	ps := &testPipeSession{
 		cConn: cConn,
 		sConn: sConn,
