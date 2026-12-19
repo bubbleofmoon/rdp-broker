@@ -1396,7 +1396,9 @@ validate_unit_arg "--fallback" "$FALLBACK_VAL" "$NO_DECOY"
 validate_unit_arg "--admin" "$ADMIN_ADDR" 1
 PORT_FLOOR=1024
 if [ -r /proc/sys/net/ipv4/ip_unprivileged_port_start ]; then
-  read -r PORT_FLOOR < /proc/sys/net/ipv4/ip_unprivileged_port_start
+  # Some shells use single-byte reads. procfs sysctl entries must be
+  # consumed in one read or only the leading digit may be returned.
+  PORT_FLOOR="$(cat /proc/sys/net/ipv4/ip_unprivileged_port_start)"
 fi
 BIND_CAPABILITY="$(bind_capability "$PORT_FLOOR" "$LISTEN" "$ADMIN_ADDR")"
 

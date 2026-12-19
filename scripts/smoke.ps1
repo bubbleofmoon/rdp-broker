@@ -201,17 +201,33 @@ function Invoke-SmokeAdminRequest {
         Body = $Body
         ExpectIdentityRejection = [bool]$ExpectIdentityRejection
     } | ConvertTo-Json -Compress
-    $savedOutputEncoding = $global:OutputEncoding
+    # Write directly to the pipe. Windows PowerShell can prepend a BOM
+    # or apply the host's OEM encoding when using a native pipeline.
+    $utf8 = [Text.UTF8Encoding]::new($false)
+    $start = [Diagnostics.ProcessStartInfo]::new()
+    $start.FileName = $helperExe
+    $start.Arguments = "admin-request"
+    $start.UseShellExecute = $false
+    $start.CreateNoWindow = $true
+    $start.RedirectStandardInput = $true
+    $start.RedirectStandardOutput = $true
+    $start.StandardOutputEncoding = $utf8
+    $helper = [Diagnostics.Process]::Start($start)
     try {
-        $global:OutputEncoding = New-Object System.Text.UTF8Encoding($false)
-        $response = $requestJson | & $helperExe admin-request
-        if ($LASTEXITCODE -ne 0) {
-            throw "Smoke admin request failed for $Uri"
+        $response = $helper.StandardOutput.ReadToEndAsync()
+        $payload = $utf8.GetBytes($requestJson)
+        $stream = $helper.StandardInput.BaseStream
+        $stream.Write($payload, 0, $payload.Length)
+        $stream.Close()
+        if (-not $helper.WaitForExit(15000)) {
+            $helper.Kill()
+            throw "Smoke admin request timed out for $Uri"
         }
-        return ($response | ConvertFrom-Json)
+        if ($helper.ExitCode -ne 0) { throw "Smoke admin request failed for $Uri" }
+        return ($response.Result | ConvertFrom-Json)
     }
     finally {
-        $global:OutputEncoding = $savedOutputEncoding
+        $helper.Dispose()
     }
 }
 
@@ -388,7 +404,7 @@ func runAdminRequest() {
 		ExpectIdentityRejection bool
 	}
 	if err := json.NewDecoder(io.LimitReader(os.Stdin, 1<<20)).Decode(&in); err != nil {
-		fatalf("invalid admin request input")
+		fatalf("invalid admin request input (%T)", err)
 	}
 	if !strings.HasPrefix(in.URI, "https://") || len(in.CertPin) != len("sha256:")+64 {
 		fatalf("admin request requires HTTPS and a certificate pin")
