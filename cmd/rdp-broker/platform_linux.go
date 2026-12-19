@@ -49,12 +49,21 @@ func readUnitSettings(data []byte) profile.Settings {
 	s := profile.Settings{Mode: profile.Service, Port: 3389, ManagedService: true}
 	for _, line := range strings.Split(string(data), "\n") {
 		fields := strings.Fields(line)
+		if len(fields) == 0 {
+			continue
+		}
+		switch fields[0] {
+		case "-bbr", "-bbr=true":
+			s.BBR = true
+			continue
+		case "-bbr=false":
+			s.BBR = false
+			continue
+		}
 		if len(fields) < 2 {
 			continue
 		}
 		switch fields[0] {
-		case "-bbr":
-			s.BBR = true
 		case "-stream-idle":
 			_ = s.StreamIdle.Set(fields[1])
 		case "-public-host":

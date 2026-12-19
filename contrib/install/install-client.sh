@@ -698,6 +698,13 @@ remove_update_cache() (
   rmdir "$cache_dir" 2>/dev/null || :
 )
 
+validate_user_data() {
+  if [ -e "$CONF_DIR" ] || [ -L "$CONF_DIR" ]; then
+    CONF_DIR="$(validate_existing_safe_dir "$CONF_DIR")"
+    check_safe_unix_dir "$CONF_DIR" 1 0
+  fi
+}
+
 remove_user_data() {
   # A sudo handoff removes the program. The calling process handles its
   # own personal files after elevation ends.
@@ -1088,6 +1095,15 @@ remove_shell_path() {
 # Begin installer entry point. Parse the entire body before making changes,
 # including when the script is piped from curl.
 main() {
+# A system installation was already removed. Do not discover, validate
+# or stop a different per-user installation during this pass.
+if [ "$#" -eq 1 ] && [ "$1" = --uninstall-user-data ]; then
+  detect_platform
+  CONF_DIR="$(default_config_dir)"
+  validate_user_data
+  remove_user_data
+  return 0
+fi
 while [ "$#" -gt 0 ]; do
   case "$1" in
     --version)
@@ -1118,10 +1134,6 @@ while [ "$#" -gt 0 ]; do
       REPO="$2"; shift 2 ;;
     --uninstall)
       UNINSTALL=1; shift ;;
-    --uninstall-user-data)
-      # Used by the unified command after a system installation was removed.
-      [ "$#" -eq 1 ] || die "--uninstall-user-data takes no additional arguments"
-      UNINSTALL=2; PURGE=1; shift ;;
     --purge)
       PURGE=1; shift ;;
     -h|--help)
@@ -1150,19 +1162,13 @@ fi
 
 trap cleanup EXIT INT TERM
 
-if [ "$UNINSTALL" -ne 0 ]; then
+if [ "$UNINSTALL" -eq 1 ]; then
   if [ -e "$INSTALL_DIR" ] || [ -L "$INSTALL_DIR" ]; then
     INSTALL_DIR="$(validate_existing_safe_dir "$INSTALL_DIR")"
     BIN_PATH="$INSTALL_DIR/rdp-broker"
   fi
   if [ -f "$BIN_PATH" ]; then PURGE=1; fi
-  if [ "$PURGE" -eq 1 ] && { [ -e "$CONF_DIR" ] || [ -L "$CONF_DIR" ]; }; then
-    CONF_DIR="$(validate_existing_safe_dir "$CONF_DIR")"
-  fi
-  if [ "$UNINSTALL" -eq 2 ]; then
-    remove_user_data
-    exit 0
-  fi
+  if [ "$PURGE" -eq 1 ]; then validate_user_data; fi
   if [ "$INSTALL_DIR" = /usr/local/bin ] && [ -f /etc/systemd/system/rdp-broker-server.service ] &&
       grep -q '^ExecStart=/usr/local/bin/rdp-broker -systemd ' /etc/systemd/system/rdp-broker-server.service; then
     die "use rdp-broker uninstall to remove the running system service"

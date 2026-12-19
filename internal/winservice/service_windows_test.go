@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"net"
 	"net/http"
 	"os"
@@ -109,8 +110,8 @@ func TestInstalledServiceLifecycle(t *testing.T) {
 	if err := Stop(); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := LiveState(); err == nil {
-		t.Fatal("stale credentials available after shutdown")
+	if _, err := LiveState(); !errors.Is(err, adminapi.ErrNoRuntimeState) {
+		t.Fatalf("a stopped service must yield endpoint discovery to the user client: %v", err)
 	}
 	next, err := Start()
 	if err != nil {

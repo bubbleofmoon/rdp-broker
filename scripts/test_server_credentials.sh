@@ -81,6 +81,16 @@ done
   grep -Fq ' -listen 127.0.0.1:8443 ' "$SERVICE_PATH"
   grep -q '^  -bbr ' "$SERVICE_PATH"
   if grep -q ' -public-host' "$SERVICE_PATH"; then exit 1; fi
+  # A trailing boolean flag has no continuation token. Toggling it must
+  # keep ExecReload independent of ExecStart.
+  awk '$1=="-state-file" {print $0 " \\"; print "  -bbr"; next} {print}' "$work/default.service" > "$SERVICE_PATH"
+  BBR=0
+  reconfigure_service
+  grep -Fxq '  -bbr=false' "$SERVICE_PATH"
+  BBR=1
+  reconfigure_service
+  grep -Fxq '  -bbr' "$SERVICE_PATH"
+  [ "$(grep -c '^  -bbr' "$SERVICE_PATH")" = 1 ]
   cp "$work/default.service" "$SERVICE_PATH"
   LISTEN=:443
   PUBLIC_HOST=example.net

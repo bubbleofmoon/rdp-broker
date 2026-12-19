@@ -1270,15 +1270,21 @@ reconfigure_service() {
   backup_unit="$(mktemp "/etc/systemd/system/.rdp-broker-old.XXXXXX")"
   trap 'rm -f "$tmp_unit" "$backup_unit"' EXIT
   cp -p "$SERVICE_PATH" "$backup_unit"
-  awk -v addr="$listen" -v host="$PUBLIC_HOST" -v caps="$capability" -v bbr="$BBR" -v idle="$STREAM_IDLE" '
+  # Preserve a terminal boolean argument so the preceding continuation
+  # cannot consume the next systemd directive when BBR is turned off.
+  terminal_bbr="$(awk 'NF==1 && $1 ~ /^-bbr(=(true|false))?$/ {print 1; exit}' "$SERVICE_PATH")"
+  awk -v addr="$listen" -v host="$PUBLIC_HOST" -v caps="$capability" -v bbr="$BBR" -v terminal_bbr="$terminal_bbr" -v idle="$STREAM_IDLE" '
     $1=="-listen" {
       print "  -listen " addr " \\"
       if (host!="") print "  -public-host " host " \\"
-      if (bbr=="1") print "  -bbr \\"
+      if (bbr=="1" && !terminal_bbr) print "  -bbr \\"
       if (idle!="") print "  -stream-idle " idle " \\"
       next
     }
-    $1=="-bbr" && bbr!="" {next}
+    $1 ~ /^-bbr(=(true|false))?$/ && bbr!="" {
+      if (NF==1) print (bbr=="1" ? "  -bbr" : "  -bbr=false")
+      next
+    }
     $1=="-stream-idle" && idle!="" {next}
     $1=="-public-host" && host!="" {next}
     /^(AmbientCapabilities|CapabilityBoundingSet)=/ {sub(/=.*/, "=" caps)}

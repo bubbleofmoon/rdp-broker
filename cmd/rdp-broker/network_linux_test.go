@@ -33,3 +33,15 @@ func TestServiceAutomaticHostReadback(t *testing.T) {
 		t.Fatal(args)
 	}
 }
+
+func TestServiceBBRLastArgument(t *testing.T) {
+	for _, tc := range []struct {
+		arg  string
+		want bool
+	}{{"-bbr", true}, {"-bbr=true", true}, {"-bbr=false", false}} {
+		s := readUnitSettings([]byte("  " + tc.arg + "\nExecReload=/usr/local/bin/rdp-broker -systemd-reload\n"))
+		if s.BBR != tc.want {
+			t.Errorf("%s parsed as %t", tc.arg, s.BBR)
+		}
+	}
+}

@@ -50,7 +50,13 @@ mkdir -p "$HOME/.cache/rdp-broker" "$XDG_CONFIG_HOME/rdp-broker"
 printf '{}' > "$HOME/.cache/rdp-broker/update-check.json"
 printf keep > "$HOME/.cache/rdp-broker/sibling"
 printf '{}' > "$XDG_CONFIG_HOME/rdp-broker/settings.json"
+# The user-data pass must never inspect a different installation.
+mkdir -p "$HOME/.rdp-broker" "$HOME/.local" "$work/unrelated"
+printf "rdp-broker-v1" > "$work/unrelated/.rdp-broker.install"
+ln -s "$work/unrelated" "$HOME/.rdp-broker/bin"
+ln -s "$work/unrelated" "$HOME/.local/bin"
 sh contrib/install/install-client.sh --uninstall-user-data
+test -f "$work/unrelated/.rdp-broker.install"
 test ! -e "$HOME/.cache/rdp-broker/update-check.json"
 test "$(cat "$HOME/.cache/rdp-broker/sibling")" = keep
 test ! -e "$XDG_CONFIG_HOME/rdp-broker"
