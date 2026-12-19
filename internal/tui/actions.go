@@ -2,6 +2,7 @@ package tui
 
 import (
 	"fmt"
+	"runtime"
 	"strings"
 
 	tea "github.com/charmbracelet/bubbletea"
@@ -35,9 +36,10 @@ func (s dashboardShell) actions(attach bool, specific ...control) []control {
 func (m Model) commands() []control {
 	attached := m.client.AttachMode()
 	items := m.actions(attached, control{"d", "Run preflight checks"}, control{"s", "Run speed test"},
+		control{"S", "Compare uploads (+5 MB)"},
 		control{"r", "Reconnect"}, control{"e", "Export diagnostics"}, control{"b", "Start on boot"})
 	if attached {
-		if m.client.CanRestartDaemon() && m.update.phase == updateSucceeded {
+		if m.update.phase == updateSucceeded && m.client.CanRestartDaemon() {
 			items = append(items, control{"R", "Restart updated daemon"})
 		}
 		items = append(items, control{"Q", "Stop background daemon"})
@@ -54,7 +56,11 @@ func (m ServerModel) commands() []control {
 			items = append(items, control{"m", "Reveal or mask link"})
 		}
 	}
-	return m.actions(m.backend.AttachMode(), items...)
+	commands := m.actions(m.backend.AttachMode(), items...)
+	if runtime.GOOS == "linux" && len(commands) > 0 && commands[0].key == "," {
+		commands[0].label = "Settings · BBR, host and port"
+	}
+	return commands
 }
 
 func (a actionMenu) matches(list []control) []control {

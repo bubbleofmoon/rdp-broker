@@ -70,6 +70,20 @@ func (s Settings) Validate() error {
 		}
 	case Server, Service:
 		host := s.Host
+		// A managed unit can already advertise an explicit host:port or
+		// discover its public host. Neither is a request to change its bind.
+		if s.Mode == Service && s.ManagedService {
+			if host == "" {
+				return nil
+			}
+			if h, p, err := net.SplitHostPort(host); err == nil {
+				port, err := strconv.ParseUint(p, 10, 16)
+				if err != nil || port == 0 {
+					return errors.New("invalid advertised port")
+				}
+				host = h
+			}
+		}
 		if host == "" || len(host) > 255 || strings.ContainsAny(host, "@/\\?#%\"'$") || strings.HasPrefix(host, "-") {
 			return errors.New("enter a public IP address or host name")
 		}

@@ -17,15 +17,17 @@ import (
 )
 
 const (
-	defaultRemoteHTTPTimeout = 5 * time.Second
-	defaultRemoteLogLimit    = 500
+	defaultRemoteHTTPTimeout    = 5 * time.Second
+	defaultRemoteLogLimit       = 500
+	unsupportedUploadComparison = "Update the background client to compare uploads."
 )
 
 // RemoteClient adapts a running client daemon's loopback Admin API to the
 // unified tui.Client interface for attach sessions.
 type RemoteClient struct {
-	api      *adminapi.Client
-	logStore *obs.LogStore
+	api         *adminapi.Client
+	localExecID string
+	logStore    *obs.LogStore
 
 	syncMu sync.Mutex
 
@@ -74,8 +76,10 @@ func NewRemoteClient(cfg adminapi.ClientConfig) (*RemoteClient, error) {
 	}
 
 	return &RemoteClient{
-		api:      api,
-		logStore: store,
+		api: api,
+		// Resolve our executable once, before rendering or input handling.
+		localExecID: adminapi.CurrentExecID(),
+		logStore:    store,
 	}, nil
 }
 
@@ -214,7 +218,13 @@ func (r *RemoteClient) RunSpeedTest(ctx context.Context, opts client.SpeedTestOp
 	var cancel context.CancelFunc
 	ctx, cancel = context.WithTimeout(ctx, client.MaxSpeedTestTimeout+15*time.Second)
 	defer cancel()
-	serverAddr := r.Snapshot().ServerAddr
+	snap := r.Snapshot()
+	serverAddr := snap.ServerAddr
+	// Legacy daemons ignore unknown JSON fields. Do not send an opt-in
+	// request unless the current daemon explicitly advertises support.
+	if opts.CompareUploads && !snap.SupportsUploadComparison {
+		return client.SpeedTestReport{ServerAddr: serverAddr, SingleUpload: client.ThroughputResult{Error: unsupportedUploadComparison}}
+	}
 	var finalReport *client.SpeedTestReport
 
 	err := r.api.PostNDJSON(ctx, "/api/v1/speedtest", opts, func(line []byte) error {
@@ -275,6 +285,9 @@ func (r *RemoteClient) RunSpeedTest(ctx context.Context, opts client.SpeedTestOp
 		return client.SpeedTestReport{ServerAddr: serverAddr, Cancelled: true}
 	}
 	if finalReport != nil {
+		if opts.CompareUploads && finalReport.MultiUpload == nil && finalReport.Passed() {
+			finalReport.SingleUpload.Error = unsupportedUploadComparison
+		}
 		return *finalReport
 	}
 	return client.SpeedTestReport{
@@ -304,8 +317,7 @@ func (r *RemoteClient) CanRestartDaemon() bool {
 	if daemonExecID == "" {
 		return false
 	}
-	curID := adminapi.CurrentExecID()
-	return curID != "" && daemonExecID == curID
+	return r.localExecID != "" && daemonExecID == r.localExecID
 }
 
 // Shutdown requests a graceful stop (or supervisor restart when restart=true)

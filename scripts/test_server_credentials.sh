@@ -70,6 +70,18 @@ done
   check_service_identity() { :; }
   systemctl() { :; }
   PORT_FLOOR=1024
+  # An existing unit can advertise its host automatically. Exercise a
+  # network-only edit with a non-default bind address and port.
+  sed 's/  -listen :3389 /  -listen 127.0.0.1:8443 /' "$work/default.service" > "$SERVICE_PATH"
+  LISTEN=:8443
+  BBR=1
+  STREAM_IDLE=2h
+  PUBLIC_HOST=""
+  reconfigure_service
+  grep -Fq ' -listen 127.0.0.1:8443 ' "$SERVICE_PATH"
+  grep -q '^  -bbr ' "$SERVICE_PATH"
+  if grep -q ' -public-host' "$SERVICE_PATH"; then exit 1; fi
+  cp "$work/default.service" "$SERVICE_PATH"
   LISTEN=:443
   PUBLIC_HOST=example.net
   STREAM_IDLE=2h
@@ -84,6 +96,10 @@ done
   grep -q '^  -stream-idle 0 ' "$SERVICE_PATH"
   if grep -q '^  -bbr ' "$SERVICE_PATH"; then exit 1; fi
   grep -Fq ' -public-host example.net ' "$SERVICE_PATH"
+  PUBLIC_HOST=""
+  reconfigure_service
+  grep -Fq ' -public-host example.net ' "$SERVICE_PATH"
+  PUBLIC_HOST=example.net
   grep -Fq ' -listen :443 ' "$SERVICE_PATH"
   grep -qx 'AmbientCapabilities=CAP_NET_BIND_SERVICE' "$SERVICE_PATH"
   grep -Fq 'LoadCredential=xrdp-key:' "$SERVICE_PATH"

@@ -335,6 +335,9 @@ func (m Model) renderSpeedTestDrawer(redactor *obs.Redactor, innerW int) string 
 	lines = append(lines, formatThroughputDrawerLine("2. Single DL", rep.SingleDownload, innerW))
 	lines = append(lines, formatThroughputDrawerLine(fmt.Sprintf("3. %d-Stream DL", max(1, rep.MultiStreams)), rep.MultiDownload, innerW))
 	lines = append(lines, formatThroughputDrawerLine("4. Single UL", rep.SingleUpload, innerW))
+	if rep.MultiUpload != nil {
+		lines = append(lines, formatThroughputDrawerLine("5. 4-Stream UL", *rep.MultiUpload, innerW))
+	}
 
 	accent := colorSuccess
 	if rep.Cancelled {
@@ -371,6 +374,7 @@ func (m Model) renderHelpOverlay(innerW int) string {
 		"  l       Toggle log level (info <-> debug)",
 		"  d       Run isolated 5-stage preflight check & open drawer",
 		"  s       Run built-in latency & download/upload speed test",
+		"  S       Compare uploads (adds 5 MB across four requests)",
 		"  e       Export redacted diagnostic bundle JSON (0600)",
 		"  b       Toggle start on boot (OS login service)",
 		"  u       Check for updates / install newer GitHub release",

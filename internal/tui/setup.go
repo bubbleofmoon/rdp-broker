@@ -24,6 +24,7 @@ type SetupOptions struct {
 	LinkPath          string
 	CanInstallService bool
 	ExistingService   bool
+	ServiceSettings   profile.Settings
 	LegacyService     bool
 	Current           profile.Settings
 	Notice            string
@@ -126,7 +127,14 @@ func (m *setupModel) begin(mode profile.Mode) {
 		m.port = "1080"
 		m.pool = transport.DefaultPoolSize
 	}
-	if current := m.options.Current; current.Mode == mode && current.Validate() == nil {
+	current := m.options.Current
+	if mode == profile.Service && m.options.ExistingService && m.options.ServiceSettings.Mode == profile.Service {
+		current = m.options.ServiceSettings
+	}
+	if mode == profile.Service && m.options.ExistingService {
+		current.ManagedService = true
+	}
+	if current.Mode == mode && current.Validate() == nil {
 		m.input = current.Host
 		m.port = strconv.Itoa(current.Port)
 		if current.PoolSize > 0 {
@@ -149,7 +157,9 @@ func (m *setupModel) begin(mode profile.Mode) {
 
 func (m setupModel) settings() profile.Settings {
 	port, _ := strconv.Atoi(m.port)
-	s := profile.Settings{Mode: m.mode, Port: port, PoolSize: m.pool, StreamIdle: m.idle, BBR: m.bbr}
+	s := profile.Settings{Mode: m.mode, Port: port, PoolSize: m.pool, StreamIdle: m.idle, BBR: m.bbr,
+		ManagedService: m.mode == profile.Service && m.options.ExistingService,
+	}
 	if m.mode != profile.Client {
 		s.Host = strings.TrimSpace(m.input)
 	}
@@ -554,6 +564,8 @@ func (m setupModel) layout() screen {
 			}
 			if m.options.ExistingService {
 				title = "Edit the systemd service"
+				placeholder = "Keep current host or auto-detect"
+				hint = "Leave Public host blank to keep the existing setting. The service keeps its bind address."
 			}
 		}
 		field := func(id, text, v, empty string) {
@@ -597,7 +609,7 @@ func (m setupModel) layout() screen {
 			if m.bbr {
 				algo = "BBR"
 			}
-			field("bbr", "TCP control", "‹ "+algo+" ›", "")
+			field("bbr", "TCP control (BBR)", "‹ "+algo+" ›", "")
 			if m.field == "bbr" {
 				hint = "BBR applies only to new server connections. If unavailable, keep the system default."
 			}
@@ -643,7 +655,11 @@ func (m setupModel) layout() screen {
 			if m.options.LegacyService {
 				add("Migrate the previous installation? [y/N]", "", "Keep the current port, certificate and key. This one-time restart disconnects active sessions.", "")
 			} else if m.options.ExistingService {
-				add("Apply "+accent(m.settings().Host)+" on TCP "+m.port+"? [y/N]", "", "Changing service settings restarts the server and disconnects active sessions.", "")
+				host := m.settings().Host
+				if host == "" {
+					host = "unchanged (including automatic detection)"
+				}
+				add("Public host   "+accent(host), "Apply settings on TCP "+m.port+"? [y/N]", "", "Changing service settings restarts the server and disconnects active sessions.", "")
 			} else {
 				add("Serve "+accent(m.settings().Host)+" on TCP "+m.port, "", "Install and enable the systemd service? [y/N]", dim("This requires administrator access. The service stays running after you exit."), "")
 			}

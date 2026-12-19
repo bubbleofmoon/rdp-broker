@@ -22,7 +22,7 @@ Run `rdp-broker` on either device. Press **,** for settings, **u** for a verifie
 
 Personal settings are under `$XDG_CONFIG_HOME/rdp-broker` or `~/.config/rdp-broker` on Linux and `%APPDATA%\rdp-broker` on Windows. The settings file stores the selected mode, address, port and network options. A saved `client.link` and the foreground server's credentials are separate owner-only files. The server reuses its private key and certificate when reopening the same profile. Protect the configuration directory and its backups.
 
-In settings press **Shift+D**, read the warning and press **y** to uninstall. The command-line equivalent is `rdp-broker uninstall`. It asks before removing app-owned startup entries, the program, saved personal settings, the default link and server keys. Links generated with removed keys will stop working. For unattended removal, pass `--yes`. The installer scripts' explicit uninstall switches also remove personal settings. Custom link files outside the application directories and separately installed xrdp packages are left alone.
+In settings press **Shift+D**, read the warning and press **y** to uninstall. The command-line equivalent is `rdp-broker uninstall`. It asks before removing app-owned startup entries, the program, saved personal settings, the default link and server keys. Links generated with removed keys will stop working. For unattended removal, pass `--yes`. The installer scripts' explicit uninstall switches also remove personal settings. The updater's `update-check.json` is removed from the operating system user cache. On Windows this may share a directory with the program. Unrelated cache files, custom links and separately installed xrdp packages stay in place.
 
 ### Upgrade from the split executables
 
@@ -133,7 +133,8 @@ On startup, `rdp-broker server` logs its leaf **cert pin** as `cert_pin=sha256:<
 | `-log-level` | `info` | Structured `log/slog` verbosity (`info` or `debug`) mirrored into the 1,000-entry in-memory log ring buffer |
 | `-doctor` | `false` | Run an isolated, strictly user-triggered 5-stage **preflight check** (`TCP Dial → X.224 CR/CC → uTLS + Cert Pin → Knock + Session Grant`, plus opt-in Stage 5) and exit (`0` on pass, `1` on any stage failure) |
 | `-doctor-target` | `""` | Optional `host:port` target for Stage 5 (`SOCKS5 Target Dial`) during `-doctor` (requires `-doctor`; omitted by default so no third-party traffic or egress ACL hits occur) |
-| `-speedtest` | `false` | Run the built-in 4-phase HTTP/2 latency and download/upload throughput test over the tunnel and exit (`0` on pass, `1` on failure) |
+| `-speedtest` | `false` | Run a manual latency, download and upload test. Exit 0 on success or 1 on failure. |
+| `-speedtest-multi-upload` | `false` | Add a comparison of four independent uploads to `-speedtest`. Adds 5 MB total. Cannot be combined with `-speedtest-no-upload`. |
 | `-speedtest-bytes` | `6000000` | Total bytes in each download phase. The parallel phase divides this budget across four requests. |
 | `-speedtest-dl-url` | `https://speed.cloudflare.com/__down?bytes={bytes}` | Download URL template for `-speedtest` (`{bytes}` placeholder) |
 | `-speedtest-ul-url` | `https://speed.cloudflare.com/__up` | Upload POST URL for `-speedtest` |
@@ -171,7 +172,8 @@ When attached to an interactive terminal (or forced with `-tui=on`, or attached 
 | `r` | Force a clean tunnel reconnect |
 | `l` | Toggle log level (`info` → `debug`) |
 | `d` | Run the isolated 5-stage **preflight check** and open the results drawer (`Esc` closes drawer) |
-| `s` | Run the built-in 4-phase **latency & speed test** overlay (`Esc` cancels while running, or closes when finished) |
+| `s` | Run the normal four-phase speed test. Esc cancels or closes the results. |
+| `Shift+S` | Run **Compare uploads**. Adds a fifth phase with the same upload budget split four ways. |
 | `e` | Export a redacted **diagnostic bundle** JSON to `./rdp-broker-diag-<UTC>.json` (`0600`, respecting privacy mode) |
 | `b` | Toggle start on boot (registers/removes macOS `launchd`, Linux `systemd --user`, or Windows Task Scheduler login service; prompts `y/N` to save `0600` `client.link` if needed) |
 | `u` | Check GitHub Releases for a newer version (`y/N` confirmation; routes through the active local SOCKS5 **tunnel** when connected). Post-update: in `-attach` mode press `R` to stop the daemon for supervisor restart; in foreground mode quit & restart `rdp-broker client`. |
@@ -342,11 +344,22 @@ rdp-broker client \
 
 In **Settings → Edit connection**, set **Pool limit** to 1–16. The client starts with one TCP session and opens more as streams overlap, up to eight by default. The dashboard shows healthy sessions and the limit, including connections on standby. New streams favor empty or less busy sessions. A single established transfer stays on one session. Extra sessions with no streams for five continuous minutes close automatically, leaving one healthy connection. A server accepting 64 sessions can accommodate eight fully expanded default clients or four at the maximum.
 
-**Idle timeout** applies to each application stream. Data in either direction keeps it alive. For intentionally silent SSH sessions, raise the timeout or select **Off** on both ends. The shorter enabled timeout wins. Session keepalives do not reset this timer.
+**Idle timeout** closes an application stream after 30 minutes without data in either direction. For intentionally silent SSH sessions, raise the timeout or select **Off** on both ends. The shorter enabled timeout wins. Session keepalives do not reset it. Once one side finishes writing, the other may keep sending. A separate two-minute stall guard resets with reverse traffic, even when the ordinary idle timeout is disabled.
 
-On a Linux server, **TCP control → BBR** requests BBR on new connections. The service installer also accepts `--bbr`, `--no-bbr` and `--stream-idle 30m`. Reconfiguring a systemd service restarts it after confirmation. Unavailable or restricted BBR leaves the system default in effect and displays a warning. The program does not load kernel modules, grant new privileges or change host-wide queueing or TCP policy. See [Linux TCP socket options](https://man7.org/linux/man-pages/man7/tcp.7.html).
+On a Linux server, open **Actions**, type **BBR** and choose **Settings → Edit the systemd service**. Use ← or → on **TCP control (BBR)** to switch between **System** and **BBR**. Leave **Public host** empty to keep an existing host or automatic detection. Review the port and press **y** to apply. This restarts the managed server and disconnects current sessions. Creating a new link still needs a host. For a foreground server choose **Create a link in this terminal**.
 
-Press **s** to run a speed test. With defaults, the single HTTP download and four independent HTTP downloads each transfer a total of 6 MB, followed by a 5 MB upload. The test has a 60-second budget. Each phase reports how many HTTP connections and underlying TCP sessions delivered data. Compare repeated runs on the same route and server. A gain from parallel transfers does not predict the rate of one file or one browser connection. Use a download URL with `{bytes}` for comparable custom tests.
+The Linux installer accepts `--bbr`, `--no-bbr` and `--stream-idle 30m`. BBR applies to new authenticated connections. If the kernel or account cannot use BBR, the dashboard warns and keeps the system default. The program leaves kernel modules, privileges, queueing and host TCP policy unchanged. See [Linux TCP socket options](https://man7.org/linux/man-pages/man7/tcp.7.html).
+
+Press **s** for normal testing. Press **Shift+S** or select **Actions → Compare uploads** to opt in to a parallel upload. Older background clients must be upgraded first. No extra upload runs automatically.
+
+| Manual test | Download payload | Upload payload | Total payload |
+| --- | ---: | ---: | ---: |
+| **s** | 6 MB once and 6 MB across four requests | 5 MB once | 17 MB |
+| **Shift+S** | Same | 5 MB once and 5 MB across four requests | 22 MB |
+
+The 60-second budget covers the whole run. Figures exclude headers, latency probes and transport overhead. The command-line equivalent uses `-speedtest -speedtest-multi-upload` with your normal client settings. Download URL templates should include `{bytes}`. Each transfer reports distinct HTTP connections and TCP sessions. An upload needs a complete request write and a successful HTTP response. When a transfer fails, its byte count shows local progress and the result has no success rate. The count alone cannot confirm how many bytes the destination stored.
+
+Compare repeated runs on the same route. An improvement with four independent requests does not predict faster transfers on a single established connection.
 
 ### 4. Background operation and updates
 

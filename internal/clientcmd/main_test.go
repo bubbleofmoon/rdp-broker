@@ -2267,3 +2267,22 @@ func writeTestExecutable(t *testing.T, path string) string {
 	}
 	return path
 }
+
+func TestSpeedTestManualUploadComparison(t *testing.T) {
+	base := []string{"-insecure", "-psk", "upload-test-only"}
+	for _, args := range [][]string{{"-speedtest-multi-upload"}, {"-speedtest", "-speedtest-multi-upload", "-speedtest-no-upload"}, {"-daemon", "-speedtest-multi-upload"}} {
+		if _, err := parseClientCLI(append(base, args...), io.Discard); err == nil {
+			t.Fatalf("accepted %v", args)
+		}
+	}
+	for _, extra := range []bool{false, true} {
+		args := append(base, "-speedtest")
+		if extra {
+			args = append(args, "-speedtest-multi-upload")
+		}
+		got, err := parseClientCLI(args, io.Discard)
+		if err != nil || got.SpeedTestOpts.CompareUploads != extra {
+			t.Fatalf("compare %t: %+v %v", extra, got.SpeedTestOpts, err)
+		}
+	}
+}

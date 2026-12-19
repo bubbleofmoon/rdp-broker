@@ -672,3 +672,44 @@ func TestRemoteClientRunSpeedTestStopsOnFirstReportWithoutWaitingForEOF(t *testi
 		t.Fatalf("RunSpeedTest did not return report promptly: %+v", rep)
 	}
 }
+
+func TestRemoteComparisonRejectsOldDaemonAndMissingReport(t *testing.T) {
+	var advertised atomic.Bool
+	var runs atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/v1/status":
+			adminapi.WriteJSON(w, 200, client.ClientStatusSnapshot{State: client.StateConnected, LogLevel: "info", SupportsUploadComparison: advertised.Load()})
+		case "/api/v1/logs":
+			adminapi.WriteJSON(w, 200, []obs.LogEntry{})
+		case "/api/v1/speedtest":
+			runs.Add(1)
+			w.Header().Set("Content-Type", "application/x-ndjson")
+			_ = json.NewEncoder(w).Encode(client.SpeedTestStreamEvent{Type: "report", Report: &client.SpeedTestReport{
+				Latency: client.LatencyResult{ColdTTFB: time.Millisecond}, SingleDownload: client.ThroughputResult{Bytes: 1},
+				MultiDownload: client.ThroughputResult{Bytes: 1}, SingleUpload: client.ThroughputResult{Bytes: 1},
+			}})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+	rc, err := NewRemoteClient(adminapi.ClientConfig{AdminAddr: strings.TrimPrefix(srv.URL, "http://"), Token: "local-test"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rc.Close()
+	for i := range 2 {
+		advertised.Store(i == 1)
+		if err := rc.Sync(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		rep := rc.RunSpeedTest(t.Context(), client.SpeedTestOptions{CompareUploads: true}, nil)
+		if rep.Passed() || !strings.Contains(rep.SingleUpload.Error, "Update") || int(runs.Load()) != i {
+			t.Fatalf("unexpected fallback: runs=%d report=%s", runs.Load(), rep.Format())
+		}
+	}
+	if rep := rc.RunSpeedTest(t.Context(), client.SpeedTestOptions{}, nil); !rep.Passed() {
+		t.Fatalf("ordinary test incompatible with legacy report: %s", rep.Format())
+	}
+}

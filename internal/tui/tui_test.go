@@ -28,6 +28,7 @@ type fakeClient struct {
 	setLogLevelCalls []string
 	preflightCalls   int
 	speedTestCalls   int
+	lastSpeedOptions client.SpeedTestOptions
 	exportCalls      []client.DiagnosticBundleOptions
 
 	reconnectErr         error
@@ -91,9 +92,10 @@ func (f *fakeClient) RunPreflight(_ context.Context, _ client.PreflightOptions) 
 	return f.preflightReport
 }
 
-func (f *fakeClient) RunSpeedTest(ctx context.Context, _ client.SpeedTestOptions, onProgress func(client.SpeedTestProgress)) client.SpeedTestReport {
+func (f *fakeClient) RunSpeedTest(ctx context.Context, opts client.SpeedTestOptions, onProgress func(client.SpeedTestProgress)) client.SpeedTestReport {
 	f.mu.Lock()
 	f.speedTestCalls++
+	f.lastSpeedOptions = opts
 	block := f.speedTestBlock
 	rep := f.speedTestReport
 	progMsg := f.speedTestProgressMsg
@@ -103,7 +105,7 @@ func (f *fakeClient) RunSpeedTest(ctx context.Context, _ client.SpeedTestOptions
 	}
 
 	if onProgress != nil {
-		onProgress(client.SpeedTestProgress{Phase: 1, Total: 4, Message: progMsg})
+		onProgress(client.SpeedTestProgress{Phase: 1, Total: opts.PhaseCount(), Message: progMsg})
 	}
 	if block != nil {
 		select {

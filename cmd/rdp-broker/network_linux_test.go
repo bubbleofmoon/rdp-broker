@@ -20,3 +20,16 @@ func TestServiceNetworkSettings(t *testing.T) {
 		t.Fatal(args)
 	}
 }
+
+func TestServiceAutomaticHostReadback(t *testing.T) {
+	cfg := readUnitSettings([]byte("  -listen 127.0.0.1:8443 \\\n  -bbr \\\n  -stream-idle 2h \\\n"))
+	if err := cfg.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Host != "" || cfg.Port != 8443 || !cfg.BBR || cfg.StreamIdle != "2h" {
+		t.Fatal("auto host settings lost")
+	}
+	if args := serviceNetworkArgs(cfg); slices.Contains(args, "--public-host") || slices.Contains(args, "") {
+		t.Fatal(args)
+	}
+}

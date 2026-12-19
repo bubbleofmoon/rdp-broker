@@ -36,6 +36,7 @@ Press an arrow key or click **Actions**. Type to filter, then press **Enter** to
 | Key | Action |
 | --- | --- |
 | `,` | Edit the link, host, port or [network settings](REFERENCE.md#connection-performance) |
+| `s` / `Shift+S` | Test speed / compare uploads (+5 MB) |
 | `u` | Check for an update and confirm installation |
 | `q` | Detach from a background service or stop a foreground session |
 | `?` | Show shortcuts |

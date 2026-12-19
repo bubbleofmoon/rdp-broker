@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"strings"
 	"testing"
+	"time"
 
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
@@ -213,5 +214,77 @@ func TestSettingsUseLivePoolWhenEditingPort(t *testing.T) {
 	got := options.Result.Settings
 	if cmd == nil || got.Port != 2080 || got.PoolSize != 13 || got.StreamIdle != "0" {
 		t.Fatalf("lost attached settings: %+v", got)
+	}
+}
+
+type restartCounter struct {
+	*fakeAttachClient
+	checks int
+}
+
+func (c *restartCounter) CanRestartDaemon() bool {
+	c.checks++
+	return true
+}
+
+func TestDashboardDefersRestartEligibilityUntilUpdate(t *testing.T) {
+	c := &restartCounter{fakeAttachClient: newFakeAttachClient(client.ClientStatusSnapshot{})}
+	m := NewModel(c, Options{NoUpdateCheck: true})
+	_ = m.View()
+	_ = navigateUI(t, m, tea.KeyRight, "restart", tea.KeyEsc, "R")
+	if c.checks != 0 {
+		t.Fatal("normal renders or navigation checked executable identity")
+	}
+	m.update.phase = updateSucceeded
+	found := navigateUI(t, m, tea.KeyRight, "restart")
+	if !strings.Contains(found.View(), "Restart updated daemon") || c.checks == 0 {
+		t.Fatal("missing restart action after successful update")
+	}
+}
+
+func TestDashboardComparisonIsManual(t *testing.T) {
+	for _, action := range []string{"regular", "shift-s", "click"} {
+		t.Run(action, func(t *testing.T) {
+			c := newFakeClient(client.ClientStatusSnapshot{SupportsUploadComparison: true})
+			r := client.ThroughputResult{Bytes: 5000000, Mbps: 10, MBps: 1.25, HTTPConnections: 1, TunnelSessions: 1}
+			c.speedTestReport = client.SpeedTestReport{Latency: client.LatencyResult{ColdTTFB: time.Millisecond}, SingleDownload: r, MultiDownload: r, SingleUpload: r, MultiStreams: 4}
+			compare := action != "regular"
+			if compare {
+				c.speedTestReport.MultiUpload = &client.ThroughputResult{Bytes: r.Bytes, HTTPConnections: 4, TunnelSessions: 2, Mbps: 20, MBps: 2.5}
+			}
+			var m tea.Model = NewModel(c, Options{NoUpdateCheck: true})
+			m = navigateUI(t, m, tea.WindowSizeMsg{Width: 98, Height: 38}, tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("S"), Paste: true})
+			var key tea.Msg = setupKey("s")
+			if action == "shift-s" {
+				key = setupKey("S")
+			}
+			if action == "click" {
+				m = navigateUI(t, m, tea.KeyRight, "upload")
+				key = pointAt(t, m, "Compare uploads (+5 MB)", tea.MouseButtonLeft)
+			}
+			next, cmd := m.Update(key)
+			if cmd == nil || c.speedTestCalls != 0 {
+				t.Fatal("must wait for explicit action and run asynchronously")
+			}
+			for cmd != nil {
+				msg := cmd()
+				if msg == nil {
+					break
+				}
+				next, cmd = next.Update(msg)
+			}
+			if c.speedTestCalls != 1 || c.lastSpeedOptions.CompareUploads != compare {
+				t.Fatalf("unexpected speed options %+v", c.lastSpeedOptions)
+			}
+			view := next.View()
+			if strings.Contains(view, "5. 4-Stream UL") != compare || compare && !strings.Contains(view, "HTTP 4 · TCP sessions 2") {
+				t.Fatalf("missing or unexpected comparison\n%s", view)
+			}
+		})
+	}
+	legacy := newFakeAttachClient(client.ClientStatusSnapshot{})
+	m := navigateUI(t, NewModel(legacy, Options{NoUpdateCheck: true}), "S")
+	if legacy.speedTestCalls != 0 || !strings.Contains(m.View(), "Update the background client") {
+		t.Fatal("legacy daemon must not start a partial test")
 	}
 }

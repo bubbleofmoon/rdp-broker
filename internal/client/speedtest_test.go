@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/http/httptrace"
 	"net/url"
 	"strconv"
 	"strings"
@@ -157,7 +158,7 @@ func TestMeasureMultiDownloadStopsSpawningOnCancel(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 
-	res := measureDownloads(ctx, srv.Client(), srv.URL, 16, MaxSpeedTestBytes)
+	res := measureTransfers(ctx, srv.Client(), srv.URL, 16, MaxSpeedTestBytes, downloadPayload)
 	if res.Error == "" {
 		t.Fatal("expected error for pre-canceled measureMultiDownload")
 	}
@@ -208,36 +209,49 @@ func TestSpeedTestRejectsOversizedLatencyAndDownloadBodies(t *testing.T) {
 	}))
 	defer dlSrv.Close()
 
-	single := measureDownloads(context.Background(), dlSrv.Client(), dlSrv.URL, 1, dlBudget)
+	single := measureTransfers(context.Background(), dlSrv.Client(), dlSrv.URL, 1, dlBudget, downloadPayload)
 	if single.Error == "" {
 		t.Fatal("measureSingleDownload succeeded when server exceeded budget, want error")
 	}
-	multi := measureDownloads(context.Background(), dlSrv.Client(), dlSrv.URL, 2, dlBudget)
+	multi := measureTransfers(context.Background(), dlSrv.Client(), dlSrv.URL, 2, dlBudget, downloadPayload)
 	if multi.Error == "" {
 		t.Fatal("measureMultiDownload succeeded when server exceeded budget, want error")
 	}
 }
 
-func TestSpeedTestUploadReportsActualBytesOnEarlyResponseAndRejectsOversizedResp(t *testing.T) {
+type uploadReply struct {
+	consume   int64
+	completed bool
+	status    int
+}
+
+func (r uploadReply) RoundTrip(req *http.Request) (*http.Response, error) {
+	defer req.Body.Close()
+	if _, err := io.CopyN(io.Discard, req.Body, r.consume); err != nil {
+		return nil, err
+	}
+	if r.completed {
+		httptrace.ContextClientTrace(req.Context()).WroteRequest(httptrace.WroteRequestInfo{})
+	}
+	return &http.Response{Request: req, StatusCode: r.status, Body: io.NopCloser(strings.NewReader("ok"))}, nil
+}
+
+func TestUploadCompletionAndRateEligibility(t *testing.T) {
+	for _, tc := range []uploadReply{{0, false, 200}, {4096, false, 200}, {4096, true, 200}, {8192, false, 200}, {8192, true, 403}, {8192, true, 200}} {
+		res := measureTransfers(t.Context(), &http.Client{Transport: tc}, "https://upload.example.test", 1, 8192, uploadPayload)
+		report := SpeedTestReport{Latency: LatencyResult{ColdTTFB: time.Millisecond}, SingleDownload: ThroughputResult{Bytes: 1}, MultiDownload: ThroughputResult{Bytes: 1}, SingleUpload: res}
+		ok := tc.consume == 8192 && tc.completed && tc.status == 200
+		if res.Bytes != tc.consume || report.Passed() != ok || (res.Error == "") != ok || (!ok && (res.Mbps != 0 || res.MBps != 0)) {
+			t.Errorf("upload %+v produced %+v", tc, res)
+		}
+		if !ok && !strings.Contains(report.Format(), fmt.Sprintf("%d/8192 bytes", tc.consume)) {
+			t.Fatal("missing partial byte count")
+		}
+	}
+}
+
+func TestSpeedTestUploadRejectsOversizedResponse(t *testing.T) {
 	t.Parallel()
-
-	const uploadSize int64 = 4 << 20 // 4 MiB
-	earlySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		// Respond immediately without reading r.Body and force close.
-		w.Header().Set("Connection", "close")
-		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write([]byte("ok"))
-	}))
-	defer earlySrv.Close()
-
-	res := measureSingleUpload(context.Background(), earlySrv.Client(), earlySrv.URL, uploadSize)
-	if res.Error != "" {
-		t.Fatalf("measureSingleUpload early response unexpected error: %s", res.Error)
-	}
-	if res.Bytes >= uploadSize {
-		t.Fatalf("measureSingleUpload reported %d bytes on early response, want < %d", res.Bytes, uploadSize)
-	}
-
 	oversizedRespSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_, _ = io.Copy(io.Discard, r.Body)
 		w.WriteHeader(http.StatusOK)
@@ -245,9 +259,9 @@ func TestSpeedTestUploadReportsActualBytesOnEarlyResponseAndRejectsOversizedResp
 	}))
 	defer oversizedRespSrv.Close()
 
-	badRes := measureSingleUpload(context.Background(), oversizedRespSrv.Client(), oversizedRespSrv.URL, 1024)
+	badRes := measureTransfers(t.Context(), oversizedRespSrv.Client(), oversizedRespSrv.URL, 1, 1024, uploadPayload)
 	if badRes.Error == "" {
-		t.Fatal("measureSingleUpload succeeded with oversized (>64 KiB) response body, want error")
+		t.Fatal("upload succeeded with oversized (>64 KiB) response body, want error")
 	}
 }
 
@@ -530,7 +544,7 @@ func TestSpeedTestFourDistinctHTTP2Connections(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	for _, count := range []int{1, 4} {
-		result := measureDownloads(ctx, srv.Client(), srv.URL+"/?bytes={bytes}", count, 65539)
+		result := measureTransfers(ctx, srv.Client(), srv.URL+"/?bytes={bytes}", count, 65539, downloadPayload)
 		if result.Error != "" || result.HTTPConnections != count || result.Bytes != 65539 {
 			t.Fatalf("%d independent downloads: %+v", count, result)
 		}
@@ -543,8 +557,115 @@ func TestSpeedTestFourDistinctHTTP2Connections(t *testing.T) {
 func TestSpeedTestFlagsIncompleteDownload(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { _, _ = io.WriteString(w, "short") }))
 	defer srv.Close()
-	res := measureDownloads(context.Background(), srv.Client(), srv.URL+"/?bytes={bytes}", 4, 1024)
+	res := measureTransfers(context.Background(), srv.Client(), srv.URL+"/?bytes={bytes}", 4, 1024, downloadPayload)
 	if res.Error == "" || res.Mbps != 0 {
 		t.Fatalf("incomplete transfer reported a rate: %+v", res)
+	}
+}
+
+func TestUploadComparisonControlsAndRedaction(t *testing.T) {
+	for _, tc := range []struct {
+		options SpeedTestOptions
+		want    int
+	}{
+		{SpeedTestOptions{}, 4}, {SpeedTestOptions{SkipUpload: true}, 3}, {SpeedTestOptions{CompareUploads: true}, 5},
+	} {
+		if err := tc.options.Validate(); err != nil || tc.options.PhaseCount() != tc.want {
+			t.Fatalf("phases %+v: %v", tc, err)
+		}
+	}
+	for _, opts := range []SpeedTestOptions{{SkipUpload: true, CompareUploads: true}, {UploadBytes: 3, CompareUploads: true}} {
+		if err := opts.Validate(); err == nil {
+			t.Fatal("incompatible upload selection accepted")
+		}
+	}
+	defaults := normalizeSpeedTestOptions(SpeedTestOptions{CompareUploads: true})
+	if defaults.UploadBytes != 5000000 || defaults.Timeout != 60*time.Second || defaults.DownloadBytes != 6000000 {
+		t.Fatal("unexpected default comparison budget")
+	}
+	report := SpeedTestReport{
+		Latency:        LatencyResult{ColdTTFB: time.Millisecond},
+		SingleDownload: ThroughputResult{Bytes: 1}, MultiDownload: ThroughputResult{Bytes: 1},
+		SingleUpload: ThroughputResult{Bytes: 100},
+		MultiUpload:  &ThroughputResult{Bytes: 100, Error: "failure with comparison-private-key"},
+	}
+	red := &obs.Redactor{}
+	red.RegisterSecretString("comparison-private-key")
+	if report.Passed() || strings.Contains(report.Redacted(red, false).Format(), "comparison-private-key") || !strings.Contains(report.MultiUpload.Error, "comparison-private-key") {
+		t.Fatal("failed comparison passed, exposed or mutated the original result")
+	}
+	report.MultiUpload.Error = ""
+	if !report.Passed() || !strings.Contains(report.Format(), "5. 4-Stream UL") {
+		t.Fatal("successful upload comparison not shown")
+	}
+	report.MultiUpload.Bytes = 99
+	if report.Passed() {
+		t.Fatal("compared unequal byte budgets")
+	}
+	report.MultiUpload = nil
+	report.SingleUpload.Bytes = 0
+	if report.Passed() {
+		t.Fatal("accepted zero-byte upload")
+	}
+}
+
+func TestUploadComparisonFourDistinctHTTP2Connections(t *testing.T) {
+	var written atomic.Int64
+	var calls atomic.Int32
+	origin := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.ProtoMajor != 2 || r.Method != http.MethodPost {
+			t.Errorf("unexpected protocol or method %s %s", r.Proto, r.Method)
+		}
+		n, err := io.Copy(io.Discard, r.Body)
+		if err != nil || n != r.ContentLength || (n != 16384 && n != 16385) {
+			t.Errorf("wrong request budget: %d/%d, %v", n, r.ContentLength, err)
+		}
+		written.Add(n)
+		calls.Add(1)
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	origin.EnableHTTP2 = true
+	origin.StartTLS()
+	defer origin.Close()
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	r := measureTransfers(ctx, origin.Client(), origin.URL, UploadComparisonStreams, 65539, uploadPayload)
+	if r.Error != "" || r.Bytes != 65539 || written.Load() != 65539 || calls.Load() != 4 || r.HTTPConnections != 4 {
+		t.Fatalf("HTTP/2 upload result %+v, calls=%d total=%d", r, calls.Load(), written.Load())
+	}
+}
+
+func TestUploadComparisonCancellation(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	started := make(chan struct{}, 4)
+	release := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		started <- struct{}{}
+		select {
+		case <-r.Context().Done():
+		case <-release:
+		}
+	}))
+	defer srv.Close()
+	defer close(release)
+	done := make(chan ThroughputResult, 1)
+	go func() { done <- measureTransfers(ctx, srv.Client(), srv.URL, 4, 16384, uploadPayload) }()
+	for range 4 {
+		select {
+		case <-started:
+		case <-time.After(3 * time.Second):
+			t.Fatal("not all four uploads started")
+		}
+	}
+	cancel()
+	select {
+	case result := <-done:
+		if result.Mbps != 0 || result.Error == "" {
+			t.Fatalf("cancellation reported a rate: %+v", result)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("cancel did not join the requests")
 	}
 }

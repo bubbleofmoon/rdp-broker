@@ -60,9 +60,10 @@ type SOCKS5ErrorCounters struct {
 // ClientStatusSnapshot is a thread-safe, point-in-time telemetry snapshot of
 // an rdp-broker client.
 type ClientStatusSnapshot struct {
-	PoolActive int                  `json:"pool_active"`
-	PoolSize   int                  `json:"pool_size"`
-	StreamIdle transport.StreamIdle `json:"stream_idle,omitempty"`
+	SupportsUploadComparison bool                 `json:"supports_upload_comparison,omitempty"`
+	PoolActive               int                  `json:"pool_active"`
+	PoolSize                 int                  `json:"pool_size"`
+	StreamIdle               transport.StreamIdle `json:"stream_idle,omitempty"`
 
 	Version               string                 `json:"version,omitempty"`
 	LogLevel              string                 `json:"log_level,omitempty"`
@@ -214,25 +215,26 @@ func (c *Client) Snapshot() ClientStatusSnapshot {
 	}
 
 	snap := ClientStatusSnapshot{
-		PoolActive:            st.PoolActive,
-		PoolSize:              st.PoolSize,
-		StreamIdle:            c.cfg.StreamIdle,
-		Version:               version.Version,
-		LogLevel:              logLevel,
-		Timestamp:             now,
-		StartedAt:             c.startedAt,
-		ServerAddr:            serverAddr,
-		SOCKSAddr:             socksAddr,
-		AllowNonLoopbackSOCKS: allowNonLoopbackSOCKS,
-		CertPins:              formatCertPins(certPins),
-		Insecure:              insecure,
-		ActiveStreams:         len(streams),
-		TotalStreams:          c.totalStreams.Load(),
-		Streams:               streams,
-		RecentStreams:         recent,
-		BytesTX:               c.bytesTX.Load(),
-		BytesRX:               c.bytesRX.Load(),
-		ReconnectCount:        st.ReconnectCount,
+		SupportsUploadComparison: true,
+		PoolActive:               st.PoolActive,
+		PoolSize:                 st.PoolSize,
+		StreamIdle:               c.cfg.StreamIdle,
+		Version:                  version.Version,
+		LogLevel:                 logLevel,
+		Timestamp:                now,
+		StartedAt:                c.startedAt,
+		ServerAddr:               serverAddr,
+		SOCKSAddr:                socksAddr,
+		AllowNonLoopbackSOCKS:    allowNonLoopbackSOCKS,
+		CertPins:                 formatCertPins(certPins),
+		Insecure:                 insecure,
+		ActiveStreams:            len(streams),
+		TotalStreams:             c.totalStreams.Load(),
+		Streams:                  streams,
+		RecentStreams:            recent,
+		BytesTX:                  c.bytesTX.Load(),
+		BytesRX:                  c.bytesRX.Load(),
+		ReconnectCount:           st.ReconnectCount,
 		SOCKS5Errors: SOCKS5ErrorCounters{
 			Handshake:         c.socksHandshakeErrs.Load(),
 			TargetUnreachable: c.socksTargetErrs.Load(),

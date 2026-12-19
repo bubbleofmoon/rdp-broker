@@ -60,11 +60,17 @@ func dashboard(setup bool, signals <-chan os.Signal) (int, error) {
 	show := setup || d.current.Mode == "" || (legacy && d.current.Mode == profile.Service)
 	fromService := false
 	for {
+		existing := hasService()
+		var serviceSettings profile.Settings
+		if existing {
+			serviceSettings = installedSettings()
+		}
 		session := &tui.SetupSession{Options: tui.SetupOptions{
-			LinkPath: store.LinkPath(), CanInstallService: canInstallService(), ExistingService: hasService(),
-			LegacyService: legacyService(),
-			HasSavedLink:  autostart.New(autostart.Options{}).FindExistingLinkFile() != "",
-			Installed:     isInstalled(), Current: d.current, Editing: d.current.Mode != "", Notice: notice,
+			LinkPath: store.LinkPath(), CanInstallService: canInstallService(), ExistingService: existing,
+			ServiceSettings: serviceSettings,
+			LegacyService:   legacyService(),
+			HasSavedLink:    autostart.New(autostart.Options{}).FindExistingLinkFile() != "",
+			Installed:       isInstalled(), Current: d.current, Editing: d.current.Mode != "", Notice: notice,
 		}}
 		notice = ""
 		if show {
@@ -219,7 +225,7 @@ func (d *desktop) apply(result tui.SetupResult) error {
 		_ = ln.Close()
 	}
 	var resumeClient bool
-	next.ManagedService = d.current.ManagedService
+	next.ManagedService = next.ManagedService || d.current.ManagedService
 	if d.current.Mode == profile.Service && next.Mode != profile.Service && hasService() {
 		if err := manageService("disable", d.signals); err != nil {
 			return err

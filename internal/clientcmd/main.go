@@ -135,6 +135,7 @@ func parseClientInput(args []string, errOut io.Writer, importedLink string) (cli
 	speedULURL := fs.String("speedtest-ul-url", client.DefaultSpeedTestUploadURL, "Upload POST URL for -speedtest")
 	speedLatencyURL := fs.String("speedtest-latency-url", client.DefaultSpeedTestLatencyURL, "Latency probe URL for -speedtest")
 	speedNoUpload := fs.Bool("speedtest-no-upload", false, "Skip upload phase during -speedtest")
+	speedCompareUploads := fs.Bool("speedtest-multi-upload", false, "Compare one upload with four independent uploads (adds 5 MB, requires -speedtest)")
 	diagOut := fs.String("diag-out", "", "Optional file path for redacted diagnostic bundle JSON export")
 	logLevel := fs.String("log-level", "info", "Log verbosity: info or debug")
 	tuiFlag := fs.String("tui", string(tui.ModeAuto), "Interactive CLI TUI mode: auto, on, or off")
@@ -244,7 +245,7 @@ func parseClientInput(args []string, errOut io.Writer, importedLink string) (cli
 			visited,
 			"-speedtest",
 			"speedtest", "speedtest-bytes", "speedtest-dl-url", "speedtest-ul-url",
-			"speedtest-latency-url", "speedtest-no-upload",
+			"speedtest-latency-url", "speedtest-no-upload", "speedtest-multi-upload",
 			"link", "link-file", "psk", "psk-file", "server", "pin", "sni", "insecure",
 			"socks", "socks-allow-non-loopback", "pool", "diag-out", "log-level", "tui",
 		); err != nil {
@@ -266,7 +267,7 @@ func parseClientInput(args []string, errOut io.Writer, importedLink string) (cli
 		return clientCLIOptions{}, errors.New("-doctor-target requires -doctor")
 	}
 	if !*speedTest {
-		for _, flagName := range []string{"speedtest-bytes", "speedtest-dl-url", "speedtest-ul-url", "speedtest-latency-url", "speedtest-no-upload"} {
+		for _, flagName := range []string{"speedtest-bytes", "speedtest-dl-url", "speedtest-ul-url", "speedtest-latency-url", "speedtest-no-upload", "speedtest-multi-upload"} {
 			if visited[flagName] {
 				return clientCLIOptions{}, fmt.Errorf("-%s requires -speedtest", flagName)
 			}
@@ -524,11 +525,12 @@ func parseClientInput(args []string, errOut io.Writer, importedLink string) (cli
 		}
 	}
 	speedOpts := client.SpeedTestOptions{
-		LatencyURL:    *speedLatencyURL,
-		DownloadURL:   *speedDLURL,
-		UploadURL:     *speedULURL,
-		DownloadBytes: *speedBytes,
-		SkipUpload:    *speedNoUpload,
+		LatencyURL:     *speedLatencyURL,
+		DownloadURL:    *speedDLURL,
+		UploadURL:      *speedULURL,
+		DownloadBytes:  *speedBytes,
+		SkipUpload:     *speedNoUpload,
+		CompareUploads: *speedCompareUploads,
 	}
 	if err := speedOpts.Validate(); err != nil {
 		return clientCLIOptions{}, err

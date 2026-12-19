@@ -1260,7 +1260,7 @@ reconfigure_service() {
   [ ! -L "$SERVICE_PATH" ] && [ -f "$SERVICE_PATH" ] &&
     grep -Fq "ExecStart=$BIN_PATH -systemd " "$SERVICE_PATH" &&
     grep -Fxq 'User=rdp-broker-svc' "$SERVICE_PATH" || die "not a managed service unit"
-  validate_unit_arg "--public-host" "$PUBLIC_HOST" 0
+  validate_unit_arg "--public-host" "$PUBLIC_HOST" 1
   old_listen="$(awk '$1=="-listen"{print $2}' "$SERVICE_PATH")"
   old_admin="$(awk '$1=="-admin"{print $2}' "$SERVICE_PATH")"
   [ -n "$old_listen" ] || die "missing service listener"
@@ -1273,14 +1273,14 @@ reconfigure_service() {
   awk -v addr="$listen" -v host="$PUBLIC_HOST" -v caps="$capability" -v bbr="$BBR" -v idle="$STREAM_IDLE" '
     $1=="-listen" {
       print "  -listen " addr " \\"
-      print "  -public-host " host " \\"
+      if (host!="") print "  -public-host " host " \\"
       if (bbr=="1") print "  -bbr \\"
       if (idle!="") print "  -stream-idle " idle " \\"
       next
     }
     $1=="-bbr" && bbr!="" {next}
     $1=="-stream-idle" && idle!="" {next}
-    $1=="-public-host" {next}
+    $1=="-public-host" && host!="" {next}
     /^(AmbientCapabilities|CapabilityBoundingSet)=/ {sub(/=.*/, "=" caps)}
     {print}
   ' "$SERVICE_PATH" > "$tmp_unit"

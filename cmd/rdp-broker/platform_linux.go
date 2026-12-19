@@ -46,7 +46,7 @@ func installedSettings() profile.Settings {
 }
 
 func readUnitSettings(data []byte) profile.Settings {
-	s := profile.Settings{Mode: profile.Service, Port: 3389}
+	s := profile.Settings{Mode: profile.Service, Port: 3389, ManagedService: true}
 	for _, line := range strings.Split(string(data), "\n") {
 		fields := strings.Fields(line)
 		if len(fields) < 2 {
@@ -188,7 +188,11 @@ func serviceNetworkArgs(s profile.Settings) []string {
 	if s.BBR {
 		bbr = "--bbr"
 	}
-	return []string{"--listen", s.Address(), "--public-host", s.Host, bbr, "--stream-idle", s.StreamIdle.String()}
+	args := []string{"--listen", s.Address()}
+	if s.Host != "" {
+		args = append(args, "--public-host", s.Host)
+	}
+	return append(args, bbr, "--stream-idle", s.StreamIdle.String())
 }
 
 func installService(s profile.Settings) error {
@@ -197,6 +201,9 @@ func installService(s profile.Settings) error {
 	}
 	if hasService() {
 		return runInstaller(context.Background(), append([]string{"--reconfigure"}, serviceNetworkArgs(s)...)...)
+	}
+	if s.Host == "" {
+		return errors.New("no existing service, enter a public host to create a link")
 	}
 	if !canInstallService() && !legacyService() {
 		return errors.New("systemd installation is unavailable")

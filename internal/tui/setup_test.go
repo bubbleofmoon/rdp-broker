@@ -1,6 +1,7 @@
 package tui
 
 import (
+	"runtime"
 	"strings"
 	"testing"
 
@@ -107,5 +108,55 @@ func TestDashboardSettingsCancelAndEdit(t *testing.T) {
 	}
 	if s.Result.Settings.Port != 4443 || !s.Result.Save || !model.quitting {
 		t.Fatal("settings were not submitted")
+	}
+}
+
+func TestEditServiceBBRWithoutRequiringPublicHost(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("Linux server setting")
+	}
+	for _, host := range []string{"", "example.test", "[2001:db8::1]:443"} {
+		current := profile.Settings{Mode: profile.Service, Port: 4443, Host: host, StreamIdle: "2h", ManagedService: true}
+		opts := SetupOptions{Editing: true, ExistingService: true, Current: current}
+		enter := tea.KeyMsg{Type: tea.KeyEnter}
+		down := tea.KeyMsg{Type: tea.KeyDown}
+		right := tea.KeyMsg{Type: tea.KeyRight}
+		editor := setupKeys(t, opts, enter)
+		if !strings.Contains(editor.View(), "BBR") || !strings.Contains(editor.View(), "4443") {
+			t.Errorf("missing BBR or original port in editor for %q", host)
+		}
+		reviewed := setupKeys(t, opts, enter, down, down, right, enter)
+		if reviewed.page != review || reviewed.problem != "" || !strings.Contains(reviewed.View(), "restart") {
+			t.Fatalf("review for %q: %s", host, reviewed.problem)
+		}
+		next, cmd := reviewed.Update(enter)
+		if cmd != nil || next.(setupModel).result.Save {
+			t.Fatal("Enter must cancel the restart by default")
+		}
+		next, cmd = reviewed.Update(setupKey("y"))
+		got := next.(setupModel).result
+		if cmd == nil || !got.Save || !got.Settings.BBR || got.Settings.Port != 4443 || got.Settings.Host != host || got.Settings.StreamIdle != "2h" {
+			t.Fatalf("unrelated settings changed for %q: %+v", host, got.Settings)
+		}
+	}
+	empty := setupKeys(t, SetupOptions{CanInstallService: true}, setupKey("2"), tea.KeyMsg{Type: tea.KeyEnter})
+	if empty.page != configure || empty.problem == "" {
+		t.Fatal("new link creation should require a host")
+	}
+}
+
+func TestBBRSearchOpensServerSettings(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("Linux server setting")
+	}
+	m := NewServerModel(newFakeServerBackend(testServerSnapshot(), "test"), Options{Settings: &SetupSession{External: true}})
+	open, _ := m.Update(tea.KeyMsg{Type: tea.KeyDown})
+	found, _ := open.Update(setupKey("bbr"))
+	if !strings.Contains(found.View(), "BBR") {
+		t.Fatal("BBR not discoverable from Actions")
+	}
+	next, cmd := found.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	if cmd == nil || next.(ServerModel).settings.Result.Action != OpenSettings {
+		t.Fatal("did not return to the settings owner")
 	}
 }

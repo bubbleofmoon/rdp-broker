@@ -429,6 +429,10 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				if rep.SingleUpload.Skipped {
 					ulText = "UL skipped"
 				}
+				if rep.MultiUpload != nil {
+					m.setToast(toastInfo, fmt.Sprintf("Upload PASS: 1x %.2f Mbps · 4x %.2f Mbps", rep.SingleUpload.Mbps, rep.MultiUpload.Mbps))
+					break
+				}
 				m.setToast(toastInfo, fmt.Sprintf("Speed test PASS: DL %.2f MB/s (%dx %.2f MB/s), %s",
 					rep.SingleDownload.MBps, max(1, rep.MultiStreams), rep.MultiDownload.MBps, ulText))
 			case rep.Conflict:
@@ -622,7 +626,12 @@ func (m Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			return preflightResultMsg{report: rep}
 		}
 
-	case "s":
+	case "s", "S":
+		options := client.SpeedTestOptions{CompareUploads: msg.String() == "S"}
+		if options.CompareUploads && m.client.AttachMode() && !m.snap.SupportsUploadComparison {
+			m.setToast(toastError, unsupportedUploadComparison)
+			return m, nil
+		}
 		m.showSpeedTest = true
 		m.showPreflight = false
 		m.showHelp = false
@@ -641,7 +650,7 @@ func (m Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		m.speedStartedAt = m.clockNow()
 		m.speedCancel = cancel
 		m.speedEventCh = eventCh
-		m.speedProgress = client.SpeedTestProgress{Phase: 0, Total: 4, Message: "Starting tunnel speed test..."}
+		m.speedProgress = client.SpeedTestProgress{Phase: 0, Total: options.PhaseCount(), Message: "Starting tunnel speed test..."}
 		m.clearNonErrorToast()
 		c := m.client
 		var startOnce sync.Once
@@ -649,7 +658,7 @@ func (m Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			startOnce.Do(func() {
 				go func() {
 					defer close(eventCh)
-					rep := c.RunSpeedTest(runCtx, client.SpeedTestOptions{}, func(p client.SpeedTestProgress) {
+					rep := c.RunSpeedTest(runCtx, options, func(p client.SpeedTestProgress) {
 						select {
 						case eventCh <- speedTestProgressMsg{runID: runID, progress: p}:
 						default:
@@ -701,7 +710,7 @@ func (m Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		})
 
 	case "R":
-		if m.client.AttachMode() && m.client.CanRestartDaemon() && m.update.phase == updateSucceeded {
+		if m.update.phase == updateSucceeded && m.client.AttachMode() && m.client.CanRestartDaemon() {
 			ctx := m.ctx
 			if ctx == nil {
 				ctx = context.Background()

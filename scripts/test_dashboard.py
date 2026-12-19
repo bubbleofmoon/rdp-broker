@@ -217,7 +217,18 @@ def create_and_reopen():
         ui.wait(b"[,] settings")
         ui.click(6, 23)
         ui.wait(b"Type to filter")
-        ui.send(b"\x1b[D")
+        ui.send(b"bbr")
+        ui.wait(b"Actions   1/1")
+        ui.send(b"\r")
+        ui.wait(b"Settings")
+        ui.send(b"\r")
+        ui.wait(b"TCP control (BBR)")
+        ui.send(b"\t\t\x1b[C\r")
+        ui.wait(b"BBR when available")
+        # Enter on the review screen cancels. Return to the same server.
+        ui.send(b"\r")
+        ui.wait(b"Settings")
+        ui.send(b"\x1b")
         ui.wait(b"[,] settings")
         subprocess.run([binary, "-doctor"], check=True, timeout=15,
                        env=dict(os.environ, RDP_BROKER_LINK=copied),

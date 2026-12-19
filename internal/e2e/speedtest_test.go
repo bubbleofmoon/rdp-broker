@@ -7,14 +7,17 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/bubbleofmoon/rdp-broker/internal/adminapi"
 	"github.com/bubbleofmoon/rdp-broker/internal/client"
 	"github.com/bubbleofmoon/rdp-broker/internal/proto"
+	"github.com/bubbleofmoon/rdp-broker/internal/tui"
 )
 
 func TestBuiltInSpeedTestAndConnectionLinkE2E(t *testing.T) {
@@ -96,7 +99,7 @@ func TestBuiltInSpeedTestAndConnectionLinkE2E(t *testing.T) {
 	}, func(p client.SpeedTestProgress) {
 		phases = append(phases, p.Phase)
 	})
-	if !rep.Passed() {
+	if !rep.Passed() || rep.MultiUpload != nil || rep.SingleUpload.HTTPConnections != 1 || rep.SingleUpload.TunnelSessions != 1 {
 		t.Fatalf("expected E2E speedtest to pass:\n%s", rep.Format())
 	}
 	if len(phases) != 4 || rep.SingleDownload.Bytes != 256*1024 || rep.MultiDownload.Bytes != 4*128*1024 || rep.SingleUpload.Bytes != 192*1024 {
@@ -163,6 +166,96 @@ func TestSpeedTestCountsOnlySessionsCarryingDownloads(t *testing.T) {
 				rep.SingleDownload.HTTPConnections != 1 || rep.SingleDownload.TunnelSessions != 1 ||
 				rep.MultiDownload.HTTPConnections != 4 || rep.MultiDownload.TunnelSessions != min(4, limit) {
 				t.Fatalf("expected equal byte totals, one HTTP connection per request and real session counts. %s", rep.Format())
+			}
+		})
+	}
+}
+
+func TestAttachedUploadComparisonUsesEqualTotals(t *testing.T) {
+	logger, _ := newLogger(t)
+	srv := startServer(t, logger, "")
+	const budget = 65539
+	for _, limit := range []int{1, 2, 8} {
+		t.Run(fmt.Sprintf("pool_%d", limit), func(t *testing.T) {
+			var calls atomic.Int32
+			var total atomic.Int64
+			ready := make(chan struct{})
+			origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/ping":
+					w.WriteHeader(http.StatusNoContent)
+				case "/dl":
+					n, err := strconv.Atoi(r.URL.Query().Get("bytes"))
+					if err != nil || n < 1 || n > budget {
+						http.Error(w, "bad size", 400)
+						return
+					}
+					_, _ = w.Write(make([]byte, n))
+				case "/ul":
+					n, err := io.Copy(io.Discard, r.Body)
+					if err != nil || n != r.ContentLength || r.Method != http.MethodPost {
+						t.Errorf("bad upload: %v", err)
+						http.Error(w, "bad request", 400)
+						return
+					}
+					total.Add(n)
+					request := calls.Add(1)
+					if request == 1 {
+						if n != budget {
+							t.Errorf("single request got %d bytes", n)
+						}
+					} else {
+						if n != budget/4 && n != budget/4+1 {
+							t.Errorf("parallel request got %d bytes", n)
+						}
+						if request == 5 {
+							close(ready)
+						}
+						select {
+						case <-ready:
+						case <-r.Context().Done():
+							return
+						}
+					}
+					w.WriteHeader(http.StatusNoContent)
+				default:
+					http.NotFound(w, r)
+				}
+			}))
+			defer origin.Close()
+			state := filepath.Join(t.TempDir(), "state", adminapi.ClientStateFile)
+			local := client.New(client.Config{ServerAddr: srv.Addr().String(), SOCKSAddr: "127.0.0.1:0",
+				PSK: testPSK, Insecure: true, PoolSize: limit, Logger: logger, AdminAddr: "127.0.0.1:0", StateFile: state})
+			if err := local.Start(); err != nil {
+				t.Fatal(err)
+			}
+			defer local.Close()
+			rc, err := tui.NewRemoteClient(adminapi.ClientConfig{StateFile: state})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer rc.Close()
+			ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+			defer cancel()
+			if err := rc.Sync(ctx); err != nil {
+				t.Fatal(err)
+			}
+			if !rc.Snapshot().SupportsUploadComparison {
+				t.Fatal("missing opt-in capability")
+			}
+			opts := client.SpeedTestOptions{LatencyURL: origin.URL + "/ping", DownloadURL: origin.URL + "/dl?bytes={bytes}",
+				UploadURL: origin.URL + "/ul", DownloadBytes: budget, UploadBytes: budget, CompareUploads: true, Timeout: 12 * time.Second}
+			phases := 0
+			rep := rc.RunSpeedTest(ctx, opts, func(p client.SpeedTestProgress) {
+				phases++
+				if p.Phase != phases || p.Total != 5 {
+					t.Errorf("bad progress event %+v", p)
+				}
+			})
+			if !rep.Passed() || phases != 5 || calls.Load() != 5 || total.Load() != 2*budget || rep.SingleUpload.Bytes != budget ||
+				rep.SingleUpload.HTTPConnections != 1 || rep.SingleUpload.TunnelSessions != 1 || rep.MultiUpload == nil ||
+				rep.MultiUpload.HTTPConnections != 4 || rep.MultiUpload.TunnelSessions != min(limit, 4) || rep.MultiUpload.Bytes != budget {
+				t.Fatalf("unexpected report, calls=%d phases=%d total=%d\n%s", calls.Load(), phases, total.Load(), rep.Format())
 			}
 		})
 	}
