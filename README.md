@@ -10,6 +10,8 @@ Create a private connection link on a server you control. Import it on another d
 irm https://github.com/bubbleofmoon/rdp-broker/releases/latest/download/install.ps1 | iex
 ```
 
+If an older Windows dashboard asks for `gh.exe`, rerun the command above once. From v0.6.3, press **u** to update without GitHub CLI.
+
 **Linux** · Bash
 
 ```bash

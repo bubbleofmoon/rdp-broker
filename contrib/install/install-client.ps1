@@ -3,10 +3,10 @@
 Install or uninstall rdp-broker on Windows.
 
 .DESCRIPTION
-Verifies downloaded releases with GitHub CLI (gh) and SHA-256, supports offline -Binary,
+Verifies downloaded releases with PowerShell and the pinned application, supports offline -Binary,
 optionally stores a single-line rdpbroker:// connection link with a protected owner-only
 NTFS DACL, and delegates start-on-boot registration/removal to rdp-broker.exe.
-A missing GitHub CLI is bootstrapped from a SHA-256 pinned release.
+Online installation requires the published install.ps1 with its embedded SHA-256 pin.
 The installer stages executables under LOCALAPPDATA. Staging, installation, and local
 binary paths require directory permissions that prevent replacement by other users.
 
@@ -55,18 +55,18 @@ and remove the installed binary.
 Retained for compatibility. Uninstall removes personal settings by default.
 
 .EXAMPLE
-.\install-client.ps1 -Autostart -Start -AddToPath
+.\install.ps1 -Autostart -Start -AddToPath
 Prompts securely with hidden input if no link exists yet, saves an owner-only client.link,
 registers Task Scheduler autostart, and starts the background daemon.
 
 .EXAMPLE
 $secLink = Read-Host -AsSecureString -Prompt "rdpbroker:// link"
 $env:RDP_BROKER_LINK = (New-Object System.Net.NetworkCredential("", $secLink)).Password
-.\install-client.ps1 -Autostart -Start
+.\install.ps1 -Autostart -Start
 Remove-Item Env:RDP_BROKER_LINK
 
 .EXAMPLE
-Get-Content .\client.link | .\install-client.ps1 -LinkStdin -Autostart
+Get-Content .\client.link | .\install.ps1 -LinkStdin -Autostart
 #>
 param(
     [string]$Version = "latest",
@@ -1369,29 +1369,24 @@ function Invoke-SafeGitHubDownload {
     }
 }
 
-function Get-PrivateVerifier {
-    param([string]$StageDir)
-    $archive = Join-Path $StageDir "gh.zip"
-    $path = Join-Path $StageDir "gh.exe"
-    # cli/cli v2.108.0, gh_2.108.0_checksums.txt
-    $digest = "fbf16c540c4c167fd0b55da15e52cd62ee47a36bdb54e3092583699eff301ef7"
-    Write-Host "[rdp-broker] Preparing the pinned GitHub release verifier..."
-    Invoke-SafeGitHubDownload -Uri "https://github.com/cli/cli/releases/download/v2.108.0/gh_2.108.0_windows_amd64.zip" -OutFile $archive -MaxBytes 33554432 -TotalTimeoutSeconds 180
-    if ((Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash -ine $digest) { throw "GitHub CLI digest mismatch" }
-    Add-Type -AssemblyName System.IO.Compression.FileSystem
-    $zip = [IO.Compression.ZipFile]::OpenRead($archive)
-    try {
-        $entry = $zip.GetEntry("bin/gh.exe")
-        if (-not $entry -or $entry.Length -gt 134217728) { throw "Unexpected GitHub CLI archive" }
-        [IO.Compression.ZipFileExtensions]::ExtractToFile($entry, $path)
-    } finally {
-        $zip.Dispose()
+function Get-ReleasePin {
+    # Stamped in the release build before the installer itself is attested.
+    # Never take this value from the manifest we are about to authenticate.
+    $pin = @{
+        Repo = '@@BROKER_REPOSITORY@@'
+        Tag = '@@BROKER_TAG@@'
+        Hash = '@@BROKER_SHA256@@'
     }
-    return $path
+    if ($pin.Hash -cnotmatch '^[a-f0-9]{64}\z') {
+        throw "This source template has no pinned verifier. Use install.ps1 from a published release or supply -Binary."
+    }
+    Assert-ValidGitHubReleaseParams -RepoSlug $pin.Repo -TagVersion $pin.Tag
+    if ($pin.Tag -ceq "latest") { throw "A pinned verifier needs an exact release tag" }
+    return $pin
 }
 
-function Get-CheckedAsset {
-    param([string]$Asset, [string]$Manifest, [string]$BaseUrl, [string]$Destination)
+function Get-ReleaseDigest {
+    param([string]$Asset, [string]$Manifest)
     $expected = $null
     foreach ($line in Get-Content -LiteralPath $Manifest) {
         if ($line -match '^\s*([0-9a-fA-F]{64})\s+\*?(\S+)\s*$') {
@@ -1403,11 +1398,15 @@ function Get-CheckedAsset {
         }
     }
     if (-not $expected) { throw "Checksum entry for $Asset not found in SHA256SUMS.txt" }
+    return $expected
+}
+
+function Get-CheckedAsset {
+    param([string]$Asset, [string]$Expected, [string]$BaseUrl, [string]$Destination)
     Write-Host "[rdp-broker] Downloading $Asset..."
     Invoke-SafeGitHubDownload -Uri "$BaseUrl/$Asset" -OutFile $Destination -MaxBytes 134217728 -TotalTimeoutSeconds 300
     $actual = (Get-FileHash -LiteralPath $Destination -Algorithm SHA256).Hash.ToLowerInvariant()
-    if ($actual -ne $expected) { throw "SHA-256 mismatch for $Asset (got $actual, want $expected)" }
-    return $expected
+    if ($actual -cne $Expected) { throw "SHA-256 mismatch for $Asset (got $actual, want $Expected)" }
 }
 
 function Get-LauncherVersion {
@@ -1472,6 +1471,53 @@ function Write-InstallRecord {
     }
 }
 
+function Invoke-ReleaseVerification {
+    param(
+        [string]$RepoSlug,
+        [string]$TagVersion,
+        [string]$StageDir,
+        [string]$VerifierPath,
+        [string]$CurrentUserSid,
+        [string]$PinnedHash
+    )
+    # Keep the verified file open without write or delete sharing across
+    # process creation. Only the two validated names enter the argument list.
+    Assert-SafeWindowsExecutable -ExePath $VerifierPath -CurrentUserSid $CurrentUserSid -Purpose "pinned verifier"
+    $file = [IO.File]::OpenRead($VerifierPath)
+    try {
+        if ((Get-FileHash -InputStream $file -Algorithm SHA256).Hash -ine $PinnedHash) {
+            throw "Pinned verifier SHA-256 mismatch. Download the official install.ps1 again."
+        }
+        $start = [Diagnostics.ProcessStartInfo]::new()
+        $start.FileName = $VerifierPath
+        $start.WorkingDirectory = $StageDir
+        $start.Arguments = "-verify-release $RepoSlug $TagVersion"
+        $start.UseShellExecute = $false
+        $start.CreateNoWindow = $true
+        $start.RedirectStandardInput = $true
+        $start.RedirectStandardError = $true
+        foreach ($key in @($start.EnvironmentVariables.Keys)) {
+            if ($key -like "RDP_BROKER_*") { $start.EnvironmentVariables.Remove($key) }
+        }
+        $verifier = [Diagnostics.Process]::Start($start)
+        try {
+            $verifier.StandardInput.Close()
+            $diagnostic = $verifier.StandardError.ReadToEndAsync()
+            if (-not $verifier.WaitForExit(60000)) {
+                $verifier.Kill()
+                throw "Release attestation verification timed out"
+            }
+            if ($verifier.ExitCode -ne 0) {
+                throw "Release attestation verification failed for $RepoSlug $TagVersion. $($diagnostic.Result.Trim())"
+            }
+        } finally {
+            $verifier.Dispose()
+        }
+    } finally {
+        $file.Dispose()
+    }
+}
+
 function Get-VerifiedClientRelease {
     param(
         [string]$RepoSlug,
@@ -1479,55 +1525,43 @@ function Get-VerifiedClientRelease {
         [string]$StageDir,
         [string]$OutFile,
         [string]$CurrentUserSid,
-        [string]$LauncherFile
+        [Parameter(Mandatory = $true)][string]$LauncherFile
     )
     Assert-ValidGitHubReleaseParams -RepoSlug $RepoSlug -TagVersion $TagVersion
-    $gh = Get-Command -Name gh.exe -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
-    $verifierPath = if ($gh) { $gh.Source } else { Get-PrivateVerifier -StageDir $StageDir }
-    $null = Test-SafeWindowsDirChain -DirPath (Split-Path -Parent $verifierPath) -CurrentUserSid $CurrentUserSid -Purpose "GitHub CLI directory"
-    Assert-SafeWindowsExecutable -ExePath $verifierPath -CurrentUserSid $CurrentUserSid -Purpose "GitHub CLI"
-
+    $pin = Get-ReleasePin
+    $null = Test-SafeWindowsDirChain -DirPath $StageDir -CurrentUserSid $CurrentUserSid -Purpose "verifier directory" -RejectRootLeaf $true
     # Windows ARM64 runs the amd64 release via x64 emulation.
     $asset = "rdp-broker-windows-amd64.exe"
+    $launcher = "rdp-broker-background-windows-amd64.exe"
     $baseUrl = "https://github.com/$RepoSlug/releases/download/$TagVersion"
     $sumsPath = Join-Path $StageDir "SHA256SUMS.txt"
     Invoke-SafeGitHubDownload -Uri "$baseUrl/SHA256SUMS.txt" -OutFile $sumsPath -MaxBytes 1048576 -TotalTimeoutSeconds 60
     Invoke-SafeGitHubDownload -Uri "$baseUrl/SHA256SUMS.txt.sigstore.json" -OutFile "$sumsPath.sigstore.json" -MaxBytes 1048576 -TotalTimeoutSeconds 60
 
-    # Use fixed filenames in the private directory. Only the validated slug
-    # and version vary in the native argument string on PowerShell 5.1.
-    $start = [Diagnostics.ProcessStartInfo]::new()
-    $start.FileName = $verifierPath
-    $start.WorkingDirectory = $StageDir
-    $start.Arguments = "attestation verify SHA256SUMS.txt --bundle SHA256SUMS.txt.sigstore.json --repo $RepoSlug --signer-workflow $RepoSlug/.github/workflows/release.yml --source-ref refs/tags/$TagVersion --deny-self-hosted-runners"
-    $start.UseShellExecute = $false
-    $start.CreateNoWindow = $true
-    $start.RedirectStandardInput = $true
-    foreach ($key in @($start.EnvironmentVariables.Keys)) {
-        if ($key -like "RDP_BROKER_*") { $start.EnvironmentVariables.Remove($key) }
-    }
-    $start.EnvironmentVariables["GH_HOST"] = "github.com"
-    $start.EnvironmentVariables["GH_PROMPT_DISABLED"] = "1"
-    $start.EnvironmentVariables["GH_NO_UPDATE_NOTIFIER"] = "1"
-    $verifier = [Diagnostics.Process]::Start($start)
-    try {
-        $verifier.StandardInput.Close()
-        if (-not $verifier.WaitForExit(60000)) {
-            $verifier.Kill()
-            throw "Release attestation verification timed out"
-        }
-        if ($verifier.ExitCode -ne 0) {
-            throw "Release attestation verification failed for $RepoSlug $TagVersion (check the signature and gh version)"
-        }
-    } finally {
-        $verifier.Dispose()
-    }
+    # Normally the application doubles as the verifier and is downloaded once.
+    # A saved installer targeting another release must still run its own pin.
+    $sameRelease = $pin.Repo -ceq $RepoSlug -and $pin.Tag -ceq $TagVersion
+    $verifierPath = if ($sameRelease) { $OutFile } else { Join-Path $StageDir "verifier.exe" }
+    $verifierUrl = "https://github.com/$($pin.Repo)/releases/download/$($pin.Tag)/$asset"
+    Write-Host "[rdp-broker] Downloading and verifying $asset..."
+    Invoke-SafeGitHubDownload -Uri $verifierUrl -OutFile $verifierPath -MaxBytes 134217728 -TotalTimeoutSeconds 300
 
-    $digest = Get-CheckedAsset -Asset $asset -Manifest $sumsPath -BaseUrl $baseUrl -Destination $OutFile
-    if ($LauncherFile) {
-        $null = Get-CheckedAsset -Asset "rdp-broker-background-windows-amd64.exe" -Manifest $sumsPath -BaseUrl $baseUrl -Destination $LauncherFile
+    # The parser must see exactly the bytes authenticated by the verifier.
+    $manifest = [IO.File]::OpenRead($sumsPath)
+    try {
+        Invoke-ReleaseVerification -RepoSlug $RepoSlug -TagVersion $TagVersion -StageDir $StageDir -VerifierPath $verifierPath -CurrentUserSid $CurrentUserSid -PinnedHash $pin.Hash
+        $digest = Get-ReleaseDigest -Asset $asset -Manifest $sumsPath
+        $launcherDigest = Get-ReleaseDigest -Asset $launcher -Manifest $sumsPath
+    } finally {
+        $manifest.Dispose()
     }
-    return $digest
+    if ($sameRelease) {
+        if ($digest -cne $pin.Hash) { throw "Signed manifest disagrees with the pinned application SHA-256" }
+    } else {
+        Get-CheckedAsset -Asset $asset -Expected $digest -BaseUrl $baseUrl -Destination $OutFile
+    }
+    Get-CheckedAsset -Asset $launcher -Expected $launcherDigest -BaseUrl $baseUrl -Destination $LauncherFile
+    return @{ App = $digest; Launcher = $launcherDigest }
 }
 
 function Resolve-LatestTag {
@@ -1661,6 +1695,7 @@ if ($Uninstall) {
             $env:Path = ($env:Path -split ';' | Where-Object { $_ -ine $InstallDir }) -join ';'
             Remove-Item -LiteralPath $pathMarker -Force
         }
+        # Clean up only a legacy private verifier on uninstall.
         if (Test-Path -LiteralPath $toolDir) {
             $null = Test-SafeWindowsDirChain -DirPath $toolDir -CurrentUserSid $currentSid -Purpose "verifier directory" -RejectRootLeaf $true
             $privateTool = Join-Path $toolDir "gh.exe"
@@ -1715,10 +1750,11 @@ if ($missingTmpDirs.Count -ne 1) {
 New-ProtectedOwnerOnlyDir -Path $tmpDir -OwnerSid $currentSid
 $tmpExe = Join-Path $tmpDir "rdp-broker.exe"
 $tmpLauncher = Join-Path $tmpDir "rdp-broker-background.exe"
+$appGuard = $null
+$launcherGuard = $null
 
 try {
     $tag = $Version
-    $expectedHash = ""
     if (-not [string]::IsNullOrWhiteSpace($resolvedBinary)) {
         $missingSourceDirs = Test-SafeWindowsDirChain -DirPath (Split-Path -Parent $resolvedBinary) -CurrentUserSid $currentSid -Purpose "local binary directory" -RejectRootLeaf $true
         if ($missingSourceDirs.Count -ne 0) {
@@ -1729,25 +1765,30 @@ try {
         Assert-SafeWindowsExecutable -ExePath $sourceLauncher -CurrentUserSid $currentSid -Purpose "local background launcher"
         Copy-Item -LiteralPath $sourceLauncher -Destination $tmpLauncher
         Copy-Item -Force -LiteralPath $resolvedBinary -Destination $tmpExe
-        $expectedHash = (Get-FileHash -LiteralPath $tmpExe -Algorithm SHA256).Hash.ToLowerInvariant()
+        $digests = @{
+            App = (Get-FileHash -LiteralPath $resolvedBinary -Algorithm SHA256).Hash
+            Launcher = (Get-FileHash -LiteralPath $sourceLauncher -Algorithm SHA256).Hash
+        }
     } else {
         if ($tag -ceq "latest") {
             Write-Host "[rdp-broker] Resolving latest release from github.com/$Repo..."
             $tag = Resolve-LatestTag -RepoSlug $Repo
         }
-        $expectedHash = Get-VerifiedClientRelease -RepoSlug $Repo -TagVersion $tag -StageDir $tmpDir -OutFile $tmpExe -CurrentUserSid $currentSid -LauncherFile $tmpLauncher
+        $digests = Get-VerifiedClientRelease -RepoSlug $Repo -TagVersion $tag -StageDir $tmpDir -OutFile $tmpExe -CurrentUserSid $currentSid -LauncherFile $tmpLauncher
     }
 
     if (Test-IsReparsePoint -Path $tmpExe) {
         throw "Refusing staged symlink or reparse point: $tmpExe"
     }
     Assert-SafeWindowsExecutable -ExePath $tmpExe -CurrentUserSid $currentSid -Purpose "staged client binary"
-    $preExecHash = (Get-FileHash -LiteralPath $tmpExe -Algorithm SHA256).Hash.ToLowerInvariant()
-    if ($preExecHash -ne $expectedHash) {
-        throw "Staged binary SHA-256 changed before verification (got $preExecHash, want $expectedHash)"
-    }
-
     Assert-SafeWindowsExecutable -ExePath $tmpLauncher -CurrentUserSid $currentSid -Purpose "staged background launcher"
+    # Keep both verified images read-only through their version probes and copies.
+    $appGuard = [IO.File]::OpenRead($tmpExe)
+    $launcherGuard = [IO.File]::OpenRead($tmpLauncher)
+    if ((Get-FileHash -InputStream $appGuard -Algorithm SHA256).Hash -ine $digests.App -or
+        (Get-FileHash -InputStream $launcherGuard -Algorithm SHA256).Hash -ine $digests.Launcher) {
+        throw "Staged application or launcher SHA-256 changed before verification"
+    }
     $launcherVersion = Get-LauncherVersion -Path $tmpLauncher
     $rawVer = @(& $tmpExe -version)
     if ($LASTEXITCODE -ne 0) {
@@ -1770,10 +1811,6 @@ try {
     }
     if (Test-IsReparsePoint -Path $tmpExe) {
         throw "Refusing staged symlink or reparse point before install: $tmpExe"
-    }
-    $preCopyHash = (Get-FileHash -LiteralPath $tmpExe -Algorithm SHA256).Hash.ToLowerInvariant()
-    if ($preCopyHash -ne $expectedHash) {
-        throw "Staged binary SHA-256 changed before copy (got $preCopyHash, want $expectedHash)"
     }
     $missingInstallDirs = Test-SafeWindowsDirChain -DirPath $InstallDir -CurrentUserSid $currentSid -Purpose "install directory" -RejectRootLeaf $true
 
@@ -1804,18 +1841,15 @@ try {
     }
 
     Install-VerifiedTool -Source $tmpLauncher -Destination $launcherExe -CurrentUserSid $currentSid -StageDir $tmpDir
-    $privateVerifier = Join-Path $tmpDir "gh.exe"
-    if (Test-Path -LiteralPath $privateVerifier -PathType Leaf) {
-        if (-not (Test-Path -LiteralPath $toolDir)) { New-ProtectedOwnerOnlyDir -Path $toolDir -OwnerSid $currentSid }
-        $null = Test-SafeWindowsDirChain -DirPath $toolDir -CurrentUserSid $currentSid -Purpose "verifier directory" -RejectRootLeaf $true
-        Install-VerifiedTool -Source $privateVerifier -Destination (Join-Path $toolDir "gh.exe") -CurrentUserSid $currentSid -StageDir $tmpDir
-    }
     $stageExe = Join-Path $InstallDir (".rdp-broker." + [guid]::NewGuid().ToString("N") + ".tmp")
     $winStageExe = ConvertTo-WinLongPath -Path $stageExe
     $winTmpExe = ConvertTo-WinLongPath -Path $tmpExe
     try {
-        [System.IO.File]::Copy($winTmpExe, $winStageExe, $true)
+        [System.IO.File]::Copy($winTmpExe, $winStageExe, $false)
         Assert-SafeWindowsExecutable -ExePath $winStageExe -CurrentUserSid $currentSid -Purpose "staged install executable"
+        if ((Get-FileHash -LiteralPath $stageExe -Algorithm SHA256).Hash -ine $digests.App) {
+            throw "Staged application SHA-256 changed while copying"
+        }
         if (Test-IsReparsePoint -Path $winTargetExe) {
             throw "Refusing to overwrite symlink or reparse-point binary: $targetExe"
         }
@@ -1833,6 +1867,8 @@ try {
     Write-Host "[rdp-broker] Installed $targetExe ($verOut)"
 }
 finally {
+    if ($launcherGuard) { $launcherGuard.Dispose() }
+    if ($appGuard) { $appGuard.Dispose() }
     if (Test-Path -LiteralPath $tmpDir) {
         Remove-Item -Recurse -Force -ErrorAction SilentlyContinue -LiteralPath $tmpDir
     }

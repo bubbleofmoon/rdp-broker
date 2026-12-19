@@ -1,13 +1,15 @@
-# Invoked by smoke.ps1 with a private directory and its local gh.exe fixture.
+# Invoked by smoke.ps1 with a private directory and a local application fixture.
 param(
     [Parameter(Mandatory = $true)][string]$Installer,
     [Parameter(Mandatory = $true)][string]$StageRoot
 )
 $ErrorActionPreference = "Stop"
-$expectedCLI = Join-Path $StageRoot "shim\gh.exe"
-if ((Get-Command gh.exe -CommandType Application | Select-Object -First 1).Source -ine $expectedCLI) {
-    throw "Test verifier must be first on PATH"
-}
+$fixtureApp = Join-Path $StageRoot "shim\pinned-app.exe"
+$fixtureHash = (Get-FileHash -LiteralPath $fixtureApp -Algorithm SHA256).Hash.ToLowerInvariant()
+$fixtureAsset = "rdp-broker-windows-amd64.exe"
+$fixtureLauncher = "rdp-broker-background-windows-amd64.exe"
+$sid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+
 # Load definitions only. Replace all network I/O with local responses.
 $parseErrors = $null
 $ast = [Management.Automation.Language.Parser]::ParseFile($Installer, [ref]$null, [ref]$parseErrors)
@@ -15,56 +17,105 @@ if ($parseErrors) { throw "Cannot parse installer" }
 foreach ($statement in $ast.EndBlock.Statements) {
     if ($statement -is [Management.Automation.Language.FunctionDefinitionAst] -and $statement.Name -ne "Invoke-SafeGitHubDownload") {
         . ([scriptblock]::Create($statement.Extent.Text))
+        if ($statement.Name -eq "Get-ReleasePin") { $pinTemplate = $statement.Extent.Text }
     }
+}
+try {
+    $null = Get-ReleasePin
+    throw "Unstamped source accepted"
+} catch {
+    if ($_.Exception.Message -notlike "*template has no pinned verifier*") { throw }
 }
 
 function Invoke-SafeGitHubDownload {
     param([string]$Uri, [string]$OutFile, [int]$MaxBytes, [int]$TotalTimeoutSeconds)
     $url = "https://github.com/example/project/releases/download/v1.2.3"
-    if ($Uri -ceq "$url/$fixtureAsset") {
-        if ($MaxBytes -ne 134217728 -or $TotalTimeoutSeconds -ne 300) { throw "Unexpected asset limits" }
-        Copy-Item -LiteralPath $expectedCLI -Destination $OutFile
-        if ($scenario -eq "mismatch") { [IO.File]::AppendAllText($OutFile, "changed") }
+    $downloads.Add($Uri)
+    if ($Uri -ceq "$url/SHA256SUMS.txt" -or $Uri -ceq "$url/SHA256SUMS.txt.sigstore.json") {
+        if ($MaxBytes -ne 1048576 -or $TotalTimeoutSeconds -ne 60) { throw "Unexpected metadata limits" }
+        if ($Uri -ceq "$url/SHA256SUMS.txt") {
+            $hash = if ($scenario -eq "conflict") { '0' * 64 } else { $fixtureHash }
+            $line = "$hash  $fixtureAsset" + [char]10 + "$fixtureHash  $fixtureLauncher" + [char]10
+            if ($scenario -eq "duplicate") { $line += "$fixtureHash  *./$fixtureAsset" + [char]10 }
+            [IO.File]::WriteAllText($OutFile, $line)
+        } else {
+            if ($scenario -eq "missing") { throw "Missing fixture bundle" }
+            $sums = Join-Path $caseDir "SHA256SUMS.txt"
+            [IO.File]::WriteAllText($OutFile, (Get-FileHash -LiteralPath $sums -Algorithm SHA256).Hash.ToLowerInvariant())
+            if ($scenario -eq "changed") { [IO.File]::AppendAllText($sums, "changed") }
+        }
         return
     }
-    if ($MaxBytes -ne 1048576 -or $TotalTimeoutSeconds -ne 60) { throw "Unexpected metadata limits" }
-    if ($Uri -ceq "$url/SHA256SUMS.txt") {
-        $line = "$fixtureHash  $fixtureAsset" + [char]10
-        if ($scenario -eq "duplicate") { $line += "$fixtureHash  *./$fixtureAsset" + [char]10 }
-        [IO.File]::WriteAllText($OutFile, $line)
-    } elseif ($Uri -ceq "$url/SHA256SUMS.txt.sigstore.json") {
-        if ($scenario -eq "missing") { throw "Missing fixture bundle" }
-        $manifest = Join-Path $caseDir "SHA256SUMS.txt"
-        [IO.File]::WriteAllText($OutFile, (Get-FileHash -LiteralPath $manifest -Algorithm SHA256).Hash.ToLowerInvariant())
-        if ($scenario -eq "changed") { [IO.File]::AppendAllText($manifest, "changed") }
-    } else {
-        throw "Unexpected release fixture URL"
+    if ($MaxBytes -ne 134217728 -or $TotalTimeoutSeconds -ne 300) { throw "Unexpected asset limits" }
+    if ($Uri -cnotin @("$url/$fixtureAsset", "$url/$fixtureLauncher", "https://github.com/example/project/releases/download/$pinTag/$fixtureAsset")) {
+        throw "Unexpected release fixture URL $Uri"
+    }
+    if ($OutFile -ceq $launcherPath -and -not (Test-Path -LiteralPath $marker)) { throw "Launcher downloaded before verification" }
+    Copy-Item -LiteralPath $fixtureApp -Destination $OutFile
+    if (($scenario -in @("mismatch", "bad-target") -and $OutFile -ceq $candidate) -or
+        ($scenario -eq "bad-launcher" -and $OutFile -ceq $launcherPath)) {
+        [IO.File]::AppendAllText($OutFile, "changed")
     }
 }
 
-$sid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
-$fixtureAsset = "rdp-broker-windows-amd64.exe"
-$fixtureHash = (Get-FileHash -LiteralPath $expectedCLI -Algorithm SHA256).Hash.ToLowerInvariant()
 $errorsByCase = @{
     missing = "Missing fixture bundle"
     changed = "Release attestation verification failed"
     duplicate = "Duplicate checksum"
-    mismatch = "SHA-256 mismatch"
+    mismatch = "Pinned verifier SHA-256 mismatch"
+    conflict = "Signed manifest disagrees"
+    "bad-launcher" = "SHA-256 mismatch"
+    "bad-target" = "SHA-256 mismatch"
 }
-foreach ($scenario in @("valid", "missing", "changed", "duplicate", "mismatch")) {
-    $caseDir = Join-Path $StageRoot ("release " + $PSVersionTable.PSEdition + " " + $scenario)
-    New-Item -ItemType Directory -Path $caseDir | Out-Null
-    $candidate = Join-Path $caseDir "candidate.exe"
+
+$savedFixturePath = $env:Path
+try {
+    $env:Path = "$env:windir\System32;$env:windir\System32\WindowsPowerShell\v1.0"
+    if (Get-Command gh.exe -CommandType Application -ErrorAction SilentlyContinue) { throw "Expected a clean PATH" }
+
+    # Exercise the compiled CLI and its real trust roots before a release is
+    # tagged. The local overlays below cover execution order and downloads.
+    $nativeApp = Join-Path $StageRoot "src\rdp-broker.exe"
+    $nativePin = (Get-FileHash -LiteralPath $nativeApp -Algorithm SHA256).Hash
+    $signedDir = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot "..\internal\releaseverify\testdata\v0.6.2")).Path
+    Invoke-ReleaseVerification -RepoSlug "bubbleofmoon/rdp-broker" -TagVersion "v0.6.2" -StageDir $signedDir -VerifierPath $nativeApp -CurrentUserSid $sid -PinnedHash $nativePin
     try {
-        $hash = Get-VerifiedClientRelease -RepoSlug "example/project" -TagVersion "v1.2.3" -StageDir $caseDir -OutFile $candidate -CurrentUserSid $sid
+        Invoke-ReleaseVerification -RepoSlug "bubbleofmoon/rdp-broker" -TagVersion "v0.6.3" -StageDir $signedDir -VerifierPath $nativeApp -CurrentUserSid $sid -PinnedHash $nativePin
+        throw "Verifier accepted another release's signature"
     } catch {
-        if ($scenario -eq "valid" -or $_.Exception.Message -notlike "$($errorsByCase[$scenario])*") { throw }
-        if ($scenario -ne "mismatch" -and (Test-Path -LiteralPath $candidate)) {
-            throw "Downloaded a binary after rejecting the release manifest"
+        if ($_.Exception.Message -notlike "Release attestation verification failed*") { throw }
+    }
+
+    foreach ($scenario in @("valid", "other-release") + @($errorsByCase.Keys)) {
+        $other = $scenario -in @("other-release", "bad-target")
+        $pinTag = if ($other) { "v1.2.4" } else { "v1.2.3" }
+        $stamped = $pinTemplate.Replace("@@BROKER_REPOSITORY@@", "example/project").Replace("@@BROKER_TAG@@", $pinTag).Replace("@@BROKER_SHA256@@", $fixtureHash)
+        . ([scriptblock]::Create($stamped))
+        $downloads = [Collections.Generic.List[string]]::new()
+        $caseDir = Join-Path $StageRoot ("release " + $PSVersionTable.PSEdition + " " + $scenario)
+        New-Item -ItemType Directory -Path $caseDir | Out-Null
+        $candidate = Join-Path $caseDir "candidate.exe"
+        $launcherPath = Join-Path $caseDir "launcher.exe"
+        $marker = Join-Path $caseDir "verifier-ran"
+        try {
+            $digests = Get-VerifiedClientRelease -RepoSlug "example/project" -TagVersion "v1.2.3" -StageDir $caseDir -OutFile $candidate -CurrentUserSid $sid -LauncherFile $launcherPath
+        } catch {
+            if (-not $errorsByCase.ContainsKey($scenario) -or $_.Exception.Message -notlike "$($errorsByCase[$scenario])*") { throw }
+            if ($scenario -in @("missing", "mismatch") -and (Test-Path -LiteralPath $marker)) {
+                throw "Executed the application without a valid pin and evidence"
+            }
+            if ($scenario -ne "bad-launcher" -and (Test-Path -LiteralPath $launcherPath)) {
+                throw "Downloaded the launcher after rejecting the release"
+            }
+            continue
         }
-        continue
+        $expectedDownloads = if ($other) { 5 } else { 4 }
+        $expectedVerifier = if ($other) { "verifier.exe" } else { "candidate.exe" }
+        if ($errorsByCase.ContainsKey($scenario) -or $digests.App -cne $fixtureHash -or $digests.Launcher -cne $fixtureHash -or $downloads.Count -ne $expectedDownloads -or
+            [IO.File]::ReadAllText($marker) -cne $expectedVerifier -or -not (Test-Path -LiteralPath $launcherPath)) {
+            throw "Unexpected verification result for $scenario"
+        }
     }
-    if ($scenario -ne "valid" -or $hash -cne $fixtureHash) {
-        throw "Unexpected verification result for $scenario"
-    }
+} finally {
+    $env:Path = $savedFixturePath
 }

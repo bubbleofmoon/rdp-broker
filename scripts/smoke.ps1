@@ -339,9 +339,11 @@ var win11CR = []byte{
 }
 
 func main() {
-	if strings.EqualFold(filepath.Base(os.Args[0]), "gh.exe") {
-		const expected = "attestation verify SHA256SUMS.txt --bundle SHA256SUMS.txt.sigstore.json --repo example/project --signer-workflow example/project/.github/workflows/release.yml --source-ref refs/tags/v1.2.3 --deny-self-hosted-runners"
-		if len(os.Args) != 13 || strings.Join(os.Args[1:], " ") != expected || os.Getenv("RDP_BROKER_LINK") != "" || os.Getenv("RDP_BROKER_PSK") != "" {
+	if len(os.Args) > 1 && os.Args[1] == "-verify-release" {
+		if err := os.WriteFile("verifier-ran", []byte(filepath.Base(os.Args[0])), 0o600); err != nil {
+			os.Exit(1)
+		}
+		if len(os.Args) != 4 || os.Args[2] != "example/project" || os.Args[3] != "v1.2.3" || os.Getenv("RDP_BROKER_LINK") != "" || os.Getenv("RDP_BROKER_PSK") != "" {
 			os.Exit(2)
 		}
 		manifest, err := os.ReadFile("SHA256SUMS.txt")
@@ -1307,7 +1309,7 @@ func runSchtasksShim() {
     Set-OwnerOnlyWinFileAcl -Path $smokeSafeBin
     Set-OwnerOnlyWinFileAcl -Path $smokeSafeBackgroundBin
     Copy-Item -Force $helperExe (Join-Path $shimDir "schtasks.exe")
-    Copy-Item -LiteralPath $helperExe -Destination (Join-Path $shimDir "gh.exe")
+    Copy-Item -LiteralPath $helperExe -Destination (Join-Path $shimDir "pinned-app.exe")
 
     $helpText = (Get-Help $installScript -Full | Out-String)
     if ($helpText -match '(?m)\s-Link\b(?!File|Stdin)') {

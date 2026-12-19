@@ -13,6 +13,7 @@ import (
 	"github.com/bubbleofmoon/rdp-broker/internal/cli"
 	"github.com/bubbleofmoon/rdp-broker/internal/clientcmd"
 	"github.com/bubbleofmoon/rdp-broker/internal/profile"
+	"github.com/bubbleofmoon/rdp-broker/internal/releaseverify"
 	"github.com/bubbleofmoon/rdp-broker/internal/tui"
 	"github.com/bubbleofmoon/rdp-broker/internal/updater"
 	"github.com/bubbleofmoon/rdp-broker/internal/version"
@@ -23,6 +24,12 @@ func installedSettings() profile.Settings { return profile.Settings{} }
 func windowsClientInstalled() bool        { return winservice.Installed() }
 
 func platformCommand(args []string, signals <-chan os.Signal) (int, bool, error) {
+	if len(args) > 0 && args[0] == "-verify-release" {
+		if len(args) != 3 {
+			return 1, true, errors.New("usage: -verify-release owner/repository vMAJOR.MINOR.PATCH")
+		}
+		return 0, true, releaseverify.VerifyFiles(args[1], args[2])
+	}
 	if len(args) == 3 && args[0] == "-windows-admin" {
 		return 0, true, winservice.Admin(args[1], args[2])
 	}

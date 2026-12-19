@@ -52,7 +52,11 @@ func run(args []string, signals <-chan os.Signal) (int, error) {
 			return 0, nil
 		}
 	}
-	updater.CleanupOldBinary("")
+	// The Windows installer only needs a read-only signature check. Its
+	// pinned verifier must not touch the installation or any user state.
+	if len(args) == 0 || args[0] != "-verify-release" {
+		updater.CleanupOldBinary("")
+	}
 	if code, handled, err := platformCommand(args, signals); handled {
 		return code, err
 	}

@@ -108,7 +108,7 @@ Both CLIs resolve the PSK in strict precedence order and fail closed if none is 
 | `-pprof` | `false` | Mount `net/http/pprof` handlers under `/debug/pprof/` on `-admin` (requires `-admin` and Bearer token; `/debug/pprof/` returns `404` when `false`; `/debug/pprof/cmdline` always returns `404`) |
 | `-print-link` | `""` | Print a single-line `rdpbroker://<psk>@<host>:<port>?pin=<hex>` share link for `<host[:port]>` (inheriting `-listen` port if omitted) to stdout and exit `0` |
 | `-version` | `false` | Print build version, commit, and build date, and exit `0` |
-| `-update` | `false` | Check GitHub Releases, verify provenance with `gh`, SHA-256, and the staged version, swap the binary, and exit |
+| `-update` | `false` | Check GitHub Releases, verify provenance, SHA-256 and the staged version, swap the binary, and exit |
 | `-no-update-check` | `false` | Disable the automatic non-blocking GitHub release check on interactive TUI startup |
 
 On startup, `rdp-broker server` logs its leaf **cert pin** as `cert_pin=sha256:<64-lowercase-hex>`. Its TLS config sets `SessionTicketsDisabled: true` so authenticated TLS 1.3 flights emit zero post-handshake `NewSessionTicket` records. When `-admin` is enabled and another live server owns the **runtime state file**, running `rdp-broker server` prints a hint to run `rdp-broker server -attach`.
@@ -206,7 +206,13 @@ Running `rdp-broker server` in an interactive terminal opens the server dashboar
 
 The short commands on the [project page](README.md) execute an installer downloaded over HTTPS. This trusts the installer at that URL. For a reviewable installation, download the installer, `SHA256SUMS.txt` and `SHA256SUMS.txt.sigstore.json` from the **same** [tagged release](https://github.com/bubbleofmoon/rdp-broker/releases). Verify the installer before running it.
 
-On Linux and Windows the installer can bootstrap a private GitHub CLI verifier when one is missing. It pins the upstream archive's SHA-256 and extracts only the verifier. This requires no GitHub login or system-wide CLI registration. macOS users need a trusted GitHub CLI with attestation support. Online installation and updates require an attested manifest for the selected tag, a matching binary digest and a matching version. There is no unsigned online fallback.
+Online installation and updates require an attested manifest for the selected tag, a matching binary digest and a matching version. Missing or invalid evidence stops installation.
+
+**Windows from v0.6.3.** The published `install.ps1` contains the SHA-256 of the application built for that release. PowerShell checks the file with `Get-FileHash` before running it in verification mode. The application checks the Sigstore bundle offline against its embedded public trust roots, the GitHub Actions issuer, the repository, the release workflow, the exact tag and a GitHub-hosted runner. The installer then checks the application and background launcher against the signed manifest and probes both versions. A saved script targeting a different release downloads its own pinned application for verification first. The source template supports offline installation and removal.
+
+For subsequent updates, the installed application verifies the new manifest **before downloading the candidate**. Neither path needs GitHub CLI. If an older Windows dashboard reports a missing `gh.exe`, close it and rerun the [PowerShell install command](README.md#install) once. The installer keeps saved settings. A running client may disconnect, so reopen `rdp-broker` afterwards. The same recovery applies if a trust root changes before an older verifier has been updated. See the [trust root guide](internal/releaseverify/README.md).
+
+**Linux and macOS.** Linux can bootstrap a private GitHub CLI verifier using a pinned archive digest. macOS needs a trusted GitHub CLI with attestation support.
 
 For offline verification, use a trusted GitHub CLI on a connected machine to fetch the Sigstore trust roots independently of the release. Transfer them and the release files to the offline machine. Run the following in a POSIX shell, substituting the selected tag and installer as needed.
 

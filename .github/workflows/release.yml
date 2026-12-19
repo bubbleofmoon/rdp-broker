@@ -63,7 +63,7 @@ jobs:
           CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -trimpath -ldflags="$LDFLAGS -H=windowsgui" \
             -o "dist/rdp-broker-background-windows-amd64.exe" ./cmd/rdp-broker-background
           cp contrib/install/install-client.sh dist/install.sh
-          cp contrib/install/install-client.ps1 dist/install.ps1
+          python3 scripts/stamp_windows_installer.py dist "$GITHUB_REPOSITORY" "$VERSION"
           cp contrib/install/install-server.sh dist/install-server.sh
           mapfile -t release_assets <<< "$RELEASE_ASSETS"
           (cd dist && sha256sum "${release_assets[@]}" > SHA256SUMS.txt)
@@ -142,8 +142,29 @@ jobs:
           path: SHA256SUMS.txt.sigstore.json
           if-no-files-found: error
 
-  publish:
+  verify-windows:
     needs: [attest]
+    runs-on: windows-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-dist
+          path: dist
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-attestation
+          path: dist
+      - name: Install this signed release without GitHub CLI
+        shell: powershell
+        run: .\scripts\test_signed_windows_install.ps1 -ReleaseDir .\dist -RepoSlug $env:GITHUB_REPOSITORY -Tag $env:GITHUB_REF_NAME
+
+  publish:
+    needs: [verify-windows]
     runs-on: ubuntu-latest
     permissions:
       contents: write

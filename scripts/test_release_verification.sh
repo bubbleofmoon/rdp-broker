@@ -4,6 +4,20 @@ set -eu
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
 root="$(cd "$(dirname "$0")/.." && pwd)"
+# The pin is an input to the signed manifest, never derived from it.
+printf 'windows application' > "$work/rdp-broker-windows-amd64.exe"
+python3 "$root/scripts/stamp_windows_installer.py" "$work" example/project v1.2.3
+pin="$(sha256sum "$work/rdp-broker-windows-amd64.exe" | awk '{print $1}')"
+grep -Fq "Hash = '$pin'" "$work/install.ps1"
+grep -Fq "Repo = 'example/project'" "$work/install.ps1"
+grep -Fq "Tag = 'v1.2.3'" "$work/install.ps1"
+if grep -Fq '@@BROKER_' "$work/install.ps1" ||
+   python3 "$root/scripts/stamp_windows_installer.py" "$work" example/project latest 2>/dev/null ||
+   python3 "$root/scripts/stamp_windows_installer.py" "$work" '../project' v1.2.3 2>/dev/null; then
+  echo "Invalid Windows installer pin accepted" >&2
+  exit 1
+fi
+
 mkdir "$work/bin"
 cat > "$work/bin/gh" <<'EOF'
 #!/bin/sh

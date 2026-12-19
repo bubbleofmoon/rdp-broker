@@ -17,9 +17,8 @@ const (
 	bundleName   = manifestName + ".sigstore.json"
 )
 
-// verifyManifest binds the exact checksum bytes to the selected tag and
-// release workflow. Only the installed GitHub CLI supplies trust roots.
-func (u *Updater) verifyManifest(ctx context.Context, parent, tag, socksAddr string, manifest, bundle []byte) error {
+// verifyWithCLI handles Unix installations and legacy split executables.
+func (u *Updater) verifyWithCLI(ctx context.Context, parent, tag, socksAddr string, manifest, bundle []byte) error {
 	name := "gh"
 	if runtime.GOOS == "windows" {
 		name = "gh.exe"

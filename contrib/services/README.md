@@ -129,7 +129,7 @@ Template: [`com.bubbleofmoon.rdp-broker-client.plist`](com.bubbleofmoon.rdp-brok
 
 ## Windows
 
-Install the signed Windows pair with the [PowerShell installer](../install/install-client.ps1). Run `rdp-broker`, paste a pinned link and review the local port. Choose **Enter** for a one-time connection or **y** to save and enable background startup.
+Install the signed Windows pair with the [published PowerShell installer](https://github.com/bubbleofmoon/rdp-broker/releases/latest/download/install.ps1). Run `rdp-broker`, paste a pinned link and review the local port. Choose **Enter** for a one-time connection or **y** to save and enable background startup.
 
 - Approving the Windows elevation prompt installs the `rdp-broker` service in Program Files. The service runs under LocalService with its own service SID, outside desktop sessions. The installing user can manage the service. The protected configuration lives in a restricted registry key under `HKLM\SOFTWARE\rdp-broker`. The machine-level data protection API protects its contents at rest. The application also keeps the saved personal link under the user's protected `%APPDATA%\rdp-broker` directory.
 - Declining UAC registers a visible `rdp-broker-client` login task scoped to the current user. Both the logon trigger and principal use the current user's SID. The installer supplies `rdp-broker-background.exe`, a GUI-subsystem launcher that starts the console application without creating a console window. A registration error is reported. It does not silently switch the service to another account.
