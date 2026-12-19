@@ -876,6 +876,7 @@ func TestClientCLIHelperProcess(t *testing.T) {
 	os.Exit(0)
 }
 func TestClientCLIUpdateFlag(t *testing.T) {
+	isolateUpdateHome(t)
 	t.Run("parses_without_pin_or_link_and_rejects_invalid_combos", func(t *testing.T) {
 		bareOpts, err := parseClientCLI([]string{"-update"}, io.Discard)
 		if err != nil {
@@ -1640,10 +1641,10 @@ func TestClientCLIAutostartAndAdapter(t *testing.T) {
 	// Non-loopback SOCKS opt-in propagates to registered OS service definition.
 	out.Reset()
 	errBuf.Reset()
-	if code := runClientWithDeps([]string{"-autostart=on", "-socks", "0.0.0.0:1080", "-socks-allow-non-loopback"}, &out, &errBuf, nil, deps); code != 0 {
+	if code := runClientWithDeps([]string{"-autostart=on", "-socks", "0.0.0.0:1080", "-socks-allow-non-loopback", "-pool", "16", "-stream-idle", "2h"}, &out, &errBuf, nil, deps); code != 0 {
 		t.Fatalf("-autostart=on with -socks-allow-non-loopback exited %d; stderr=%s", code, errBuf.String())
 	}
-	if !strings.Contains(runner.lastTaskXML, "-socks 0.0.0.0:1080 -socks-allow-non-loopback") {
+	if !strings.Contains(runner.lastTaskXML, "-socks 0.0.0.0:1080 -socks-allow-non-loopback -pool 16 -stream-idle 2h") {
 		t.Fatalf("registered service missing non-loopback args:\n%s", runner.lastTaskXML)
 	}
 
@@ -2002,11 +2003,11 @@ func TestClientCLIPoolFlag(t *testing.T) {
 	if err != nil {
 		t.Fatalf("default -pool parseClientArgs: %v", err)
 	}
-	if cfg.PoolSize != 2 {
-		t.Fatalf("default PoolSize = %d, want 2", cfg.PoolSize)
+	if cfg.PoolSize != 8 {
+		t.Fatalf("default PoolSize = %d, want 8", cfg.PoolSize)
 	}
 
-	for _, n := range []int{1, 2, 8} {
+	for _, n := range []int{1, 2, 8, 16} {
 		cfg, err := parseClientArgs([]string{"-insecure", "-psk", "pool-test-psk", "-pool", fmt.Sprintf("%d", n)}, io.Discard)
 		if err != nil {
 			t.Fatalf("-pool %d parseClientArgs: %v", n, err)
@@ -2016,6 +2017,14 @@ func TestClientCLIPoolFlag(t *testing.T) {
 		}
 	}
 
+	for _, mode := range []string{"on", "start"} {
+		for _, flags := range [][]string{nil, {"-server", "127.0.0.1:3389", "-psk", "test", "-pin", strings.Repeat("a", 64)}} {
+			opts, err := parseClientCLI(append([]string{"-autostart=" + mode, "-pool", "16", "-stream-idle", "2h"}, flags...), io.Discard)
+			if err != nil || opts.AutostartConfig.PoolSize != 16 || opts.AutostartConfig.StreamIdle != "2h" {
+				t.Fatalf("startup options dropped for %s: %v", mode, err)
+			}
+		}
+	}
 	const sampleLink = "rdpbroker://poolpsk@203.0.113.10:3389?pin=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
 	cfg, err = parseClientArgs([]string{"-link", sampleLink, "-pool", "4"}, io.Discard)
 	if err != nil {
@@ -2025,7 +2034,7 @@ func TestClientCLIPoolFlag(t *testing.T) {
 		t.Fatalf("-link with -pool 4 -> PoolSize = %d, want 4", cfg.PoolSize)
 	}
 
-	for _, bad := range []int{-1, 0, 9} {
+	for _, bad := range []int{-1, 0, 17} {
 		if _, err := parseClientArgs([]string{"-insecure", "-psk", "pool-test-psk", "-pool", fmt.Sprintf("%d", bad)}, io.Discard); err == nil {
 			t.Fatalf("expected error for invalid -pool %d", bad)
 		}
@@ -2110,7 +2119,8 @@ func TestClientCLIAttachAndStopModeIsolationAndLogLevel(t *testing.T) {
 		{"-update", "-server", "127.0.0.1:3389"},
 		{"-update", "-tui=off"},
 		{"-autostart=on", "-admin", "127.0.0.1:9090"},
-		{"-autostart=on", "-pool", "4"},
+		{"-autostart=off", "-pool", "4"},
+		{"-autostart=status", "-pool", "4"},
 		{"-stop", "-no-update-check"},
 		{"-stop", "-log-level", "info"},
 		{"-doctor", "-insecure", "-psk", "secret", "-admin", "127.0.0.1:9090"},

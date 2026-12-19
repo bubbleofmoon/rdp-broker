@@ -246,51 +246,56 @@ func TestPoolIdleSingleStreamAndPoolOneE2E(t *testing.T) {
 func TestPoolLazyScaleUpAndSingleSocketFailureRecoveryE2E(t *testing.T) {
 	t.Parallel()
 
-	t.Run("pool_three_lazily_scales_under_concurrent_streams", func(t *testing.T) {
-		logger, _ := newLogger(t)
-		echoAddr, _ := startLoopbackEchoTarget(t)
-		srv := startServer(t, logger, "")
-		proxy := startCountingTCPProxy(t, srv.Addr().String())
+	for _, limit := range []int{3, 8, 16} {
+		t.Run(fmt.Sprintf("pool_%d_lazily_scales_under_concurrent_streams", limit), func(t *testing.T) {
+			logger, _ := newLogger(t)
+			echoAddr, _ := startLoopbackEchoTarget(t)
+			srv := startServer(t, logger, "")
+			proxy := startCountingTCPProxy(t, srv.Addr().String())
 
-		cl := client.New(client.Config{
-			ServerAddr: proxy.Addr(),
-			SOCKSAddr:  "127.0.0.1:0",
-			PSK:        testPSK,
-			Insecure:   true,
-			PoolSize:   3,
-			Logger:     logger,
+			cl := client.New(client.Config{
+				ServerAddr: proxy.Addr(),
+				SOCKSAddr:  "127.0.0.1:0",
+				PSK:        testPSK,
+				Insecure:   true,
+				PoolSize:   limit,
+				Logger:     logger,
+			})
+			if err := cl.Start(); err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = cl.Close() })
+			waitClientConnected(t, cl, 5*time.Second)
+
+			held := make([]net.Conn, 0, limit+2)
+			defer func() {
+				for _, c := range held {
+					_ = c.Close()
+				}
+			}()
+
+			for i := 0; i < limit+2; i++ {
+				c := socksConnect(t, cl.Addr().String(), echoAddr)
+				held = append(held, c)
+				msg := fmt.Sprintf("msg-%d", i)
+				if _, err := c.Write([]byte(msg)); err != nil {
+					t.Fatalf("write stream %d: %v", i, err)
+				}
+				buf := make([]byte, len(msg))
+				if _, err := io.ReadFull(c, buf); err != nil || string(buf) != msg {
+					t.Fatalf("echo stream %d = %q err=%v", i, buf, err)
+				}
+			}
+
+			proxy.WaitCount(t, int32(limit), 2*time.Second)
+			if got := proxy.Count(); int(got) != limit {
+				t.Fatalf("proxy acceptCount = %d, want %d", got, limit)
+			}
+			if snap := cl.Snapshot(); snap.PoolActive != limit || snap.PoolSize != limit {
+				t.Fatalf("dashboard shows %d/%d, want %d/%d", snap.PoolActive, snap.PoolSize, limit, limit)
+			}
 		})
-		if err := cl.Start(); err != nil {
-			t.Fatal(err)
-		}
-		t.Cleanup(func() { _ = cl.Close() })
-		waitClientConnected(t, cl, 5*time.Second)
-
-		held := make([]net.Conn, 0, 5)
-		defer func() {
-			for _, c := range held {
-				_ = c.Close()
-			}
-		}()
-
-		for i := 0; i < 5; i++ {
-			c := socksConnect(t, cl.Addr().String(), echoAddr)
-			held = append(held, c)
-			msg := fmt.Sprintf("msg-%d", i)
-			if _, err := c.Write([]byte(msg)); err != nil {
-				t.Fatalf("write stream %d: %v", i, err)
-			}
-			buf := make([]byte, len(msg))
-			if _, err := io.ReadFull(c, buf); err != nil || string(buf) != msg {
-				t.Fatalf("echo stream %d = %q err=%v", i, buf, err)
-			}
-		}
-
-		proxy.WaitCount(t, 3, 2*time.Second)
-		if got := proxy.Count(); got != 3 {
-			t.Fatalf("proxy acceptCount = %d, want 3 (capped at PoolSize=3)", got)
-		}
-	})
+	}
 
 	t.Run("single_socket_drop_preserves_active_stream_on_healthy_pool_socket", func(t *testing.T) {
 		logger, _ := newLogger(t)

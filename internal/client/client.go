@@ -43,9 +43,10 @@ type Config struct {
 	// MaxSOCKSConns caps concurrent SOCKS5 connections (<=0 uses DefaultMaxSOCKSConns).
 	MaxSOCKSConns int
 	// PoolSize sets the control-channel TCP connection pool size (0 defaults to
-	// transport.DefaultPoolSize; valid range 1..8).
-	PoolSize int
-	Logger   *log.Logger
+	// transport.DefaultPoolSize; valid range 1..16).
+	PoolSize   int
+	StreamIdle transport.StreamIdle
+	Logger     *log.Logger
 	// LogLevel configures structured log verbosity ("info" or "debug"; empty defaults to "info").
 	LogLevel string
 	// LogStore optionally provides a shared structured LogStore (created if nil).
@@ -93,6 +94,9 @@ func ValidateSOCKSAddr(raw string, allowNonLoopback bool) (string, error) {
 // (non-empty server address, PSK, explicit certificate verification, admin
 // config, and log level).
 func (c Config) Validate() error {
+	if _, err := c.StreamIdle.Duration(); err != nil {
+		return err
+	}
 	serverHost, serverPortStr, err := net.SplitHostPort(strings.TrimSpace(c.ServerAddr))
 	if err != nil || strings.TrimSpace(serverHost) == "" {
 		return fmt.Errorf("invalid ServerAddr %q", c.ServerAddr)
@@ -681,7 +685,9 @@ func (c *Client) handleSOCKS5(conn net.Conn) {
 	st := c.trackStream(target)
 	defer c.finishStream(st.id, "closed", "")
 
+	idle, _ := c.cfg.StreamIdle.Duration()
 	transport.RelayOptions{
+		IdleTimeout: idle,
 		OnAToB: func(n int64) {
 			if n > 0 {
 				u := uint64(n)

@@ -13,6 +13,7 @@ import (
 	"github.com/bubbleofmoon/rdp-broker/internal/adminapi"
 	"github.com/bubbleofmoon/rdp-broker/internal/client"
 	"github.com/bubbleofmoon/rdp-broker/internal/proto"
+	"github.com/bubbleofmoon/rdp-broker/internal/transport"
 	"golang.org/x/sys/windows"
 	"golang.org/x/sys/windows/registry"
 )
@@ -25,8 +26,10 @@ const (
 )
 
 type configuration struct {
-	Link   string
-	Listen string
+	PoolSize   int
+	StreamIdle transport.StreamIdle
+	Link       string
+	Listen     string
 }
 
 func (c configuration) clientConfig() (client.Config, error) {
@@ -40,7 +43,11 @@ func (c configuration) clientConfig() (client.Config, error) {
 	if _, err := client.ValidateSOCKSAddr(c.Listen, false); err != nil {
 		return client.Config{}, err
 	}
-	cfg := client.Config{ServerAddr: link.ServerAddr, CertPins: link.CertPins, PSK: link.PSK, SNI: link.SNI, SOCKSAddr: c.Listen, AdminAddr: "127.0.0.1:0"}
+	cfg := client.Config{
+		ServerAddr: link.ServerAddr, CertPins: link.CertPins, PSK: link.PSK, SNI: link.SNI,
+		SOCKSAddr: c.Listen, AdminAddr: "127.0.0.1:0",
+		PoolSize: c.PoolSize, StreamIdle: c.StreamIdle,
+	}
 	cfg.AdminToken, err = adminapi.GenerateToken()
 	if err != nil {
 		return client.Config{}, err

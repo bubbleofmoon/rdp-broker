@@ -549,12 +549,12 @@ func TestClientConfigPoolSizeValidation(t *testing.T) {
 		}
 	}
 
-	for _, okPool := range []int{0, 1, 2, 8} {
+	for _, okPool := range []int{0, 1, 2, 8, 16} {
 		if err := base(okPool).Validate(); err != nil {
 			t.Fatalf("Validate(PoolSize=%d) = %v, want nil", okPool, err)
 		}
 	}
-	for _, badPool := range []int{-1, 9} {
+	for _, badPool := range []int{-1, 17} {
 		if err := base(badPool).Validate(); err == nil {
 			t.Fatalf("Validate(PoolSize=%d) = nil, want error", badPool)
 		}

@@ -17,6 +17,7 @@ import (
 	"github.com/bubbleofmoon/rdp-broker/internal/autostart"
 	"github.com/bubbleofmoon/rdp-broker/internal/proto"
 	"github.com/bubbleofmoon/rdp-broker/internal/securefile"
+	"github.com/bubbleofmoon/rdp-broker/internal/transport"
 )
 
 type Mode string
@@ -28,10 +29,13 @@ const (
 )
 
 type Settings struct {
-	Mode           Mode   `json:"mode"`
-	Port           int    `json:"port,omitempty"`
-	Host           string `json:"public_host,omitempty"`
-	ManagedService bool   `json:"managed_service,omitempty"`
+	PoolSize       int                  `json:"pool,omitempty"`
+	StreamIdle     transport.StreamIdle `json:"stream_idle,omitempty"`
+	BBR            bool                 `json:"bbr,omitempty"`
+	Mode           Mode                 `json:"mode"`
+	Port           int                  `json:"port,omitempty"`
+	Host           string               `json:"public_host,omitempty"`
+	ManagedService bool                 `json:"managed_service,omitempty"`
 }
 
 func (s Settings) Address() string {
@@ -47,6 +51,15 @@ func (s Settings) Address() string {
 }
 
 func (s Settings) Validate() error {
+	if _, err := s.StreamIdle.Duration(); err != nil {
+		return err
+	}
+	if s.PoolSize < 0 || s.PoolSize > transport.MaxPoolSize || (s.Mode != Client && s.PoolSize != 0) {
+		return errors.New("use a client connection pool limit of 1 to 16")
+	}
+	if s.Mode == Client && s.BBR {
+		return errors.New("BBR applies to Linux servers")
+	}
 	if s.Port < 1 || s.Port > 65535 {
 		return errors.New("use a port between 1 and 65535")
 	}
@@ -178,9 +191,14 @@ func (s Store) ServerArgs(settings Settings, state string) ([]string, error) {
 	if _, err := securefile.ValidateExistingSafeDir(s.ServerDir()); err != nil {
 		return nil, fmt.Errorf("validate server identity directory: %w", err)
 	}
-	return []string{
+	args := []string{
 		"-listen", settings.Address(), "-public-host", settings.Host, "-fallback=",
 		"-psk-file", s.keyPath(), "-replay-file", filepath.Join(s.ServerDir(), "replay.log"),
 		"-admin", "127.0.0.1:0", "-state-file", state,
-	}, nil
+		"-stream-idle", settings.StreamIdle.String(),
+	}
+	if settings.BBR {
+		args = append(args, "-bbr")
+	}
+	return args, nil
 }

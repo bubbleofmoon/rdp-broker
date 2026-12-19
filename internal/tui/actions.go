@@ -1,0 +1,211 @@
+package tui
+
+import (
+	"fmt"
+	"strings"
+
+	tea "github.com/charmbracelet/bubbletea"
+	"github.com/charmbracelet/lipgloss"
+
+	"github.com/bubbleofmoon/rdp-broker/internal/obs"
+)
+
+type actionMenu struct {
+	open  bool
+	query string
+	index int
+}
+
+func (s dashboardShell) actions(attach bool, specific ...control) []control {
+	var list []control
+	if s.settings != nil && s.update.phase != updateInstalling {
+		list = append(list, control{",", "Settings"})
+	}
+	list = append(list, specific...)
+	pause, quit := "Pause logs", "Quit"
+	if s.logsPaused {
+		pause = "Resume logs"
+	}
+	if attach {
+		quit = "Detach"
+	}
+	return append(list, control{"u", "Check for updates"}, control{"/", "Filter logs"}, control{"p", pause}, control{"l", "Toggle log level"}, control{"x", "Toggle privacy"}, control{"?", "Keyboard shortcuts"}, control{"q", quit})
+}
+
+func (m Model) commands() []control {
+	attached := m.client.AttachMode()
+	items := m.actions(attached, control{"d", "Run preflight checks"}, control{"s", "Run speed test"},
+		control{"r", "Reconnect"}, control{"e", "Export diagnostics"}, control{"b", "Start on boot"})
+	if attached {
+		if m.client.CanRestartDaemon() && m.update.phase == updateSucceeded {
+			items = append(items, control{"R", "Restart updated daemon"})
+		}
+		items = append(items, control{"Q", "Stop background daemon"})
+	}
+	return items
+}
+
+func (m ServerModel) commands() []control {
+	items := []control{{"c", "Copy connection link"}, {"v", "View connection link"}}
+	if m.showLinkDrawer {
+		items[1].label = "Close connection link"
+		items = append(items, control{"h", "Edit public host"})
+		if m.generatedLink != "" {
+			items = append(items, control{"m", "Reveal or mask link"})
+		}
+	}
+	return m.actions(m.backend.AttachMode(), items...)
+}
+
+func (a actionMenu) matches(list []control) []control {
+	query := strings.ToLower(strings.TrimSpace(a.query))
+	if query == "" {
+		return list
+	}
+	var out []control
+	for _, item := range list {
+		if strings.Contains(strings.ToLower(item.label), query) {
+			out = append(out, item)
+		}
+	}
+	return out
+}
+
+func (a *actionMenu) move(by, count int) {
+	if count > 0 {
+		a.index = (a.index + by + count) % count
+	}
+}
+
+func (a *actionMenu) handle(k tea.KeyMsg, list []control) (tea.KeyMsg, bool) {
+	choices := a.matches(list)
+	switch k.Type {
+	case tea.KeyUp, tea.KeyShiftTab:
+		a.move(-1, len(choices))
+	case tea.KeyDown, tea.KeyTab:
+		a.move(1, len(choices))
+	case tea.KeyRight, tea.KeyEnter:
+		if a.index < len(choices) {
+			action := choices[a.index].key
+			*a = actionMenu{}
+			return keyFor(action), true
+		}
+	case tea.KeyLeft, tea.KeyEsc:
+		*a = actionMenu{}
+	case tea.KeyBackspace, tea.KeyCtrlU, tea.KeyRunes, tea.KeySpace:
+		var end caret
+		end.edit(&a.query, k)
+		a.query = truncateRunes(obs.SanitizeTerminal(a.query), 64)
+		a.index = 0
+	}
+	return k, false
+}
+
+func (s *dashboardShell) navigate(k tea.KeyMsg, commands []control, editing, confirming bool) (tea.KeyMsg, bool) {
+	if s.menu != nil || k.Type == tea.KeyCtrlC || editing || s.filterEditing {
+		return k, true
+	}
+	if k.Paste {
+		return k, false
+	}
+	if s.palette.open {
+		return s.palette.handle(k, commands)
+	}
+	if confirming {
+		return s.confirm.answer(k)
+	}
+	switch k.Type {
+	case tea.KeyUp, tea.KeyDown:
+		if s.logsPaused {
+			return k, true
+		}
+	case tea.KeyLeft, tea.KeyRight:
+	default:
+		return k, true
+	}
+	s.palette = actionMenu{open: true}
+	return k, false
+}
+
+func (s dashboardShell) actionScreen(commands []control, sections []string) screen {
+	var l screen
+	width := max(12, min(68, s.width-2))
+	choices := s.palette.matches(commands)
+	count := len(choices)
+	selected := min(s.palette.index, max(0, count-1))
+	visible := min(count, max(1, min(10, s.height-5)))
+	first := min(max(0, selected-visible+1), count-visible)
+	height := max(1, visible) + 4
+	// Leave the top of the dashboard visible. Keep the palette anchored
+	// to the bottom so changes in telemetry never move a button.
+	top := max(0, s.height-height)
+	background := strings.Split(strings.Join(sections, "\n"), "\n")
+	l.rows = append(l.rows, background[:min(top, len(background))]...)
+	for len(l.rows) < top {
+		l.add("")
+	}
+	pos := 0
+	if count > 0 {
+		pos = selected + 1
+	}
+	title := fmt.Sprintf("Actions   %d/%d", pos, count)
+	l.add(titleStyle.Render(title) + mutedStyle.Render(strings.Repeat(" ─", max(0, (width-len(title))/2))))
+	query := s.palette.query + "▏"
+	if s.palette.query == "" {
+		query = "▏ Type to filter"
+	}
+	l.add("  " + truncateRunes(query, width-2))
+	for i := first; i < first+visible; i++ {
+		item := choices[i]
+		key := "[" + item.key + "]"
+		label := truncateRunes(item.label, width-len(key)-4)
+		row := label + strings.Repeat(" ", max(1, width-2-lipgloss.Width(label+key))) + key
+		l.hit(0, len(l.rows), width, 1, fmt.Sprintf("pick%d", i))
+		if i == selected {
+			l.add(lipgloss.NewStyle().Foreground(colorBrand).Bold(true).Render("› " + row))
+		} else {
+			l.add("  " + row)
+		}
+	}
+	if count == 0 {
+		l.add(mutedStyle.Render("  No matching actions"))
+	}
+	l.add(mutedStyle.Render(strings.Repeat("─", width)))
+	l.buttons(width, false, control{"esc", "[← Esc] Back"}, control{"enter", "[→ Enter] Open"}, control{"up", "[↑] Up"}, control{"down", "[↓] Down"})
+	l.fit(s.height)
+	return l
+}
+
+func (s *dashboardShell) mouse(ev tea.MouseMsg, l screen, commands []control) (tea.KeyMsg, bool) {
+	if s.menu != nil {
+		menu := *s.menu
+		s.menu = &menu
+		return menu.mouse(ev, l)
+	}
+	id := l.at(ev)
+	switch ev.Button {
+	case tea.MouseButtonWheelUp, tea.MouseButtonWheelDown:
+		delta := 1
+		if ev.Button == tea.MouseButtonWheelDown {
+			delta = -1
+		}
+		if s.palette.open {
+			s.palette.move(-delta, len(s.palette.matches(commands)))
+		} else if id == "logs" {
+			s.scrollLogs(delta*3, true)
+		}
+		return tea.KeyMsg{}, false
+	case tea.MouseButtonLeft:
+		if id == "" || id == "logs" {
+			return tea.KeyMsg{}, false
+		}
+		if s.palette.open && strings.HasPrefix(id, "pick") {
+			if _, err := fmt.Sscanf(id, "pick%d", &s.palette.index); err != nil {
+				return tea.KeyMsg{}, false
+			}
+			id = "enter"
+		}
+		return keyFor(id), true
+	}
+	return tea.KeyMsg{}, false
+}

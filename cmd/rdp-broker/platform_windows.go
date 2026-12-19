@@ -11,6 +11,7 @@ import (
 	"github.com/bubbleofmoon/rdp-broker/internal/adminapi"
 	"github.com/bubbleofmoon/rdp-broker/internal/autostart"
 	"github.com/bubbleofmoon/rdp-broker/internal/cli"
+	"github.com/bubbleofmoon/rdp-broker/internal/clientcmd"
 	"github.com/bubbleofmoon/rdp-broker/internal/profile"
 	"github.com/bubbleofmoon/rdp-broker/internal/tui"
 	"github.com/bubbleofmoon/rdp-broker/internal/updater"
@@ -46,22 +47,27 @@ func platformCommand(args []string, signals <-chan os.Signal) (int, bool, error)
 	case "update", "-update", "--update":
 		ctx, cancel := cli.SignalContext(signals)
 		defer cancel()
-		u := newWindowsUpdater()
-		check, err := u.Check(ctx, "", true)
-		if err != nil {
-			return 1, true, err
-		}
-		if !check.UpdateAvailable {
-			fmt.Println("Already up to date.")
-			return 0, true, nil
-		}
-		fmt.Printf("Install %s and restart the Windows service? Connections will briefly drop. [y/N] ", check.LatestVersion)
-		var reply string
-		if _, err := fmt.Scanln(&reply); err != nil || !strings.EqualFold(reply, "y") {
-			return 0, true, nil
-		}
-		_, err = u.Update(ctx, "", check.LatestVersion)
-		return 0, true, err
+		return 0, true, clientcmd.WithUpdateRoute(ctx, "", func(addr string) error {
+			u := newWindowsUpdater()
+			if addr != "" {
+				fmt.Println("Using the local client connection for this update.")
+			}
+			check, err := u.Check(ctx, addr, true)
+			if err != nil {
+				return err
+			}
+			if !check.UpdateAvailable {
+				fmt.Println("Already up to date.")
+				return nil
+			}
+			fmt.Printf("Install %s and restart the Windows service? Connections will briefly drop. [y/N] ", check.LatestVersion)
+			var reply string
+			if _, err := fmt.Scanln(&reply); err != nil || !strings.EqualFold(reply, "y") {
+				return nil
+			}
+			_, err = u.Update(ctx, addr, check.LatestVersion)
+			return err
+		})
 	}
 	return 0, false, nil
 }
@@ -99,30 +105,16 @@ func (d *desktop) saveWindowsClient(link string) error {
 			fmt.Println("Service installation declined. Starting the current user's login task.")
 			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 			defer cancel()
-			_, err = manager.Apply(ctx, autostart.Config{Mode: autostart.ModeStart, LinkFilePath: d.store.LinkPath(), SOCKSAddr: d.current.Address()})
-			if err != nil {
+			if _, err = manager.Apply(ctx, d.clientRegistration(autostart.ModeStart)); err != nil {
 				return err
 			}
-			tick := time.NewTicker(100 * time.Millisecond)
-			defer tick.Stop()
-			for {
-				if alive, err := liveState(d.clientState); err != nil {
-					return err
-				} else if alive {
-					return nil
-				}
-				select {
-				case <-ctx.Done():
-					return errors.New("the login task did not start, check Task Scheduler")
-				case <-tick.C:
-				}
-			}
+			return d.waitForClient(ctx)
 		}
 		if err != nil {
 			return err
 		}
 	}
-	if err := winservice.Configure(link, d.current.Address()); err != nil {
+	if err := winservice.Configure(link, d.current.Address(), d.current.PoolSize, d.current.StreamIdle); err != nil {
 		return err
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)

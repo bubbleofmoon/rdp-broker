@@ -38,8 +38,10 @@ func TestProtectedRecords(t *testing.T) {
 func TestServiceRequiresPinnedLinkAndLoopback(t *testing.T) {
 	link := "rdpbroker://fixture@127.0.0.1:1?pin=" + strings.Repeat("a", 64)
 	for _, c := range []configuration{
-		{"rdpbroker://fixture@127.0.0.1:1", "127.0.0.1:1080"},
-		{link, "192.0.2.2:1080"},
+		{Link: "rdpbroker://fixture@127.0.0.1:1", Listen: "127.0.0.1:1080"},
+		{Link: link, Listen: "192.0.2.2:1080"},
+		{Link: link, Listen: "127.0.0.1:0", PoolSize: 17},
+		{Link: link, Listen: "127.0.0.1:0", StreamIdle: "-1s"},
 	} {
 		if _, err := c.clientConfig(); err == nil {
 			t.Fatal("accepted invalid service configuration")
@@ -58,7 +60,7 @@ func TestInstalledServiceLifecycle(t *testing.T) {
 	}
 	const secret = "windows-service-test-key"
 	link := "rdpbroker://" + secret + "@127.0.0.1:1?pin=" + strings.Repeat("a", 64)
-	if err := Configure(link, "127.0.0.1:0"); err != nil {
+	if err := Configure(link, "127.0.0.1:0", 16, "2h"); err != nil {
 		t.Fatal(err)
 	}
 	defer Stop()
@@ -89,6 +91,13 @@ func TestInstalledServiceLifecycle(t *testing.T) {
 		}
 		if err := c.DoJSON(ctx, http.MethodGet, "/api/v1/status", nil, &result); err != nil || bytes.Contains(result, []byte(secret)) {
 			t.Fatalf("admin status: %v", err)
+		}
+		var settings struct {
+			Limit int    `json:"pool_size"`
+			Idle  string `json:"stream_idle"`
+		}
+		if json.Unmarshal(result, &settings) != nil || settings.Limit != 16 || settings.Idle != "2h" {
+			t.Fatal("Windows service lost the selected network settings")
 		}
 	}
 	check()

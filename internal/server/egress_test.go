@@ -759,10 +759,13 @@ func TestEgressDialerMultiplePublicIPsFallback(t *testing.T) {
 	res.set("multi.example", "93.184.216.34", "93.184.216.35")
 
 	var dialed []string
+	var dialMu sync.Mutex
 	d := newEgressDialer(egressDialerOptions{
 		Resolver: res,
 		DialContext: func(_ context.Context, _, address string) (net.Conn, error) {
+			dialMu.Lock()
 			dialed = append(dialed, address)
+			dialMu.Unlock()
 			if address == "93.184.216.34:443" {
 				return nil, errors.New("connection refused")
 			}
@@ -781,6 +784,8 @@ func TestEgressDialerMultiplePublicIPsFallback(t *testing.T) {
 	if got := res.totalCalls(); got != 1 {
 		t.Fatalf("resolver calls = %d, want 1", got)
 	}
+	dialMu.Lock()
+	defer dialMu.Unlock()
 	if len(dialed) != 2 || dialed[0] != "93.184.216.34:443" || dialed[1] != "93.184.216.35:443" {
 		t.Fatalf("dialed = %v, want [93.184.216.34:443 93.184.216.35:443]", dialed)
 	}
@@ -792,11 +797,14 @@ func TestEgressDialerPerIPDeadlineSplitting(t *testing.T) {
 		res.set("stalled.example", "93.184.216.34", "93.184.216.35")
 
 		var dialed []string
+		var dialMu sync.Mutex
 		d := newEgressDialer(egressDialerOptions{
 			Resolver: res,
 			Timeout:  5 * time.Second,
 			DialContext: func(ipCtx context.Context, _, address string) (net.Conn, error) {
+				dialMu.Lock()
 				dialed = append(dialed, address)
+				dialMu.Unlock()
 				if address == "93.184.216.34:443" {
 					// Stall longer than the overall context deadline unless ipCtx bounds this attempt.
 					select {
@@ -820,6 +828,8 @@ func TestEgressDialerPerIPDeadlineSplitting(t *testing.T) {
 		}
 		_ = c.Close()
 
+		dialMu.Lock()
+		defer dialMu.Unlock()
 		if len(dialed) != 2 || dialed[0] != "93.184.216.34:443" || dialed[1] != "93.184.216.35:443" {
 			t.Fatalf("dialed = %v, want [93.184.216.34:443 93.184.216.35:443]", dialed)
 		}
@@ -830,11 +840,14 @@ func TestEgressDialerPerIPDeadlineSplitting(t *testing.T) {
 		res.set("nodeadline.example", "93.184.216.34", "93.184.216.35")
 
 		var dialed []string
+		var dialMu sync.Mutex
 		d := newEgressDialer(egressDialerOptions{
 			Resolver: res,
 			Timeout:  150 * time.Millisecond,
 			DialContext: func(ipCtx context.Context, _, address string) (net.Conn, error) {
+				dialMu.Lock()
 				dialed = append(dialed, address)
+				dialMu.Unlock()
 				if address == "93.184.216.34:443" {
 					select {
 					case <-ipCtx.Done():
@@ -860,6 +873,8 @@ func TestEgressDialerPerIPDeadlineSplitting(t *testing.T) {
 			t.Fatalf("DialContext took %v, expected per-IP timeout (~150ms) to bound first IP", elapsed)
 		}
 
+		dialMu.Lock()
+		defer dialMu.Unlock()
 		if len(dialed) != 2 || dialed[0] != "93.184.216.34:443" || dialed[1] != "93.184.216.35:443" {
 			t.Fatalf("dialed = %v, want [93.184.216.34:443 93.184.216.35:443]", dialed)
 		}

@@ -20,13 +20,15 @@ Run `rdp-broker` on either device. Press **,** for settings, **u** for a verifie
 
 ### Storage and removal
 
-Personal settings are under `$XDG_CONFIG_HOME/rdp-broker` or `~/.config/rdp-broker` on Linux and `%APPDATA%\rdp-broker` on Windows. The settings file stores a mode, address and port. A saved `client.link` and the foreground server's credentials are separate owner-only files. The server reuses its private key and certificate when reopening the same profile. Protect the configuration directory and its backups.
+Personal settings are under `$XDG_CONFIG_HOME/rdp-broker` or `~/.config/rdp-broker` on Linux and `%APPDATA%\rdp-broker` on Windows. The settings file stores the selected mode, address, port and network options. A saved `client.link` and the foreground server's credentials are separate owner-only files. The server reuses its private key and certificate when reopening the same profile. Protect the configuration directory and its backups.
 
 In settings press **Shift+D**, read the warning and press **y** to uninstall. The command-line equivalent is `rdp-broker uninstall`. It asks before removing app-owned startup entries, the program, saved personal settings, the default link and server keys. Links generated with removed keys will stop working. For unattended removal, pass `--yes`. The installer scripts' explicit uninstall switches also remove personal settings. Custom link files outside the application directories and separately installed xrdp packages are left alone.
 
 ### Upgrade from the split executables
 
-Run the new installer once. Releases through v0.5.0 used two executable names and their updaters look for role-specific assets. The unified release uses `rdp-broker` on both sides. Existing pinned connection links are compatible. Upgrade both local components before attaching to an older daemon. Local management does not fall back to plaintext.
+**Upgrade clients first, then the server.** On each device still running v0.5.0 or earlier, run the [new installer](README.md#install) once. Those updaters look for the old role-specific asset names. Keep the pinned link and use `rdp-broker version` to check the installed build. Upgrade the local daemon as well as its dashboard before attaching. Local management requires mutual TLS.
+
+In loopback preflight tests, a v0.5.0 client connecting to a v0.6.0 server failed with `invalid server key share` and the server logged `bad record MAC`. The reverse combination passed. These errors alone cannot identify a remote client's version. If an old client cannot connect, use the installer, then open **Actions → Run preflight checks** on the upgraded client.
 
 If a previous client is still running, stop it with its original command first. Disable its old login registration before replacing it. Keep your saved link. For the old Linux system service, select **Migrate the existing service** and confirm the one-time restart. Use the manual guide for custom units. Later verified systemd updates hand over the listener without terminating established sessions.
 
@@ -94,6 +96,8 @@ Both CLIs resolve the PSK in strict precedence order and fail closed if none is 
 | `-replay-file` | `./rdp-broker-replay.log` | Persistent **knock** replay log path. Loads unexpired entries on startup (tolerating a truncated trailing line), compacts expired entries, and syncs accepted nonces to disk. Fails loudly at startup if unwritable; `""` disables disk persistence. |
 | `-allow-private` | `false` | Allow proxy egress to loopback, RFC1918/RFC4193 private, link-local, CGNAT, multicast, and unspecified targets (dev/test only; default `false` enforces default-deny egress ACL) |
 | `-log-level` | `info` | Structured `log/slog` verbosity (`info` or `debug`) mirrored into the 1,000-entry in-memory log ring buffer |
+| `-bbr` | `false` | Request BBR for new authenticated Linux server connections. If unavailable, keep the system default and show a warning. |
+| `-stream-idle` | `30m` | Close a stream after this much time without data in either direction. Set to `0` to disable on this end. |
 | `-tui` | `auto` | Interactive Bubble Tea server TUI mode: `auto` (launches in interactive TTYs when not running under `systemd` `INVOCATION_ID` or `TERM=dumb`, staying headless in pipes/services), `on`, or `off` |
 | `-attach` | `false` | Open a zero-flag **attach session** to a running server via its **runtime state file** (or explicit `-admin` + `-admin-token`); exiting detaches without stopping the server |
 | `-admin` | `""` | Optional **admin API** listen address (e.g. `127.0.0.1:9090`). Serves secret-free `GET /api/v1/status` and `/api/v1/logs`, token-gated `POST /api/v1/log-level` and `POST /api/v1/link`, requires Bearer auth across **all** routes (including loopback `GET`), and writes a `0600` **runtime state file** with an auto-generated per-boot Bearer token unless `-admin-token` is set. Refuses non-loopback binds without `-admin-token`, and uses HTTPS on every server admin listener, including loopback. |
@@ -123,13 +127,14 @@ On startup, `rdp-broker server` logs its leaf **cert pin** as `cert_pin=sha256:<
 | `-sni` | `""` | Optional TLS SNI hostname (omitted by default to match direct-IP `mstsc.exe`) |
 | `-pin` | `""` | Comma-separated allowed server leaf **cert pin**(s) (`sha256:<64-hex>`; `sha256:` prefix optional, supports multi-pin rotation) |
 | `-insecure` | `false` | Bypass TLS **cert pin** verification (dev/test only) |
-| `-pool` | `2` | **Control channel** TCP connection pool size (`1`..`8`) |
+| `-pool` | `8` | Maximum number of TCP sessions, from 1 through 16. Also accepted with `-autostart=on` and `-autostart=start`. |
+| `-stream-idle` | `30m` | Inactivity timeout for each application stream. Examples include `2h` and `0` (off). |
 | `-tui` | `auto` | Interactive Bubble Tea CLI TUI mode: `auto` (enables the full-screen dashboard when both stdout and stderr are interactive TTYs, falling back automatically to plain structured logs when piped, redirected, or scripted), `on`, or `off` |
 | `-log-level` | `info` | Structured `log/slog` verbosity (`info` or `debug`) mirrored into the 1,000-entry in-memory log ring buffer |
 | `-doctor` | `false` | Run an isolated, strictly user-triggered 5-stage **preflight check** (`TCP Dial → X.224 CR/CC → uTLS + Cert Pin → Knock + Session Grant`, plus opt-in Stage 5) and exit (`0` on pass, `1` on any stage failure) |
 | `-doctor-target` | `""` | Optional `host:port` target for Stage 5 (`SOCKS5 Target Dial`) during `-doctor` (requires `-doctor`; omitted by default so no third-party traffic or egress ACL hits occur) |
 | `-speedtest` | `false` | Run the built-in 4-phase HTTP/2 latency and download/upload throughput test over the tunnel and exit (`0` on pass, `1` on failure) |
-| `-speedtest-bytes` | `10000000` | Single-stream download byte count for `-speedtest` (requires `-speedtest`) |
+| `-speedtest-bytes` | `6000000` | Total bytes in each download phase. The parallel phase divides this budget across four requests. |
 | `-speedtest-dl-url` | `https://speed.cloudflare.com/__down?bytes={bytes}` | Download URL template for `-speedtest` (`{bytes}` placeholder) |
 | `-speedtest-ul-url` | `https://speed.cloudflare.com/__up` | Upload POST URL for `-speedtest` |
 | `-speedtest-latency-url` | `https://cp.cloudflare.com/generate_204` | Latency probe URL for `-speedtest` |
@@ -144,10 +149,18 @@ On startup, `rdp-broker server` logs its leaf **cert pin** as `cert_pin=sha256:<
 | `-state-file` | `""` | Override **runtime state file** path (defaults to `os.UserConfigDir()/rdp-broker/client-daemon.json` when `-daemon`, `-stop`, or `-attach` is used; required for local management). Never stores `PSK` or **connection links**. |
 | `-autostart` | `""` | Manage OS start-on-boot client registration (`on`, `off`, `status`, `start`, or `save-link`) using macOS `launchd`, Linux `systemd --user`, or Windows Task Scheduler (reads/writes `client.link` with `0600` / owner-only ACL; rejects `-insecure`). |
 | `-version` | `false` | Print build version, commit, and build date, and exit `0` |
-| `-update` | `false` | Check GitHub Releases (direct / standard proxy env vars, or via `-socks`), verify provenance with `gh`, SHA-256, and the staged version, swap the binary, and exit |
+| `-update` | `false` | Use the running client or saved link for a verified update. An explicit `-socks` selects a loopback listener. See [release checks](#6-release-checks). |
 | `-no-update-check` | `false` | Disable the automatic non-blocking GitHub release check on interactive TUI startup |
 
 **Fail-closed validation:** `rdp-broker client` refuses to start or dial if both `-pin` (or `-link`) is empty and `-insecure` is `false`, rejects mixing a link with `-server`/`-pin`/`-sni`/`-psk`/`-psk-file`/`-insecure`, rejects combining `-doctor`, `-speedtest`, `-daemon`, `-attach`, `-stop`, or `-update` with incompatible modes, rejects invalid `-tui` or `-log-level` values, and rejects `-doctor-target` / `-speedtest-*` when their parent mode flag is not set. `rdp-broker server` rejects `-pprof` when `-admin` is empty, rejects non-loopback `-admin` addresses when `-admin-token` is empty, and rejects mixing `-attach` or `-update` with server startup flags.
+
+### Navigating the dashboards
+
+Press any arrow key or click **Actions** to open a vertical menu. Type a keyword, select with ↑ or ↓ and use → or **Enter** to open. Use ← or **Esc** to return. The shortcuts alongside each action work directly when the menu is closed.
+
+Click a field or use ↑, ↓ or **Tab** to move between fields. Use ← and → to edit text or change a setting. Confirmations start on the safe choice. Select the other button before pressing **Enter**, click it, or press **y**. Pasting cannot confirm an action. On first import, **Enter** at the review screen connects once without saving.
+
+In terminals with mouse reporting, scroll up over logs to pause and scroll back down to follow the newest entries. A manual pause with **p** stays paused until you press **p** again. While paused, ↑ and ↓ scroll the log. Use ← or → for Actions.
 
 ### Client Interactive TUI Hotkeys (`-tui=auto|on` / `-attach`)
 
@@ -252,7 +265,7 @@ sudo systemctl restart xrdp
 
 ### 2. VPS Server (shared-cert `xrdp` decoy parity, `3389/tcp`, persisted replay log)
 
-Open TCP `3389` in the VPS firewall (enabling Linux `bbr` TCP congestion control is recommended for WAN throughput) and run `rdp-broker server` with read access to `/etc/xrdp/cert.pem` and `/etc/xrdp/key.pem`:
+For this deployment, open TCP `3389` in the VPS firewall and run `rdp-broker server` with read access to `/etc/xrdp/cert.pem` and `/etc/xrdp/key.pem`.
 
 ```bash
 # Store secret outside process args (chmod 0600 /etc/rdp-broker/psk)
@@ -325,6 +338,16 @@ rdp-broker client \
   ```
 - **Local smoke testing:** pass `-allow-private` on the local test server and `-insecure` only in dev/test.
 
+### Connection performance
+
+In **Settings → Edit connection**, set **Pool limit** to 1–16. The client starts with one TCP session and opens more as streams overlap, up to eight by default. The dashboard shows healthy sessions and the limit, including connections on standby. New streams favor empty or less busy sessions. A single established transfer stays on one session. Extra sessions with no streams for five continuous minutes close automatically, leaving one healthy connection. A server accepting 64 sessions can accommodate eight fully expanded default clients or four at the maximum.
+
+**Idle timeout** applies to each application stream. Data in either direction keeps it alive. For intentionally silent SSH sessions, raise the timeout or select **Off** on both ends. The shorter enabled timeout wins. Session keepalives do not reset this timer.
+
+On a Linux server, **TCP control → BBR** requests BBR on new connections. The service installer also accepts `--bbr`, `--no-bbr` and `--stream-idle 30m`. Reconfiguring a systemd service restarts it after confirmation. Unavailable or restricted BBR leaves the system default in effect and displays a warning. The program does not load kernel modules, grant new privileges or change host-wide queueing or TCP policy. See [Linux TCP socket options](https://man7.org/linux/man-pages/man7/tcp.7.html).
+
+Press **s** to run a speed test. With defaults, the single HTTP download and four independent HTTP downloads each transfer a total of 6 MB, followed by a 5 MB upload. The test has a 60-second budget. Each phase reports how many HTTP connections and underlying TCP sessions delivered data. Compare repeated runs on the same route and server. A gain from parallel transfers does not predict the rate of one file or one browser connection. Use a download URL with `{bytes}` for comparable custom tests.
+
 ### 4. Background operation and updates
 
 See the [service guide](contrib/services/README.md) for systemd, Windows services, Task Scheduler and macOS. The normal command for an installed service is `rdp-broker`. It opens an attach session without starting a duplicate listener.
@@ -343,7 +366,9 @@ Standalone foreground management uses the per-user state path. The advanced clie
 
 ### 6. Release checks
 
-The TUI checks for stable releases at startup unless disabled with `-no-update-check`. Development and headless builds skip this check. A connected client sends its checks and downloads through the active local listener. The server uses the direct network. The updater performs [release verification](#verified-installation) before running the candidate's version probe. Use `rdp-broker version` for the build metadata and `rdp-broker update` for a manual upgrade.
+The client dashboard waits for a connection before its automatic check. Development and headless builds skip automatic checks, as does `-no-update-check`. Press **u** or run `rdp-broker update` for a manual update. The updater uses the running client for GitHub requests, downloads and [release verification](#verified-installation). If only a saved pinned link is available, a manual update opens a temporary local connection and closes it afterward.
+
+If the selected client connection fails, reconnect and press **u** to retry. There is no automatic switch to a direct connection. A server-only or unconfigured installation uses the system network. To recover when the saved link can no longer connect, fix the link in Settings or explicitly run the [installer](README.md#install).
 
 ## Test
 

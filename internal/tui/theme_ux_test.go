@@ -139,7 +139,7 @@ func TestToastLifecycleAutoDismissErrorPersistenceAndEsc(t *testing.T) {
 	t0 := time.Date(2026, 12, 3, 1, 0, 0, 0, time.UTC)
 
 	t.Run("client_info_auto_dismisses_at_6s_and_error_persists_until_esc", func(t *testing.T) {
-		fc := newFakeClient(client.ClientStatusSnapshot{State: client.StateConnected})
+		fc := newFakeClient(client.ClientStatusSnapshot{State: client.StateConnected, SOCKSAddr: "127.0.0.1:1080"})
 		m := NewModel(fc, Options{NoUpdateCheck: true})
 		next, _ := m.Update(tickMsg(t0))
 		m = next.(Model)
@@ -243,7 +243,7 @@ func TestToastLifecycleAutoDismissErrorPersistenceAndEsc(t *testing.T) {
 	})
 
 	t.Run("noop_preserves_toast_and_error_persists_across_drawers", func(t *testing.T) {
-		fc := newFakeClient(client.ClientStatusSnapshot{State: client.StateConnected})
+		fc := newFakeClient(client.ClientStatusSnapshot{State: client.StateConnected, SOCKSAddr: "127.0.0.1:1080"})
 		fc.reconnectErr = errors.New("dial timeout")
 		fu := &fakeUpdateService{
 			checkRes: updater.CheckResult{CurrentVersion: "v1.0.0", LatestVersion: "v1.2.0", UpdateAvailable: true},
@@ -342,7 +342,7 @@ func TestProgressToastSpinnerElapsedAndSanitization(t *testing.T) {
 	fu := &fakeUpdateService{
 		checkRes: updater.CheckResult{CurrentVersion: "v1.0.0", LatestVersion: "v1.0.0", UpdateAvailable: false},
 	}
-	fc := newFakeClient(client.ClientStatusSnapshot{State: client.StateConnected})
+	fc := newFakeClient(client.ClientStatusSnapshot{State: client.StateConnected, SOCKSAddr: "127.0.0.1:1080"})
 	m := NewModel(fc, Options{Version: "v1.0.0", NoUpdateCheck: true, Updater: fu})
 	next, _ := m.Update(tickMsg(t0))
 	m = next.(Model)

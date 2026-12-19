@@ -55,6 +55,10 @@ type dashboardShell struct {
 	update       updateState
 	settings     *SetupSession
 	menu         *setupModel
+	palette      actionMenu
+	confirm      confirmation
+	wheelPaused  bool
+	filterCaret  caret
 
 	logs          []obs.LogEntry
 	pausedLogs    []obs.LogEntry
@@ -228,7 +232,11 @@ func (s *dashboardShell) handleUpdateConfirmKey(msg tea.KeyMsg, ctx context.Cont
 }
 
 func (s *dashboardShell) handleUpdateMsg(msg tea.Msg) bool {
+	previous := s.update.phase
 	handled, upd := s.update.handleMsg(msg)
+	if previous != updateConfirming && s.update.phase == updateConfirming {
+		s.confirm = confirmation{}
+	}
 	if handled {
 		s.applyToast(upd)
 	}
@@ -255,6 +263,7 @@ func (s *dashboardShell) handleEsc(closeOverlay func() bool) {
 }
 
 type shellKeyHooks struct {
+	prepareSettings   func(*SetupOptions)
 	ctx               context.Context
 	updateSOCKSAddr   string
 	onQuit            func()
@@ -268,7 +277,7 @@ type shellKeyHooks struct {
 // Ctrl+C -> text editing -> confirm prompts -> log scroll -> Esc -> shared single-key actions.
 func (s *dashboardShell) handleShellKey(msg tea.KeyMsg, h shellKeyHooks) (bool, tea.Cmd) {
 	if s.menu != nil {
-		if s.menu.page == chooseMode && msg.String() == "u" && !msg.Paste {
+		if s.menu.page == chooseMode && s.menu.selectedAction(msg).String() == "u" && !msg.Paste {
 			s.menu = nil
 			return true, s.triggerUpdate(h.ctx, h.updateSOCKSAddr)
 		}
@@ -341,6 +350,9 @@ func (s *dashboardShell) handleShellKey(msg tea.KeyMsg, h shellKeyHooks) (bool, 
 			return true, tea.Quit
 		}
 		options := s.settings.Options
+		if h.prepareSettings != nil {
+			h.prepareSettings(&options)
+		}
 		options.Editing = true
 		menu := newSetup(options)
 		menu.width, menu.height = s.width, s.height
@@ -357,6 +369,7 @@ func (s *dashboardShell) handleShellKey(msg tea.KeyMsg, h shellKeyHooks) (bool, 
 		return true, nil
 	case "/":
 		s.filterEditing = true
+		s.filterCaret = 0
 		s.showHelp = false
 		return true, nil
 	case "p":
@@ -379,6 +392,7 @@ func (s dashboardShell) logBoxLines(sections []string) int {
 
 func (s *dashboardShell) clearFilter() {
 	s.filterQuery = ""
+	s.filterCaret = 0
 	s.logScrollBack = 0
 	s.setToast(toastInfo, "Log filter cleared")
 }
@@ -396,48 +410,57 @@ func (s *dashboardShell) handleFilterEditKey(msg tea.KeyMsg) {
 		} else {
 			s.setToast(toastInfo, fmt.Sprintf("Log filter: %q", s.filterQuery))
 		}
-	case tea.KeyBackspace, tea.KeyDelete:
-		r := []rune(s.filterQuery)
-		if len(r) > 0 {
-			s.filterQuery = string(r[:len(r)-1])
-			s.logScrollBack = 0
+	case tea.KeyUp, tea.KeyDown, tea.KeyPgUp, tea.KeyPgDown:
+		return
+	default:
+		if msg.Type == tea.KeyRunes {
+			msg.Runes = []rune(obs.SanitizeTerminal(string(msg.Runes)))
+			if len(s.filterQuery)+len(string(msg.Runes)) > 1024 {
+				return
+			}
 		}
-	case tea.KeySpace:
-		s.filterQuery += " "
-		s.logScrollBack = 0
-	case tea.KeyRunes:
-		s.filterQuery += string(msg.Runes)
+		s.filterCaret.edit(&s.filterQuery, msg)
 		s.logScrollBack = 0
 	}
 }
 
 func (s *dashboardShell) handleLogScrollKey(msg tea.KeyMsg) bool {
+	if !s.logsPaused {
+		return false
+	}
+	var by int
 	switch msg.Type {
 	case tea.KeyUp:
-		if s.logsPaused {
-			s.logScrollBack++
-		}
-		return true
+		by = 1
 	case tea.KeyDown:
-		if s.logsPaused && s.logScrollBack > 0 {
-			s.logScrollBack--
-		}
-		return true
+		by = -1
 	case tea.KeyPgUp:
-		if s.logsPaused {
-			s.logScrollBack += 5
-		}
-		return true
+		by = 5
 	case tea.KeyPgDown:
-		if s.logsPaused {
-			s.logScrollBack = max(0, s.logScrollBack-5)
-		}
-		return true
+		by = -5
+	default:
+		return false
 	}
-	return false
+	s.scrollLogs(by, false)
+	return true
+}
+
+func (s *dashboardShell) scrollLogs(by int, wheel bool) {
+	if !s.logsPaused {
+		if !wheel || by <= 0 || len(s.logs) < 2 {
+			return
+		}
+		s.togglePause()
+		s.wheelPaused = true
+	}
+	s.logScrollBack = max(0, min(len(s.pausedLogs)-1, s.logScrollBack+by))
+	if s.wheelPaused && s.logScrollBack == 0 {
+		s.togglePause()
+	}
 }
 
 func (s *dashboardShell) togglePause() {
+	s.wheelPaused = false
 	s.logsPaused = !s.logsPaused
 	s.logScrollBack = 0
 	if s.logsPaused {
@@ -480,7 +503,7 @@ func (s dashboardShell) renderLogPanel(redactor *obs.Redactor, innerW, boxLines 
 		header += " " + lipgloss.NewStyle().Bold(true).Foreground(colorWarning).Render("[PAUSED]")
 	}
 	if s.filterEditing {
-		header += fmt.Sprintf("  filter: /%s_", obs.SanitizeTerminal(s.filterQuery))
+		header += "  filter: /" + s.filterCaret.show(obs.SanitizeTerminal(s.filterQuery), "_")
 	} else if s.filterQuery != "" {
 		header += fmt.Sprintf("  filter=%q (%d/%d)", obs.SanitizeTerminal(s.filterQuery), len(filtered), len(src))
 	} else {
@@ -489,8 +512,8 @@ func (s dashboardShell) renderLogPanel(redactor *obs.Redactor, innerW, boxLines 
 
 	visibleRows := max(1, boxLines-3)
 	end := len(filtered)
-	if s.logsPaused && s.logScrollBack > 0 {
-		end = max(0, end-s.logScrollBack)
+	if s.logsPaused && s.logScrollBack > 0 && end > 0 {
+		end = max(1, end-s.logScrollBack)
 	}
 	start := max(0, end-visibleRows)
 
@@ -503,7 +526,7 @@ func (s dashboardShell) renderLogPanel(redactor *obs.Redactor, innerW, boxLines 
 			lines = append(lines, formatLogLine(e, innerW))
 		}
 	}
-	return boxStyle.Width(innerW + 2).Render(strings.Join(lines, "\n"))
+	return boxStyle.Width(innerW + 2).Height(boxLines - 2).Render(strings.Join(lines, "\n"))
 }
 
 func matchesLogFilter(e obs.LogEntry, needle string) bool {
@@ -546,21 +569,98 @@ func (s dashboardShell) renderHelpBox(innerW int, lines []string) string {
 	return boxStyle.BorderForeground(colorBrand).Width(innerW + 2).Render(strings.Join(lines, "\n"))
 }
 
-func (s dashboardShell) renderFooterBar(keys, confirmPrompt string, redactor *obs.Redactor, innerW int) string {
-	if s.settings != nil {
-		keys = "[,] settings " + keys
+type dashboardControls struct {
+	actions                                    []control
+	prompt                                     string
+	attached, client, editing, drawer, overlay bool
+}
+
+func (s dashboardShell) dashboard(sections []string, redactor *obs.Redactor, controls dashboardControls) screen {
+	if s.palette.open {
+		return s.actionScreen(controls.actions, sections)
 	}
-	footer := mutedStyle.Render(truncateRunes(obs.SanitizeTerminal(keys), innerW+2))
+	var l screen
+	for _, sec := range sections {
+		l.add(sec)
+	}
+	innerW := s.innerWidth()
+	log := s.renderLogPanel(redactor, innerW, s.logBoxLines(sections))
+	if controls.prompt == "" && !controls.editing && !s.filterEditing {
+		l.hit(0, len(l.rows), s.width, lipgloss.Height(log), "logs")
+	}
+	l.add(log)
+	var buttons []control
+	switch {
+	case controls.editing || s.filterEditing:
+		buttons = []control{{"enter", "[Enter] apply"}, {"esc", "[Esc] cancel"}}
+	case controls.prompt != "":
+		buttons = s.confirm.controls("Cancel", "Confirm")
+	default:
+		buttons = []control{{"actions", titleStyle.Render("[↑↓] Actions")}}
+		add := func(key, label string) {
+			buttons = append(buttons, control{key, mutedStyle.Render("[" + key + "] " + label)})
+		}
+		if s.settings != nil {
+			add(",", "settings")
+		}
+		if controls.overlay || controls.drawer {
+			add("esc", "back")
+		}
+		if controls.drawer {
+			add("m", "mask/reveal")
+			add("h", "host")
+		}
+		if controls.attached {
+			add("q", "detach")
+			if controls.client {
+				add("Q", "stop daemon")
+			}
+		} else {
+			add("q", "quit")
+		}
+		if controls.client {
+			add("b", "boot")
+			add("r", "reconnect")
+			add("d", "preflight")
+			add("s", "speed")
+		} else {
+			add("c", "copy link")
+			add("v", "view link")
+		}
+		add("u", "update")
+		add("/", "filter")
+		add("?", "help")
+		if s.logsPaused {
+			add("p", "resume")
+		} else {
+			add("p", "pause")
+		}
+		add("x", "privacy")
+		add("l", "log")
+	}
+	l.buttons(max(12, s.width), false, buttons...)
+	if msg := s.footerMessage(controls.prompt, redactor, innerW); msg != "" {
+		l.add(msg)
+	}
+	// Keep the full text for non-interactive renderers. Bubble Tea shows only
+	// the last terminal-height lines, so mouse coordinates start there.
+	if s.height > 0 && len(l.rows) > s.height {
+		l.place(0, s.height-len(l.rows))
+	}
+	return l
+}
+
+func (s dashboardShell) footerMessage(confirmPrompt string, redactor *obs.Redactor, innerW int) string {
 	if confirmPrompt != "" {
 		safeConfirm := confirmPrompt
 		if redactor != nil {
 			safeConfirm = redactor.StripSecrets(safeConfirm)
 		}
 		prompt := lipgloss.NewStyle().Bold(true).Foreground(colorWarning).Render(obs.SanitizeTerminal(safeConfirm))
-		return footer + "\n" + prompt
+		return prompt
 	}
 	if s.toast == "" {
-		return footer
+		return ""
 	}
 	toast := s.toast
 	if redactor != nil {
@@ -584,7 +684,7 @@ func (s dashboardShell) renderFooterBar(keys, confirmPrompt string, redactor *ob
 		prefix = "✓ "
 		style = toastOKStyle
 	}
-	return footer + "\n" + style.Render(truncateRunes(prefix+toast+suffix, innerW+2))
+	return style.Render(truncateRunes(prefix+toast+suffix, innerW+2))
 }
 
 func emptyDash(s string) string {

@@ -151,33 +151,14 @@ func TestStartupUpdateCheckClientAndServer(t *testing.T) {
 		}
 	})
 
-	t.Run("client_uses_direct_when_disconnected", func(t *testing.T) {
-		fu := &fakeUpdateService{
-			checkRes: updater.CheckResult{
-				CurrentVersion:  "v1.0.0",
-				LatestVersion:   "1.5.0",
-				UpdateAvailable: true,
-			},
-		}
-		fc := newFakeClient(client.ClientStatusSnapshot{
-			State:      client.StateDisconnected,
-			ServerAddr: "198.51.100.10:3389",
-			SOCKSAddr:  "127.0.0.1:1080",
-		})
-		m := NewModel(fc, Options{
-			Version: "v1.0.0",
-			Updater: fu,
-		})
+	t.Run("disconnected_client_waits_for_a_local_connection", func(t *testing.T) {
+		fu := &fakeUpdateService{}
+		fc := newFakeClient(client.ClientStatusSnapshot{State: client.StateDisconnected, SOCKSAddr: "127.0.0.1:1080"})
+		m := NewModel(fc, Options{Version: "v1.0.0", Updater: fu})
 		m = runInitCmd(t, m, m.Init()).(Model)
-
-		if fu.checkCount() != 1 {
-			t.Fatalf("startup Check count = %d, want 1", fu.checkCount())
-		}
-		if fu.checkCalls[0].socksAddr != "" {
-			t.Fatalf("expected direct check (empty SOCKSAddr) when disconnected, got %q", fu.checkCalls[0].socksAddr)
-		}
-		if !strings.Contains(m.View(), "update v1.5.0 [u]") {
-			t.Fatalf("expected normalized header badge 'update v1.5.0 [u]', got:\n%s", m.View())
+		next, cmd := m.Update(setupKey("u"))
+		if cmd != nil || fu.checkCount() != 0 || !strings.Contains(next.View(), "retry") {
+			t.Fatal("a disconnected client should prompt for retry without a direct request")
 		}
 	})
 
@@ -221,36 +202,23 @@ func TestStartupUpdateCheckClientAndServer(t *testing.T) {
 		}
 	})
 
-	t.Run("client_falls_back_direct_after_connect_grace", func(t *testing.T) {
-		fu := &fakeUpdateService{
-			checkRes: updater.CheckResult{
-				CurrentVersion:  "v1.0.0",
-				LatestVersion:   "v1.7.0",
-				UpdateAvailable: true,
-			},
-		}
-		fc := newFakeClient(client.ClientStatusSnapshot{
-			State:      client.StateConnecting,
-			ServerAddr: "198.51.100.10:3389",
-			SOCKSAddr:  "127.0.0.1:1080",
-		})
-		m := NewModel(fc, Options{
-			Version: "v1.0.0",
-			Updater: fu,
-		})
+	t.Run("slow_client_never_falls_back_to_direct", func(t *testing.T) {
+		fu := &fakeUpdateService{}
+		fc := newFakeClient(client.ClientStatusSnapshot{State: client.StateConnecting, SOCKSAddr: "127.0.0.1:1080"})
+		m := NewModel(fc, Options{Version: "v1.0.0", Updater: fu})
 		m = runInitCmd(t, m, m.Init()).(Model)
+		next, cmd := m.Update(tickMsg(time.Now().Add(time.Minute)))
+		m = runInitCmd(t, next.(Model), cmd).(Model)
 		if fu.checkCount() != 0 {
-			t.Fatalf("expected initial startup Check deferral while connecting, got %d", fu.checkCount())
+			t.Fatal("used a direct check after waiting for a connection")
 		}
-
-		// Tick past connect grace window falls back to direct update check.
-		next, tickCmd := m.Update(tickMsg(time.Now().Add(startupUpdateConnectGrace + time.Second)))
-		m = runInitCmd(t, next.(Model), tickCmd).(Model)
-		if fu.checkCount() != 1 {
-			t.Fatalf("startup Check count after grace = %d, want 1", fu.checkCount())
-		}
-		if fu.checkCalls[0].socksAddr != "" {
-			t.Fatalf("expected direct check after connect grace, got %q", fu.checkCalls[0].socksAddr)
+		fc.mu.Lock()
+		fc.snap.State = client.StateConnected
+		fc.mu.Unlock()
+		next, cmd = m.Update(tickMsg(time.Now().Add(2 * time.Minute)))
+		runInitCmd(t, next.(Model), cmd)
+		if fu.checkCount() != 1 || fu.checkCalls[0].socksAddr != "127.0.0.1:1080" {
+			t.Fatal("startup did not use the connected listener")
 		}
 	})
 
@@ -320,7 +288,7 @@ func TestStartupUpdateCheckClientAndServer(t *testing.T) {
 		}
 	})
 
-	t.Run("silent_on_startup_error", func(t *testing.T) {
+	t.Run("client_retry_badge_without_startup_toast", func(t *testing.T) {
 		fu := &fakeUpdateService{
 			checkErr: errors.New("network unreachable"),
 		}
@@ -331,6 +299,9 @@ func TestStartupUpdateCheckClientAndServer(t *testing.T) {
 		cm = runInitCmd(t, cm, cm.Init()).(Model)
 		if ft := footerToastLine(cm.View()); ft != "" {
 			t.Fatalf("client startup error should be silent, got toast=%q", ft)
+		}
+		if !strings.Contains(cm.View(), "retry update [u]") {
+			t.Fatal("startup check did not offer retry")
 		}
 
 		sm := NewServerModel(newFakeServerBackend(server.ServerStatusSnapshot{ListenAddr: ":3389"}, "secret"), Options{
@@ -519,6 +490,7 @@ func TestUpdateHotkeyConfirmationProgressAndPostUpdateUX(t *testing.T) {
 		// When daemon binary differs (CanRestartDaemon=false), [R] must NOT be offered or stop daemon.
 		canRestart := false
 		fcDiff := newFakeAttachClient(client.ClientStatusSnapshot{
+			State:      client.StateConnected,
 			ServerAddr: "203.0.113.10:3389",
 			SOCKSAddr:  "127.0.0.1:1089",
 		})
@@ -625,7 +597,7 @@ func TestUpdateHotkeyConfirmationProgressAndPostUpdateUX(t *testing.T) {
 				UpdateAvailable: false,
 			},
 		}
-		cm := NewModel(newFakeClient(client.ClientStatusSnapshot{}), Options{
+		cm := NewModel(newFakeClient(client.ClientStatusSnapshot{State: client.StateConnected, SOCKSAddr: "127.0.0.1:1080"}), Options{
 			Version:       "v1.0.0",
 			NoUpdateCheck: true,
 			Updater:       fu,
@@ -660,7 +632,7 @@ func TestUpdateHotkeyConfirmationProgressAndPostUpdateUX(t *testing.T) {
 
 	t.Run("live_canRestart_and_startup_check_ignored_while_confirming", func(t *testing.T) {
 		canRestart := true
-		fc := newFakeAttachClient(client.ClientStatusSnapshot{State: client.StateConnected})
+		fc := newFakeAttachClient(client.ClientStatusSnapshot{State: client.StateConnected, SOCKSAddr: "127.0.0.1:1080"})
 		fc.canRestart = &canRestart
 		fu := &fakeUpdateService{
 			checkRes:  updater.CheckResult{LatestVersion: "v2.0.0", UpdateAvailable: true},
@@ -714,6 +686,24 @@ func TestModelUpdateSOCKSAddrRejectsNonLoopback(t *testing.T) {
 		m := NewModel(fc, Options{NoUpdateCheck: true})
 		if got := m.updateSOCKSAddr(); got != tc.want {
 			t.Fatalf("updateSOCKSAddr(%q) = %q, want %q", tc.raw, got, tc.want)
+		}
+	}
+}
+
+func TestClientUpdateRefusesRouteLossDuringConfirmation(t *testing.T) {
+	for _, endpoint := range []string{"", "127.0.0.1:21080"} {
+		fu := &fakeUpdateService{checkRes: updater.CheckResult{LatestVersion: "v2.0.0", UpdateAvailable: true}}
+		fc := newFakeClient(client.ClientStatusSnapshot{State: client.StateConnected, SOCKSAddr: "127.0.0.1:1080"})
+		m := NewModel(fc, Options{Version: "v1.0.0", Updater: fu, NoUpdateCheck: true})
+		next, cmd := m.Update(setupKey("u"))
+		next, _ = next.Update(cmd())
+		fc.mu.Lock()
+		fc.snap.SOCKSAddr = endpoint
+		fc.mu.Unlock()
+		next, _ = next.Update(tickMsg(time.Now()))
+		next, cmd = next.Update(setupKey("y"))
+		if cmd != nil || fu.updateCount() != 0 || !strings.Contains(next.View(), "retry") {
+			t.Fatal("installed after losing the checked endpoint")
 		}
 	}
 }

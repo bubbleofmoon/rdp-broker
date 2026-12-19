@@ -8,6 +8,7 @@ from pathlib import Path
 import pty
 import select
 import signal
+import shutil
 import socket
 import struct
 import subprocess
@@ -55,6 +56,11 @@ class Dashboard:
 
     def send(self, data):
         os.write(self.fd, data)
+
+    def click(self, col, row):
+        # SGR terminal mouse coordinates are one-based. The release must
+        # not select a second action on the newly opened page.
+        self.send(f"\x1b[<0;{col};{row}M\x1b[<0;{col};{row}m".encode())
 
     def wait(self, marker):
         until = time.monotonic() + 10
@@ -122,15 +128,23 @@ def roundtrip(port):
 
 def exercise():
     with Dashboard() as ui:
+        ui.wait(b"\x1b[?1006h")
         ui.wait(b"Import a connection link")
         ui.send(b"\x1b[200~" + link.encode() + b"\x1b[201~")
         ui.wait(b"hidden")
-        ui.send(b"\t" + str(port).encode() + b"\r")
+        # Select pool limit 16 and a one-hour idle interval using the form.
+        ui.send(b"\t" + str(port).encode() + b"\t16\t\x1b[C\r")
+        ui.wait(b"Pool limit 16")
         ui.wait(b"Save this private link")
-        ui.send(b"y")
+        ui.send(b"\x1b[200~y\x1b[201~")
+        ui.send(b"\x1b[C\r")
         ui.wait(b"[,] settings")
         roundtrip(port)
-        ui.send(b",")
+        ui.click(7, 31)  # Actions is anchored above the status line.
+        ui.wait(b"Type to filter")
+        ui.send(b"sett")
+        ui.wait(b"Actions   1/1")
+        ui.click(7, 30)  # The single matching settings action.
         ui.wait(b"Edit connection")
         ui.send(b"\x1b")
         ui.wait(b"[,] settings")
@@ -138,7 +152,17 @@ def exercise():
     assert (config / "client.link").read_text().strip() == link
     assert (config / "client.link").stat().st_mode & 0o777 == 0o600
     assert secret not in (config / "settings.json").read_text()
-    assert json.loads((config / "settings.json").read_text())["port"] == port
+    settings = json.loads((config / "settings.json").read_text())
+    assert settings["port"] == port
+    assert settings["pool"] == 16 and settings["stream_idle"] == "1h"
+    # test_unified.sh isolates the user service manager with a shim.
+    assert shutil.which("systemctl") == str(root / "shim" / "systemctl")
+    unit = config.parent / "systemd" / "user" / "rdp-broker-client.service"
+    assert not unit.exists()
+    subprocess.run([binary, "client", "-autostart=on"], check=True, timeout=10,
+                   stdout=subprocess.DEVNULL)
+    assert '"-pool" "16"' in unit.read_text()
+    assert '"-stream-idle" "1h"' in unit.read_text()
     with Dashboard() as ui:
         ui.wait(b"[,] settings")
         roundtrip(port)
@@ -152,7 +176,12 @@ def exercise():
         ui.wait(("socks=" + address(next_port)).encode())
         ui.wait(b"[,] settings")
         roundtrip(next_port)
-    assert json.loads((config / "settings.json").read_text())["port"] == next_port
+    settings = json.loads((config / "settings.json").read_text())
+    assert address(next_port) in unit.read_text()
+    assert '"-pool" "16"' in unit.read_text()
+    assert '"-stream-idle" "1h"' in unit.read_text()
+    assert settings["port"] == next_port
+    assert settings["pool"] == 16 and settings["stream_idle"] == "1h"
 
 
 def create_and_reopen():
@@ -160,15 +189,19 @@ def create_and_reopen():
     public_port = free_port()
     with Dashboard() as ui:
         ui.wait(b"Import a connection link")
-        # The last entry always creates a foreground server.
-        ui.send(b"\x1b[A")
+        # Go back past uninstall and update to the foreground server.
+        ui.send(b"\x1b[A" * 3)
         ui.send(b"\r")
         ui.wait(b"Public host")
         ui.send(b"127.0.0.1\t" + str(public_port).encode() + b"\r")
         ui.wait(b"Save the server settings")
         ui.send(b"y")
         ui.wait(b"[,] settings")
-        ui.send(b"c")
+        ui.send(b"\x1b[D")
+        ui.wait(b"Type to filter")
+        ui.send(b"copy")
+        ui.wait(b"Actions   1/1")
+        ui.send(b"\x1b[C")
         ui.wait(b"\x1b]52;c;")
         encoded = ui.seen.split(b"\x07", 1)[0]
         copied = base64.b64decode(encoded, validate=True).decode()

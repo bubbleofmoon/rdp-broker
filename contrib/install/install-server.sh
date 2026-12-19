@@ -6,6 +6,8 @@ VERSION="latest"
 BOOTSTRAP_GH=""
 LISTEN=":3389"
 PUBLIC_HOST=""
+BBR=""
+STREAM_IDLE=""
 PSK_ARG=""
 PSK_ARG_SET=0
 PSK_FILE_SRC=""
@@ -42,6 +44,8 @@ Options:
   --version <tag>       Release tag to install (default: latest, verified GitHub release)
   --listen <addr>       Control channel address with numeric port (default: :3389)
   --public-host <host>  Public host[:port] advertised in connection links
+  --bbr / --no-bbr      Request BBR for new server connections or keep system defaults
+  --stream-idle <time>  Inactivity limit for each application stream (default 30m, 0 disables)
   --psk <value>         Pre-shared key (discouraged in argv; prefer --psk-file or RDP_BROKER_PSK; auto-generated if omitted)
   --psk-file <path>     Copy pre-shared key from existing file
   --no-decoy            Skip xrdp decoy setup (uses -fallback "")
@@ -1025,6 +1029,12 @@ render_service_unit() {
   if [ -n "$PUBLIC_HOST" ]; then
     printf '  -public-host %s \\\n' "$PUBLIC_HOST"
   fi
+  if [ "$BBR" = 1 ]; then
+  printf '  -bbr \\\n'
+  fi
+  if [ -n "$STREAM_IDLE" ]; then
+  printf '  -stream-idle %s \\\n' "$STREAM_IDLE"
+  fi
   printf '  -fallback=%s \\\n' "$FALLBACK_VAL"
   if [ "$NO_DECOY" -eq 0 ]; then
     printf '  -cert %%d/xrdp-cert \\\n'
@@ -1260,8 +1270,16 @@ reconfigure_service() {
   backup_unit="$(mktemp "/etc/systemd/system/.rdp-broker-old.XXXXXX")"
   trap 'rm -f "$tmp_unit" "$backup_unit"' EXIT
   cp -p "$SERVICE_PATH" "$backup_unit"
-  awk -v addr="$listen" -v host="$PUBLIC_HOST" -v caps="$capability" '
-    $1=="-listen" {print "  -listen " addr " \\"; print "  -public-host " host " \\"; next}
+  awk -v addr="$listen" -v host="$PUBLIC_HOST" -v caps="$capability" -v bbr="$BBR" -v idle="$STREAM_IDLE" '
+    $1=="-listen" {
+      print "  -listen " addr " \\"
+      print "  -public-host " host " \\"
+      if (bbr=="1") print "  -bbr \\"
+      if (idle!="") print "  -stream-idle " idle " \\"
+      next
+    }
+    $1=="-bbr" && bbr!="" {next}
+    $1=="-stream-idle" && idle!="" {next}
     $1=="-public-host" {next}
     /^(AmbientCapabilities|CapabilityBoundingSet)=/ {sub(/=.*/, "=" caps)}
     {print}
@@ -1286,6 +1304,13 @@ while [ "$#" -gt 0 ]; do
     --version)
       [ "$#" -ge 2 ] || die "--version requires a value"
       VERSION="$2"; shift 2 ;;
+    --bbr)
+      BBR=1; shift ;;
+    --no-bbr)
+      BBR=0; shift ;;
+    --stream-idle)
+      [ "$#" -ge 2 ] && [ -n "$2" ] || die "--stream-idle requires a value"
+      STREAM_IDLE="$2"; shift 2 ;;
     --listen)
       [ "$#" -ge 2 ] || die "--listen requires a value"
       LISTEN="$2"; shift 2 ;;
@@ -1389,6 +1414,10 @@ fi
 FALLBACK_VAL="$FALLBACK"
 if [ "$NO_DECOY" -eq 1 ]; then
   FALLBACK_VAL=""
+fi
+if [ -n "$STREAM_IDLE" ]; then
+  validate_unit_arg "--stream-idle" "$STREAM_IDLE" 0
+  printf '%s\n' "$STREAM_IDLE" | grep -Eq '^(0|[0-9]{1,7}(ms|s|m|h))$' || die "use a duration such as 30m, 2h or 0 for --stream-idle"
 fi
 validate_unit_arg "--listen" "$LISTEN" 0
 validate_unit_arg "--public-host" "$PUBLIC_HOST" 1

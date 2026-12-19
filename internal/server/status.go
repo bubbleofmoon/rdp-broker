@@ -43,6 +43,10 @@ type KnockStats struct {
 // ServerStatusSnapshot is a point-in-time read-only telemetry view of Server.
 // It never includes PSK, AdminToken, or connection links.
 type ServerStatusSnapshot struct {
+	BBRRequested   bool   `json:"bbr_requested,omitempty"`
+	BBRUnavailable bool   `json:"bbr_unavailable,omitempty"`
+	StreamIdle     string `json:"stream_idle,omitempty"`
+
 	Version        string           `json:"version"`
 	ListenAddr     string           `json:"listen_addr"`
 	PublicHost     string           `json:"public_host,omitempty"`
@@ -228,6 +232,9 @@ func (s *Server) status() ServerStatusSnapshot {
 		UptimeSeconds:  uptimeSec,
 		StartedAt:      startedAt,
 		ActiveSessions: s.activeSessions.Load(),
+		BBRRequested:   s.cfg.BBR,
+		BBRUnavailable: s.bbrFailed.Load(),
+		StreamIdle:     s.cfg.StreamIdle.String(),
 		PendingConns:   s.gate.pendingUsage(),
 		FallbackConns:  s.gate.fallbackUsage(),
 		DecoySplices:   s.gate.decoyStats(),

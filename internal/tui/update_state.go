@@ -33,6 +33,7 @@ const (
 
 type updateCheckResultMsg struct {
 	manual bool
+	route  string
 	res    updater.CheckResult
 	err    error
 }
@@ -56,6 +57,8 @@ type updateState struct {
 	phase          updatePhase
 	phaseStartedAt time.Time
 	latestVersion  string
+	checkedRoute   string
+	retryCheck     bool
 }
 
 func newUpdateState(role updater.BinaryRole, attachMode bool, canRestartFn func() bool, opts Options) updateState {
@@ -137,6 +140,7 @@ func (u updateState) startupCheckCmd(ctx context.Context, socksAddr string) tea.
 		res, err := svc.Check(checkCtx, socksAddr, false)
 		return updateCheckResultMsg{
 			manual: false,
+			route:  socksAddr,
 			res:    res,
 			err:    err,
 		}
@@ -144,6 +148,9 @@ func (u updateState) startupCheckCmd(ctx context.Context, socksAddr string) tea.
 }
 
 func (u updateState) headerBadge() string {
+	if u.retryCheck && u.phase == updateIdle {
+		return badgeUpdateStyle.Render("retry update [u]")
+	}
 	if u.latestVersion == "" || u.phase == updateSucceeded {
 		return ""
 	}
@@ -233,6 +240,13 @@ func (u *updateState) trigger(ctx context.Context, socksAddr string) (toastUpdat
 		return toastUpdate{}, nil
 	}
 
+	if u.role == updater.RoleClient && socksAddr == "" {
+		return unavailableUpdateRoute(), nil
+	}
+	if u.checkedRoute != "" && u.checkedRoute != socksAddr {
+		u.latestVersion = ""
+		u.checkedRoute = ""
+	}
 	if u.latestVersion != "" {
 		u.phase = updateConfirming
 		return toastUpdate{}, nil
@@ -241,7 +255,11 @@ func (u *updateState) trigger(ctx context.Context, socksAddr string) (toastUpdat
 	if u.service == nil {
 		return toastUpdate{action: toastSet, kind: toastError, msg: "Updater unavailable"}, nil
 	}
+	u.retryCheck = false
 	u.phase = updateChecking
+	if u.startupAttempted != nil {
+		u.startupAttempted.Store(true)
+	}
 	svc := u.service
 	return toastUpdate{action: toastSet, kind: toastProgress, msg: "Checking for updates..."}, func() tea.Msg {
 		if ctx == nil {
@@ -252,10 +270,15 @@ func (u *updateState) trigger(ctx context.Context, socksAddr string) (toastUpdat
 		res, err := svc.Check(checkCtx, socksAddr, true)
 		return updateCheckResultMsg{
 			manual: true,
+			route:  socksAddr,
 			res:    res,
 			err:    err,
 		}
 	}
+}
+
+func unavailableUpdateRoute() toastUpdate {
+	return toastUpdate{action: toastSet, kind: toastError, msg: "Reconnect the local client and press u to retry."}
 }
 
 func (u *updateState) handleConfirmKey(msg tea.KeyMsg, ctx context.Context, socksAddr string, now time.Time) (bool, toastUpdate, tea.Cmd) {
@@ -267,6 +290,12 @@ func (u *updateState) handleConfirmKey(msg tea.KeyMsg, ctx context.Context, sock
 		u.phase = updateIdle
 		return true, toastUpdate{action: toastSet, kind: toastInfo, msg: "Update cancelled"}, nil
 	case strings.EqualFold(msg.String(), "y"):
+		if u.role == updater.RoleClient && (socksAddr == "" || u.checkedRoute != "" && socksAddr != u.checkedRoute) {
+			u.phase = updateIdle
+			u.latestVersion = ""
+			u.checkedRoute = ""
+			return true, unavailableUpdateRoute(), nil
+		}
 		if u.service == nil {
 			u.phase = updateIdle
 			return true, toastUpdate{action: toastSet, kind: toastError, msg: "Updater unavailable"}, nil
@@ -297,7 +326,8 @@ func (u *updateState) handleMsg(msg tea.Msg) (bool, toastUpdate) {
 				u.phase = updateIdle
 			}
 			if m.err != nil {
-				return true, toastUpdate{action: toastSet, kind: toastError, msg: fmt.Sprintf("Update check failed: %v", m.err)}
+				u.retryCheck = u.role == updater.RoleClient
+				return true, toastUpdate{action: toastSet, kind: toastError, msg: fmt.Sprintf("Update check failed: %v (u to retry)", m.err)}
 			}
 			norm := normalizeVersionTag(m.res.LatestVersion)
 			if !m.res.UpdateAvailable || norm == "" {
@@ -305,13 +335,18 @@ func (u *updateState) handleMsg(msg tea.Msg) (bool, toastUpdate) {
 				return true, toastUpdate{action: toastSet, kind: toastInfo, msg: fmt.Sprintf("Already up to date (%s)", u.displayVersion())}
 			}
 			u.latestVersion = norm
+			u.checkedRoute = m.route
 			u.phase = updateConfirming
 			return true, toastUpdate{action: toastClear}
 		}
-		// Background startup check: silent on error, subtle header badge on newer release.
+		// A failed background check offers a manual retry without a modal.
+		if u.phase == updateIdle && u.latestVersion == "" && u.role == updater.RoleClient {
+			u.retryCheck = m.err != nil
+		}
 		if m.err == nil && m.res.UpdateAvailable {
 			if norm := normalizeVersionTag(m.res.LatestVersion); norm != "" && u.phase == updateIdle {
 				u.latestVersion = norm
+				u.checkedRoute = m.route
 			}
 		}
 		return true, toastUpdate{}
@@ -323,7 +358,7 @@ func (u *updateState) handleMsg(msg tea.Msg) (bool, toastUpdate) {
 		if m.err != nil {
 			u.phase = updateIdle
 			u.latestVersion = ""
-			return true, toastUpdate{action: toastSet, kind: toastError, msg: fmt.Sprintf("Update failed: %v", m.err)}
+			return true, toastUpdate{action: toastSet, kind: toastError, msg: fmt.Sprintf("Update failed: %v (u to retry)", m.err)}
 		}
 		if !m.res.Updated {
 			u.phase = updateIdle

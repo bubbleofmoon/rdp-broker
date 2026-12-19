@@ -157,7 +157,7 @@ func TestMeasureMultiDownloadStopsSpawningOnCancel(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 
-	res := measureMultiDownload(ctx, srv.Client(), srv.URL, 16, MaxSpeedTestBytes)
+	res := measureDownloads(ctx, srv.Client(), srv.URL, 16, MaxSpeedTestBytes)
 	if res.Error == "" {
 		t.Fatal("expected error for pre-canceled measureMultiDownload")
 	}
@@ -208,11 +208,11 @@ func TestSpeedTestRejectsOversizedLatencyAndDownloadBodies(t *testing.T) {
 	}))
 	defer dlSrv.Close()
 
-	single := measureSingleDownload(context.Background(), dlSrv.Client(), dlSrv.URL, dlBudget)
+	single := measureDownloads(context.Background(), dlSrv.Client(), dlSrv.URL, 1, dlBudget)
 	if single.Error == "" {
 		t.Fatal("measureSingleDownload succeeded when server exceeded budget, want error")
 	}
-	multi := measureMultiDownload(context.Background(), dlSrv.Client(), dlSrv.URL, 2, dlBudget)
+	multi := measureDownloads(context.Background(), dlSrv.Client(), dlSrv.URL, 2, dlBudget)
 	if multi.Error == "" {
 		t.Fatal("measureMultiDownload succeeded when server exceeded budget, want error")
 	}
@@ -504,4 +504,47 @@ func TestSpeedTestCheckRedirect(t *testing.T) {
 			t.Fatalf("explicit :443 matching default https port rejected: %v", err)
 		}
 	})
+}
+
+func TestSpeedTestFourDistinctHTTP2Connections(t *testing.T) {
+	var requests atomic.Int32
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.ProtoMajor != 2 {
+			t.Errorf("unexpected protocol %s", r.Proto)
+		}
+		if r.Header.Get("Accept-Encoding") != "" {
+			t.Error("download requested compressed bodies")
+		}
+		requests.Add(1)
+		n, err := strconv.Atoi(r.URL.Query().Get("bytes"))
+		if err != nil || n < 1 || n > 65539 {
+			t.Error("unexpected byte budget")
+			w.WriteHeader(400)
+			return
+		}
+		_, _ = w.Write(make([]byte, n))
+	}))
+	srv.EnableHTTP2 = true
+	srv.StartTLS()
+	defer srv.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	for _, count := range []int{1, 4} {
+		result := measureDownloads(ctx, srv.Client(), srv.URL+"/?bytes={bytes}", count, 65539)
+		if result.Error != "" || result.HTTPConnections != count || result.Bytes != 65539 {
+			t.Fatalf("%d independent downloads: %+v", count, result)
+		}
+	}
+	if requests.Load() != 5 {
+		t.Fatal("unexpected request count")
+	}
+}
+
+func TestSpeedTestFlagsIncompleteDownload(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { _, _ = io.WriteString(w, "short") }))
+	defer srv.Close()
+	res := measureDownloads(context.Background(), srv.Client(), srv.URL+"/?bytes={bytes}", 4, 1024)
+	if res.Error == "" || res.Mbps != 0 {
+		t.Fatalf("incomplete transfer reported a rate: %+v", res)
+	}
 }

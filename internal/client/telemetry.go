@@ -11,6 +11,7 @@ import (
 	"github.com/bubbleofmoon/rdp-broker/internal/adminapi"
 	"github.com/bubbleofmoon/rdp-broker/internal/obs"
 	"github.com/bubbleofmoon/rdp-broker/internal/proto"
+	"github.com/bubbleofmoon/rdp-broker/internal/transport"
 	"github.com/bubbleofmoon/rdp-broker/internal/version"
 	"golang.org/x/sys/cpu"
 )
@@ -59,6 +60,10 @@ type SOCKS5ErrorCounters struct {
 // ClientStatusSnapshot is a thread-safe, point-in-time telemetry snapshot of
 // an rdp-broker client.
 type ClientStatusSnapshot struct {
+	PoolActive int                  `json:"pool_active"`
+	PoolSize   int                  `json:"pool_size"`
+	StreamIdle transport.StreamIdle `json:"stream_idle,omitempty"`
+
 	Version               string                 `json:"version,omitempty"`
 	LogLevel              string                 `json:"log_level,omitempty"`
 	Timestamp             time.Time              `json:"timestamp"`
@@ -209,6 +214,9 @@ func (c *Client) Snapshot() ClientStatusSnapshot {
 	}
 
 	snap := ClientStatusSnapshot{
+		PoolActive:            st.PoolActive,
+		PoolSize:              st.PoolSize,
+		StreamIdle:            c.cfg.StreamIdle,
 		Version:               version.Version,
 		LogLevel:              logLevel,
 		Timestamp:             now,

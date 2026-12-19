@@ -21,8 +21,10 @@ import (
 
 	"github.com/bubbleofmoon/rdp-broker/internal/adminapi"
 	"github.com/bubbleofmoon/rdp-broker/internal/client"
+	"github.com/bubbleofmoon/rdp-broker/internal/clientcmd"
 	"github.com/bubbleofmoon/rdp-broker/internal/e2e/testutil"
 	"github.com/bubbleofmoon/rdp-broker/internal/obs"
+	"github.com/bubbleofmoon/rdp-broker/internal/profile"
 	"github.com/bubbleofmoon/rdp-broker/internal/proto"
 	"github.com/bubbleofmoon/rdp-broker/internal/securefile"
 	"github.com/bubbleofmoon/rdp-broker/internal/server"
@@ -186,6 +188,68 @@ func TestE2ETUISelfUpdateOverSOCKS5AndConservativeRestart(t *testing.T) {
 	v2ClientBytes := buildVersionTestBinary(t, filepath.Join(stagingDir, "client-v2"+ext), "rdp-broker-client", "v2.0.0")
 	v1ServerBytes := buildVersionTestBinary(t, filepath.Join(stagingDir, "server-v1"+ext), "rdp-broker-server", "v1.0.0")
 	v2ServerBytes := buildVersionTestBinary(t, filepath.Join(stagingDir, "server-v2"+ext), "rdp-broker-server", "v2.0.0")
+
+	t.Run("saved_link_opens_one_temporary_route_for_all_update_steps", func(t *testing.T) {
+		home := testutil.ExecutableDir(t)
+		for _, name := range []string{"APPDATA", "XDG_CONFIG_HOME", "HOME"} {
+			t.Setenv(name, home)
+		}
+		logger, _ := newLogger(t)
+		srv := startServer(t, logger, "")
+		link, err := srv.BuildConnectionLink("127.0.0.1")
+		if err != nil {
+			t.Fatal(err)
+		}
+		store, err := profile.DefaultStore()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := store.Save(profile.Settings{Mode: profile.Client, Port: 1080}, link); err != nil {
+			t.Fatal(err)
+		}
+		gh, tlsCfg := startMockGitHubReleaseTLSServer(t, "v2.0.0", clientAsset, v2ClientBytes)
+		target := filepath.Join(testutil.ExecutableDir(t), "rdp-broker-client"+ext)
+		writeE2ETargetBinary(t, target, v1ClientBytes)
+		u := newE2EUpdater(t, updater.RoleClient, "v1.0.0", target, gh.URL, tlsCfg)
+		var proxy string
+		ctx, cancel := context.WithTimeout(t.Context(), 25*time.Second)
+		defer cancel()
+		err = clientcmd.WithUpdateRoute(ctx, "", func(addr string) error {
+			if addr == "" {
+				t.Fatal("saved client bypassed the built-in connection")
+			}
+			proxy = addr
+			t.Setenv("TEST_GH_EXPECT_PROXY", "socks5h://"+addr)
+			t.Setenv("NO_PROXY", "*")
+			t.Setenv("https_proxy", "http://127.0.0.1:1")
+			check, err := u.Check(ctx, addr, true)
+			if err != nil {
+				return err
+			}
+			res, err := u.Update(ctx, addr, check.LatestVersion)
+			if err != nil {
+				return err
+			}
+			if !res.Updated || srv.Status().ActiveSessions != 1 {
+				t.Fatal("expected a single temporary client session for the verified update")
+			}
+			return nil
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if conn, err := net.DialTimeout("tcp", proxy, time.Second); err == nil {
+			conn.Close()
+			t.Fatal("temporary listener still open")
+		}
+		if _, err := os.Stat(filepath.Join(store.Dir, adminapi.ClientStateFile)); !os.IsNotExist(err) {
+			t.Fatal("temporary client published daemon state")
+		}
+		got, err := os.ReadFile(target)
+		if err != nil || sha256.Sum256(got) != sha256.Sum256(v2ClientBytes) {
+			t.Fatal("update did not install the verified binary")
+		}
+	})
 
 	t.Run("foreground_client_tui_routes_via_socks5_and_swaps_binary", func(t *testing.T) {
 		logger, _ := newLogger(t)

@@ -7,7 +7,6 @@ import (
 	"strconv"
 	"strings"
 	"unicode"
-	"unicode/utf8"
 
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
@@ -15,6 +14,7 @@ import (
 	"github.com/bubbleofmoon/rdp-broker/internal/obs"
 	"github.com/bubbleofmoon/rdp-broker/internal/profile"
 	"github.com/bubbleofmoon/rdp-broker/internal/proto"
+	"github.com/bubbleofmoon/rdp-broker/internal/transport"
 	"github.com/bubbleofmoon/rdp-broker/internal/version"
 )
 
@@ -72,8 +72,14 @@ type setupModel struct {
 	page          setupPage
 	selected      int
 	mode          profile.Mode
-	editPort      bool
+	field         string
 	replacePort   bool
+	cursor        caret
+	confirm       confirmation
+	pool          int
+	poolPrefix    bool
+	idle          transport.StreamIdle
+	bbr           bool
 	port, input   string
 	target        string
 	problem       string
@@ -83,7 +89,7 @@ type setupModel struct {
 // RunSetup opens a self-contained first-run dashboard. No secret-bearing
 // input is rendered, even when parsing fails or the terminal is resized.
 func RunSetup(ctx context.Context, options SetupOptions) (SetupResult, error) {
-	final, err := tea.NewProgram(newSetup(options), tea.WithContext(ctx), tea.WithAltScreen()).Run()
+	final, err := tea.NewProgram(newSetup(options), tea.WithContext(ctx), tea.WithAltScreen(), tea.WithMouseCellMotion()).Run()
 	if err != nil {
 		return SetupResult{}, err
 	}
@@ -111,14 +117,25 @@ func (m setupModel) choices() []profile.Mode {
 }
 
 func (m *setupModel) begin(mode profile.Mode) {
-	m.mode, m.page, m.problem, m.editPort = mode, configure, "", false
+	m.mode, m.page, m.problem = mode, configure, ""
+	m.focus("address")
+	m.confirm = confirmation{}
+	m.pool, m.idle, m.bbr = 0, transport.DefaultStreamIdle, false
 	m.input, m.port = "", "3389"
 	if mode == profile.Client {
 		m.port = "1080"
+		m.pool = transport.DefaultPoolSize
 	}
 	if current := m.options.Current; current.Mode == mode && current.Validate() == nil {
 		m.input = current.Host
 		m.port = strconv.Itoa(current.Port)
+		if current.PoolSize > 0 {
+			m.pool = current.PoolSize
+		}
+		if current.StreamIdle != "" {
+			m.idle = current.StreamIdle
+		}
+		m.bbr = current.BBR
 	}
 	if mode == profile.Service && m.options.LegacyService {
 		if current := m.options.Current; current.Port > 0 {
@@ -132,7 +149,7 @@ func (m *setupModel) begin(mode profile.Mode) {
 
 func (m setupModel) settings() profile.Settings {
 	port, _ := strconv.Atoi(m.port)
-	s := profile.Settings{Mode: m.mode, Port: port}
+	s := profile.Settings{Mode: m.mode, Port: port, PoolSize: m.pool, StreamIdle: m.idle, BBR: m.bbr}
 	if m.mode != profile.Client {
 		s.Host = strings.TrimSpace(m.input)
 	}
@@ -158,26 +175,86 @@ func (m *setupModel) validate() bool {
 	return true
 }
 
+func (m setupModel) fields() []string {
+	fields := []string{"address", "port"}
+	if m.mode == profile.Client {
+		fields = append(fields, "pool")
+	} else if runtime.GOOS == "linux" {
+		fields = append(fields, "bbr")
+	}
+	return append(fields, "idle")
+}
+
+func (m *setupModel) focus(field string) {
+	m.field = field
+	m.replacePort = field == "port"
+	m.poolPrefix = false
+	m.cursor = 0
+}
+
+func (m *setupModel) moveField(by int) {
+	fields := m.fields()
+	for i, field := range fields {
+		if m.field == field {
+			m.focus(fields[(i+by+len(fields))%len(fields)])
+			return
+		}
+	}
+}
+
+func (m *setupModel) choose(by int) {
+	switch m.field {
+	case "pool":
+		m.poolPrefix = false
+		m.pool = (m.pool-1+by+transport.MaxPoolSize)%transport.MaxPoolSize + 1
+	case "bbr":
+		m.bbr = !m.bbr
+	case "idle":
+		options := []transport.StreamIdle{"0", "5m", "15m", "30m", "1h", "2h", "6h", "24h"}
+		i := 0
+		for n, v := range options {
+			if v == m.idle {
+				i = n
+				break
+			}
+		}
+		m.idle = options[(i+by+len(options))%len(options)]
+	}
+}
+
 func (m *setupModel) edit(key tea.KeyMsg) {
 	m.problem = ""
-	if m.editPort && m.replacePort && key.Type == tea.KeyRunes {
-		m.port = ""
+	if m.field != "port" && m.field != "address" {
+		switch key.Type {
+		case tea.KeyLeft:
+			m.choose(-1)
+		case tea.KeyRight, tea.KeySpace:
+			m.choose(1)
+		case tea.KeyRunes:
+			if m.field == "pool" && !key.Paste {
+				digits := key.String()
+				if m.poolPrefix && len(digits) == 1 {
+					digits = "1" + digits
+				}
+				m.poolPrefix = false
+				if n, err := strconv.Atoi(digits); err == nil && n > 0 && n <= transport.MaxPoolSize {
+					m.pool = n
+					m.poolPrefix = digits == "1"
+				} else {
+					m.problem = "Choose a pool limit between 1 and 16."
+				}
+			}
+		}
+		return
 	}
-	m.replacePort = false
 	input := &m.input
 	limit := int(proto.MaxLinkFileBytes) - 1
-	if m.editPort {
+	if m.field == "port" {
 		input, limit = &m.port, 5
 	} else if m.mode != profile.Client {
 		limit = 255
 	}
-	switch key.Type {
-	case tea.KeyCtrlU:
-		*input = ""
-	case tea.KeyBackspace, tea.KeyDelete:
-		_, n := utf8.DecodeLastRuneInString(*input)
-		*input = (*input)[:len(*input)-n]
-	case tea.KeySpace, tea.KeyRunes:
+	if key.Type == tea.KeyRunes || key.Type == tea.KeySpace {
 		chunk := string(key.Runes)
 		if key.Type == tea.KeySpace {
 			chunk = " "
@@ -185,32 +262,88 @@ func (m *setupModel) edit(key tea.KeyMsg) {
 		if key.Paste {
 			chunk = proto.TrimConnectionLink(chunk)
 		}
-		if m.editPort && strings.Trim(chunk, "0123456789") != "" {
+		if m.field == "port" && strings.Trim(chunk, "0123456789") != "" {
 			m.problem = "Enter a numeric port."
 			return
 		}
-		if len(*input)+len(chunk) > limit || strings.IndexFunc(chunk, unicode.IsControl) >= 0 {
+		n := len(*input)
+		if m.replacePort {
+			n = 0
+		}
+		if n+len(chunk) > limit || strings.IndexFunc(chunk, unicode.IsControl) >= 0 {
 			m.problem = "Input too long or contains a control character. Press Ctrl+U to clear."
 			return
 		}
-		if m.mode != profile.Client && !m.editPort && strings.ContainsAny(chunk, "/@") {
+		if m.mode != profile.Client && m.field == "address" && strings.ContainsAny(chunk, "/@") {
 			m.problem = "Enter a host only. Press Esc to import a connection link instead."
 			return
 		}
-		*input += chunk
+		if m.replacePort {
+			*input = ""
+		}
+		key.Runes = []rune(chunk)
 	}
+	m.replacePort = false
+	m.cursor.edit(input, key)
+}
+
+func (m *setupModel) mouse(ev tea.MouseMsg, l screen) (tea.KeyMsg, bool) {
+	if ev.Button != tea.MouseButtonLeft {
+		return tea.KeyMsg{}, false
+	}
+	id := l.at(ev)
+	if id == "" {
+		return tea.KeyMsg{}, false
+	}
+	if field, ok := strings.CutPrefix(id, "field-"); ok {
+		name, button, _ := strings.Cut(field, "-")
+		m.focus(name)
+		switch button {
+		case "less":
+			m.choose(-1)
+		case "more":
+			m.choose(1)
+		}
+		return tea.KeyMsg{}, false
+	}
+	return keyFor(id), true
+}
+
+func (m setupModel) maintenanceActions() []control {
+	items := []control{{"u", "update"}}
+	if m.options.Installed {
+		items = append(items, control{"D", "uninstall"})
+	}
+	return items
+}
+
+func (m setupModel) selectedAction(key tea.KeyMsg) tea.KeyMsg {
+	if m.page == chooseMode && !key.Paste && (key.Type == tea.KeyRight || key.Type == tea.KeyEnter) {
+		if i := m.selected - len(m.choices()); i >= 0 && i < len(m.maintenanceActions()) {
+			return keyFor(m.maintenanceActions()[i].key)
+		}
+	}
+	return key
 }
 
 func (m setupModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	switch key := msg.(type) {
 	case tea.WindowSizeMsg:
 		m.width, m.height = key.Width, key.Height
+	case tea.MouseMsg:
+		if k, ok := m.mouse(key, m.layout()); ok {
+			return m.Update(k)
+		}
 	case tea.KeyMsg:
+		if key.Paste && m.page != chooseMode && m.page != configure {
+			return m, nil
+		}
 		if key.Type == tea.KeyCtrlC {
 			m.input = ""
 			return m, tea.Quit
 		}
-		if key.Type == tea.KeyEsc {
+		if key.Type == tea.KeyEsc || (key.Type == tea.KeyLeft && m.page == chooseMode) {
+			m.confirm = confirmation{}
 			switch {
 			case m.page == chooseMode:
 				return m, tea.Quit
@@ -224,6 +357,8 @@ func (m setupModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		switch m.page {
 		case chooseMode:
 			modes := m.choices()
+			key = m.selectedAction(key)
+			count := len(modes) + len(m.maintenanceActions())
 			if key.Paste || (key.Type == tea.KeyRunes && (len(key.Runes) > 1 || strings.EqualFold(key.String(), "r"))) {
 				m.begin(profile.Client)
 				m.edit(key)
@@ -239,10 +374,10 @@ func (m setupModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			case "u":
 				m.page = confirmUpdate
 			case "up", "k", "shift+tab":
-				m.selected = (m.selected + len(modes) - 1) % len(modes)
+				m.selected = (m.selected + count - 1) % count
 			case "down", "j", "tab":
-				m.selected = (m.selected + 1) % len(modes)
-			case "enter":
+				m.selected = (m.selected + 1) % count
+			case "enter", "right":
 				m.begin(modes[m.selected])
 			case "1", "2", "3":
 				i := int(key.String()[0] - '1')
@@ -253,20 +388,24 @@ func (m setupModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 		case configure:
 			switch key.Type {
-			case tea.KeyTab, tea.KeyShiftTab, tea.KeyUp, tea.KeyDown:
-				m.editPort = !m.editPort
-				m.replacePort = m.editPort
+			case tea.KeyTab, tea.KeyDown:
+				m.moveField(1)
+			case tea.KeyShiftTab, tea.KeyUp:
+				m.moveField(-1)
 			case tea.KeyEnter:
 				if m.validate() {
+					m.confirm = confirmation{}
 					m.page = review
 				}
 			default:
 				m.edit(key)
 			}
 		case confirmRemove, confirmUpdate:
-			if key.Paste {
+			answer, ok := m.confirm.answer(key)
+			if !ok {
 				return m, nil
 			}
+			key = answer
 			if key.String() == "y" || key.String() == "Y" {
 				m.result.Action = CheckUpdate
 				if m.page == confirmRemove {
@@ -278,9 +417,11 @@ func (m setupModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				m = newSetupWithSize(m)
 			}
 		case review:
-			if key.Paste {
+			answer, ok := m.confirm.answer(key)
+			if !ok {
 				return m, nil
 			}
+			key = answer
 			save := key.String() == "y" || key.String() == "Y"
 			if !save && key.Type != tea.KeyEnter && key.String() != "n" && key.String() != "N" {
 				return m, nil
@@ -306,25 +447,38 @@ func newSetupWithSize(previous setupModel) setupModel {
 	return m
 }
 
-func (m setupModel) View() string {
+func (m setupModel) View() string { return m.layout().text() }
+
+func (m setupModel) layout() screen {
 	w := max(14, min(68, m.width-8))
-	brand := titleStyle.Render("rdp-broker")
 	dim := mutedStyle.Render
 	accent := lipgloss.NewStyle().Foreground(colorBrand).Bold(true).Render
-	var rows []string
-	rows = append(rows, brand+"  "+dim(obs.SanitizeTerminal(version.Version)), "")
-	var footer string
+	var l screen
+	wrap := lipgloss.NewStyle().Width(w)
+	add := func(parts ...string) {
+		for _, part := range parts {
+			l.add(wrap.Render(part))
+		}
+	}
+	row := func(id, label string) {
+		y := len(l.rows)
+		add(label)
+		l.hit(0, y, w, len(l.rows)-y, id)
+	}
+	add(titleStyle.Render("rdp-broker")+"  "+dim(obs.SanitizeTerminal(version.Version)), "")
+	button := func(k, label string) control { return control{k, dim(label)} }
+	back := button("esc", "[Esc] back")
 	switch m.page {
 	case chooseMode:
-		title := "What would you like to do?"
 		if m.options.Editing {
-			title = "Settings"
+			add("Settings", "")
+		} else {
+			add("What would you like to do?", "")
 		}
-		rows = append(rows, title, "")
 		for i, mode := range m.choices() {
 			name, detail := "Import a connection link", "Connect local applications to another device."
 			if m.options.HasSavedLink {
-				name, detail = "Edit connection", "Replace a saved link or change the local port."
+				name, detail = "Edit connection", "Replace a saved link or change connection settings."
 			}
 			switch mode {
 			case profile.Server:
@@ -335,7 +489,7 @@ func (m setupModel) View() string {
 					name, detail = "Migrate the existing service", "Keep its address, key and certificate. Restarts once."
 				}
 				if m.options.ExistingService {
-					name, detail = "Edit the systemd service", "Update the public host or listening port."
+					name, detail = "Edit the systemd service", "Update the public host, port or network settings."
 				}
 			}
 			label := fmt.Sprintf("%d  %s", i+1, name)
@@ -344,35 +498,44 @@ func (m setupModel) View() string {
 			} else {
 				label = "  " + label
 			}
-			rows = append(rows, label, dim("     "+detail), "")
+			if m.height >= 21 && w >= 46 {
+				label += "\n" + dim("     "+detail)
+			}
+			row(strconv.Itoa(i+1), label)
+			add("")
 		}
 		if m.options.Notice != "" {
-			rows = append(rows, toastErrStyle.Render(obs.SanitizeTerminal(m.options.Notice)), "")
+			add(toastErrStyle.Render(obs.SanitizeTerminal(m.options.Notice)), "")
 		}
-		footer = "↑↓ select   Enter open   u update"
-		if m.options.Installed {
-			footer += "   D uninstall"
+		for i, item := range m.maintenanceActions() {
+			text := "[" + item.key + "] " + item.label
+			if m.selected == len(m.choices())+i {
+				text = accent("› " + text)
+			} else {
+				text = dim("  " + text)
+			}
+			row(item.key, text)
 		}
-		if m.options.Editing {
-			footer += "   Esc back"
-		} else {
-			footer += "   q quit"
+		if !m.options.Editing {
+			back = button("q", "[q] quit")
 		}
+		add("")
+		l.buttons(w, true, button("enter", "[→ Enter] open"), back)
 	case confirmRemove:
-		rows = append(rows, "Uninstall rdp-broker? [y/N]", "",
+		add("Uninstall rdp-broker? [y/N]", "",
 			"This stops background connections and deletes this installation’s settings, saved link and private keys.",
 			toastErrStyle.Render("Links you created here will stop working."), "")
-		footer = "y uninstall   Enter cancel"
+		l.buttons(w, true, m.confirm.controls("cancel", "uninstall")...)
 	case confirmUpdate:
-		rows = append(rows, "Check for and install a verified update? [y/N]", "")
+		add("Check for and install a verified update? [y/N]", "")
 		if runtime.GOOS == "windows" {
-			rows = append(rows, "An active Windows client will briefly reconnect.", "")
+			add("An active Windows client will briefly reconnect.", "")
 		}
-		footer = "y update   Enter cancel"
+		l.buttons(w, true, m.confirm.controls("cancel", "update")...)
 	case configure:
 		title, label, placeholder, hint := "Import a connection link", "Private link", "Paste here", "The link stays hidden. SOCKS5 listens on 127.0.0.1."
-		value := m.input
 		portLabel := "SOCKS5 port"
+		value := m.input
 		if m.mode == profile.Client {
 			if m.options.HasSavedLink {
 				placeholder = "Use saved link, or paste a replacement"
@@ -393,62 +556,111 @@ func (m setupModel) View() string {
 				title = "Edit the systemd service"
 			}
 		}
-		field := func(text, value, placeholder string, active bool) string {
+		field := func(id, text, v, empty string) {
 			prefix := "  "
-			if active {
+			v = obs.SanitizeTerminal(v)
+			if m.field == id {
 				prefix = accent("› ")
 				text = accent(text)
+				switch {
+				case v == "":
+					v = accent("▏") + dim(empty)
+				case id == "address" && m.mode == profile.Client:
+					v += accent("▏")
+				case id == "address" || id == "port":
+					v = m.cursor.show(v, accent("▏"))
+				}
+			} else if v == "" {
+				v = dim(empty)
 			}
-			if value == "" {
-				value = dim(placeholder)
-			} else {
-				value = obs.SanitizeTerminal(value)
+			label := prefix + text + "   "
+			if id != "address" && id != "port" {
+				x := lipgloss.Width(label)
+				y := len(l.rows)
+				if x+lipgloss.Width(v) > w {
+					label = strings.TrimRight(label, " ") + "\n  "
+					y++
+					x = 2
+				}
+				l.hit(x, y, 2, 1, "field-"+id+"-less")
+				l.hit(x+2, y, lipgloss.Width(v)-2, 1, "field-"+id+"-more")
 			}
-			if active {
-				value += accent("▏")
-			}
-			return prefix + text + "   " + value
+			row("field-"+id, label+v)
 		}
-		rows = append(rows, title, "", field(label, value, placeholder, !m.editPort), field(portLabel, m.port, "1–65535", m.editPort), "", dim(hint), "")
+		add(title, "")
+		field("address", label, value, placeholder)
+		field("port", portLabel, m.port, "1–65535")
+		if m.mode == profile.Client {
+			field("pool", "Pool limit", fmt.Sprintf("‹ %d ›", m.pool), "")
+		} else if runtime.GOOS == "linux" {
+			algo := "System"
+			if m.bbr {
+				algo = "BBR"
+			}
+			field("bbr", "TCP control", "‹ "+algo+" ›", "")
+			if m.field == "bbr" {
+				hint = "BBR applies only to new server connections. If unavailable, keep the system default."
+			}
+		}
+		idle := m.idle.String()
+		if idle == "0" || idle == "0s" {
+			idle = "Off"
+		}
+		field("idle", "Idle timeout", "‹ "+idle+" ›", "")
+		if m.field == "idle" {
+			hint = "Close a stream after this much time without data in either direction. Choose Off to keep silent streams."
+		}
+		if m.field == "pool" {
+			hint = "Start with one connection and grow up to this limit under load."
+		}
+		add("", dim(hint), "")
 		if m.problem != "" {
-			rows = append(rows, toastErrStyle.Render(m.problem), "")
+			add(toastErrStyle.Render(m.problem), "")
 		}
-		footer = "Tab field   Ctrl+U clear   Enter review   Esc back"
+		l.buttons(w, true, button("enter", "[Enter] review"), back, button("tab", "[Tab] field"), button("clear", "[Ctrl+U] clear"))
 	case review:
 		if m.options.Editing {
-			rows = append(rows, toastErrStyle.Render("Applying changes may stop the current connection."), "")
+			add(toastErrStyle.Render("Applying changes may stop the current connection."), "")
 		}
+		no, yes := "cancel", "confirm"
 		switch m.mode {
 		case profile.Client:
-			rows = append(rows, "Connect to "+accent(m.target), "Local SOCKS5   "+m.settings().Address(), "",
+			add("Connect to "+accent(m.target), "Local SOCKS5   "+m.settings().Address(), fmt.Sprintf("Pool limit %d   Idle timeout %s", m.pool, m.idle), "",
 				"Save this private link for next time? [y/N]", dim("Owner-only file (0600)"), dim(obs.SanitizeTerminal(m.options.LinkPath)), "")
 			if runtime.GOOS == "windows" {
-				rows = append(rows, "Save to start at boot using a Windows service. Decline UAC to run at sign-in instead.", "")
+				add("Save to start at boot using a Windows service. Decline UAC to run at sign-in instead.", "")
 			}
-			rows = append(rows, dim("Other users on this computer can use the local port."), "")
-			footer = "y save & connect   Enter connect once   Esc edit"
+			add(dim("Other users on this computer can use the local port."), "")
+			no, yes = "connect once", "save & connect"
 			if m.options.Editing {
-				footer = "y save & reconnect   Enter cancel   Esc edit"
+				no, yes = "cancel", "save & reconnect"
 			}
 		case profile.Server:
-			rows = append(rows, "Share "+accent(m.settings().Host)+" on TCP "+m.port, "",
+			add("Share "+accent(m.settings().Host)+" on TCP "+m.port, "",
 				"Save the server settings and start listening? [y/N]", dim("The private key stays on this device. Press q to stop."), "")
-			footer = "y start server   Enter cancel   Esc edit"
+			yes = "start server"
 		case profile.Service:
 			if m.options.LegacyService {
-				rows = append(rows, "Migrate the previous installation? [y/N]", "",
-					"Keep the current port, certificate and key. This one-time restart disconnects active sessions.", "")
+				add("Migrate the previous installation? [y/N]", "", "Keep the current port, certificate and key. This one-time restart disconnects active sessions.", "")
 			} else if m.options.ExistingService {
-				rows = append(rows, "Apply "+accent(m.settings().Host)+" on TCP "+m.port+"? [y/N]", "",
-					"Changing service settings restarts the server and disconnects active sessions.", "")
+				add("Apply "+accent(m.settings().Host)+" on TCP "+m.port+"? [y/N]", "", "Changing service settings restarts the server and disconnects active sessions.", "")
 			} else {
-				rows = append(rows, "Serve "+accent(m.settings().Host)+" on TCP "+m.port, "",
-					"Install and enable the systemd service? [y/N]", dim("This requires administrator access. The service stays running after you exit."), "")
+				add("Serve "+accent(m.settings().Host)+" on TCP "+m.port, "", "Install and enable the systemd service? [y/N]", dim("This requires administrator access. The service stays running after you exit."), "")
 			}
-			footer = "y confirm   Enter cancel   Esc back"
 		}
+		if m.mode != profile.Client {
+			info := "Idle timeout " + m.idle.String()
+			if m.bbr {
+				info += "   BBR when available"
+			}
+			add(info, "")
+		}
+		l.buttons(w, true, append(m.confirm.controls(no, yes), button("esc", "[Esc] edit"))...)
 	}
-	rows = append(rows, dim(footer))
-	card := boxStyle.Copy().Padding(1, 2).Width(w + 4).Render(strings.Join(rows, "\n"))
-	return lipgloss.Place(max(1, m.width), max(1, m.height), lipgloss.Center, lipgloss.Center, card)
+	card := boxStyle.Copy().Padding(1, 2).Width(w + 4).Render(l.text())
+	x, y := max(0, (m.width-lipgloss.Width(card))/2), max(0, (m.height-lipgloss.Height(card))/2)
+	l.place(x+3, y+2)
+	l.rows = strings.Split(lipgloss.Place(max(1, m.width), max(1, m.height), lipgloss.Center, lipgloss.Center, card), "\n")
+	l.fit(m.height)
+	return l
 }

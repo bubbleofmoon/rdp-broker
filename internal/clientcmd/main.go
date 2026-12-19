@@ -20,6 +20,7 @@ import (
 	"github.com/bubbleofmoon/rdp-broker/internal/cli"
 	"github.com/bubbleofmoon/rdp-broker/internal/client"
 	"github.com/bubbleofmoon/rdp-broker/internal/obs"
+	"github.com/bubbleofmoon/rdp-broker/internal/profile"
 	"github.com/bubbleofmoon/rdp-broker/internal/proto"
 	"github.com/bubbleofmoon/rdp-broker/internal/transport"
 	"github.com/bubbleofmoon/rdp-broker/internal/tui"
@@ -123,11 +124,13 @@ func parseClientInput(args []string, errOut io.Writer, importedLink string) (cli
 	sni := fs.String("sni", "", "Optional TLS SNI hostname (omitted by default)")
 	pinCSV := fs.String("pin", "", "Comma-separated server leaf cert SHA-256 pin(s) (sha256:<hex>)")
 	insecure := fs.Bool("insecure", false, "Bypass TLS certificate pin verification (dev/test only)")
-	poolSize := fs.Int("pool", transport.DefaultPoolSize, "Control-channel TCP connection pool size (1..8)")
+	poolSize := fs.Int("pool", transport.DefaultPoolSize, "Maximum concurrent TCP sessions (1..16)")
+	var streamIdle transport.StreamIdle
+	fs.Var(&streamIdle, "stream-idle", "Close silent streams after this duration (0 disables)")
 	doctor := fs.Bool("doctor", false, "Run isolated 5-stage preflight check and exit")
 	doctorTarget := fs.String("doctor-target", "", "Optional host:port target for Stage 5 proxy stream dial during -doctor")
 	speedTest := fs.Bool("speedtest", false, "Run built-in latency and download/upload speed test over the tunnel and exit")
-	speedBytes := fs.Int64("speedtest-bytes", client.DefaultSpeedTestDownloadBytes, "Single-stream download bytes for -speedtest")
+	speedBytes := fs.Int64("speedtest-bytes", client.DefaultSpeedTestDownloadBytes, "Total bytes in each download phase for -speedtest")
 	speedDLURL := fs.String("speedtest-dl-url", client.DefaultSpeedTestDownloadURL, "Download URL template for -speedtest ({bytes} placeholder)")
 	speedULURL := fs.String("speedtest-ul-url", client.DefaultSpeedTestUploadURL, "Upload POST URL for -speedtest")
 	speedLatencyURL := fs.String("speedtest-latency-url", client.DefaultSpeedTestLatencyURL, "Latency probe URL for -speedtest")
@@ -208,7 +211,7 @@ func parseClientInput(args []string, errOut io.Writer, importedLink string) (cli
 				visited,
 				modeDesc,
 				"autostart", "link", "link-file", "psk", "psk-file",
-				"server", "pin", "sni", "insecure", "socks", "socks-allow-non-loopback",
+				"server", "pin", "sni", "insecure", "socks", "socks-allow-non-loopback", "pool", "stream-idle",
 			); err != nil {
 				return clientCLIOptions{}, err
 			}
@@ -253,7 +256,7 @@ func parseClientInput(args []string, errOut io.Writer, importedLink string) (cli
 			visited,
 			"-daemon",
 			"daemon", "link", "link-file", "psk", "psk-file", "server", "pin", "sni", "insecure",
-			"socks", "socks-allow-non-loopback", "pool", "diag-out", "log-level",
+			"socks", "socks-allow-non-loopback", "pool", "stream-idle", "diag-out", "log-level",
 			"admin", "admin-token", "admin-token-file", "state-file", "tui",
 		); err != nil {
 			return clientCLIOptions{}, err
@@ -282,6 +285,22 @@ func parseClientInput(args []string, errOut io.Writer, importedLink string) (cli
 	}
 	if _, err := obs.ParseLogLevel(*logLevel); err != nil {
 		return clientCLIOptions{}, fmt.Errorf("invalid -log-level: %w", err)
+	}
+	if (autostartMode == autostart.ModeOn || autostartMode == autostart.ModeStart) && !visited["link"] && !visited["link-file"] && !visited["server"] {
+		// Re-enabling an existing saved connection should keep its settings.
+		if store, err := profile.DefaultStore(); err == nil {
+			if saved, err := store.Load(); err == nil && saved.Mode == profile.Client {
+				if !visited["pool"] && saved.PoolSize > 0 {
+					*poolSize = saved.PoolSize
+				}
+				if !visited["stream-idle"] {
+					streamIdle = saved.StreamIdle
+				}
+				if !visited["socks"] {
+					*socksAddr = saved.Address()
+				}
+			}
+		}
 	}
 	if *poolSize < transport.MinPoolSize || *poolSize > transport.MaxPoolSize {
 		return clientCLIOptions{}, fmt.Errorf("-pool must be between %d and %d (got %d)", transport.MinPoolSize, transport.MaxPoolSize, *poolSize)
@@ -404,6 +423,7 @@ func parseClientInput(args []string, errOut io.Writer, importedLink string) (cli
 			SNI:                   parsed.SNI,
 			CertPins:              parsed.CertPins,
 			PoolSize:              *poolSize,
+			StreamIdle:            streamIdle,
 			LogLevel:              strings.ToLower(strings.TrimSpace(*logLevel)),
 			AdminAddr:             resolvedAdminAddr,
 			AdminToken:            resolvedToken,
@@ -417,6 +437,7 @@ func parseClientInput(args []string, errOut io.Writer, importedLink string) (cli
 		isEnableOrStart := autostartMode == autostart.ModeOn || autostartMode == autostart.ModeStart
 		if isEnableOrStart && !visited["server"] && !visited["pin"] && !visited["sni"] && !visited["psk"] && !visited["psk-file"] {
 			asCfg, verr := validatedAutostartConfig(autostartMode, *socksAddr, *allowNonLoopbackSOCKS, *insecure, "", "")
+			asCfg.PoolSize, asCfg.StreamIdle = *poolSize, streamIdle
 			if verr != nil {
 				return clientCLIOptions{}, verr
 			}
@@ -426,6 +447,7 @@ func parseClientInput(args []string, errOut io.Writer, importedLink string) (cli
 		if err != nil {
 			if isEnableOrStart && errors.Is(err, cli.ErrMissingPSK) && !visited["server"] && !visited["pin"] && !visited["sni"] {
 				asCfg, verr := validatedAutostartConfig(autostartMode, *socksAddr, *allowNonLoopbackSOCKS, *insecure, "", "")
+				asCfg.PoolSize, asCfg.StreamIdle = *poolSize, streamIdle
 				if verr != nil {
 					return clientCLIOptions{}, verr
 				}
@@ -449,6 +471,7 @@ func parseClientInput(args []string, errOut io.Writer, importedLink string) (cli
 			CertPins:              pins,
 			Insecure:              *insecure,
 			PoolSize:              *poolSize,
+			StreamIdle:            streamIdle,
 			LogLevel:              strings.ToLower(strings.TrimSpace(*logLevel)),
 			AdminAddr:             resolvedAdminAddr,
 			AdminToken:            resolvedToken,
@@ -495,6 +518,7 @@ func parseClientInput(args []string, errOut io.Writer, importedLink string) (cli
 	var autostartCfg autostart.Config
 	if autostartMode == autostart.ModeOn || autostartMode == autostart.ModeStart {
 		autostartCfg, err = validatedAutostartConfig(autostartMode, cfg.SOCKSAddr, cfg.AllowNonLoopbackSOCKS, cfg.Insecure, canonicalLink, linkFilePath)
+		autostartCfg.PoolSize, autostartCfg.StreamIdle = cfg.PoolSize, cfg.StreamIdle
 		if err != nil {
 			return clientCLIOptions{}, err
 		}
@@ -568,11 +592,17 @@ func runClientUpdate(opts clientCLIOptions, stdout, stderr io.Writer, sigCh <-ch
 	if deps.unified {
 		role = updater.RoleBroker
 	}
-	if err := deps.updaterRunner()(ctx, updater.Options{
-		Role:           role,
-		CurrentVersion: version.Version,
-		SOCKSAddr:      opts.UpdateSOCKSAddr,
-	}, stdout, ""); err != nil {
+	err := WithUpdateRoute(ctx, opts.UpdateSOCKSAddr, func(addr string) error {
+		if addr != "" {
+			fmt.Fprintln(stdout, "Using the local client connection for this update.")
+		}
+		return deps.updaterRunner()(ctx, updater.Options{
+			Role:           role,
+			CurrentVersion: version.Version,
+			SOCKSAddr:      addr,
+		}, stdout, "")
+	})
+	if err != nil {
 		fmt.Fprintf(stderr, "update: %s\n", cli.SanitizeError(nil, "", err))
 		return 1
 	}

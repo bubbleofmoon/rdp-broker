@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptrace"
 	"net/url"
@@ -17,6 +18,7 @@ import (
 	"time"
 
 	"github.com/bubbleofmoon/rdp-broker/internal/obs"
+	"github.com/bubbleofmoon/rdp-broker/internal/transport"
 )
 
 const (
@@ -27,12 +29,12 @@ const (
 	// DefaultSpeedTestUploadURL is the HTTP endpoint used for upload POST throughput.
 	DefaultSpeedTestUploadURL = "https://speed.cloudflare.com/__up"
 
-	// DefaultSpeedTestDownloadBytes is the single-stream download byte count (10 MB).
-	DefaultSpeedTestDownloadBytes int64 = 10_000_000
+	// DefaultSpeedTestDownloadBytes is the total byte budget for each download phase.
+	DefaultSpeedTestDownloadBytes int64 = 6_000_000
 	// DefaultSpeedTestMultiStreams is the parallel stream count for multi-stream download.
 	DefaultSpeedTestMultiStreams = 4
-	// DefaultSpeedTestMultiStreamBytes is the per-stream download byte count (5 MB).
-	DefaultSpeedTestMultiStreamBytes int64 = 5_000_000
+	// DefaultSpeedTestMultiStreamBytes is the default per-request share.
+	DefaultSpeedTestMultiStreamBytes int64 = DefaultSpeedTestDownloadBytes / DefaultSpeedTestMultiStreams
 	// DefaultSpeedTestUploadBytes is the single-stream upload byte count (5 MB).
 	DefaultSpeedTestUploadBytes int64 = 5_000_000
 	// DefaultSpeedTestLatencyProbes is the number of warm HTTP requests after the cold probe.
@@ -92,6 +94,9 @@ type LatencyResult struct {
 
 // ThroughputResult summarizes one throughput phase (bytes, elapsed, MB/s, Mbps).
 type ThroughputResult struct {
+	HTTPConnections int `json:"http_connections,omitempty"`
+	TunnelSessions  int `json:"tunnel_sessions,omitempty"`
+
 	Bytes    int64         `json:"bytes"`
 	Duration time.Duration `json:"duration"`
 	MBps     float64       `json:"mbytes_per_sec"`
@@ -178,8 +183,8 @@ func writeThroughputLine(b *strings.Builder, label string, res ThroughputResult)
 	case res.Error != "":
 		fmt.Fprintf(b, "  %-17s: [FAIL] %s\n", label, obs.SanitizeTerminal(res.Error))
 	default:
-		fmt.Fprintf(b, "  %-17s: %.2f MB/s (%.2f Mbps) [%s in %s]\n",
-			label, res.MBps, res.Mbps, formatSIBytes(res.Bytes), res.Duration.Round(time.Millisecond))
+		fmt.Fprintf(b, "  %-17s: %.2f MB/s (%.2f Mbps) [%s in %s]%s\n",
+			label, res.MBps, res.Mbps, formatSIBytes(res.Bytes), res.Duration.Round(time.Millisecond), res.ConnectionSummary())
 	}
 }
 
@@ -220,8 +225,8 @@ func (o SpeedTestOptions) Validate() error {
 		streams = DefaultSpeedTestMultiStreams
 	}
 	perStream := o.MultiStreamBytes
-	if perStream == 0 {
-		perStream = DefaultSpeedTestMultiStreamBytes
+	if perStream == 0 && o.DownloadBytes > 0 && o.DownloadBytes < int64(streams) {
+		return errors.New("speedtest requires at least one byte per stream")
 	}
 	if perStream > MaxSpeedTestBytes/int64(streams) {
 		return fmt.Errorf("speedtest aggregate MultiStreams * MultiStreamBytes exceeds %d", MaxSpeedTestBytes)
@@ -356,9 +361,6 @@ func normalizeSpeedTestOptions(opts SpeedTestOptions) SpeedTestOptions {
 	if opts.MultiStreams <= 0 {
 		opts.MultiStreams = DefaultSpeedTestMultiStreams
 	}
-	if opts.MultiStreamBytes <= 0 {
-		opts.MultiStreamBytes = DefaultSpeedTestMultiStreamBytes
-	}
 	if opts.UploadBytes <= 0 {
 		opts.UploadBytes = DefaultSpeedTestUploadBytes
 	}
@@ -436,16 +438,20 @@ func (c *Client) RunSpeedTest(ctx context.Context, opts SpeedTestOptions, onProg
 
 	if runCtx.Err() == nil {
 		emit(2, fmt.Sprintf("Single-stream download (%s)...", formatSIBytes(opts.DownloadBytes)))
-		dlURL := formatBytesURL(opts.DownloadURL, opts.DownloadBytes)
-		report.SingleDownload = measureSingleDownload(runCtx, httpClient, dlURL, opts.DownloadBytes)
+		tr.CloseIdleConnections()
+		report.SingleDownload = measureDownloads(runCtx, httpClient, opts.DownloadURL, 1, opts.DownloadBytes)
 	} else {
 		report.SingleDownload.Error = runCtx.Err().Error()
 	}
 
 	if runCtx.Err() == nil {
-		emit(3, fmt.Sprintf("%d-stream download (%d x %s)...", opts.MultiStreams, opts.MultiStreams, formatSIBytes(opts.MultiStreamBytes)))
-		multiURL := formatBytesURL(opts.DownloadURL, opts.MultiStreamBytes)
-		report.MultiDownload = measureMultiDownload(runCtx, httpClient, multiURL, opts.MultiStreams, opts.MultiStreamBytes)
+		total := opts.DownloadBytes
+		// Existing API callers may supply an explicit per-request budget.
+		if opts.MultiStreamBytes > 0 {
+			total = opts.MultiStreamBytes * int64(opts.MultiStreams)
+		}
+		emit(3, fmt.Sprintf("%d independent downloads (%s total)...", opts.MultiStreams, formatSIBytes(total)))
+		report.MultiDownload = measureDownloads(runCtx, httpClient, opts.DownloadURL, opts.MultiStreams, total)
 	} else {
 		report.MultiDownload.Error = runCtx.Err().Error()
 	}
@@ -562,50 +568,84 @@ func durationStats(vals []time.Duration) (minD, medD, maxD time.Duration) {
 	return minD, medD, maxD
 }
 
-func measureSingleDownload(ctx context.Context, hc *http.Client, targetURL string, maxBytes int64) ThroughputResult {
-	start := time.Now()
-	n, err := fetchAndDiscard(ctx, hc, targetURL, maxBytes)
-	if err != nil {
-		return ThroughputResult{Error: err.Error()}
+// ConnectionSummary counts the paths that actually delivered data, excluding
+// idle pool entries and unrelated traffic. Older daemons omit these fields.
+func (r ThroughputResult) ConnectionSummary() string {
+	if r.HTTPConnections == 0 {
+		return ""
 	}
-	return buildThroughputResult(n, time.Since(start))
+	return fmt.Sprintf("  HTTP %d · TCP sessions %d", r.HTTPConnections, r.TunnelSessions)
 }
 
-func measureMultiDownload(ctx context.Context, hc *http.Client, targetURL string, streams int, maxBytes int64) ThroughputResult {
-	var totalBytes atomic.Int64
-	var firstErr atomic.Value
+func sessionForDownload(conn net.Conn) *transport.ClientSession {
+	if tlsConn, ok := conn.(interface{ NetConn() net.Conn }); ok {
+		conn = tlsConn.NetConn()
+	}
+	if cc, ok := conn.(*countingConn); ok {
+		return transport.SessionForStream(cc.Conn)
+	}
+	return nil
+}
+
+// Each request has its own connection pool. This still negotiates HTTP/2
+// but prevents that protocol from multiplexing the four measurements onto
+// the same HTTP connection. Both phases include connection setup time.
+func measureDownloads(ctx context.Context, hc *http.Client, tmpl string, streams int, total int64) ThroughputResult {
+	base, ok := hc.Transport.(*http.Transport)
+	if !ok || base == nil {
+		return ThroughputResult{Error: "independent downloads require an HTTP transport"}
+	}
+	ctx, cancel := context.WithCancelCause(ctx)
+	defer cancel(nil)
 	var wg sync.WaitGroup
-
-	multiCtx, cancel := context.WithCancel(ctx)
-	defer cancel()
-
+	var mu sync.Mutex
+	conns := make(map[net.Conn]struct{})
+	sessions := make(map[*transport.ClientSession]struct{})
+	var downloaded int64
 	start := time.Now()
-	for i := 0; i < streams; i++ {
-		if multiCtx.Err() != nil {
-			break
+	for i := 0; i < streams && ctx.Err() == nil; i++ {
+		budget := total / int64(streams)
+		if int64(i) < total%int64(streams) {
+			budget++
 		}
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			n, err := fetchAndDiscard(multiCtx, hc, targetURL, maxBytes)
+		wg.Go(func() {
+			tr := base.Clone()
+			tr.DisableCompression = true
+			defer tr.CloseIdleConnections()
+			perRequest := *hc
+			perRequest.Transport = tr
+			var conn net.Conn
+			trace := &httptrace.ClientTrace{GotConn: func(info httptrace.GotConnInfo) { conn = info.Conn }}
+			reqCtx := httptrace.WithClientTrace(ctx, trace)
+			n, err := fetchAndDiscard(reqCtx, &perRequest, formatBytesURL(tmpl, budget), budget)
+			if err == nil && n != budget {
+				err = fmt.Errorf("received %d of %d requested bytes, use a download URL with {bytes}", n, budget)
+			}
+			if err != nil && n > budget && !strings.Contains(tmpl, "{bytes}") {
+				err = fmt.Errorf("%w, use a download URL with {bytes}", err)
+			}
 			if err != nil {
-				if firstErr.CompareAndSwap(nil, err.Error()) {
-					cancel()
-				}
+				cancel(err)
 				return
 			}
-			totalBytes.Add(n)
-		}()
+			mu.Lock()
+			downloaded += n
+			if conn != nil {
+				conns[conn] = struct{}{}
+			}
+			if session := sessionForDownload(conn); session != nil {
+				sessions[session] = struct{}{}
+			}
+			mu.Unlock()
+		})
 	}
 	wg.Wait()
-
-	if errAny := firstErr.Load(); errAny != nil {
-		return ThroughputResult{Error: errAny.(string)}
-	}
-	if err := multiCtx.Err(); err != nil {
+	if err := context.Cause(ctx); err != nil {
 		return ThroughputResult{Error: err.Error()}
 	}
-	return buildThroughputResult(totalBytes.Load(), time.Since(start))
+	result := buildThroughputResult(downloaded, time.Since(start))
+	result.HTTPConnections, result.TunnelSessions = len(conns), len(sessions)
+	return result
 }
 
 func drainCapped(r io.Reader, limit int64) (int64, error) {

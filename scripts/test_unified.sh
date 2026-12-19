@@ -9,7 +9,7 @@ export HOME="$work/home" XDG_CONFIG_HOME="$work/config" SHELL=/bin/bash
 export PATH="$work/shim:/usr/bin:/bin"
 unset RDP_BROKER_LINK RDP_BROKER_ADMIN_TOKEN RDP_BROKER_PSK INVOCATION_ID
 # Allow the installer to observe systemd while keeping the real user manager isolated.
-printf '#!/bin/sh\nexit 1\n' > "$work/shim/systemctl"
+printf '#!/bin/sh\n[ "$1" = "--user" ] || exit 1\nexit 0\n' > "$work/shim/systemctl"
 chmod 0700 "$work/shim/systemctl"
 printf '# keep me\n' > "$HOME/.bashrc"
 

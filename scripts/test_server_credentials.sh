@@ -52,7 +52,11 @@ done
   FALLBACK_VAL=""
   PUBLIC_HOST=example.org
   ADMIN_ADDR=""
+  BBR=1
+  STREAM_IDLE=2h
   render_service_unit > "$work/minimal.service"
+  grep -q '^  -bbr ' "$work/minimal.service"
+  grep -q '^  -stream-idle 2h ' "$work/minimal.service"
   grep -q '^  -public-host example.org ' "$work/minimal.service"
   if grep -Eq 'LoadCredential|xrdp| -admin | -state-file ' "$work/minimal.service"; then
     echo "disabled services leaked into the generated unit" >&2; exit 1
@@ -68,7 +72,17 @@ done
   PORT_FLOOR=1024
   LISTEN=:443
   PUBLIC_HOST=example.net
+  STREAM_IDLE=2h
+  BBR=1
   reconfigure_service
+  reconfigure_service
+  [ "$(grep -c '^  -bbr ' "$SERVICE_PATH")" = 1 ]
+  [ "$(grep -c '^  -stream-idle 2h ' "$SERVICE_PATH")" = 1 ]
+  BBR=0
+  STREAM_IDLE=0
+  reconfigure_service
+  grep -q '^  -stream-idle 0 ' "$SERVICE_PATH"
+  if grep -q '^  -bbr ' "$SERVICE_PATH"; then exit 1; fi
   grep -Fq ' -public-host example.net ' "$SERVICE_PATH"
   grep -Fq ' -listen :443 ' "$SERVICE_PATH"
   grep -qx 'AmbientCapabilities=CAP_NET_BIND_SERVICE' "$SERVICE_PATH"

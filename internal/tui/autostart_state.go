@@ -11,6 +11,7 @@ import (
 	"github.com/bubbleofmoon/rdp-broker/internal/autostart"
 	"github.com/bubbleofmoon/rdp-broker/internal/client"
 	"github.com/bubbleofmoon/rdp-broker/internal/obs"
+	"github.com/bubbleofmoon/rdp-broker/internal/transport"
 )
 
 // AutostartManager manages OS start-on-boot registration for the client TUI.
@@ -59,6 +60,8 @@ type autostartActionMsg struct {
 }
 
 type autostartState struct {
+	poolSize             int
+	streamIdle           transport.StreamIdle
 	opts                 AutostartOptions
 	attachMode           bool
 	liveSOCKS            string
@@ -93,6 +96,8 @@ func newAutostartState(opts AutostartOptions, attachMode bool, snap client.Clien
 	socksAddr, insecure, allowNonLoopback := resolveLiveAutostartParams(opts, attachMode, snap)
 	return autostartState{
 		opts:                 opts,
+		poolSize:             snap.PoolSize,
+		streamIdle:           snap.StreamIdle,
 		attachMode:           attachMode,
 		liveSOCKS:            socksAddr,
 		liveInsecure:         insecure,
@@ -102,9 +107,11 @@ func newAutostartState(opts AutostartOptions, attachMode bool, snap client.Clien
 
 func (a *autostartState) syncLiveSnapshot(snap client.ClientStatusSnapshot) {
 	socksAddr, insecure, allowNonLoopback := resolveLiveAutostartParams(a.opts, a.attachMode, snap)
-	if socksAddr == a.liveSOCKS && insecure == a.liveInsecure && allowNonLoopback == a.liveAllowNonLoopback {
+	if socksAddr == a.liveSOCKS && snap.PoolSize == a.poolSize && snap.StreamIdle == a.streamIdle &&
+		insecure == a.liveInsecure && allowNonLoopback == a.liveAllowNonLoopback {
 		return
 	}
+	a.poolSize, a.streamIdle = snap.PoolSize, snap.StreamIdle
 	a.liveSOCKS = socksAddr
 	a.liveInsecure = insecure
 	a.liveAllowNonLoopback = allowNonLoopback
@@ -118,6 +125,8 @@ func (a *autostartState) syncLiveSnapshot(snap client.ClientStatusSnapshot) {
 func (a autostartState) config(mode autostart.Mode, allowSave bool) autostart.Config {
 	return autostart.Config{
 		Mode:                  mode,
+		PoolSize:              a.poolSize,
+		StreamIdle:            a.streamIdle,
 		SOCKSAddr:             a.liveSOCKS,
 		AllowNonLoopbackSOCKS: a.liveAllowNonLoopback,
 		Insecure:              a.liveInsecure,

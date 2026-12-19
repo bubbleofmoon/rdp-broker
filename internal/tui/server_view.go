@@ -14,9 +14,11 @@ import (
 )
 
 // View renders the full interactive server CLI dashboard.
-func (m ServerModel) View() string {
+func (m ServerModel) View() string { return m.layout().text() }
+
+func (m ServerModel) layout() screen {
 	if m.menu != nil {
-		return m.menu.View()
+		return m.menu.layout()
 	}
 	innerW := m.innerWidth()
 	redactor := m.redactor()
@@ -38,10 +40,10 @@ func (m ServerModel) View() string {
 		sections = append(sections, m.renderHelpOverlay(innerW))
 	}
 
-	sections = append(sections, m.renderLogPanel(redactor, innerW, m.logBoxLines(sections)))
-	sections = append(sections, m.renderFooter(redactor, innerW))
-
-	return strings.Join(sections, "\n")
+	return m.dashboard(sections, redactor, dashboardControls{
+		actions: m.commands(), prompt: m.update.confirmPrompt(), attached: m.backend.AttachMode(),
+		editing: m.hostEditing, drawer: m.showLinkDrawer, overlay: m.showHelp,
+	})
 }
 
 func (m ServerModel) renderHeader(snap server.ServerStatusSnapshot, innerW int) string {
@@ -142,6 +144,13 @@ func (m ServerModel) renderTelemetry(snap server.ServerStatusSnapshot, innerW in
 		truncateRunes(line2, innerW),
 		truncateRunes(line3, innerW),
 	}, "\n")
+	if snap.BBRRequested {
+		msg := "TCP control   BBR"
+		if snap.BBRUnavailable {
+			msg = "BBR unavailable • using system TCP settings"
+		}
+		content += "\n" + truncateRunes(msg, innerW)
+	}
 	return boxStyle.BorderForeground(borderColor).Width(innerW + 2).Render(content)
 }
 
@@ -158,7 +167,7 @@ func (m ServerModel) renderLinkDrawer(redactor *obs.Redactor, innerW int) string
 		if m.privacy {
 			shownHost = strings.Repeat("*", len([]rune(shownHost)))
 		}
-		lines = append(lines, fmt.Sprintf("Public host[:port]: %s_", shownHost))
+		lines = append(lines, "Public host[:port]: "+m.hostCaret.show(shownHost, "_"))
 		if m.linkError != "" {
 			lines = append(lines, formatDrawerError(m.linkError, redactor, m.privacy, innerW)...)
 		}
@@ -225,6 +234,8 @@ func (m ServerModel) renderHelpOverlay(innerW int) string {
 	}
 	lines := []string{
 		titleStyle.Render("Keybindings") + "  " + mutedStyle.Render("[? or Esc to close]"),
+		"  Arrows  Actions • type to filter • Enter opens • Esc returns",
+		"  Mouse   Click actions or fields • wheel scrolls logs",
 		"  c       Copy one-line connection link to clipboard (OSC 52)",
 		"  v       Toggle masked-by-default connection link drawer (m reveal, h host)",
 		"  l       Toggle log level (info <-> debug)",
@@ -239,19 +250,6 @@ func (m ServerModel) renderHelpOverlay(innerW int) string {
 		lines = append(lines, "  ,       Settings, change host or port, update, uninstall")
 	}
 	return m.renderHelpBox(innerW, lines)
-}
-
-func (m ServerModel) renderFooter(redactor *obs.Redactor, innerW int) string {
-	keys := "[c] copy link [v] view link [l] log [u] update [x] privacy [/] filter [p] pause [?] help [q] quit"
-	if m.backend.AttachMode() {
-		keys = "[c] copy link [v] view link [l] log [u] update [x] privacy [/] filter [p] pause [?] help [q] detach"
-		if len([]rune(keys)) > innerW+2 {
-			keys = "[q] detach [c] copy link [v] view link [l] log [u] update [x] privacy [/] filter [p] pause [?] help"
-		}
-	} else if len([]rune(keys)) > innerW+2 {
-		keys = "[q] quit [c] copy link [v] view link [l] log [u] update [x] privacy [/] filter [p] pause [?] help"
-	}
-	return m.renderFooterBar(keys, m.update.confirmPrompt(), redactor, innerW)
 }
 
 func formatUptime(sec int64) string {

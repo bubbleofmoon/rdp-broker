@@ -31,13 +31,15 @@ rdp-broker
 
 On Windows, saving a link requests permission to install a background service. Decline the prompt to run at sign-in instead. Keep the link private. Anyone with it can use your connection.
 
+Press an arrow key or click **Actions**. Type to filter, then press **Enter** to open or **Esc** to go back.
+
 | Key | Action |
 | --- | --- |
-| `,` | Edit the link, host or port |
+| `,` | Edit the link, host, port or [network settings](REFERENCE.md#connection-performance) |
 | `u` | Check for an update and confirm installation |
 | `q` | Detach from a background service or stop a foreground session |
 | `?` | Show shortcuts |
 
-To uninstall, open settings with `,` and press **Shift+D**. Confirming removes the app, its background registration, saved connections and keys.
+To uninstall, open **Settings → Uninstall**. Confirming removes the app, its background registration, saved connections and keys.
 
 [Downloads](https://github.com/bubbleofmoon/rdp-broker/releases/latest) · [Service setup](contrib/services/README.md) · [Technical reference](REFERENCE.md) · [License](LICENSE)

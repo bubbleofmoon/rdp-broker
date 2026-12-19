@@ -112,6 +112,7 @@ type ServerModel struct {
 	showLinkDrawer bool
 	linkRevealed   bool
 	hostEditing    bool
+	hostCaret      caret
 	hostInput      string
 	hostOverride   string
 	generatedLink  string
@@ -304,6 +305,7 @@ func (m ServerModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				return m, nil
 			}
 			m.linkError = ""
+			m.hostCaret = 0
 			m.hostEditing = true
 			m.hostInput = m.hostOverride
 			return m, nil
@@ -332,6 +334,7 @@ func (m ServerModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.linkSeq++
 			m.showLinkDrawer = true
 			m.linkRevealed = false
+			m.hostCaret = 0
 			m.hostEditing = true
 			m.hostInput = m.hostOverride
 			m.linkError = ""
@@ -395,6 +398,11 @@ func (m ServerModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.setToast(toastInfo, "Copied connection link to clipboard (OSC 52)")
 		return m, nil
 
+	case tea.MouseMsg:
+		if key, ok := m.mouse(msg, m.layout(), m.commands()); ok {
+			return m.handleKey(key)
+		}
+		return m, nil
 	case tea.KeyMsg:
 		return m.handleKey(msg)
 	}
@@ -430,6 +438,11 @@ func (m *ServerModel) syncCopyGuard() {
 }
 
 func (m ServerModel) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
+	var dispatch bool
+	msg, dispatch = m.navigate(msg, m.commands(), m.hostEditing, m.update.phase == updateConfirming)
+	if !dispatch {
+		return m, nil
+	}
 	if handled, cmd := m.handleShellKey(msg, shellKeyHooks{
 		ctx:            m.ctx,
 		handleTextEdit: m.handleHostEditIfActive,
@@ -538,6 +551,7 @@ func (m ServerModel) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 				return m, nil
 			}
 			m.linkSeq++
+			m.hostCaret = 0
 			m.hostEditing = true
 			m.hostInput = m.hostOverride
 			m.linkError = ""
@@ -582,17 +596,16 @@ func (m *ServerModel) handleHostEditKey(msg tea.KeyMsg) tea.Cmd {
 				needsHost:     errors.Is(err, server.ErrPublicHostUnresolved),
 			}
 		}
-	case tea.KeyBackspace, tea.KeyDelete:
-		r := []rune(m.hostInput)
-		if len(r) > 0 {
-			m.hostInput = string(r[:len(r)-1])
-		}
-		return nil
 	case tea.KeySpace:
 		return nil
-	case tea.KeyRunes:
-		m.hostInput += string(msg.Runes)
-		return nil
+	default:
+		if msg.Type == tea.KeyRunes {
+			if len(m.hostInput)+len(string(msg.Runes)) > 512 || strings.ContainsAny(string(msg.Runes), "/@") {
+				return nil
+			}
+			msg.Runes = []rune(obs.SanitizeTerminal(string(msg.Runes)))
+		}
+		m.hostCaret.edit(&m.hostInput, msg)
 	}
 	return nil
 }

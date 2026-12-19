@@ -7,6 +7,7 @@ import (
 
 	"github.com/bubbleofmoon/rdp-broker/internal/adminapi"
 	"github.com/bubbleofmoon/rdp-broker/internal/client"
+	"github.com/bubbleofmoon/rdp-broker/internal/transport"
 	"golang.org/x/sys/windows"
 	"golang.org/x/sys/windows/svc"
 	"golang.org/x/sys/windows/svc/mgr"
@@ -156,11 +157,14 @@ func LiveState() (adminapi.RuntimeState, error) {
 		return state, err
 	}
 	defer s.Close()
-	if err := readRecord(stateKey, &state); err != nil {
-		return state, err
-	}
 	status, err := s.Query()
 	if err != nil {
+		return state, err
+	}
+	if status.State == svc.Stopped {
+		return state, adminapi.ErrNoRuntimeState
+	}
+	if err := readRecord(stateKey, &state); err != nil {
 		return state, err
 	}
 	if status.State != svc.Running || int(status.ProcessId) != state.PID || state.Token == "" || state.CertPin == "" || state.AdminScheme != "https" || state.ClientIdentity == "" || adminapi.ValidateLoopbackAdminConfig(state.AdminAddr) != nil {
@@ -169,8 +173,8 @@ func LiveState() (adminapi.RuntimeState, error) {
 	return state, nil
 }
 
-func Configure(link, listen string) error {
-	cfg := configuration{Link: link, Listen: listen}
+func Configure(link, listen string, pool int, idle transport.StreamIdle) error {
+	cfg := configuration{Link: link, Listen: listen, PoolSize: pool, StreamIdle: idle}
 	if _, err := cfg.clientConfig(); err != nil {
 		return err
 	}

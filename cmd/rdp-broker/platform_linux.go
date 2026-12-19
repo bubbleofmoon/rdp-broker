@@ -42,12 +42,21 @@ func installedSettings() profile.Settings {
 	if err != nil {
 		return s
 	}
+	return readUnitSettings(data)
+}
+
+func readUnitSettings(data []byte) profile.Settings {
+	s := profile.Settings{Mode: profile.Service, Port: 3389}
 	for _, line := range strings.Split(string(data), "\n") {
 		fields := strings.Fields(line)
 		if len(fields) < 2 {
 			continue
 		}
 		switch fields[0] {
+		case "-bbr":
+			s.BBR = true
+		case "-stream-idle":
+			_ = s.StreamIdle.Set(fields[1])
 		case "-public-host":
 			s.Host = fields[1]
 		case "-listen":
@@ -174,21 +183,29 @@ func serviceResult(err error) error {
 	return err
 }
 
+func serviceNetworkArgs(s profile.Settings) []string {
+	bbr := "--no-bbr"
+	if s.BBR {
+		bbr = "--bbr"
+	}
+	return []string{"--listen", s.Address(), "--public-host", s.Host, bbr, "--stream-idle", s.StreamIdle.String()}
+}
+
 func installService(s profile.Settings) error {
 	if err := s.Validate(); err != nil {
 		return err
 	}
 	if hasService() {
-		return runInstaller(context.Background(), "--reconfigure", "--listen", s.Address(), "--public-host", s.Host)
+		return runInstaller(context.Background(), append([]string{"--reconfigure"}, serviceNetworkArgs(s)...)...)
 	}
 	if !canInstallService() && !legacyService() {
 		return errors.New("systemd installation is unavailable")
 	}
 	// Leave unrelated desktop services and configuration alone. The
 	// standalone installer still supports explicit xrdp deployments.
-	args := []string{"--no-decoy", "--listen", s.Address(), "--public-host", s.Host}
+	args := append([]string{"--no-decoy"}, serviceNetworkArgs(s)...)
 	if legacyService() {
-		args = []string{"--migrate", "--listen", s.Address(), "--public-host", s.Host}
+		args[0] = "--migrate"
 	}
 	exe, err := executablePath()
 	if err != nil {

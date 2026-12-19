@@ -50,6 +50,13 @@ func (u *Updater) effectiveSOCKSAddr(socksAddr string) (string, error) {
 	if raw == "" {
 		return "", nil
 	}
+	return LocalProxyAddr(raw)
+}
+
+// LocalProxyAddr validates an already bound local endpoint. A configured
+// port zero or wildcard bind is not an address to which we can safely dial.
+func LocalProxyAddr(raw string) (string, error) {
+	raw = strings.TrimSpace(raw)
 	host, portStr, err := net.SplitHostPort(raw)
 	if err != nil || strings.TrimSpace(host) == "" {
 		return "", fmt.Errorf("invalid updater SOCKS address %q", raw)

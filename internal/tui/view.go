@@ -14,9 +14,11 @@ import (
 )
 
 // View renders the full interactive CLI dashboard.
-func (m Model) View() string {
+func (m Model) View() string { return m.layout().text() }
+
+func (m Model) layout() screen {
 	if m.menu != nil {
-		return m.menu.View()
+		return m.menu.layout()
 	}
 	innerW := m.innerWidth()
 	redactor := m.redactor()
@@ -42,10 +44,10 @@ func (m Model) View() string {
 		sections = append(sections, m.renderHelpOverlay(innerW))
 	}
 
-	sections = append(sections, m.renderLogPanel(redactor, innerW, m.logBoxLines(sections)))
-	sections = append(sections, m.renderFooter(innerW))
-
-	return strings.Join(sections, "\n")
+	return m.dashboard(sections, redactor, dashboardControls{
+		actions: m.commands(), prompt: m.confirmPrompt(), attached: m.client.AttachMode(),
+		client: true, overlay: m.showHelp || m.showSpeedTest || m.showPreflight,
+	})
 }
 
 func (m Model) renderHeader(snap client.ClientStatusSnapshot, innerW int) string {
@@ -188,6 +190,9 @@ func (m Model) renderTelemetry(snap client.ClientStatusSnapshot, innerW int) str
 		snap.SOCKS5Errors.Handshake, snap.SOCKS5Errors.TargetUnreachable, snap.SOCKS5Errors.Transport,
 	)
 
+	if snap.PoolSize > 0 {
+		line2 = fmt.Sprintf("Pool %d/%d  |  %s", snap.PoolActive, snap.PoolSize, line2)
+	}
 	content := strings.Join([]string{
 		truncateRunes(line1, innerW),
 		truncateRunes(line2, innerW),
@@ -348,14 +353,20 @@ func formatThroughputDrawerLine(label string, res client.ThroughputResult, inner
 	case res.Error != "":
 		return strings.Join(wrapStyledLines(fmt.Sprintf("  %-13s: [FAIL] ", label), obs.SanitizeTerminal(res.Error), innerW, maxWrapLines, lipgloss.NewStyle().Foreground(colorDanger)), "\n")
 	default:
-		return truncateRunes(fmt.Sprintf("  %-13s: %.2f MB/s (%.2f Mbps) in %s",
+		line := truncateRunes(fmt.Sprintf("  %-13s: %.2f MB/s (%.2f Mbps) in %s",
 			label, res.MBps, res.Mbps, res.Duration.Round(time.Millisecond)), innerW)
+		if summary := res.ConnectionSummary(); summary != "" {
+			line += "\n  " + truncateRunes(summary, innerW-2)
+		}
+		return line
 	}
 }
 
 func (m Model) renderHelpOverlay(innerW int) string {
 	lines := []string{
 		titleStyle.Render("Keybindings") + "  " + mutedStyle.Render("[? or Esc to close]"),
+		"  Arrows  Actions • type to filter • Enter opens • Esc returns",
+		"  Mouse   Click actions or fields • wheel scrolls logs",
 		"  r       Force clean tunnel reconnect",
 		"  l       Toggle log level (info <-> debug)",
 		"  d       Run isolated 5-stage preflight check & open drawer",
@@ -382,21 +393,12 @@ func (m Model) renderHelpOverlay(innerW int) string {
 	return m.renderHelpBox(innerW, lines)
 }
 
-func (m Model) renderFooter(innerW int) string {
-	keys := "[r] reconn [l] log [d] preflight [s] speed [e] export [b] boot [u] update [/] filter [p] pause [x] privacy [?] help [q] quit"
-	if m.client.AttachMode() {
-		keys = "[r] reconn [l] log [d] preflight [s] speed [e] export [b] boot [u] update [/] filter [p] pause [x] privacy [?] help [q] detach [Q] stop daemon"
-		if len([]rune(keys)) > innerW+2 {
-			keys = "[q] detach [Q] stop daemon [r] reconn [l] log [d] preflight [s] speed [e] export [b] boot [u] update [/] filter [p] pause [x] privacy [?] help"
-		}
-	}
-	confirmPrompt := ""
+func (m Model) confirmPrompt() string {
 	if m.confirmStopDaemon {
-		confirmPrompt = "Stop background daemon? [y/N]"
-	} else if p := m.update.confirmPrompt(); p != "" {
-		confirmPrompt = p
-	} else if p := m.autostart.confirmPrompt(); p != "" {
-		confirmPrompt = p
+		return "Stop background daemon? [y/N]"
 	}
-	return m.renderFooterBar(keys, confirmPrompt, m.redactor(), innerW)
+	if p := m.update.confirmPrompt(); p != "" {
+		return p
+	}
+	return m.autostart.confirmPrompt()
 }

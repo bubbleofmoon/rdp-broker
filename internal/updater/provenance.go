@@ -68,7 +68,17 @@ func (u *Updater) verifyManifest(ctx context.Context, parent, tag, socksAddr str
 		return err
 	}
 	if proxy != "" {
-		cmd.Env = append(cmd.Env, "HTTPS_PROXY=socks5h://"+proxy, "HTTP_PROXY=socks5h://"+proxy, "NO_PROXY=", "no_proxy=")
+		pinned, err := resolveLoopbackSOCKSAddr(verifyCtx, proxy)
+		if err != nil {
+			return err
+		}
+		url := "socks5h://" + pinned
+		cmd.Env = append(cmd.Env,
+			"HTTPS_PROXY="+url, "https_proxy="+url,
+			"HTTP_PROXY="+url, "http_proxy="+url,
+			"ALL_PROXY="+url, "all_proxy="+url,
+			"NO_PROXY=", "no_proxy=",
+		)
 	}
 	if err := cmd.Run(); err != nil {
 		if verifyCtx.Err() != nil {

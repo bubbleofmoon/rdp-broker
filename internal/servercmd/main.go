@@ -21,6 +21,7 @@ import (
 	"github.com/bubbleofmoon/rdp-broker/internal/obs"
 	"github.com/bubbleofmoon/rdp-broker/internal/proto"
 	"github.com/bubbleofmoon/rdp-broker/internal/server"
+	"github.com/bubbleofmoon/rdp-broker/internal/transport"
 	"github.com/bubbleofmoon/rdp-broker/internal/tui"
 	"github.com/bubbleofmoon/rdp-broker/internal/updater"
 	"github.com/bubbleofmoon/rdp-broker/internal/version"
@@ -109,6 +110,9 @@ func parseServerCLI(args []string, errOut io.Writer) (serverCLIOptions, error) {
 	pskFile := fs.String("psk-file", "", "Path to file containing pre-shared key (overrides -psk and RDP_BROKER_PSK)")
 	certFile := fs.String("cert", "", "Optional TLS cert PEM (with -key; auto-persists ./rdp-broker-cert.pem if both omitted)")
 	keyFile := fs.String("key", "", "Optional TLS key PEM (with -cert; auto-persists ./rdp-broker-key.pem if both omitted)")
+	var streamIdle transport.StreamIdle
+	fs.Var(&streamIdle, "stream-idle", "Close silent streams after this duration (0 disables)")
+	bbr := fs.Bool("bbr", false, "Request BBR for new Linux server connections")
 	allowPrivate := fs.Bool("allow-private", false, "Allow proxy egress to loopback/private/link-local targets (dev/test only)")
 	replayFile := fs.String("replay-file", defaultReplayFile, "Path to persistent knock replay log (empty disables disk persistence)")
 	logLevel := fs.String("log-level", "info", "Log verbosity: info or debug")
@@ -270,6 +274,8 @@ func parseServerCLI(args []string, errOut io.Writer) (serverCLIOptions, error) {
 		ListenAddr:   *listenAddr,
 		PublicHost:   strings.TrimSpace(*publicHost),
 		FallbackAddr: *fallbackAddr,
+		StreamIdle:   streamIdle,
+		BBR:          *bbr,
 		PSK:          psk,
 		CertFile:     *certFile,
 		KeyFile:      *keyFile,

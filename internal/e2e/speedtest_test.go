@@ -3,11 +3,13 @@ package e2e
 import (
 	"context"
 	"crypto/rand"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -117,5 +119,51 @@ func TestBuiltInSpeedTestAndConnectionLinkE2E(t *testing.T) {
 	}, nil)
 	if !skipRep.Passed() || !skipRep.SingleUpload.Skipped || !strings.Contains(skipRep.Format(), "[SKIP]") {
 		t.Fatalf("expected SkipUpload E2E pass:\n%s", skipRep.Format())
+	}
+}
+
+func TestSpeedTestCountsOnlySessionsCarryingDownloads(t *testing.T) {
+	logger, _ := newLogger(t)
+	srv := startServer(t, logger, "")
+	for _, limit := range []int{1, 2, 8} {
+		t.Run(fmt.Sprintf("limit_%d", limit), func(t *testing.T) {
+			const total = 65539
+			var started atomic.Int32
+			ready := make(chan struct{})
+			origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/ping" {
+					w.WriteHeader(http.StatusNoContent)
+					return
+				}
+				n, err := strconv.Atoi(r.URL.Query().Get("bytes"))
+				if err != nil || n < 1 || n > total {
+					t.Error("unexpected byte budget")
+					w.WriteHeader(400)
+					return
+				}
+				if n != total {
+					if started.Add(1) == 4 {
+						close(ready)
+					}
+					select {
+					case <-ready:
+					case <-r.Context().Done():
+						return
+					}
+				}
+				_, _ = w.Write(make([]byte, n))
+			}))
+			defer origin.Close()
+			cfg := client.Config{ServerAddr: srv.Addr().String(), SOCKSAddr: "127.0.0.1:0", PSK: testPSK, Insecure: true, PoolSize: limit, Logger: logger}
+			rep := client.RunSpeedTest(context.Background(), cfg, client.SpeedTestOptions{
+				LatencyURL: origin.URL + "/ping", DownloadURL: origin.URL + "/?bytes={bytes}",
+				DownloadBytes: total, SkipUpload: true, Timeout: 12 * time.Second,
+			}, nil)
+			if !rep.Passed() || rep.SingleDownload.Bytes != total || rep.MultiDownload.Bytes != total ||
+				rep.SingleDownload.HTTPConnections != 1 || rep.SingleDownload.TunnelSessions != 1 ||
+				rep.MultiDownload.HTTPConnections != 4 || rep.MultiDownload.TunnelSessions != min(4, limit) {
+				t.Fatalf("expected equal byte totals, one HTTP connection per request and real session counts. %s", rep.Format())
+			}
+		})
 	}
 }

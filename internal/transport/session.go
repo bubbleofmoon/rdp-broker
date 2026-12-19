@@ -17,6 +17,7 @@ import (
 )
 
 var errUnexpectedStreamType = errors.New("unexpected stream type")
+var errOpenQueued = errors.New("stream open is waiting on a busy session")
 
 const (
 	// DefaultMaxConcurrentStreams caps concurrent active mux streams accepted per ServerSession.
@@ -292,6 +293,12 @@ func (c *ClientSession) abandonOpenReq(req *openReq) {
 // OpenProxyStream opens a muxed proxy stream to the target encoded in rawAddr
 // and waits for the server's dial-status byte within ctx or a 15s setup bound.
 func (c *ClientSession) OpenProxyStream(ctx context.Context, rawAddr []byte) (net.Conn, error) {
+	return c.openProxyStream(ctx, rawAddr, 0)
+}
+
+// Only the queue before WriteProxyHeader is eligible for early failover.
+// Once a destination is submitted, wait for its status on the original stream.
+func (c *ClientSession) openProxyStream(ctx context.Context, rawAddr []byte, queueLimit time.Duration) (net.Conn, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -301,6 +308,12 @@ func (c *ClientSession) OpenProxyStream(ctx context.Context, rawAddr []byte) (ne
 		return nil, err
 	}
 
+	var busy <-chan time.Time
+	if queueLimit > 0 {
+		timer := time.NewTimer(queueLimit)
+		defer timer.Stop()
+		busy = timer.C
+	}
 	req := openReqPool.Get().(*openReq)
 	select {
 	case <-req.done:
@@ -310,6 +323,9 @@ func (c *ClientSession) OpenProxyStream(ctx context.Context, rawAddr []byte) (ne
 
 	select {
 	case c.openCh <- req:
+	case <-busy:
+		openReqPool.Put(req)
+		return nil, errOpenQueued
 	case <-dialCtx.Done():
 		openReqPool.Put(req)
 		return nil, dialCtx.Err()
@@ -326,6 +342,9 @@ func (c *ClientSession) OpenProxyStream(ctx context.Context, rawAddr []byte) (ne
 			return nil, res.err
 		}
 		stream = res.stream
+	case <-busy:
+		c.abandonOpenReq(req)
+		return nil, errOpenQueued
 	case <-dialCtx.Done():
 		c.abandonOpenReq(req)
 		return nil, dialCtx.Err()

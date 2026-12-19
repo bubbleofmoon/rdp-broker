@@ -28,7 +28,12 @@ func RunWithTestCLI(m *testing.M) {
 		os.Exit(2)
 	}
 	if proxy := os.Getenv("TEST_GH_EXPECT_PROXY"); proxy != "" {
-		if os.Getenv("HTTPS_PROXY") != proxy || os.Getenv("NO_PROXY") != "" || os.Getenv("no_proxy") != "" {
+		for _, name := range []string{"HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"} {
+			if os.Getenv(name) != proxy {
+				os.Exit(3)
+			}
+		}
+		if os.Getenv("NO_PROXY") != "" || os.Getenv("no_proxy") != "" {
 			os.Exit(3)
 		}
 	}

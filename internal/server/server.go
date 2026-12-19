@@ -41,6 +41,8 @@ const (
 )
 
 type Config struct {
+	StreamIdle transport.StreamIdle
+	BBR        bool
 	// ListenAddr is the TCP listen address.
 	ListenAddr string
 	// ListenTCP optionally overrides net.Listen for the main TCP listener.
@@ -109,6 +111,7 @@ type Server struct {
 	adminHost          *adminapi.Host
 	startedAt          atomic.Pointer[time.Time]
 	activeSessions     atomic.Int64
+	bbrFailed          atomic.Bool
 	egress             *egressDialer
 	ifaceAddrs         func() ([]net.Addr, error)
 	now                func() time.Time
@@ -144,6 +147,9 @@ func (cfg Config) Validate() error {
 }
 
 func (cfg Config) parseAndValidate() (validatedConfig, error) {
+	if _, err := cfg.StreamIdle.Duration(); err != nil {
+		return validatedConfig{}, err
+	}
 	if len(cfg.PSK) == 0 {
 		return validatedConfig{}, errors.New("empty PSK")
 	}
@@ -266,6 +272,9 @@ func New(cfg Config) (*Server, error) {
 		doneCh:        make(chan struct{}),
 	}
 
+	if cfg.BBR {
+		s.checkCongestion(checkBBR())
+	}
 	var dialDecoy func(context.Context) (net.Conn, error)
 	if cfg.FallbackAddr != "" {
 		dialDecoy = func(ctx context.Context) (net.Conn, error) {
@@ -548,6 +557,12 @@ func (s *Server) acceptLoop(tcpLn net.Listener) {
 	}
 }
 
+func (s *Server) checkCongestion(err error) {
+	if err != nil && s.bbrFailed.CompareAndSwap(false, true) {
+		s.slog.Warn("BBR unavailable, keeping system TCP settings", "err", err)
+	}
+}
+
 func (s *Server) handleTCP(raw net.Conn) {
 	defer raw.Close()
 
@@ -566,6 +581,9 @@ func (s *Server) handleTCP(raw net.Conn) {
 	}
 	defer func() { <-s.sessionSem }()
 
+	if s.cfg.BBR && !s.bbrFailed.Load() {
+		s.checkCongestion(setCongestion(raw, "bbr"))
+	}
 	grant, err := s.newGrant()
 	if err != nil {
 		return
@@ -634,7 +652,9 @@ func (s *Server) handleProxyStream(sessCtx context.Context, stream net.Conn, tar
 	if err := proto.WriteProxyDialStatus(stream, true); err != nil {
 		return
 	}
+	idle, _ := s.cfg.StreamIdle.Duration()
 	transport.RelayOptions{
+		IdleTimeout:      idle,
 		HalfCloseTimeout: defaultProxyHalfCloseTimeout,
 	}.Relay(stream, dst)
 }

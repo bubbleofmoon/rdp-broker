@@ -709,7 +709,12 @@ func TestE2EClientAttachAdapterAdminAPIContract(t *testing.T) {
 			w.WriteHeader(http.StatusNoContent)
 		case "/download":
 			w.Header().Set("Content-Type", "application/octet-stream")
-			_, _ = w.Write(bytes.Repeat([]byte("S"), 64*1024))
+			n, err := strconv.Atoi(r.URL.Query().Get("bytes"))
+			if err != nil || n < 1 || n > 64*1024 {
+				http.Error(w, "invalid requested size", http.StatusBadRequest)
+				return
+			}
+			_, _ = w.Write(bytes.Repeat([]byte("S"), n))
 		default:
 			_, _ = fmt.Fprintf(w, "ok:%s", r.URL.Path)
 		}
@@ -765,7 +770,7 @@ func TestE2EClientAttachAdapterAdminAPIContract(t *testing.T) {
 	// 4. RunSpeedTest streams NDJSON progress + final report from the real daemon.
 	fastOpts := client.SpeedTestOptions{
 		LatencyURL:    fastOrigin.URL + "/latency",
-		DownloadURL:   fastOrigin.URL + "/download",
+		DownloadURL:   fastOrigin.URL + "/download?bytes={bytes}",
 		DownloadBytes: 64 * 1024,
 		MultiStreams:  2,
 		SkipUpload:    true,
@@ -774,7 +779,9 @@ func TestE2EClientAttachAdapterAdminAPIContract(t *testing.T) {
 	stRep := adapter.RunSpeedTest(ctx, fastOpts, func(p client.SpeedTestProgress) {
 		progressPhases = append(progressPhases, p.Phase)
 	})
-	if !stRep.Passed() || len(progressPhases) == 0 || stRep.SingleDownload.Bytes == 0 {
+	if !stRep.Passed() || len(progressPhases) == 0 || stRep.SingleDownload.Bytes != 64*1024 ||
+		stRep.MultiDownload.Bytes != stRep.SingleDownload.Bytes || stRep.MultiDownload.HTTPConnections != 2 ||
+		stRep.SingleDownload.TunnelSessions != 1 || stRep.MultiDownload.TunnelSessions < 1 {
 		t.Fatalf("adapter.RunSpeedTest failed: rep=%+v phases=%v", stRep, progressPhases)
 	}
 

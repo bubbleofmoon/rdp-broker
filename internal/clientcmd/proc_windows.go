@@ -5,8 +5,17 @@ package clientcmd
 import (
 	"errors"
 
+	"github.com/bubbleofmoon/rdp-broker/internal/adminapi"
+	"github.com/bubbleofmoon/rdp-broker/internal/winservice"
 	"golang.org/x/sys/windows"
 )
+
+func serviceStateForUpdate() (adminapi.RuntimeState, error) {
+	if !winservice.Installed() {
+		return adminapi.RuntimeState{}, adminapi.ErrNoRuntimeState
+	}
+	return winservice.LiveState()
+}
 
 const windowsStillActive = 259 // Win32 STILL_ACTIVE (STATUS_PENDING)
 

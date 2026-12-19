@@ -24,6 +24,7 @@ import (
 	"github.com/bubbleofmoon/rdp-broker/internal/obs"
 	"github.com/bubbleofmoon/rdp-broker/internal/proto"
 	"github.com/bubbleofmoon/rdp-broker/internal/securefile"
+	"github.com/bubbleofmoon/rdp-broker/internal/transport"
 )
 
 const (
@@ -85,6 +86,8 @@ func ParseMode(raw string) (Mode, error) {
 // Config describes an autostart operation, listener settings, and link-file
 // resolution policy.
 type Config struct {
+	PoolSize              int
+	StreamIdle            transport.StreamIdle
 	Mode                  Mode
 	SOCKSAddr             string
 	AllowNonLoopbackSOCKS bool
@@ -98,6 +101,12 @@ type Config struct {
 // SOCKS5 loopback rule and connection-link syntax before touching OS backends
 // or disk state.
 func (c Config) Validate() error {
+	if c.PoolSize < 0 || c.PoolSize > transport.MaxPoolSize {
+		return fmt.Errorf("%w: invalid pool limit", ErrInvalidConfig)
+	}
+	if _, err := c.StreamIdle.Duration(); err != nil {
+		return fmt.Errorf("%w: %v", ErrInvalidConfig, err)
+	}
 	switch c.Mode {
 	case ModeOn, ModeOff, ModeStatus, ModeStart, ModeSaveLink:
 	default:
@@ -395,6 +404,14 @@ func (m *Manager) FindExistingLinkFile() string {
 	return path
 }
 
+// SavedLink returns the validated, owner-only connection link. Unlike
+// FindExistingLinkFile it preserves the difference between absence and
+// a security or validation failure.
+func (m *Manager) SavedLink() (proto.ConnectionLink, error) {
+	_, link, err := m.findExistingLink()
+	return link, err
+}
+
 func (m *Manager) findExistingLink() (string, proto.ConnectionLink, error) {
 	for _, candidate := range m.backend.candidateLinkFilePaths() {
 		abs, parsed, err := m.readAndValidateLinkFile(candidate)
@@ -666,6 +683,8 @@ func (m *Manager) enableForConfig(ctx context.Context, cfg Config) (Status, erro
 		execPath:              exePath,
 		linkFile:              linkFile,
 		socksAddr:             socksAddr,
+		poolSize:              cfg.PoolSize,
+		streamIdle:            cfg.StreamIdle,
 		allowNonLoopbackSOCKS: cfg.AllowNonLoopbackSOCKS,
 	})
 }
@@ -722,6 +741,8 @@ func (m *Manager) Disable(ctx context.Context) (Status, error) {
 }
 
 type resolvedEnableConfig struct {
+	poolSize              int
+	streamIdle            transport.StreamIdle
 	execPath              string
 	linkFile              string
 	socksAddr             string
@@ -736,6 +757,12 @@ func (c resolvedEnableConfig) daemonArgs() []string {
 	}
 	if c.allowNonLoopbackSOCKS {
 		args = append(args, "-socks-allow-non-loopback")
+	}
+	if c.poolSize > 0 {
+		args = append(args, "-pool", strconv.Itoa(c.poolSize))
+	}
+	if c.streamIdle != "" {
+		args = append(args, "-stream-idle", c.streamIdle.String())
 	}
 	return args
 }

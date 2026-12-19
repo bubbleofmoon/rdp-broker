@@ -14,11 +14,10 @@ import (
 
 	"github.com/bubbleofmoon/rdp-broker/internal/client"
 	"github.com/bubbleofmoon/rdp-broker/internal/obs"
+	"github.com/bubbleofmoon/rdp-broker/internal/profile"
 	"github.com/bubbleofmoon/rdp-broker/internal/updater"
 	"github.com/bubbleofmoon/rdp-broker/internal/version"
 )
-
-const startupUpdateConnectGrace = 5 * time.Second
 
 // Client defines the client backend surface consumed by the interactive TUI.
 type Client interface {
@@ -135,7 +134,6 @@ type Model struct {
 	daemonSyncErr      string
 	syncInFlight       bool
 
-	startedAt time.Time
 	autostart autostartState
 }
 
@@ -161,7 +159,6 @@ func NewModel(c Client, opts Options) Model {
 		tputHist:           newSparkHistory(32),
 		rttHist:            newSparkHistory(32),
 		daemonDisconnected: c.Disconnected(),
-		startedAt:          time.Now(),
 		autostart:          newAutostartState(opts.Autostart, c.AttachMode(), snap),
 	}
 	m.recordSample(snap)
@@ -189,7 +186,7 @@ func runProgram(ctx context.Context, model tea.Model, store *obs.LogStore, opts 
 
 	var progOpts []tea.ProgramOption
 	if !opts.NoAltScreen {
-		progOpts = append(progOpts, tea.WithAltScreen())
+		progOpts = append(progOpts, tea.WithAltScreen(), tea.WithMouseCellMotion())
 	}
 	if opts.Input != nil {
 		progOpts = append(progOpts, tea.WithInput(opts.Input))
@@ -236,36 +233,27 @@ func (m Model) updateSOCKSAddr() string {
 	if m.daemonDisconnected || m.snap.State != client.StateConnected {
 		return ""
 	}
-	addr, err := client.ValidateSOCKSAddr(m.snap.SOCKSAddr, false)
-	if err != nil || strings.HasSuffix(addr, ":0") {
+	addr, err := updater.LocalProxyAddr(m.snap.SOCKSAddr)
+	if err != nil {
 		return ""
 	}
 	return addr
 }
 
-func (m Model) shouldDeferStartupUpdateCheck(now time.Time) bool {
-	if m.daemonDisconnected || m.snap.State != client.StateConnecting || strings.TrimSpace(m.snap.SOCKSAddr) == "" {
-		return false
-	}
-	if now.IsZero() {
-		now = time.Now()
-	}
-	if m.startedAt.IsZero() {
-		return false
-	}
-	return now.Sub(m.startedAt) < startupUpdateConnectGrace
-}
-
-func (m Model) maybeStartupUpdateCmd(now time.Time) tea.Cmd {
-	if m.shouldDeferStartupUpdateCheck(now) {
+func (m Model) maybeStartupUpdateCmd() tea.Cmd {
+	if m.update.phase != updateIdle {
 		return nil
 	}
-	return m.update.startupCheckCmd(m.ctx, m.updateSOCKSAddr())
+	addr := m.updateSOCKSAddr()
+	if addr == "" {
+		return nil
+	}
+	return m.update.startupCheckCmd(m.ctx, addr)
 }
 
 func (m Model) Init() tea.Cmd {
 	cmds := []tea.Cmd{m.tickCmd()}
-	if startup := m.maybeStartupUpdateCmd(m.startedAt); startup != nil {
+	if startup := m.maybeStartupUpdateCmd(); startup != nil {
 		cmds = append(cmds, startup)
 	}
 	if bootCmd := m.autostart.initStatusCmd(m.ctx); bootCmd != nil {
@@ -320,7 +308,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, nil
 
 	case tickMsg:
-		return m, m.handleTick(msg, func(tickNow time.Time) tea.Cmd {
+		return m, m.handleTick(msg, func(time.Time) tea.Cmd {
 			if m.client.AttachMode() {
 				if m.syncInFlight {
 					return nil
@@ -329,7 +317,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				return syncRemoteCmd(m.ctx, m.client)
 			}
 			m.refreshAll()
-			return m.maybeStartupUpdateCmd(tickNow)
+			return m.maybeStartupUpdateCmd()
 		})
 
 	case remoteSyncMsg:
@@ -341,7 +329,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.daemonSyncErr = ""
 			m.refreshAll()
 		}
-		if startup := m.maybeStartupUpdateCmd(time.Now()); startup != nil {
+		if startup := m.maybeStartupUpdateCmd(); startup != nil {
 			return m, startup
 		}
 		return m, nil
@@ -384,7 +372,11 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	case autostartStatusMsg, autostartActionMsg:
 		allowConfirm := !m.confirmStopDaemon && m.update.phase != updateConfirming
+		wasConfirming := m.autostart.isConfirming()
 		_, upd, cmd := m.autostart.handleMsg(m.ctx, msg, allowConfirm)
+		if !wasConfirming && m.autostart.isConfirming() {
+			m.confirm = confirmation{}
+		}
 		m.applyToast(upd)
 		return m, cmd
 
@@ -451,6 +443,11 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		return m, nil
 
+	case tea.MouseMsg:
+		if key, ok := m.mouse(msg, m.layout(), m.commands()); ok {
+			return m.handleKey(key)
+		}
+		return m, nil
 	case tea.KeyMsg:
 		return m.handleKey(msg)
 	}
@@ -527,9 +524,22 @@ func (m *Model) closeOverlayOnEsc() bool {
 }
 
 func (m Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
+	var dispatch bool
+	msg, dispatch = m.navigate(msg, m.commands(), false, m.confirmStopDaemon || m.autostart.isConfirming() || m.update.phase == updateConfirming)
+	if !dispatch {
+		return m, nil
+	}
 	if handled, cmd := m.handleShellKey(msg, shellKeyHooks{
 		ctx:             m.ctx,
 		updateSOCKSAddr: m.updateSOCKSAddr(),
+		prepareSettings: func(o *SetupOptions) {
+			// An attached daemon may have been started with command-line
+			// overrides. Keep them when the user edits an unrelated field.
+			if o.Current.Mode == profile.Client && m.snap.PoolSize > 0 {
+				o.Current.PoolSize = m.snap.PoolSize
+				o.Current.StreamIdle = m.snap.StreamIdle
+			}
+		},
 		onQuit: func() {
 			if m.speedCancel != nil {
 				m.speedCancel()
@@ -551,6 +561,7 @@ func (m Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	switch msg.String() {
 	case "Q":
 		if m.client.AttachMode() {
+			m.confirm = confirmation{}
 			m.confirmStopDaemon = true
 			m.showHelp = false
 			return m, nil

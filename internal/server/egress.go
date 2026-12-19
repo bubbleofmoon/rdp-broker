@@ -216,6 +216,86 @@ func (d *egressDialer) DialContext(ctx context.Context, target string) (net.Conn
 		return nil, err
 	}
 
+	if len(ips) == 1 {
+		return d.dialAddress(ctx, net.JoinHostPort(ips[0].String(), port))
+	}
+	return d.dialCandidates(ctx, ips, port)
+}
+
+// dialCandidates races at most two attempts, using only the immutable, fully
+// validated answer. Give the resolver's preferred address a head start, then
+// try the other family (or the next address for a single-family host). As in
+// RFC 8305 section 5, never wait out a failed first attempt's entire budget.
+func (d *egressDialer) dialCandidates(ctx context.Context, ips []netip.Addr, port string) (net.Conn, error) {
+	var first, second []netip.Addr
+	for _, ip := range ips {
+		if ip.Is4() == ips[0].Is4() {
+			first = append(first, ip)
+		} else {
+			second = append(second, ip)
+		}
+	}
+	if len(second) == 0 {
+		first, second = first[:1], first[1:]
+	}
+	delay := 250 * time.Millisecond
+	if deadline, ok := ctx.Deadline(); ok {
+		delay = min(delay, time.Until(deadline)/2)
+	}
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	type result struct {
+		conn net.Conn
+		err  error
+	}
+	results := make(chan result)
+	start := func(group []netip.Addr) {
+		go func() {
+			conn, err := d.dialSequence(ctx, group, port)
+			select {
+			case results <- result{conn, err}:
+			case <-ctx.Done():
+				if conn != nil {
+					_ = conn.Close()
+				}
+			}
+		}()
+	}
+	start(first)
+	timer := time.NewTimer(delay)
+	defer timer.Stop()
+	timerC := timer.C
+	failed := 0
+	for {
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-timerC:
+			start(second)
+			timerC = nil
+		case r := <-results:
+			if err := ctx.Err(); err != nil {
+				if r.conn != nil {
+					_ = r.conn.Close()
+				}
+				return nil, err
+			}
+			if r.err == nil {
+				return r.conn, nil
+			}
+			failed++
+			if failed == 2 || errors.Is(r.err, ErrEgressBlocked) {
+				return nil, r.err
+			}
+			if timerC != nil {
+				start(second)
+				timerC = nil
+			}
+		}
+	}
+}
+
+func (d *egressDialer) dialSequence(ctx context.Context, ips []netip.Addr, port string) (net.Conn, error) {
 	var lastErr error
 	deadline, hasDeadline := ctx.Deadline()
 	for i, ip := range ips {
@@ -227,7 +307,7 @@ func (d *egressDialer) DialContext(ctx context.Context, target string) (net.Conn
 		}
 		ipCtx := ctx
 		var cancel context.CancelFunc
-		if len(ips) > 1 {
+		if len(ips) > 1 || !hasDeadline {
 			if hasDeadline {
 				if i < len(ips)-1 {
 					remaining := time.Until(deadline)

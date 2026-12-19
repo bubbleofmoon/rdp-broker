@@ -1,11 +1,14 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"net"
 	"os"
 	"runtime"
+	"strconv"
+	"time"
 
 	"github.com/bubbleofmoon/rdp-broker/internal/adminapi"
 	"github.com/bubbleofmoon/rdp-broker/internal/autostart"
@@ -174,7 +177,10 @@ func (d *desktop) open(session *tui.SetupSession) (int, error) {
 		} else if live {
 			return clientcmd.Run([]string{"-attach"}, "", d.signals, session), nil
 		}
-		args := []string{"-socks", d.current.Address()}
+		args := []string{"-socks", d.current.Address(), "-stream-idle", d.current.StreamIdle.String()}
+		if d.current.PoolSize > 0 {
+			args = append(args, "-pool", strconv.Itoa(d.current.PoolSize))
+		}
 		if d.onceLink == "" {
 			path := autostart.New(autostart.Options{}).FindExistingLinkFile()
 			if path == "" {
@@ -212,6 +218,7 @@ func (d *desktop) apply(result tui.SetupResult) error {
 		}
 		_ = ln.Close()
 	}
+	var resumeClient bool
 	next.ManagedService = d.current.ManagedService
 	if d.current.Mode == profile.Service && next.Mode != profile.Service && hasService() {
 		if err := manageService("disable", d.signals); err != nil {
@@ -229,6 +236,7 @@ func (d *desktop) apply(result tui.SetupResult) error {
 			return err
 		}
 		if live {
+			resumeClient = true
 			if clientcmd.Run([]string{"-stop"}, "", d.signals, nil) != 0 {
 				return errors.New("could not stop the background client")
 			}
@@ -260,10 +268,64 @@ func (d *desktop) apply(result tui.SetupResult) error {
 		d.onceLink = result.Link
 	}
 	d.current = next
-	if next.Mode == profile.Client && result.Save && runtime.GOOS == "windows" {
-		if err := d.saveWindowsClient(result.Link); err != nil {
+	if next.Mode == profile.Client && result.Save {
+		var err error
+		if runtime.GOOS == "windows" {
+			err = d.saveWindowsClient(result.Link)
+		} else {
+			err = d.refreshClientRegistration(resumeClient)
+		}
+		if err != nil {
 			return fmt.Errorf("connection saved, background setup failed: %w", err)
 		}
 	}
 	return nil
+}
+
+// Only refresh an existing user registration. Saving a foreground profile
+// on Unix must never opt the user in to a background service.
+func (d *desktop) refreshClientRegistration(wasRunning bool) error {
+	mgr := autostart.New(autostart.Options{})
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	status, err := mgr.Status(ctx)
+	if errors.Is(err, autostart.ErrUnsupported) {
+		return nil
+	}
+	if err != nil || !status.Enabled {
+		return err
+	}
+	mode := autostart.ModeOn
+	if wasRunning {
+		mode = autostart.ModeStart
+	}
+	_, err = mgr.Apply(ctx, d.clientRegistration(mode))
+	if err != nil || !wasRunning {
+		return err
+	}
+	return d.waitForClient(ctx)
+}
+
+func (d *desktop) clientRegistration(mode autostart.Mode) autostart.Config {
+	return autostart.Config{
+		Mode: mode, LinkFilePath: d.store.LinkPath(), SOCKSAddr: d.current.Address(),
+		PoolSize: d.current.PoolSize, StreamIdle: d.current.StreamIdle,
+	}
+}
+
+func (d *desktop) waitForClient(ctx context.Context) error {
+	tick := time.NewTicker(100 * time.Millisecond)
+	defer tick.Stop()
+	for {
+		if live, err := liveState(d.clientState); err != nil {
+			return err
+		} else if live {
+			return nil
+		}
+		select {
+		case <-ctx.Done():
+			return errors.New("the registered client did not start, check the background service")
+		case <-tick.C:
+		}
+	}
 }
