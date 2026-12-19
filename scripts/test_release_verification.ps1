@@ -86,6 +86,21 @@ try {
         if ($_.Exception.Message -notlike "Release attestation verification failed*") { throw }
     }
 
+    # The installed names fit within MAX_PATH, but both temporary filenames
+    # exceed it. Exercise the actual copy, rehash, rename and cleanup on 5.1/7.
+    $longDir = $StageRoot.TrimEnd('\') + '\' + ('x' * [Math]::Max(1, 221 - $StageRoot.TrimEnd('\').Length))
+    & $Installer -Binary $nativeApp -InstallDir $longDir | Out-Null
+    foreach ($name in @("rdp-broker.exe", "rdp-broker-background.exe")) {
+        $dest = Join-Path $longDir $name
+        $src = Join-Path $StageRoot "src\$name"
+        if ((Get-WinFileDigest -Path $dest) -cne (Get-WinFileDigest -Path $src)) {
+            throw "Wrong installed image after long-path staging"
+        }
+        [IO.File]::Delete((ConvertTo-WinLongPath -Path $dest))
+    }
+    [IO.File]::Delete((ConvertTo-WinLongPath -Path (Join-Path $longDir ".rdp-broker.install")))
+    [IO.Directory]::Delete((ConvertTo-WinLongPath -Path $longDir))
+
     foreach ($scenario in @("valid", "other-release") + @($errorsByCase.Keys)) {
         $other = $scenario -in @("other-release", "bad-target")
         $pinTag = if ($other) { "v1.2.4" } else { "v1.2.3" }

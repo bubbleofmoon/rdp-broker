@@ -1401,11 +1401,21 @@ function Get-ReleaseDigest {
     return $expected
 }
 
+function Get-WinFileDigest {
+    param([string]$Path)
+    $file = [IO.File]::OpenRead((ConvertTo-WinLongPath -Path $Path))
+    try {
+        return (Get-FileHash -InputStream $file -Algorithm SHA256).Hash.ToLowerInvariant()
+    } finally {
+        $file.Dispose()
+    }
+}
+
 function Get-CheckedAsset {
     param([string]$Asset, [string]$Expected, [string]$BaseUrl, [string]$Destination)
     Write-Host "[rdp-broker] Downloading $Asset..."
     Invoke-SafeGitHubDownload -Uri "$BaseUrl/$Asset" -OutFile $Destination -MaxBytes 134217728 -TotalTimeoutSeconds 300
-    $actual = (Get-FileHash -LiteralPath $Destination -Algorithm SHA256).Hash.ToLowerInvariant()
+    $actual = Get-WinFileDigest -Path $Destination
     if ($actual -cne $Expected) { throw "SHA-256 mismatch for $Asset (got $actual, want $Expected)" }
 }
 
@@ -1436,21 +1446,36 @@ function Get-LauncherVersion {
     }
 }
 
-function Install-VerifiedTool {
-    param([string]$Source, [string]$Destination, [string]$CurrentUserSid, [string]$StageDir)
-    if (Test-IsReparsePoint -Path $Destination) { throw "Unsafe tool destination: $Destination" }
+function Install-VerifiedImage {
+    param(
+        [string]$Source,
+        [string]$Destination,
+        [string]$ExpectedHash,
+        [string]$CurrentUserSid,
+        [string]$StageDir,
+        [switch]$KeepIdentical
+    )
+    $target = ConvertTo-WinLongPath -Path $Destination
+    if (Test-IsReparsePoint -Path $target) { throw "Unsafe executable destination: $Destination" }
+    # A valid install directory can still put the temporary filename past
+    # MAX_PATH. Keep extended paths through copy, hash, move and cleanup.
     $tmp = Join-Path (Split-Path -Parent $Destination) (".rdp-broker-" + [guid]::NewGuid().ToString("N") + ".tmp")
+    $staged = ConvertTo-WinLongPath -Path $tmp
     try {
-        [IO.File]::Copy($Source, $tmp, $false)
-        Assert-SafeWindowsExecutable -ExePath $tmp -CurrentUserSid $CurrentUserSid -Purpose "staged tool"
-        if ((Get-FileHash -LiteralPath $Source -Algorithm SHA256).Hash -cne (Get-FileHash -LiteralPath $tmp -Algorithm SHA256).Hash) {
-            throw "Staged tool changed while copying"
+        [IO.File]::Copy((ConvertTo-WinLongPath -Path $Source), $staged, $false)
+        Assert-SafeWindowsExecutable -ExePath $staged -CurrentUserSid $CurrentUserSid -Purpose "staged install executable"
+        if ((Get-WinFileDigest -Path $staged) -ine $ExpectedHash) {
+            throw "Staged executable SHA-256 changed while copying"
         }
-        if ((Test-Path -LiteralPath $Destination -PathType Leaf) -and
-            (Get-FileHash -LiteralPath $Source -Algorithm SHA256).Hash -ceq (Get-FileHash -LiteralPath $Destination -Algorithm SHA256).Hash) { return }
-        Invoke-WinMoveFileDurable -SourcePath $tmp -DestinationPath $Destination -SafeTempDir $StageDir
+        if (Test-IsReparsePoint -Path $target) { throw "Unsafe executable destination: $Destination" }
+        if ($KeepIdentical -and [IO.File]::Exists($target)) {
+            Assert-SafeWindowsExecutable -ExePath $target -CurrentUserSid $CurrentUserSid -Purpose "existing background launcher"
+            if ((Get-WinFileDigest -Path $target) -ieq $ExpectedHash) { return }
+        }
+        Invoke-WinMoveFileDurable -SourcePath $staged -DestinationPath $target -SafeTempDir $StageDir
+        if (Test-IsReparsePoint -Path $target) { throw "Unsafe installed executable: $Destination" }
     } finally {
-        if (Test-Path -LiteralPath $tmp) { Remove-Item -Force -LiteralPath $tmp }
+        if ([IO.File]::Exists($staged)) { [IO.File]::Delete($staged) }
     }
 }
 
@@ -1766,8 +1791,8 @@ try {
         Copy-Item -LiteralPath $sourceLauncher -Destination $tmpLauncher
         Copy-Item -Force -LiteralPath $resolvedBinary -Destination $tmpExe
         $digests = @{
-            App = (Get-FileHash -LiteralPath $resolvedBinary -Algorithm SHA256).Hash
-            Launcher = (Get-FileHash -LiteralPath $sourceLauncher -Algorithm SHA256).Hash
+            App = Get-WinFileDigest -Path $resolvedBinary
+            Launcher = Get-WinFileDigest -Path $sourceLauncher
         }
     } else {
         if ($tag -ceq "latest") {
@@ -1840,29 +1865,8 @@ try {
         throw "Refusing to install into symlink or reparse-point directory: $InstallDir"
     }
 
-    Install-VerifiedTool -Source $tmpLauncher -Destination $launcherExe -CurrentUserSid $currentSid -StageDir $tmpDir
-    $stageExe = Join-Path $InstallDir (".rdp-broker." + [guid]::NewGuid().ToString("N") + ".tmp")
-    $winStageExe = ConvertTo-WinLongPath -Path $stageExe
-    $winTmpExe = ConvertTo-WinLongPath -Path $tmpExe
-    try {
-        [System.IO.File]::Copy($winTmpExe, $winStageExe, $false)
-        Assert-SafeWindowsExecutable -ExePath $winStageExe -CurrentUserSid $currentSid -Purpose "staged install executable"
-        if ((Get-FileHash -LiteralPath $stageExe -Algorithm SHA256).Hash -ine $digests.App) {
-            throw "Staged application SHA-256 changed while copying"
-        }
-        if (Test-IsReparsePoint -Path $winTargetExe) {
-            throw "Refusing to overwrite symlink or reparse-point binary: $targetExe"
-        }
-        Invoke-WinMoveFileDurable -SourcePath $winStageExe -DestinationPath $winTargetExe -SafeTempDir $tmpDir
-        if (Test-IsReparsePoint -Path $winTargetExe) {
-            throw "Refusing to verify symlink or reparse-point binary: $targetExe"
-        }
-    }
-    finally {
-        if ([System.IO.File]::Exists($winStageExe)) {
-            [System.IO.File]::Delete($winStageExe)
-        }
-    }
+    Install-VerifiedImage -Source $tmpLauncher -Destination $launcherExe -ExpectedHash $digests.Launcher -CurrentUserSid $currentSid -StageDir $tmpDir -KeepIdentical
+    Install-VerifiedImage -Source $tmpExe -Destination $targetExe -ExpectedHash $digests.App -CurrentUserSid $currentSid -StageDir $tmpDir
     Write-InstallRecord -Path $installMarker
     Write-Host "[rdp-broker] Installed $targetExe ($verOut)"
 }
