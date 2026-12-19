@@ -1,0 +1,50 @@
+# Destructive operations are restricted to an empty hosted CI machine.
+# The user's machine and existing registrations are never test fixtures.
+$ErrorActionPreference = "Stop"
+if ($env:GITHUB_ACTIONS -ne "true" -or $env:RUNNER_ENVIRONMENT -ne "github-hosted") {
+    throw "Run this test only on a fresh GitHub-hosted Windows runner"
+}
+$identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+$principal = [Security.Principal.WindowsPrincipal]::new($identity)
+if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) { throw "Hosted service test requires administrator access" }
+$dir = Join-Path $env:ProgramFiles "rdp-broker"
+$exe = Join-Path $PSScriptRoot "..\bin\rdp-broker.exe"
+$launcher = Join-Path $PSScriptRoot "..\bin\rdp-broker-background.exe"
+$key = "HKLM:\SOFTWARE\rdp-broker"
+if ((Get-Service -Name rdp-broker -ErrorAction SilentlyContinue) -or (Test-Path -LiteralPath $dir) -or (Test-Path -LiteralPath $key)) {
+    throw "Refusing to replace an existing installation"
+}
+# Check both PE subsystem values before testing the real SCM.
+foreach ($item in @(@{ Path=$exe; Subsystem=3 },@{ Path=$launcher; Subsystem=2 })) {
+    $bytes = [IO.File]::ReadAllBytes($item.Path)
+    $pe = [BitConverter]::ToInt32($bytes,0x3c)
+    if ([BitConverter]::ToUInt16($bytes,$pe + 24 + 68) -ne $item.Subsystem) { throw "Unexpected executable subsystem: $($item.Path)" }
+}
+$env:RDP_BROKER_TEST_SCHTASKS = "1"
+go test -count=1 -run "^TestWindowsTaskRegistration$" ./internal/autostart
+if ($LASTEXITCODE -ne 0) { throw "Windows task import failed" }
+& $exe -windows-admin install $identity.User.Value
+if ($LASTEXITCODE -ne 0) { throw "Windows service installation failed" }
+try {
+    $service = Get-CimInstance Win32_Service -Filter "Name='rdp-broker'"
+    if ($service.StartName -ine "NT AUTHORITY\LocalService" -or $service.StartMode -ne "Auto") {
+        throw "Service registration must use the low-privilege automatic service account"
+    }
+    if ($service.PathName -match 'rdpbroker://|test-key') { throw "Secret found in service command" }
+    $env:RDP_BROKER_TEST_SERVICE = "1"
+    go test -count=1 -run "^TestInstalledServiceLifecycle$" ./internal/winservice
+    if ($LASTEXITCODE -ne 0) { throw "Windows service lifecycle failed" }
+    & $exe -windows-admin update $identity.User.Value
+    if ($LASTEXITCODE -ne 0) { throw "Windows service update failed" }
+    (Get-Service -Name rdp-broker).WaitForStatus("Running", [TimeSpan]::FromSeconds(20))
+    $service = Get-CimInstance Win32_Service -Filter "Name='rdp-broker'"
+    $process = Get-Process -Id $service.ProcessId
+    if ($process.SessionId -ne 0 -or $process.MainWindowHandle -ne [IntPtr]::Zero) { throw "Background process must run outside the desktop" }
+} finally {
+    & $exe -windows-admin remove $identity.User.Value
+    if ($LASTEXITCODE -ne 0) { throw "Windows service removal failed" }
+}
+if ((Test-Path -LiteralPath $dir) -or (Test-Path -LiteralPath $key) -or (Get-Service -Name rdp-broker -ErrorAction SilentlyContinue)) {
+    throw "Service removal left files, registration or protected data"
+}
+Write-Host "Windows service install/start/attach/restart/update/removal passed"

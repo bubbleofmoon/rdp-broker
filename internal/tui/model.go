@@ -63,6 +63,9 @@ type Options struct {
 	NoAltScreen   bool
 	NoUpdateCheck bool
 	Updater       UpdateService
+	Unified       bool
+	Settings      *SetupSession
+	ServiceUpdate bool // The installed launcher also activates confirmed server updates.
 	Autostart     AutostartOptions
 }
 
@@ -147,6 +150,7 @@ func NewModel(c Client, opts Options) Model {
 	snap := c.Snapshot()
 	upd := newUpdateState(updater.RoleClient, c.AttachMode(), c.CanRestartDaemon, opts)
 	shell := newDashboardShell(opts.TickInterval, upd)
+	shell.settings = opts.Settings
 	shell.refreshLogs(c.LogStore())
 	m := Model{
 		dashboardShell:     shell,
@@ -677,6 +681,10 @@ func (m Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		}
 
 	case "b":
+		if m.opts.ServiceUpdate {
+			m.setToast(toastInfo, "The Windows service starts at boot. Open settings [,] to change the connection or uninstall.")
+			return m, nil
+		}
 		return m, m.triggerWithToast(func() (toastUpdate, tea.Cmd) {
 			return m.autostart.trigger(m.ctx)
 		})

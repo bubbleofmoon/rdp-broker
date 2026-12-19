@@ -181,68 +181,48 @@ function Set-OwnerOnlyWinDirAcl {
     [System.IO.Directory]::SetAccessControl($Path, $sec)
 }
 
+# Keep the local TLS identity and bearer token in stdin, never the helper's argv.
 function Invoke-SmokeAdminRequest {
     param(
-        [string]$Uri,
+        [Parameter(Mandatory=$true)][string]$Uri,
         [string]$Token,
+        [Parameter(Mandatory=$true)][string]$CertPin,
+        [string]$ClientIdentity,
         [string]$Method = "GET",
-        [string]$Body = ""
+        [string]$Body = "",
+        [switch]$ExpectIdentityRejection
     )
-    $req = [System.Net.HttpWebRequest]::Create($Uri)
-    $req.Method = $Method
-    $req.Timeout = 5000
-    $req.ReadWriteTimeout = 5000
-    if (-not [string]::IsNullOrWhiteSpace($Token)) {
-        $req.Headers["Authorization"] = "Bearer $Token"
-    }
-    if (-not [string]::IsNullOrEmpty($Body)) {
-        $bytes = [System.Text.Encoding]::UTF8.GetBytes($Body)
-        $req.ContentType = "application/json"
-        $req.ContentLength = $bytes.Length
-        $reqStream = $req.GetRequestStream()
-        try {
-            $reqStream.Write($bytes, 0, $bytes.Length)
-        }
-        finally {
-            $reqStream.Dispose()
-        }
-    }
-    $resp = $null
+    $requestJson = @{
+        Uri = $Uri
+        Token = $Token
+        CertPin = $CertPin
+        ClientIdentity = $ClientIdentity
+        Method = $Method
+        Body = $Body
+        ExpectIdentityRejection = [bool]$ExpectIdentityRejection
+    } | ConvertTo-Json -Compress
+    $savedOutputEncoding = $global:OutputEncoding
     try {
-        try {
-            $resp = [System.Net.HttpWebResponse]$req.GetResponse()
+        $global:OutputEncoding = New-Object System.Text.UTF8Encoding($false)
+        $response = $requestJson | & $helperExe admin-request
+        if ($LASTEXITCODE -ne 0) {
+            throw "Smoke admin request failed for $Uri"
         }
-        catch [System.Net.WebException] {
-            if ($null -eq $_.Exception.Response) {
-                throw
-            }
-            $resp = [System.Net.HttpWebResponse]$_.Exception.Response
-        }
-        $respBody = ""
-        $stream = $resp.GetResponseStream()
-        if ($null -ne $stream) {
-            try {
-                $reader = New-Object System.IO.StreamReader($stream, [System.Text.Encoding]::UTF8)
-                try {
-                    $respBody = $reader.ReadToEnd()
-                }
-                finally {
-                    $reader.Dispose()
-                }
-            }
-            finally {
-                $stream.Dispose()
-            }
-        }
-        return @{
-            Status = [string]([int]$resp.StatusCode)
-            Body   = $respBody
-        }
+        return ($response | ConvertFrom-Json)
     }
     finally {
-        if ($null -ne $resp) {
-            $resp.Close()
-        }
+        $global:OutputEncoding = $savedOutputEncoding
+    }
+}
+
+function Assert-AdminRuntimeStateTLS {
+    param($State, [string]$Path)
+    Assert-OwnerOnlyWindowsAcl -TargetPath $Path
+    if ($State.admin_scheme -ne "https" -or
+        $State.cert_pin -notmatch '^sha256:[0-9a-f]{64}$' -or
+        $State.client_identity -notmatch '-----BEGIN CERTIFICATE-----' -or
+        $State.client_identity -notmatch '-----BEGIN PRIVATE KEY-----') {
+        throw "Runtime state did not contain the protected local HTTPS identity: $Path"
     }
 }
 
@@ -261,12 +241,19 @@ if (-not $SkipBuild) {
             @{ GOOS = "windows"; GOARCH = "amd64"; Out = "bin/rdp-broker-server.exe"; Pkg = "./cmd/server" },
             @{ GOOS = "windows"; GOARCH = "amd64"; Out = "bin/rdp-broker-client.exe"; Pkg = "./cmd/client" },
             @{ GOOS = "linux";   GOARCH = "amd64"; Out = "bin/rdp-broker-server-linux-amd64"; Pkg = "./cmd/server" },
-            @{ GOOS = "linux";   GOARCH = "amd64"; Out = "bin/rdp-broker-client-linux-amd64"; Pkg = "./cmd/client" }
+            @{ GOOS = "linux";   GOARCH = "amd64"; Out = "bin/rdp-broker-client-linux-amd64"; Pkg = "./cmd/client" },
+            @{ GOOS = "windows"; GOARCH = "amd64"; Out = "bin/rdp-broker.exe"; Pkg = "./cmd/rdp-broker" },
+            @{ GOOS = "windows"; GOARCH = "amd64"; Out = "bin/rdp-broker-background.exe"; Pkg = "./cmd/rdp-broker-background"; Ldflags = "-H=windowsgui" },
+            @{ GOOS = "linux";   GOARCH = "amd64"; Out = "bin/rdp-broker-linux-amd64"; Pkg = "./cmd/rdp-broker" }
         )
         foreach ($t in $targets) {
             $env:GOOS = $t.GOOS
             $env:GOARCH = $t.GOARCH
-            & go build -o $t.Out $t.Pkg
+            if ($t.Ldflags) {
+                & go build -ldflags $t.Ldflags -o $t.Out $t.Pkg
+            } else {
+                & go build -o $t.Out $t.Pkg
+            }
             if ($LASTEXITCODE -ne 0) { throw "go build $($t.Out) failed with exit $LASTEXITCODE" }
         }
     }
@@ -276,8 +263,11 @@ if (-not $SkipBuild) {
     }
 }
 
-$tmp = Join-Path $env:TEMP ("rdp-broker-smoke-" + [guid]::NewGuid().ToString("N"))
+# Executable fixtures need a trusted parent chain, including on systems
+# where TEMP is writable by additional users.
+$tmp = Join-Path ([Environment]::GetFolderPath("LocalApplicationData")) ("rdp-broker-smoke-" + [guid]::NewGuid().ToString("N"))
 New-Item -ItemType Directory -Path $tmp | Out-Null
+Set-OwnerOnlyWinDirAcl -Path $tmp
 $procs = @()
 $savedEnvPSK = $env:RDP_BROKER_PSK
 $savedEnvLink = $env:RDP_BROKER_LINK
@@ -302,6 +292,7 @@ import (
 	"crypto/x509/pkix"
 	"encoding/binary"
 	"encoding/hex"
+	"encoding/json"
 	"encoding/pem"
 	"fmt"
 	"io"
@@ -331,11 +322,23 @@ var win11CR = []byte{
 }
 
 func main() {
+	if strings.EqualFold(filepath.Base(os.Args[0]), "gh.exe") {
+		const expected = "attestation verify SHA256SUMS.txt --bundle SHA256SUMS.txt.sigstore.json --repo example/project --signer-workflow example/project/.github/workflows/release.yml --source-ref refs/tags/v1.2.3 --deny-self-hosted-runners"
+		if len(os.Args) != 13 || strings.Join(os.Args[1:], " ") != expected || os.Getenv("RDP_BROKER_LINK") != "" || os.Getenv("RDP_BROKER_PSK") != "" {
+			os.Exit(2)
+		}
+		manifest, err := os.ReadFile("SHA256SUMS.txt")
+		bundle, bundleErr := os.ReadFile("SHA256SUMS.txt.sigstore.json")
+		if err != nil || bundleErr != nil || fmt.Sprintf("%x", sha256.Sum256(manifest)) != string(bundle) {
+			os.Exit(3)
+		}
+		return
+	}
 	if strings.EqualFold(filepath.Base(os.Args[0]), "schtasks.exe") {
 		runSchtasksShim()
 		return
 	}
-	if strings.EqualFold(filepath.Base(os.Args[0]), "rdp-broker-client.exe") {
+	if strings.EqualFold(filepath.Base(os.Args[0]), "rdp-broker-client.exe") || strings.EqualFold(filepath.Base(os.Args[0]), "rdp-broker.exe") {
 		if marker := os.Getenv("SMOKE_DECOY_MARKER"); marker != "" {
 			_ = os.WriteFile(marker, []byte("decoy-exe"), 0o600)
 		}
@@ -357,6 +360,8 @@ func main() {
 		runTap(os.Args[2], os.Args[3], os.Args[4])
 	case "replay-probe":
 		runReplayProbe(os.Args[2], os.Args[3])
+	case "admin-request":
+		runAdminRequest()
 	default:
 		fatalf("unknown subcmd %q", os.Args[1])
 	}
@@ -370,6 +375,95 @@ func fatalf(f string, args ...any) {
 func certPin(der []byte) string {
 	sum := sha256.Sum256(der)
 	return "sha256:" + hex.EncodeToString(sum[:])
+}
+
+func runAdminRequest() {
+	var in struct {
+		URI                     string
+		Token                   string
+		CertPin                 string
+		ClientIdentity          string
+		Method                  string
+		Body                    string
+		ExpectIdentityRejection bool
+	}
+	if err := json.NewDecoder(io.LimitReader(os.Stdin, 1<<20)).Decode(&in); err != nil {
+		fatalf("invalid admin request input")
+	}
+	if !strings.HasPrefix(in.URI, "https://") || len(in.CertPin) != len("sha256:")+64 {
+		fatalf("admin request requires HTTPS and a certificate pin")
+	}
+	var serverVerified atomic.Bool
+	tlsConfig := &tls.Config{
+		MinVersion:         tls.VersionTLS13,
+		MaxVersion:         tls.VersionTLS13,
+		InsecureSkipVerify: true, // Authenticate the server by its exact certificate pin.
+		VerifyConnection: func(state tls.ConnectionState) error {
+			if len(state.PeerCertificates) == 0 || certPin(state.PeerCertificates[0].Raw) != in.CertPin {
+				return fmt.Errorf("admin server certificate pin mismatch")
+			}
+			serverVerified.Store(true)
+			return nil
+		},
+	}
+	if in.ExpectIdentityRejection {
+		if in.ClientIdentity != "" || in.Token == "" {
+			fatalf("negative identity test needs a bearer token and no TLS identity")
+		}
+	} else {
+		identity := []byte(in.ClientIdentity)
+		pair, err := tls.X509KeyPair(identity, identity)
+		if err != nil {
+			fatalf("invalid admin client identity")
+		}
+		tlsConfig.Certificates = []tls.Certificate{pair}
+	}
+	transport := &http.Transport{TLSClientConfig: tlsConfig, DisableKeepAlives: true}
+	defer transport.CloseIdleConnections()
+	client := &http.Client{
+		Transport: transport,
+		Timeout:   5 * time.Second,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+	req, err := http.NewRequest(in.Method, in.URI, strings.NewReader(in.Body))
+	if err != nil {
+		fatalf("invalid admin HTTP request")
+	}
+	if in.Token != "" {
+		req.Header.Set("Authorization", "Bearer " + in.Token)
+	}
+	if in.Body != "" {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	resp, err := client.Do(req)
+	if in.ExpectIdentityRejection {
+		if err == nil {
+			resp.Body.Close()
+			fatalf("admin TLS accepted a request without a client certificate")
+		}
+		if !serverVerified.Load() || !strings.Contains(err.Error(), "tls: certificate required") {
+			fatalf("expected pinned-server TLS certificate-required alert, got %v", err)
+		}
+		fmt.Println("{\"Status\":\"TLS_REJECTED\",\"Body\":\"\"}")
+		return
+	}
+	if err != nil {
+		fatalf("admin HTTP request: %v", err)
+	}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(io.LimitReader(resp.Body, (1<<20)+1))
+	if err != nil || len(body) > 1<<20 {
+		fatalf("could not read bounded admin response")
+	}
+	out := struct {
+		Status string
+		Body   string
+	}{strconv.Itoa(resp.StatusCode), string(body)}
+	if err := json.NewEncoder(os.Stdout).Encode(out); err != nil {
+		fatalf("encode admin response: %v", err)
+	}
 }
 
 func runGenCert(certPath, keyPath string) {
@@ -737,8 +831,10 @@ func runSchtasksShim() {
 
     $srvExe = Join-Path $binDir "rdp-broker-server.exe"
     $clientExe = Join-Path $binDir "rdp-broker-client.exe"
+    $unifiedExe = Join-Path $binDir "rdp-broker.exe"
+    $backgroundExe = Join-Path $binDir "rdp-broker-background.exe"
 
-    # 0. Verify -version metadata output and exit code 0 on both compiled binaries.
+    # 0. Verify -version metadata output and exit code 0 on the console binaries.
     $srvVerOut = (& $srvExe -version | Out-String).Trim()
     if ($LASTEXITCODE -ne 0 -or $srvVerOut -notmatch '^rdp-broker-server\s+\S+\s+\(commit\s+\S+,\s+built\s+\S+\)$') {
         throw "rdp-broker-server -version failed (exit=$LASTEXITCODE): $srvVerOut"
@@ -746,6 +842,10 @@ func runSchtasksShim() {
     $cliVerOut = (& $clientExe -version | Out-String).Trim()
     if ($LASTEXITCODE -ne 0 -or $cliVerOut -notmatch '^rdp-broker-client\s+\S+\s+\(commit\s+\S+,\s+built\s+\S+\)$') {
         throw "rdp-broker-client -version failed (exit=$LASTEXITCODE): $cliVerOut"
+    }
+    $unifiedVerOut = (& $unifiedExe -version | Out-String).Trim()
+    if ($LASTEXITCODE -ne 0 -or $unifiedVerOut -notmatch '^rdp-broker\s+\S+\s+\(commit\s+\S+,\s+built\s+\S+\)$') {
+        throw "rdp-broker -version failed (exit=$LASTEXITCODE): $unifiedVerOut"
     }
 
     # 0b. Explicit PSK fail-closed check: server and client must exit non-zero without PSK/link.
@@ -825,7 +925,9 @@ func runSchtasksShim() {
     $procs += $pCli1
     Wait-LogMatch -Path $cli1Err -Pattern 'transport=TCP' | Out-Null
 
-    $rSingle = & curl.exe -sS --max-time 8 --socks5-hostname "127.0.0.1:$socks1Port" "http://127.0.0.1:$targetPort/tcp-smoke"
+    # Ignore curlrc and inherited NO_PROXY. An explicit nonmatching host works
+    # even in PowerShell 5.1, which drops empty native arguments. Direct probes use "*".
+    $rSingle = & curl.exe -q --noproxy "unused.invalid" -sS --max-time 8 --socks5-hostname "127.0.0.1:$socks1Port" "http://127.0.0.1:$targetPort/tcp-smoke"
     if ($LASTEXITCODE -ne 0 -or $rSingle -ne "smoke-ok:/tcp-smoke") {
         throw "TCP SOCKS5 GET failed: exit=$LASTEXITCODE body=$rSingle"
     }
@@ -878,9 +980,9 @@ func runSchtasksShim() {
     $procs += $pCliDeny
     Wait-LogMatch -Path $cliDenyErr -Pattern 'transport=TCP' | Out-Null
 
-    $hitsBefore = [int](& curl.exe -sS --max-time 5 "http://127.0.0.1:$targetPort/_hits")
+    $hitsBefore = [int](& curl.exe -q --noproxy "*" -sS --max-time 5 "http://127.0.0.1:$targetPort/_hits")
     $ErrorActionPreference = "Continue"
-    $denyBody = (& curl.exe -s --max-time 5 --socks5-hostname "127.0.0.1:$socksDenyPort" "http://127.0.0.1:$targetPort/denied")
+    $denyBody = (& curl.exe -q --noproxy "unused.invalid" -s --max-time 5 --socks5-hostname "127.0.0.1:$socksDenyPort" "http://127.0.0.1:$targetPort/denied")
     $denyExit = $LASTEXITCODE
     $global:LASTEXITCODE = 0
     $ErrorActionPreference = "Stop"
@@ -888,7 +990,7 @@ func runSchtasksShim() {
         throw "Default-deny ACL unexpectedly allowed loopback egress: $denyBody"
     }
     Wait-LogMatch -Path $srv2Err -Pattern 'egress blocked for non-public IP' | Out-Null
-    $hitsAfter = [int](& curl.exe -sS --max-time 5 "http://127.0.0.1:$targetPort/_hits")
+    $hitsAfter = [int](& curl.exe -q --noproxy "*" -sS --max-time 5 "http://127.0.0.1:$targetPort/_hits")
     if ($hitsAfter -ne $hitsBefore) {
         throw "Loopback origin hit count increased ($hitsBefore -> $hitsAfter) under default-deny ACL"
     }
@@ -916,12 +1018,13 @@ func runSchtasksShim() {
 
     $srv3StateRaw = Wait-FileExists -Path $srv3StateFile
     if ($srv3StateRaw -match 'smoke-v3-acl-psk|rdpbroker://') {
-        throw "Server runtime state file leaked secrets: $srv3StateRaw"
+        throw "Server runtime state file leaked the PSK or connection link"
     }
     $srv3State = $srv3StateRaw | ConvertFrom-Json
     if ($srv3State.pid -ne $pSrv3.Id -or $srv3State.admin_addr -ne "127.0.0.1:$admin3Port" -or [string]::IsNullOrWhiteSpace($srv3State.token) -or [string]::IsNullOrWhiteSpace($srv3State.started_at)) {
-        throw "Unexpected server runtime state JSON: $srv3StateRaw"
+        throw "Unexpected server runtime state JSON"
     }
+    Assert-AdminRuntimeStateTLS -State $srv3State -Path $srv3StateFile
 
     $srv3Exe = $srvExe
 
@@ -996,13 +1099,16 @@ func runSchtasksShim() {
     $procs += $pCli3
     Wait-LogMatch -Path $cli3Err -Pattern 'transport=TCP' | Out-Null
 
-    # Verify rdp-broker-server -admin token-gated POST /api/v1/link, secret-free status/logs, and /debug/pprof/ 404 gating without -pprof.
-    $linkUnauthBody = Join-Path $tmp "link-unauth.body"
-    $linkUnauthStatus = (& curl.exe -s -o $linkUnauthBody -w "%{http_code}" --max-time 5 -X POST -H "Content-Type: application/json" -d "{}" "http://127.0.0.1:$admin3Port/api/v1/link").Trim()
-    if ($LASTEXITCODE -ne 0 -or $linkUnauthStatus -ne "401") {
-        throw "Expected HTTP 401 for unauthenticated POST /api/v1/link, got status=$linkUnauthStatus (exit=$LASTEXITCODE)"
+    # Verify both local admin authentication factors, secret-free status/logs, and /debug/pprof/ 404 gating without -pprof.
+    $serverNoIdentityStatus = (Invoke-SmokeAdminRequest -Uri "https://127.0.0.1:$admin3Port/api/v1/status" -CertPin $srv3State.cert_pin -Token $srv3State.token -ExpectIdentityRejection).Status
+    if ($serverNoIdentityStatus -ne "TLS_REJECTED") {
+        throw "Server admin accepted a connection without a TLS client certificate"
     }
-    $linkAuthResp = Invoke-SmokeAdminRequest -Uri "http://127.0.0.1:$admin3Port/api/v1/link" -Token $srv3State.token -Method "POST" -Body "{}"
+    $linkUnauthStatus = (Invoke-SmokeAdminRequest -Uri "https://127.0.0.1:$admin3Port/api/v1/link" -CertPin $srv3State.cert_pin -ClientIdentity $srv3State.client_identity -Method POST -Body "{}").Status
+    if ($linkUnauthStatus -ne "401") {
+        throw "Expected HTTP 401 for unauthenticated POST /api/v1/link, got status=$linkUnauthStatus"
+    }
+    $linkAuthResp = Invoke-SmokeAdminRequest -Uri "https://127.0.0.1:$admin3Port/api/v1/link" -CertPin $srv3State.cert_pin -ClientIdentity $srv3State.client_identity -Token $srv3State.token -Method "POST" -Body "{}"
     $linkAuthStatus = $linkAuthResp.Status
     if ($linkAuthStatus -ne "200") {
         throw "Expected HTTP 200 for authenticated POST /api/v1/link, got status=$($linkAuthStatus): $($linkAuthResp.Body)"
@@ -1012,11 +1118,11 @@ func runSchtasksShim() {
         throw "POST /api/v1/link returned '$($linkAuthJson.link)', expected '$printedLink'"
     }
 
-    $statusUnauthCode = (& curl.exe -s -o $linkUnauthBody -w "%{http_code}" --max-time 5 "http://127.0.0.1:$admin3Port/api/v1/status").Trim()
-    if ($LASTEXITCODE -ne 0 -or $statusUnauthCode -ne "401") {
-        throw "Expected HTTP 401 for unauthenticated GET /api/v1/status, got status=$statusUnauthCode (exit=$LASTEXITCODE)"
+    $statusUnauthCode = (Invoke-SmokeAdminRequest -Uri "https://127.0.0.1:$admin3Port/api/v1/status" -CertPin $srv3State.cert_pin -ClientIdentity $srv3State.client_identity).Status
+    if ($statusUnauthCode -ne "401") {
+        throw "Expected HTTP 401 for unauthenticated GET /api/v1/status, got status=$statusUnauthCode"
     }
-    $adminStatusResp = Invoke-SmokeAdminRequest -Uri "http://127.0.0.1:$admin3Port/api/v1/status" -Token $srv3State.token
+    $adminStatusResp = Invoke-SmokeAdminRequest -Uri "https://127.0.0.1:$admin3Port/api/v1/status" -CertPin $srv3State.cert_pin -ClientIdentity $srv3State.client_identity -Token $srv3State.token
     if ($adminStatusResp.Status -ne "200") {
         throw "GET /api/v1/status failed with status $($adminStatusResp.Status)"
     }
@@ -1031,17 +1137,16 @@ func runSchtasksShim() {
     if ($adminStatusRaw -match 'smoke-v3-acl-psk|rdpbroker://' -or ($adminStatus.PSObject.Properties.Name -contains 'psk')) {
         throw "Admin /api/v1/status leaked secret: $adminStatusRaw"
     }
-    $adminLogsResp = Invoke-SmokeAdminRequest -Uri "http://127.0.0.1:$admin3Port/api/v1/logs?limit=50" -Token $srv3State.token
+    $adminLogsResp = Invoke-SmokeAdminRequest -Uri "https://127.0.0.1:$admin3Port/api/v1/logs?limit=50" -CertPin $srv3State.cert_pin -ClientIdentity $srv3State.client_identity -Token $srv3State.token
     $adminLogsRaw = $adminLogsResp.Body
     if ($adminLogsResp.Status -ne "200" -or $adminLogsRaw -match 'smoke-v3-acl-psk|rdpbroker://') {
         throw "Admin /api/v1/logs failed or leaked secret (status=$($adminLogsResp.Status))"
     }
-    $pprofDiscard = Join-Path $tmp "pprof.body"
-    $pprofNoFlagUnauthStatus = (& curl.exe -s -o $pprofDiscard -w "%{http_code}" --max-time 5 "http://127.0.0.1:$admin3Port/debug/pprof/").Trim()
-    if ($LASTEXITCODE -ne 0 -or $pprofNoFlagUnauthStatus -ne "401") {
-        throw "Expected HTTP 401 for unauthenticated /debug/pprof/ without -pprof, got status=$pprofNoFlagUnauthStatus (exit=$LASTEXITCODE)"
+    $pprofNoFlagUnauthStatus = (Invoke-SmokeAdminRequest -Uri "https://127.0.0.1:$admin3Port/debug/pprof/" -CertPin $srv3State.cert_pin -ClientIdentity $srv3State.client_identity).Status
+    if ($pprofNoFlagUnauthStatus -ne "401") {
+        throw "Expected HTTP 401 for unauthenticated /debug/pprof/ without -pprof, got status=$pprofNoFlagUnauthStatus"
     }
-    $pprofStatus = (Invoke-SmokeAdminRequest -Uri "http://127.0.0.1:$admin3Port/debug/pprof/" -Token $srv3State.token).Status
+    $pprofStatus = (Invoke-SmokeAdminRequest -Uri "https://127.0.0.1:$admin3Port/debug/pprof/" -CertPin $srv3State.cert_pin -ClientIdentity $srv3State.client_identity -Token $srv3State.token).Status
     if ($pprofStatus -ne "404") {
         throw "Expected HTTP 404 for authenticated /debug/pprof/ without -pprof, got status=$pprofStatus"
     }
@@ -1057,21 +1162,22 @@ func runSchtasksShim() {
     $procs += $pSrvPprof
     Wait-LogMatch -Path $srvPprofErr -Pattern 'admin endpoint listening' | Out-Null
     $pprofState = (Wait-FileExists -Path $pprofStateFile) | ConvertFrom-Json
-    $pprofUnauthStatus = (& curl.exe -s -o $pprofDiscard -w "%{http_code}" --max-time 5 "http://127.0.0.1:$adminPprofPort/debug/pprof/").Trim()
-    if ($LASTEXITCODE -ne 0 -or $pprofUnauthStatus -ne "401") {
-        throw "Expected HTTP 401 for unauthenticated /debug/pprof/, got status=$pprofUnauthStatus (exit=$LASTEXITCODE)"
+    Assert-AdminRuntimeStateTLS -State $pprofState -Path $pprofStateFile
+    $pprofUnauthStatus = (Invoke-SmokeAdminRequest -Uri "https://127.0.0.1:$adminPprofPort/debug/pprof/" -CertPin $pprofState.cert_pin -ClientIdentity $pprofState.client_identity).Status
+    if ($pprofUnauthStatus -ne "401") {
+        throw "Expected HTTP 401 for unauthenticated /debug/pprof/, got status=$pprofUnauthStatus"
     }
-    $pprofAuthStatus = (Invoke-SmokeAdminRequest -Uri "http://127.0.0.1:$adminPprofPort/debug/pprof/" -Token $pprofState.token).Status
+    $pprofAuthStatus = (Invoke-SmokeAdminRequest -Uri "https://127.0.0.1:$adminPprofPort/debug/pprof/" -CertPin $pprofState.cert_pin -ClientIdentity $pprofState.client_identity -Token $pprofState.token).Status
     if ($pprofAuthStatus -ne "200") {
         throw "Expected HTTP 200 for authenticated /debug/pprof/, got status=$pprofAuthStatus"
     }
-    $pprofCmdlineStatus = (Invoke-SmokeAdminRequest -Uri "http://127.0.0.1:$adminPprofPort/debug/pprof/cmdline" -Token $pprofState.token).Status
+    $pprofCmdlineStatus = (Invoke-SmokeAdminRequest -Uri "https://127.0.0.1:$adminPprofPort/debug/pprof/cmdline" -CertPin $pprofState.cert_pin -ClientIdentity $pprofState.client_identity -Token $pprofState.token).Status
     if ($pprofCmdlineStatus -ne "404") {
         throw "Expected HTTP 404 for /debug/pprof/cmdline, got status=$pprofCmdlineStatus"
     }
     Stop-TrackedProcess $pSrvPprof
 
-    $rAllow = & curl.exe -sS --max-time 8 --socks5-hostname "127.0.0.1:$socks3Port" "http://127.0.0.1:$targetPort/allow-private"
+    $rAllow = & curl.exe -q --noproxy "unused.invalid" -sS --max-time 8 --socks5-hostname "127.0.0.1:$socks3Port" "http://127.0.0.1:$targetPort/allow-private"
     if ($LASTEXITCODE -ne 0 -or $rAllow -ne "smoke-ok:/allow-private") { throw "Allow-private SOCKS5 GET failed: exit=$LASTEXITCODE body=$rAllow" }
 
     # Verify rdp-broker-client -daemon startup, zero-secret runtime state file, SOCKS5 proxy, and -stop lifecycle.
@@ -1090,7 +1196,7 @@ func runSchtasksShim() {
     Wait-LogMatch -Path $cliDaemonErr -Pattern 'transport=TCP' | Out-Null
     $cliDaemonStateRaw = Wait-FileExists -Path $cliDaemonStateFile
     if ($cliDaemonStateRaw -match 'smoke-v3-acl-psk|rdpbroker://') {
-        throw "Client daemon runtime state file leaked secrets: $cliDaemonStateRaw"
+        throw "Client daemon runtime state file leaked the PSK or connection link"
     }
     $cliDaemonState = $cliDaemonStateRaw | ConvertFrom-Json
     if ($cliDaemonState.pid -ne $pDaemon.Id -or
@@ -1098,20 +1204,26 @@ func runSchtasksShim() {
         [string]::IsNullOrWhiteSpace($cliDaemonState.token) -or
         $cliDaemonState.socks_addr -ne "127.0.0.1:$socksDaemonPort" -or
         [string]::IsNullOrWhiteSpace($cliDaemonState.started_at)) {
-        throw "Unexpected client daemon runtime state JSON: $cliDaemonStateRaw"
+        throw "Unexpected client daemon runtime state JSON"
     }
+    Assert-AdminRuntimeStateTLS -State $cliDaemonState -Path $cliDaemonStateFile
 
-    $cliAdminUnauthStatus = (& curl.exe -s -o (Join-Path $tmp "cli-unauth.body") -w "%{http_code}" --max-time 5 "http://$($cliDaemonState.admin_addr)/api/v1/status").Trim()
-    if ($LASTEXITCODE -ne 0 -or $cliAdminUnauthStatus -ne "401") {
+    $clientStatusUri = "https://$($cliDaemonState.admin_addr)/api/v1/status"
+    $clientNoIdentityStatus = (Invoke-SmokeAdminRequest -Uri $clientStatusUri -CertPin $cliDaemonState.cert_pin -Token $cliDaemonState.token -ExpectIdentityRejection).Status
+    if ($clientNoIdentityStatus -ne "TLS_REJECTED") {
+        throw "Client daemon admin accepted a connection without a TLS client certificate"
+    }
+    $cliAdminUnauthStatus = (Invoke-SmokeAdminRequest -Uri $clientStatusUri -CertPin $cliDaemonState.cert_pin -ClientIdentity $cliDaemonState.client_identity).Status
+    if ($cliAdminUnauthStatus -ne "401") {
         throw "Expected HTTP 401 for unauthenticated client daemon /api/v1/status, got $cliAdminUnauthStatus"
     }
-    $cliStatusResp = Invoke-SmokeAdminRequest -Uri "http://$($cliDaemonState.admin_addr)/api/v1/status" -Token $cliDaemonState.token
+    $cliStatusResp = Invoke-SmokeAdminRequest -Uri $clientStatusUri -CertPin $cliDaemonState.cert_pin -ClientIdentity $cliDaemonState.client_identity -Token $cliDaemonState.token
     $cliAdminStatusRaw = $cliStatusResp.Body
     if ($cliStatusResp.Status -ne "200" -or $cliAdminStatusRaw -match 'smoke-v3-acl-psk|rdpbroker://') {
         throw "Client daemon GET /api/v1/status failed or leaked secrets (status=$($cliStatusResp.Status))"
     }
 
-    $rDaemon = & curl.exe -sS --max-time 8 --socks5-hostname "127.0.0.1:$socksDaemonPort" "http://127.0.0.1:$targetPort/daemon-smoke"
+    $rDaemon = & curl.exe -q --noproxy "unused.invalid" -sS --max-time 8 --socks5-hostname "127.0.0.1:$socksDaemonPort" "http://127.0.0.1:$targetPort/daemon-smoke"
     if ($LASTEXITCODE -ne 0 -or $rDaemon -ne "smoke-ok:/daemon-smoke") {
         throw "Daemon SOCKS5 GET failed: exit=$LASTEXITCODE body=$rDaemon"
     }
@@ -1144,7 +1256,7 @@ func runSchtasksShim() {
 
     Wait-TcpPort -Port $socksBadPort
     $ErrorActionPreference = "Continue"
-    $badBody = (& curl.exe -s --max-time 5 --socks5-hostname "127.0.0.1:$socksBadPort" "http://127.0.0.1:$targetPort/bad-pin")
+    $badBody = (& curl.exe -q --noproxy "unused.invalid" -s --max-time 5 --socks5-hostname "127.0.0.1:$socksBadPort" "http://127.0.0.1:$targetPort/bad-pin")
     $badExit = $LASTEXITCODE
     $global:LASTEXITCODE = 0
     $ErrorActionPreference = "Stop"
@@ -1158,7 +1270,8 @@ func runSchtasksShim() {
     $instLocalAppData = Join-Path $instRoot "localappdata"
     $instDir = Join-Path $instLocalAppData "rdp-broker"
     $smokeSrcDir = Join-Path $instRoot "src"
-    $smokeSafeBin = Join-Path $smokeSrcDir "rdp-broker-client.exe"
+    $smokeSafeBin = Join-Path $smokeSrcDir "rdp-broker.exe"
+    $smokeSafeBackgroundBin = Join-Path $smokeSrcDir "rdp-broker-background.exe"
     $shimDir = Join-Path $instRoot "shim"
     $schLog = Join-Path $instRoot "schtasks.log"
     $schState = Join-Path $instRoot "schtasks.xml"
@@ -1166,9 +1279,12 @@ func runSchtasksShim() {
     Set-OwnerOnlyWinDirAcl -Path $instRoot
     New-Item -ItemType Directory -Force -Path $instAppData, $instLocalAppData, $shimDir, $smokeSrcDir | Out-Null
     Set-OwnerOnlyWinDirAcl -Path $smokeSrcDir
-    Copy-Item -LiteralPath $clientExe -Destination $smokeSafeBin
+    Copy-Item -LiteralPath $unifiedExe -Destination $smokeSafeBin
+    Copy-Item -LiteralPath $backgroundExe -Destination $smokeSafeBackgroundBin
     Set-OwnerOnlyWinFileAcl -Path $smokeSafeBin
+    Set-OwnerOnlyWinFileAcl -Path $smokeSafeBackgroundBin
     Copy-Item -Force $helperExe (Join-Path $shimDir "schtasks.exe")
+    Copy-Item -LiteralPath $helperExe -Destination (Join-Path $shimDir "gh.exe")
 
     $helpText = (Get-Help $installScript -Full | Out-String)
     if ($helpText -match '(?m)\s-Link\b(?!File|Stdin)') {
@@ -1182,6 +1298,7 @@ func runSchtasksShim() {
     $env:SMOKE_SCHTASKS_STATE = $schState
     $env:RDP_BROKER_LINK = $printedLink
     try {
+        & (Join-Path $PSScriptRoot "test_release_verification.ps1") -Installer $installScript -StageRoot $instRoot
         # Exercise the real Program Files ACL without installing or removing anything there.
         if ($env:ProgramFiles -and (Test-Path -LiteralPath $env:ProgramFiles -PathType Container)) {
             $absentSharedInstall = Join-Path $env:ProgramFiles ("rdp-broker-smoke-" + [guid]::NewGuid().ToString("N"))
@@ -1191,6 +1308,26 @@ func runSchtasksShim() {
                 throw "Read-only uninstall check under Program Files failed"
             }
         }
+
+        $sharedTemp = Join-Path $instRoot "shared-temp"
+        New-Item -ItemType Directory -Path $sharedTemp | Out-Null
+        & icacls.exe $sharedTemp /grant '*S-1-5-32-555:(OI)(CI)(M)' | Out-Null
+        if ($LASTEXITCODE -ne 0) { throw "Could not set shared TEMP smoke ACL" }
+        $previousTemp = $env:TEMP
+        $sharedRejected = $false
+        try {
+            $env:TEMP = $sharedTemp
+            & $installScript -Uninstall -InstallDir (Join-Path $sharedTemp "client") | Out-Null
+        }
+        catch {
+            if ($_.Exception.Message -notmatch 'Unsafe directory DACL') { throw }
+            $sharedRejected = $true
+        }
+        finally {
+            $env:TEMP = $previousTemp
+            $global:LASTEXITCODE = 0
+        }
+        if (-not $sharedRejected) { throw "Installer accepted a replaceable directory under TEMP" }
 
         $unsafeSrcDir = Join-Path $instRoot "unsafe-src"
         New-Item -ItemType Directory -Path $unsafeSrcDir | Out-Null
@@ -1286,6 +1423,8 @@ func runSchtasksShim() {
             }
         }
         if ($pwshEdition -eq "Core" -and $pwshMajor -ge 7) {
+            & $pwshCmd.Source -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot "test_release_verification.ps1") -Installer $installScript -StageRoot $instRoot
+            if ($LASTEXITCODE -ne 0) { throw "PowerShell Core release verification fixture failed" }
             $pwshNestedDir1 = Join-Path $instRoot "pwsh-created"
             $pwshNestedDir2 = Join-Path $pwshNestedDir1 "nested"
             $pwshNestedLinkFile = Join-Path $pwshNestedDir2 "new.link"
@@ -1311,7 +1450,7 @@ func runSchtasksShim() {
             Write-Host "[smoke][skip] pwsh.exe 7+ (Core) not runnable; skipping PowerShell 7 ACL smoke check"
         }
 
-        # -Start (implies -Autostart) delegates default client.link creation to rdp-broker-client -autostart=on and invokes schtasks /Run.
+        # -Start (implies -Autostart) delegates default client.link creation to rdp-broker -autostart=on and invokes schtasks /Run.
         & $installScript -Binary $smokeSafeBin -InstallDir $instDir -Start | Out-Null
         if ($LASTEXITCODE -ne 0) {
             throw "install-client.ps1 -Start failed with exit $LASTEXITCODE"
@@ -1321,11 +1460,18 @@ func runSchtasksShim() {
         Remove-Item Env:RDP_BROKER_LINK -ErrorAction SilentlyContinue
     }
 
-    $installedExe = Join-Path $instDir "rdp-broker-client.exe"
+    $installedExe = Join-Path $instDir "rdp-broker.exe"
+    $installedBackgroundExe = Join-Path $instDir "rdp-broker-background.exe"
     $installedConfDir = Join-Path $instAppData "rdp-broker"
     $installedLink = Join-Path $installedConfDir "client.link"
-    if (-not (Test-Path $installedExe) -or -not (Test-Path $installedLink)) {
-        throw "install-client.ps1 did not create $installedExe or $installedLink"
+    if (-not (Test-Path -LiteralPath $installedExe -PathType Leaf) -or
+        -not (Test-Path -LiteralPath $installedBackgroundExe -PathType Leaf) -or
+        -not (Test-Path -LiteralPath $installedLink -PathType Leaf)) {
+        throw "install-client.ps1 did not create the unified client, background launcher and client link"
+    }
+    if ((Get-FileHash -LiteralPath $installedExe).Hash -ne (Get-FileHash -LiteralPath $smokeSafeBin).Hash -or
+        (Get-FileHash -LiteralPath $installedBackgroundExe).Hash -ne (Get-FileHash -LiteralPath $smokeSafeBackgroundBin).Hash) {
+        throw "Installed binaries do not match the unified client and background launcher source"
     }
     Assert-OwnerOnlyWindowsAcl -TargetPath $installedConfDir -IsDirectory
     Assert-OwnerOnlyWindowsAcl -TargetPath $installedLink
@@ -1338,7 +1484,25 @@ func runSchtasksShim() {
         throw "installed client -autostart=status failed (exit=$LASTEXITCODE): $instStatusOut"
     }
     $schLogRaw = Get-Content -Raw $schLog
+    $schXmlBytes = [System.IO.File]::ReadAllBytes($schState)
+    if ($schXmlBytes.Length -lt 2 -or $schXmlBytes[0] -ne 0xFF -or $schXmlBytes[1] -ne 0xFE) {
+        throw "Task Scheduler registration XML is missing its UTF-16LE BOM"
+    }
     $schXmlRaw = Get-Content -Raw $schState
+    [xml]$schXml = $schXmlRaw
+    $taskNS = New-Object System.Xml.XmlNamespaceManager($schXml.NameTable)
+    $taskNS.AddNamespace("task", "http://schemas.microsoft.com/windows/2004/02/mit/task")
+    $currentSid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+    $taskTriggerUser = $schXml.SelectSingleNode("/task:Task/task:Triggers/task:LogonTrigger/task:UserId", $taskNS)
+    $taskPrincipalUser = $schXml.SelectSingleNode("/task:Task/task:Principals/task:Principal/task:UserId", $taskNS)
+    if ($null -eq $taskTriggerUser -or $null -eq $taskPrincipalUser -or
+        $taskTriggerUser.InnerText -ne $currentSid -or $taskPrincipalUser.InnerText -ne $currentSid) {
+        throw "Task Scheduler logon trigger and principal must contain the current user SID"
+    }
+    $taskCommand = $schXml.SelectSingleNode("/task:Task/task:Actions/task:Exec/task:Command", $taskNS)
+    if ($null -eq $taskCommand -or $taskCommand.InnerText -ine $installedBackgroundExe) {
+        throw "Task Scheduler does not target the installed background launcher"
+    }
     if ($schLogRaw -notmatch '(?m)^argv:/Create\b' -or $schLogRaw -notmatch '(?m)^argv:/Run /TN rdp-broker-client$') {
         throw "install-client.ps1 -Start did not execute expected schtasks /Create + /Run calls:`n$schLogRaw"
     }
@@ -1379,17 +1543,21 @@ func runSchtasksShim() {
     if (-not $blankLinkFailed) {
         throw "install-client.ps1 -Autostart with whitespace/BOM-only RDP_BROKER_LINK unexpectedly succeeded"
     }
-    & $installScript -InstallDir $instDir -Uninstall -Purge | Out-Null
-    if ($LASTEXITCODE -ne 0 -or (Test-Path $installedExe) -or (Test-Path $installedConfDir) -or (Test-Path $schState)) {
-        throw "install-client.ps1 -Uninstall -Purge left artifacts behind"
+    & $installScript -InstallDir $instDir -Uninstall | Out-Null
+    if ($LASTEXITCODE -ne 0 -or (Test-Path $installedExe) -or (Test-Path $installedBackgroundExe) -or (Test-Path $installedConfDir) -or (Test-Path $schState)) {
+        throw "install-client.ps1 -Uninstall left binaries, config or task registration behind"
     }
 
     # -Uninstall must not execute a decoy rdp-broker-client (.exe or .cmd) on PATH when $installedExe is absent.
     $decoyWinMarker = Join-Path $instRoot "decoy-win.marker"
-    $decoyWinExe = Join-Path $shimDir "rdp-broker-client.exe"
-    $decoyWinShim = Join-Path $shimDir "rdp-broker-client.cmd"
+    $decoyWinLegacyExe = Join-Path $shimDir "rdp-broker-client.exe"
+    $decoyWinLegacyShim = Join-Path $shimDir "rdp-broker-client.cmd"
+    $decoyWinExe = Join-Path $shimDir "rdp-broker.exe"
+    $decoyWinShim = Join-Path $shimDir "rdp-broker.cmd"
     Copy-Item -Force $helperExe $decoyWinExe
+    Copy-Item -Force $helperExe $decoyWinLegacyExe
     Set-Content -Path $decoyWinShim -Value "@echo off`r`necho decoy>`"$decoyWinMarker`"`r`nexit /b 0" -Encoding Ascii
+    Copy-Item -Force $decoyWinShim $decoyWinLegacyShim
     $env:SMOKE_DECOY_MARKER = $decoyWinMarker
     try {
         & $installScript -InstallDir $instDir -Uninstall | Out-Null
@@ -1402,7 +1570,7 @@ func runSchtasksShim() {
     }
     finally {
         Remove-Item Env:SMOKE_DECOY_MARKER -ErrorAction SilentlyContinue
-        Remove-Item -LiteralPath $decoyWinExe, $decoyWinShim, $decoyWinMarker -Force -ErrorAction SilentlyContinue
+        Remove-Item -LiteralPath $decoyWinExe, $decoyWinShim, $decoyWinLegacyExe, $decoyWinLegacyShim, $decoyWinMarker -Force -ErrorAction SilentlyContinue
     }
 
     # Relative -InstallDir must fail closed.
@@ -1419,17 +1587,17 @@ func runSchtasksShim() {
         throw "install-client.ps1 unexpectedly accepted relative -InstallDir '.\relbin'"
     }
 
-    # F-02: Unsafe junction $env:TEMP must fail closed before staging.
+    # The private staging root must reject junctions before compiling or running code.
     $junctionTarget = Join-Path $tmp "temp-junction-target"
     $junctionTemp = Join-Path $tmp "temp-junction-link"
     New-Item -ItemType Directory -Force -Path $junctionTarget | Out-Null
     & cmd /c mklink /J "`"$junctionTemp`"" "`"$junctionTarget`"" *> $null
     $global:LASTEXITCODE = 0
     if (Test-Path -LiteralPath $junctionTemp) {
-        $prevTempEnv = $env:TEMP
+        $prevLocalAppData = $env:LOCALAPPDATA
         $unsafeTempRejected = $false
         try {
-            $env:TEMP = $junctionTemp
+            $env:LOCALAPPDATA = $junctionTemp
             & $installScript -Binary $smokeSafeBin -InstallDir (Join-Path $tmp "junc-inst") *> $null
             if ($LASTEXITCODE -ne 0) { $unsafeTempRejected = $true }
         }
@@ -1437,13 +1605,13 @@ func runSchtasksShim() {
             $unsafeTempRejected = $true
         }
         finally {
-            $env:TEMP = $prevTempEnv
+            $env:LOCALAPPDATA = $prevLocalAppData
             $global:LASTEXITCODE = 0
             & cmd /c rmdir "`"$junctionTemp`"" *> $null
             Remove-Item -LiteralPath $junctionTarget -Force -ErrorAction SilentlyContinue
         }
         if (-not $unsafeTempRejected) {
-            throw "install-client.ps1 accepted junction `$env:TEMP"
+            throw "install-client.ps1 accepted junction `$env:LOCALAPPDATA"
         }
     }
 
@@ -1543,7 +1711,7 @@ func runSchtasksShim() {
     }
 
     # 5. Isolated install-client.sh smoke via WSL (when WSL and Linux client binary are available).
-    $linuxClientExe = Join-Path $binDir "rdp-broker-client-linux-amd64"
+    $linuxClientExe = Join-Path $binDir "rdp-broker-linux-amd64"
     $wslSmokeStatus = "skipped"
     $wslCmd = Get-Command wsl -ErrorAction SilentlyContinue
     if ($wslCmd -and (Test-Path $linuxClientExe)) {
@@ -1582,8 +1750,8 @@ SHIM_DIR="$WORK/shim"
 export SMOKE_SYSTEMCTL_LOG="$WORK/systemctl.log"
 mkdir -p "$HOME" "$XDG_CONFIG_HOME" "$SHIM_DIR"
 mkdir -m 0700 "$WORK/src"
-cp "$LINUX_BIN" "$WORK/src/rdp-broker-client"
-LINUX_BIN="$WORK/src/rdp-broker-client"
+cp "$LINUX_BIN" "$WORK/src/rdp-broker"
+LINUX_BIN="$WORK/src/rdp-broker"
 chmod 0755 "$LINUX_BIN"
 
 UNSAFE_BIN="$WORK/src/writable-client"
@@ -1680,7 +1848,7 @@ new_file_perm="$(printf '%.10s' "$(ls -ld "$CUSTOM_NEW_LINK" | awk '{print $1}')
 
 # --start (implies --autostart) with RDP_BROKER_LINK installs, creates 0700/0600 link, enables and restarts systemd unit.
 RDP_BROKER_LINK="$LINK_VAL" sh "$INSTALL_SH" --binary "$LINUX_BIN" --install-dir "$BIN_DIR" --start >/dev/null
-INSTALLED_BIN="$BIN_DIR/rdp-broker-client"
+INSTALLED_BIN="$BIN_DIR/rdp-broker"
 INSTALLED_LINK="$XDG_CONFIG_HOME/rdp-broker/client.link"
 UNIT_FILE="$XDG_CONFIG_HOME/systemd/user/rdp-broker-client.service"
 [ -x "$INSTALLED_BIN" ] || { echo "missing $INSTALLED_BIN" >&2; exit 1; }
@@ -1717,8 +1885,8 @@ if RDP_BROKER_LINK="$BOM_WS_LINK" sh "$INSTALL_SH" --binary "$LINUX_BIN" --insta
   exit 1
 fi
 
-# --uninstall --purge cleans binary, unit, and config dir.
-sh "$INSTALL_SH" --install-dir "$BIN_DIR" --uninstall --purge >/dev/null
+# --uninstall cleans binary, unit, and config dir.
+sh "$INSTALL_SH" --install-dir "$BIN_DIR" --uninstall >/dev/null
 [ ! -e "$INSTALLED_BIN" ] || { echo "$INSTALLED_BIN not removed" >&2; exit 1; }
 [ ! -e "$UNIT_FILE" ] || { echo "$UNIT_FILE not removed" >&2; exit 1; }
 [ ! -e "$XDG_CONFIG_HOME/rdp-broker" ] || { echo "config dir not purged" >&2; exit 1; }
@@ -1731,9 +1899,10 @@ cat > "$SHIM_DIR/rdp-broker-client" <<'EOS'
 exit 0
 EOS
 chmod 0755 "$SHIM_DIR/rdp-broker-client"
+cp "$SHIM_DIR/rdp-broker-client" "$SHIM_DIR/rdp-broker"
 SMOKE_DECOY_MARKER="$DECOY_MARKER" sh "$INSTALL_SH" --install-dir "$BIN_DIR" --uninstall >/dev/null
 [ ! -e "$DECOY_MARKER" ] || { echo "install-client.sh --uninstall executed decoy rdp-broker-client on PATH" >&2; exit 1; }
-rm -f "$SHIM_DIR/rdp-broker-client" "$DECOY_MARKER"
+rm -f "$SHIM_DIR/rdp-broker-client" "$SHIM_DIR/rdp-broker" "$DECOY_MARKER"
 
 # F-03: --uninstall must reject symlinked --install-dir and --purge must reject symlinked config dir.
 REAL_SYM_BIN="$WORK/real-bin-target"
@@ -1757,6 +1926,8 @@ rm -f "$WORK/sym-install-dir" "$XDG_CONFIG_HOME/rdp-broker"
 # F-15 / check install-server.sh syntax & --print-link option surface.
 INSTALL_SERVER_SH="$(dirname "$INSTALL_SH")/install-server.sh"
 sh -n "$INSTALL_SERVER_SH"
+sh "$(dirname "$INSTALL_SERVER_SH")/../../scripts/test_server_credentials.sh" "$INSTALL_SERVER_SH"
+sh "$(dirname "$INSTALL_SERVER_SH")/../../scripts/test_release_verification.sh"
 sh "$INSTALL_SERVER_SH" --help | grep -q -- '--print-link' || {
   echo "install-server.sh --help missing --print-link flag" >&2
   exit 1

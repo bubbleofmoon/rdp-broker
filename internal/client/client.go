@@ -59,6 +59,8 @@ type Config struct {
 	// StateFile optionally specifies the 0600 runtime state file path written
 	// when AdminAddr is enabled and removed on clean Close().
 	StateFile string
+	// PublishState is the protected Windows service state store.
+	PublishState func(adminapi.RuntimeState) error
 	// ListenTCP optionally overrides net.Listen for the SOCKS5 listener.
 	ListenTCP func(network, address string) (net.Listener, error)
 }

@@ -1,0 +1,186 @@
+// Package profile stores the local choice made in the setup dashboard.
+// Secret material lives in separate owner-only files, never in settings.json.
+package profile
+
+import (
+	"crypto/rand"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+
+	"github.com/bubbleofmoon/rdp-broker/internal/autostart"
+	"github.com/bubbleofmoon/rdp-broker/internal/proto"
+	"github.com/bubbleofmoon/rdp-broker/internal/securefile"
+)
+
+type Mode string
+
+const (
+	Client  Mode = "client"
+	Server  Mode = "server"
+	Service Mode = "service"
+)
+
+type Settings struct {
+	Mode           Mode   `json:"mode"`
+	Port           int    `json:"port,omitempty"`
+	Host           string `json:"public_host,omitempty"`
+	ManagedService bool   `json:"managed_service,omitempty"`
+}
+
+func (s Settings) Address() string {
+	host := ""
+	if s.Mode == Client {
+		host = "127.0.0.1"
+	} else if ip := net.ParseIP(strings.Trim(s.Host, "[]")); ip != nil && ip.IsLoopback() {
+		host = ip.String()
+	} else if strings.EqualFold(s.Host, "localhost") {
+		host = "127.0.0.1"
+	}
+	return net.JoinHostPort(host, strconv.Itoa(s.Port))
+}
+
+func (s Settings) Validate() error {
+	if s.Port < 1 || s.Port > 65535 {
+		return errors.New("use a port between 1 and 65535")
+	}
+	switch s.Mode {
+	case Client:
+		if s.Host != "" {
+			return errors.New("client address must come from a connection link")
+		}
+	case Server, Service:
+		host := s.Host
+		if host == "" || len(host) > 255 || strings.ContainsAny(host, "@/\\?#%\"'$") || strings.HasPrefix(host, "-") {
+			return errors.New("enter a public IP address or host name")
+		}
+		// Keep the advertised port and listener port in sync. An address
+		// with a colon must be a plain IPv6 literal, never host:port.
+		ip := net.ParseIP(strings.Trim(host, "[]"))
+		if ip != nil {
+			if ip.IsUnspecified() || (host != strings.Trim(host, "[]") && host != "["+strings.Trim(host, "[]")+"]") {
+				return errors.New("enter a reachable IP address")
+			}
+		} else {
+			for _, label := range strings.Split(strings.TrimSuffix(host, "."), ".") {
+				if len(label) < 1 || len(label) > 63 || strings.HasPrefix(label, "-") || strings.HasSuffix(label, "-") ||
+					strings.Trim(label, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-") != "" {
+					return errors.New("enter a host without a scheme or port")
+				}
+			}
+		}
+	default:
+		return errors.New("unsupported profile mode")
+	}
+	return nil
+}
+
+// Store uses the same configuration directory as the start-on-boot adapter.
+type Store struct {
+	Dir string
+}
+
+func DefaultStore() (Store, error) {
+	path, err := autostart.New(autostart.Options{}).DefaultLinkFilePath()
+	if err != nil {
+		return Store{}, err
+	}
+	return Store{Dir: filepath.Dir(path)}, nil
+}
+
+func (s Store) LinkPath() string     { return filepath.Join(s.Dir, "client.link") }
+func (s Store) ServerDir() string    { return filepath.Join(s.Dir, "server") }
+func (s Store) keyPath() string      { return filepath.Join(s.ServerDir(), "psk") }
+func (s Store) settingsPath() string { return filepath.Join(s.Dir, "settings.json") }
+
+func (s Store) Load() (Settings, error) {
+	if _, err := securefile.ValidateExistingSafeDir(s.Dir); err != nil {
+		return Settings{}, err
+	}
+	raw, err := securefile.ReadOwnerOnlyFile(s.settingsPath(), 4096)
+	if err != nil {
+		return Settings{}, err
+	}
+	var settings Settings
+	if err := json.Unmarshal(raw, &settings); err != nil {
+		return Settings{}, errors.New("invalid settings.json")
+	}
+	return settings, settings.Validate()
+}
+
+// Save is called only after explicit confirmation. Reconfiguring a server
+// reuses its identity, so existing connection links continue to work.
+func (s Store) Save(settings Settings, link string) error {
+	if err := settings.Validate(); err != nil {
+		return err
+	}
+	if settings.Mode == Client {
+		if _, err := proto.ParseConnectionLink(link); err != nil {
+			return errors.New("invalid connection link")
+		}
+	}
+	dir, err := securefile.EnsurePrivateDir(s.Dir)
+	if err != nil {
+		return err
+	}
+	lock, err := securefile.AcquireFileLock(filepath.Join(dir, "settings.lock"))
+	if err != nil {
+		return err
+	}
+	defer lock.Release()
+	switch settings.Mode {
+	case Client:
+		if _, err := autostart.New(autostart.Options{}).SaveLinkFile(s.LinkPath(), link); err != nil {
+			return err
+		}
+	case Server:
+		if _, err := securefile.EnsurePrivateDir(s.ServerDir()); err != nil {
+			return err
+		}
+		key, err := securefile.ReadOwnerOnlyFile(s.keyPath(), 4096)
+		switch {
+		case errors.Is(err, os.ErrNotExist):
+			var secret [32]byte
+			if _, err := rand.Read(secret[:]); err != nil {
+				return err
+			}
+			encoded := base64.RawURLEncoding.EncodeToString(secret[:])
+			if err := securefile.WriteOwnerOnlyFile(s.keyPath(), []byte(encoded+"\n")); err != nil {
+				return err
+			}
+		case err != nil:
+			return err
+		case len(strings.TrimSpace(string(key))) == 0:
+			return errors.New("empty server key, refusing to replace an existing identity")
+		}
+	}
+	raw, err := json.MarshalIndent(settings, "", "  ")
+	if err != nil {
+		return err
+	}
+	return securefile.WriteOwnerOnlyFile(s.settingsPath(), append(raw, '\n'))
+}
+
+// ServerArgs contains only public options and filenames.
+func (s Store) ServerArgs(settings Settings, state string) ([]string, error) {
+	if settings.Mode != Server {
+		return nil, errors.New("not a foreground server profile")
+	}
+	if err := settings.Validate(); err != nil {
+		return nil, err
+	}
+	if _, err := securefile.ValidateExistingSafeDir(s.ServerDir()); err != nil {
+		return nil, fmt.Errorf("validate server identity directory: %w", err)
+	}
+	return []string{
+		"-listen", settings.Address(), "-public-host", settings.Host, "-fallback=",
+		"-psk-file", s.keyPath(), "-replay-file", filepath.Join(s.ServerDir(), "replay.log"),
+		"-admin", "127.0.0.1:0", "-state-file", state,
+	}, nil
+}

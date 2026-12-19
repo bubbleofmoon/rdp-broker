@@ -3,6 +3,7 @@ set -eu
 
 REPO="bubbleofmoon/rdp-broker"
 VERSION="latest"
+BOOTSTRAP_GH=""
 INSTALL_DIR=""
 LINK_FILE=""
 EXPLICIT_LINK_FILE=0
@@ -22,23 +23,23 @@ UNINST_BIN=""
 
 usage() {
   cat <<'EOF'
-Install or uninstall rdp-broker-client on macOS or Linux.
+Install or uninstall rdp-broker on macOS or Linux.
 
 Usage:
   install-client.sh [options]
 
 Options:
-  --version <tag>       Release tag to install (default: latest)
-  --install-dir <dir>   Target bin directory (macOS: /usr/local/bin if writable else ~/.local/bin; Linux: ~/.local/bin)
+  --version <tag>       Release tag to install (default: latest, verified GitHub release)
+  --install-dir <dir>   Target bin directory (normally ~/.local/bin, or /usr/local/bin as root)
   --link-file <path>    Existing or target 0600 link file path (default: ~/.config/rdp-broker/client.link)
   --link-stdin          Read single-line rdpbroker:// connection link from stdin
   --socks <addr>        Local SOCKS5 listen address for autostart/service (default: 127.0.0.1:1080)
   --autostart           Enable start on boot/login (macOS launchd / Linux systemd --user)
   --start               Enable autostart and start the background client daemon now
-  --binary <path>       Install from a local rdp-broker-client binary instead of downloading
+  --binary <path>       Install from a local rdp-broker binary instead of downloading
   --repo <owner/name>   GitHub repository (default: bubbleofmoon/rdp-broker)
-  --uninstall           Stop daemon, disable autostart, and remove binary
-  --purge               With --uninstall, also remove ~/.config/rdp-broker
+  --uninstall           Remove the app, background startup and personal settings
+  --purge               Accepted for compatibility (--uninstall already removes settings)
   -h, --help            Show this help message
 
 Supplying the connection link (never passed via CLI arguments):
@@ -50,11 +51,11 @@ EOF
 }
 
 log() {
-  printf '[install-client] %s\n' "$*"
+  printf '[rdp-broker] %s\n' "$*"
 }
 
 die() {
-  printf '[install-client] ERROR: %s\n' "$*" >&2
+  printf '[rdp-broker] ERROR: %s\n' "$*" >&2
   exit 1
 }
 
@@ -502,14 +503,110 @@ sha256_file() {
   fi
 }
 
+# Use the installed verifier when available. A clean Linux host can bootstrap
+# a private copy from the exact upstream archives pinned by this installer.
+# Pins match cli/cli v2.108.0, gh_2.108.0_checksums.txt.
+bootstrap_verifier() {
+  if has_cmd gh; then
+    local_gh="$(command -v gh)"
+    case "$local_gh" in /*) ;; *) die "GitHub CLI path must be absolute" ;; esac
+    if [ -L "$local_gh" ]; then local_gh="$(realpath "$local_gh")"; fi
+    validate_existing_safe_dir "$(dirname "$local_gh")" >/dev/null
+    validate_safe_unix_executable "$local_gh" "GitHub CLI"
+    if (unset RDP_BROKER_LINK RDP_BROKER_PSK RDP_BROKER_ADMIN_TOKEN
+        GH_PROMPT_DISABLED=1 GH_NO_UPDATE_NOTIFIER=1 "$local_gh" attestation verify --help </dev/null 2>/dev/null) |
+        grep -q -- '--deny-self-hosted-runners'; then
+      return
+    fi
+  fi
+  [ "${GOOS:-linux}" = linux ] || die "install GitHub CLI with attestation support on macOS"
+  case "${GOARCH:-${ARCH:-}}" in
+    amd64) verifier_arch=amd64; verifier_hash=09e70fd99387e52be0194131aafbac111d3404970ccc0a936f77654bba5f691e ;;
+    arm64) verifier_arch=arm64; verifier_hash=46bb1b078dc84ce817b6a14dc1eeb3e1d7c7e6c16f61a84b73ed8a2f4466df02 ;;
+    *) die "unsupported verifier architecture" ;;
+  esac
+  verifier_name="gh_2.108.0_linux_$verifier_arch"
+  log "Preparing the pinned GitHub release verifier..."
+  fetch_url "https://github.com/cli/cli/releases/download/v2.108.0/$verifier_name.tar.gz" "$TMP_DIR/gh.tar.gz" 33554432 180
+  [ "$(sha256_file "$TMP_DIR/gh.tar.gz")" = "$verifier_hash" ] || die "GitHub CLI digest mismatch"
+  BOOTSTRAP_GH="$TMP_DIR/gh"
+  tar -xOzf "$TMP_DIR/gh.tar.gz" "$verifier_name/bin/gh" > "$BOOTSTRAP_GH"
+  chmod 0700 "$BOOTSTRAP_GH"
+}
+
+install_verifier() {
+  [ -n "${BOOTSTRAP_GH:-}" ] || return 0
+  tools_dir="$1/.rdp-broker-tools"
+  [ -e "$tools_dir" ] || mkdir -m 0755 "$tools_dir"
+  validate_existing_safe_dir "$tools_dir" >/dev/null
+  [ ! -L "$tools_dir/gh" ] && [ ! -d "$tools_dir/gh" ] || die "unsafe verifier target"
+  tmp_gh="$(mktemp "$tools_dir/.gh.XXXXXX")"
+  cp "$BOOTSTRAP_GH" "$tmp_gh"
+  chmod 0755 "$tmp_gh"
+  mv -f "$tmp_gh" "$tools_dir/gh"
+}
+
+record_installation() {
+  marker="$1/.rdp-broker.install"
+  [ ! -L "$marker" ] && [ ! -d "$marker" ] || die "unsafe installation marker"
+  tmp_record="$(mktemp "$1/.rdp-broker.install.XXXXXX")"
+  printf '%s\n' rdp-broker-v1 > "$tmp_record"
+  chmod 0644 "$tmp_record"
+  mv -f "$tmp_record" "$marker"
+}
+
+remove_verifier() {
+  marker="$1/.rdp-broker.install"
+  [ ! -L "$marker" ] && [ -f "$marker" ] && [ "$(cat "$marker")" = rdp-broker-v1 ] || return 0
+  tools_dir="$1/.rdp-broker-tools"
+  if [ -e "$tools_dir" ] || [ -L "$tools_dir" ]; then
+    validate_existing_safe_dir "$tools_dir" >/dev/null
+    rm -f "$tools_dir/gh"
+    rmdir "$tools_dir" 2>/dev/null || :
+  fi
+  rm -f "$marker"
+}
+
+fetch_verified_release() {
+  if [ -n "${BOOTSTRAP_GH:-}" ]; then
+    gh_bin="$BOOTSTRAP_GH"
+  else
+    gh_bin="$(command -v gh)" || die "install GitHub CLI (gh) with attestation support to download releases"
+    case "$gh_bin" in
+      /*) ;;
+      *) die "GitHub CLI must be installed on an absolute PATH entry" ;;
+    esac
+    if [ -L "$gh_bin" ]; then
+      gh_bin="$(realpath "$gh_bin")" || die "cannot resolve GitHub CLI path"
+    fi
+    validate_existing_safe_dir "$(dirname "$gh_bin")" >/dev/null
+    validate_safe_unix_executable "$gh_bin" "GitHub CLI"
+  fi
+  fetch_url "$BASE_URL/SHA256SUMS.txt" "$TMP_DIR/SHA256SUMS.txt" 1048576 60
+  fetch_url "$BASE_URL/SHA256SUMS.txt.sigstore.json" "$TMP_DIR/SHA256SUMS.txt.sigstore.json" 1048576 60
+  (
+    unset RDP_BROKER_LINK RDP_BROKER_PSK RDP_BROKER_ADMIN_TOKEN
+    GH_HOST=github.com GH_PROMPT_DISABLED=1 GH_NO_UPDATE_NOTIFIER=1 \
+      "$gh_bin" attestation verify "$TMP_DIR/SHA256SUMS.txt" \
+      --bundle "$TMP_DIR/SHA256SUMS.txt.sigstore.json" --repo "$REPO" \
+      --signer-workflow "$REPO/.github/workflows/release.yml" \
+      --source-ref "refs/tags/$TAG" --deny-self-hosted-runners </dev/null
+  ) || die "release attestation verification failed for $REPO $TAG (check the signature and gh version)"
+  fetch_url "$BASE_URL/$ASSET" "$1" 134217728 300
+  verify_checksum "$TMP_DIR/SHA256SUMS.txt" "$ASSET" "$1"
+}
+
 verify_checksum() {
   sums_file="$1"
   asset_name="$2"
   target_file="$3"
   expected="$(awk -v name="$asset_name" '{
-    f=$2; sub(/^\.\//, "", f);
-    if (f == name) { print tolower($1); exit }
-  }' "$sums_file")"
+    f=$2; sub(/^\*/, "", f); sub(/^\.\//, "", f)
+    if (f == name) {
+      if (++seen > 1 || NF != 2 || length($1) != 64 || $1 ~ /[^0-9a-fA-F]/) exit 1
+      print tolower($1)
+    }
+  }' "$sums_file")" || die "invalid or duplicate checksum for $asset_name"
   if [ -z "$expected" ]; then
     die "checksum entry for $asset_name not found in SHA256SUMS.txt"
   fi
@@ -540,6 +637,10 @@ detect_platform() {
 }
 
 default_install_dir() {
+  if [ "$GOOS" = linux ] && [ "$(id -u)" = 0 ]; then
+    printf /usr/local/bin
+    return
+  fi
   if [ "$GOOS" = "darwin" ]; then
     if check_unix_dir_safety / 0 0 &&
       check_unix_dir_safety /usr 0 0 &&
@@ -550,7 +651,14 @@ default_install_dir() {
       return
     fi
   fi
-  printf '%s/.local/bin' "$HOME"
+  # Some distributions create ~/.local with group write access. Never
+  # relax the executable policy or change permissions on existing folders.
+  if [ -f "$HOME/.rdp-broker/bin/.rdp-broker.install" ] ||
+      ! (validate_existing_safe_dir "$HOME/.local/bin" >/dev/null 2>&1); then
+    printf '%s/.rdp-broker/bin' "$HOME"
+  else
+    printf '%s/.local/bin' "$HOME"
+  fi
 }
 
 default_config_dir() {
@@ -655,7 +763,7 @@ find_installed_client_bin() {
     validate_safe_unix_executable "$ficb_cand" "local --binary"
     ficb_ver="$("$ficb_cand" -version 2>/dev/null || true)"
     case "$ficb_ver" in
-      "rdp-broker-client "*) UNINST_BIN="$ficb_cand" ;;
+      "rdp-broker "*) UNINST_BIN="$ficb_cand" ;;
       *) die "refusing --binary that failed -version check: $LOCAL_BIN" ;;
     esac
   fi
@@ -894,6 +1002,48 @@ create_safe_temp_dir() {
   [ "$cstd_mode" = "700" ] || die "unsafe temporary staging mode: $TMP_DIR"
 }
 
+# Manage exactly one tagged PATH line. Never insert a custom --install-dir
+# into a shell configuration file.
+select_shell_path() {
+  case "$INSTALL_DIR" in
+    "$HOME/.local/bin") path_entry='export PATH="$HOME/.local/bin:$PATH" # rdp-broker install' ;;
+    "$HOME/.rdp-broker/bin") path_entry='export PATH="$HOME/.rdp-broker/bin:$PATH" # rdp-broker install' ;;
+    *) return 1 ;;
+  esac
+}
+
+add_shell_path() {
+  select_shell_path || return 0
+  case "${SHELL:-}" in
+    */zsh) rc="$HOME/.zshrc" ;;
+    */bash) rc="$HOME/.bashrc" ;;
+    *) rc="$HOME/.profile" ;;
+  esac
+  check_safe_unix_dir "$HOME" 1 0
+  if [ -e "$rc" ] || [ -L "$rc" ]; then
+    [ ! -L "$rc" ] && [ -f "$rc" ] && [ -w "$rc" ] || return 0
+    grep -Fqx "$path_entry" "$rc" && return 0
+  fi
+  (umask 077 && printf '\n%s\n' "$path_entry" >> "$rc")
+  log "New terminals will find rdp-broker on PATH ($rc)"
+}
+
+remove_shell_path() {
+  select_shell_path || return 0
+  check_safe_unix_dir "$HOME" 1 0
+  for rc in "$HOME/.bashrc" "$HOME/.zshrc" "$HOME/.profile"; do
+    [ ! -L "$rc" ] && [ -f "$rc" ] && [ -w "$rc" ] || continue
+    grep -Fqx "$path_entry" "$rc" || continue
+    tmp_rc="$(umask 077 && mktemp "$HOME/.rdp-broker-path.XXXXXX")"
+    awk -v line="$path_entry" '$0!=line' "$rc" > "$tmp_rc"
+    cat "$tmp_rc" > "$rc"
+    rm -f "$tmp_rc"
+  done
+}
+
+# Begin installer entry point. Parse the entire body before making changes,
+# including when the script is piped from curl.
+main() {
 while [ "$#" -gt 0 ]; do
   case "$1" in
     --version)
@@ -939,10 +1089,12 @@ if [ "$VERSION" != "latest" ]; then
 fi
 
 detect_platform
+use_default=0
 if [ -z "$INSTALL_DIR" ]; then
+  use_default=1
   INSTALL_DIR="$(default_install_dir)"
 fi
-BIN_PATH="$INSTALL_DIR/rdp-broker-client"
+BIN_PATH="$INSTALL_DIR/rdp-broker"
 CONF_DIR="$(default_config_dir)"
 if [ -z "$LINK_FILE" ]; then
   LINK_FILE="$CONF_DIR/client.link"
@@ -953,17 +1105,22 @@ trap cleanup EXIT INT TERM
 if [ "$UNINSTALL" -eq 1 ]; then
   if [ -e "$INSTALL_DIR" ] || [ -L "$INSTALL_DIR" ]; then
     INSTALL_DIR="$(validate_existing_safe_dir "$INSTALL_DIR")"
-    BIN_PATH="$INSTALL_DIR/rdp-broker-client"
+    BIN_PATH="$INSTALL_DIR/rdp-broker"
   fi
+  if [ -f "$BIN_PATH" ]; then PURGE=1; fi
   if [ "$PURGE" -eq 1 ] && { [ -e "$CONF_DIR" ] || [ -L "$CONF_DIR" ]; }; then
     CONF_DIR="$(validate_existing_safe_dir "$CONF_DIR")"
+  fi
+  if [ "$INSTALL_DIR" = /usr/local/bin ] && [ -f /etc/systemd/system/rdp-broker-server.service ] &&
+      grep -q '^ExecStart=/usr/local/bin/rdp-broker -systemd ' /etc/systemd/system/rdp-broker-server.service; then
+    die "use rdp-broker uninstall to remove the running system service"
   fi
   find_installed_client_bin
   if [ -n "$UNINST_BIN" ]; then
     "$UNINST_BIN" -stop >/dev/null 2>&1 || true
     "$UNINST_BIN" -autostart=off
   else
-    log "rdp-broker-client binary not found; skipping daemon stop and autostart removal"
+    log "rdp-broker binary not found; skipping daemon stop and autostart removal"
   fi
   if [ -L "$BIN_PATH" ]; then
     die "refusing to remove symlink binary path: $BIN_PATH"
@@ -972,6 +1129,8 @@ if [ "$UNINSTALL" -eq 1 ]; then
     rm -f "$BIN_PATH"
     log "Removed $BIN_PATH"
   fi
+  remove_shell_path
+  remove_verifier "$INSTALL_DIR"
   if [ "$PURGE" -eq 1 ]; then
     if [ -L "$CONF_DIR" ]; then
       die "refusing to purge symlink config directory: $CONF_DIR"
@@ -991,7 +1150,7 @@ if [ -n "$LOCAL_BIN" ]; then
   esac
   validate_existing_safe_dir "$(dirname "$LOCAL_BIN")" >/dev/null
   validate_safe_unix_executable "$LOCAL_BIN" "local client binary"
-  cp "$LOCAL_BIN" "$TMP_DIR/rdp-broker-client"
+  cp "$LOCAL_BIN" "$TMP_DIR/rdp-broker"
 else
   TAG="$VERSION"
   if [ "$TAG" = "latest" ]; then
@@ -999,47 +1158,48 @@ else
     TAG="$(resolve_latest_tag)"
   fi
   validate_release_tag "$TAG"
-  ASSET="rdp-broker-client-${GOOS}-${GOARCH}"
+  ASSET="rdp-broker-${GOOS}-${GOARCH}"
   BASE_URL="https://github.com/$REPO/releases/download/$TAG"
   log "Downloading $ASSET ($TAG)..."
-  fetch_url "$BASE_URL/$ASSET" "$TMP_DIR/rdp-broker-client" 134217728 300
-  fetch_url "$BASE_URL/SHA256SUMS.txt" "$TMP_DIR/SHA256SUMS.txt" 1048576 60
-  verify_checksum "$TMP_DIR/SHA256SUMS.txt" "$ASSET" "$TMP_DIR/rdp-broker-client"
+  bootstrap_verifier
+  fetch_verified_release "$TMP_DIR/rdp-broker"
 fi
 
-chmod 0755 "$TMP_DIR/rdp-broker-client"
+chmod 0755 "$TMP_DIR/rdp-broker"
 if [ "$GOOS" = "darwin" ] && has_cmd xattr; then
-  xattr -d com.apple.quarantine "$TMP_DIR/rdp-broker-client" >/dev/null 2>&1 || true
+  xattr -d com.apple.quarantine "$TMP_DIR/rdp-broker" >/dev/null 2>&1 || true
 fi
-ver_out="$("$TMP_DIR/rdp-broker-client" -version)"
+ver_out="$("$TMP_DIR/rdp-broker" -version)"
 ver_cleaned="$(printf '%s' "$ver_out" | tr -d '\r\n')"
 [ "$ver_cleaned" = "$ver_out" ] || die "unexpected multi-line -version output"
 if [ -n "$LOCAL_BIN" ]; then
   case "$ver_out" in
-    "rdp-broker-client "*) ;;
+    "rdp-broker "*) ;;
     *) die "unexpected -version output from $LOCAL_BIN: $ver_out" ;;
   esac
 else
   case "$ver_out" in
-    "rdp-broker-client $TAG "*) ;;
-    *) die "unexpected -version output (expected prefix 'rdp-broker-client $TAG '): $ver_out" ;;
+    "rdp-broker $TAG "*) ;;
+    *) die "unexpected -version output (expected prefix 'rdp-broker $TAG '): $ver_out" ;;
   esac
 fi
 
 INSTALL_DIR="$(ensure_safe_install_dir "$INSTALL_DIR")"
-BIN_PATH="$INSTALL_DIR/rdp-broker-client"
+BIN_PATH="$INSTALL_DIR/rdp-broker"
 [ ! -L "$INSTALL_DIR" ] && [ -d "$INSTALL_DIR" ] || die "unsafe install directory: $INSTALL_DIR"
 [ ! -L "$BIN_PATH" ] || die "refusing to overwrite symlink binary path: $BIN_PATH"
 if [ -e "$BIN_PATH" ] && [ ! -f "$BIN_PATH" ]; then
   die "binary target path is not a regular file: $BIN_PATH"
 fi
-STAGE_BIN="$(mktemp "$INSTALL_DIR/.rdp-broker-client.tmp.XXXXXX")"
-cp "$TMP_DIR/rdp-broker-client" "$STAGE_BIN"
+STAGE_BIN="$(mktemp "$INSTALL_DIR/.rdp-broker.tmp.XXXXXX")"
+cp "$TMP_DIR/rdp-broker" "$STAGE_BIN"
 chmod 0755 "$STAGE_BIN"
 [ ! -L "$BIN_PATH" ] || die "refusing to overwrite symlink binary path: $BIN_PATH"
 mv -f "$STAGE_BIN" "$BIN_PATH"
 STAGE_BIN=""
 [ ! -L "$BIN_PATH" ] && [ -f "$BIN_PATH" ] || die "installed binary replaced by non-regular file: $BIN_PATH"
+install_verifier "$INSTALL_DIR"
+record_installation "$INSTALL_DIR"
 log "Installed $BIN_PATH ($("$BIN_PATH" -version))"
 
 LINK_VALUE=""
@@ -1084,22 +1244,15 @@ if [ -n "$TARGET_MODE" ]; then
 fi
 
 case ":${PATH:-}:" in
-  *":$INSTALL_DIR:"*) ;;
+  *":$INSTALL_DIR:"*) printf '\nOpen the dashboard: rdp-broker\n' ;;
   *)
-    printf '\nNote: add %s to your PATH:\n  export PATH="%s:$PATH"\n' "$INSTALL_DIR" "$INSTALL_DIR"
+    printf '\nOpen the dashboard now: %s\n' "$BIN_PATH"
+    if [ "$use_default" -eq 1 ]; then
+      add_shell_path
+    fi
     ;;
 esac
+printf 'Use comma for settings, u for updates, and D in settings to uninstall.\n'
+}
 
-printf '\nNext steps:\n'
-if [ ! -s "$LINK_FILE" ]; then
-  printf '  1. Supply your share link via RDP_BROKER_LINK (avoids argv/history), then press b in TUI to toggle autostart:\n'
-  printf '     IFS= read -r RDP_BROKER_LINK; export RDP_BROKER_LINK\n'
-  printf '     %s -socks %s\n' "$BIN_PATH" "$SOCKS_ADDR"
-else
-  printf '  Run interactive TUI (press b anytime to toggle start on boot):\n'
-  printf '     %s -link-file %s -socks %s\n' "$BIN_PATH" "$LINK_FILE" "$SOCKS_ADDR"
-fi
-if [ "$START_NOW" -eq 1 ]; then
-  printf '  Attach to running daemon:\n'
-  printf '     %s -attach\n' "$BIN_PATH"
-fi
+main "$@"

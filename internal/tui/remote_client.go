@@ -52,7 +52,7 @@ func NewRemoteClient(cfg adminapi.ClientConfig) (*RemoteClient, error) {
 		Level:    slog.LevelInfo,
 		Redactor: cfg.Redactor,
 	})
-	allowStateReload := stateFile != "" && (adminAddr == "" || cfg.AllowStateReload)
+	allowStateReload := (stateFile != "" || cfg.LoadState != nil) && (adminAddr == "" || cfg.AllowStateReload)
 
 	apiCfg := cfg
 	apiCfg.AdminAddr = adminAddr

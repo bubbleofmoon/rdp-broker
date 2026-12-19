@@ -68,6 +68,7 @@ func NewRemoteServerBackend(cfg adminapi.ClientConfig) (*RemoteServerBackend, er
 		Redactor:    cfg.Redactor,
 	})
 	apiCfg := cfg
+	apiCfg.RequireHTTPS = true
 	if apiCfg.Timeout <= 0 {
 		apiCfg.Timeout = defaultRemoteTimeout
 	}
@@ -181,7 +182,8 @@ func (b *RemoteServerBackend) Sync(ctx context.Context) error {
 	defer cancel()
 
 	snap, err := adminapi.SyncStatusAndLogs[server.ServerStatusSnapshot](reqCtx, b.api, adminapi.SyncOptions[server.ServerStatusSnapshot]{
-		LogStore:  b.logStore,
+		LogStore: b.logStore,
+
 		MapErr:    mapRemoteServerError,
 		StartedAt: func(s server.ServerStatusSnapshot) time.Time { return s.StartedAt },
 	})

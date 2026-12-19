@@ -48,6 +48,8 @@ type updateState struct {
 	attachMode       bool
 	canRestartFn     func() bool
 	noUpdateCheck    bool
+	serviceUpdate    bool
+	unified          bool
 	service          UpdateService
 	startupAttempted *atomic.Bool
 
@@ -63,8 +65,12 @@ func newUpdateState(role updater.BinaryRole, attachMode bool, canRestartFn func(
 	}
 	svc := opts.Updater
 	if svc == nil {
+		binary := role
+		if opts.Unified {
+			binary = updater.RoleBroker
+		}
 		svc = updater.New(updater.Options{
-			Role:           role,
+			Role:           binary,
 			CurrentVersion: curVer,
 		})
 	}
@@ -74,6 +80,8 @@ func newUpdateState(role updater.BinaryRole, attachMode bool, canRestartFn func(
 		attachMode:       attachMode,
 		canRestartFn:     canRestartFn,
 		noUpdateCheck:    opts.NoUpdateCheck,
+		serviceUpdate:    opts.ServiceUpdate && attachMode && opts.Updater != nil,
+		unified:          opts.Unified,
 		service:          svc,
 		startupAttempted: new(atomic.Bool),
 	}
@@ -146,6 +154,12 @@ func (u updateState) confirmPrompt() string {
 	if u.phase != updateConfirming || u.latestVersion == "" {
 		return ""
 	}
+	if u.serviceUpdate {
+		if u.role == updater.RoleClient {
+			return fmt.Sprintf("Update to %s and restart the Windows service? Connections will briefly drop. [y/N]", u.latestVersion)
+		}
+		return fmt.Sprintf("Hot-update the running service to %s? [y/N]", u.latestVersion)
+	}
 	return fmt.Sprintf("Update to %s? [y/N]", u.latestVersion)
 }
 
@@ -154,13 +168,25 @@ func (u updateState) postUpdateMessage() string {
 		return ""
 	}
 	if u.role == updater.RoleServer {
+		if u.serviceUpdate {
+			return fmt.Sprintf("Service running %s. Existing sessions can finish on the previous version.", u.latestVersion)
+		}
+		if u.unified {
+			return fmt.Sprintf("Updated to %s. Reopen rdp-broker to run the new version.", u.latestVersion)
+		}
 		return fmt.Sprintf("Updated to %s — restart service: sudo systemctl restart rdp-broker-server", u.latestVersion)
 	}
 	if u.attachMode {
+		if u.serviceUpdate {
+			return fmt.Sprintf("Windows service updated to %s. Reconnecting…", u.latestVersion)
+		}
 		if u.canRestartDaemon() {
 			return fmt.Sprintf("Updated to %s — press [R] to stop daemon for supervisor restart", u.latestVersion)
 		}
 		return fmt.Sprintf("Updated to %s — daemon binary differs from attach client; restart the daemon binary directly", u.latestVersion)
+	}
+	if u.unified {
+		return fmt.Sprintf("Updated to %s. Reopen rdp-broker to run the new version.", u.latestVersion)
 	}
 	return fmt.Sprintf("Updated to %s — quit & restart rdp-broker-client to run new version", u.latestVersion)
 }
@@ -253,7 +279,7 @@ func (u *updateState) handleConfirmKey(msg tea.KeyMsg, ctx context.Context, sock
 			if ctx == nil {
 				ctx = context.Background()
 			}
-			updCtx, cancel := context.WithTimeout(ctx, 2*time.Minute)
+			updCtx, cancel := context.WithTimeout(ctx, 6*time.Minute)
 			defer cancel()
 			res, err := svc.Update(updCtx, socksAddr, targetVer)
 			return updateInstallResultMsg{res: res, err: err}

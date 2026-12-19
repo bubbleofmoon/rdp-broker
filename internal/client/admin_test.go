@@ -23,11 +23,12 @@ import (
 	"time"
 
 	"github.com/bubbleofmoon/rdp-broker/internal/adminapi"
+	"github.com/bubbleofmoon/rdp-broker/internal/e2e/testutil"
 	"github.com/bubbleofmoon/rdp-broker/internal/obs"
 	"github.com/bubbleofmoon/rdp-broker/internal/version"
 )
 
-func doClientAdminReq(t *testing.T, method, url, hostOverride, bearer, contentType, body string) (*http.Response, string) {
+func doClientAdminReq(t *testing.T, hc *http.Client, method, url, hostOverride, bearer, contentType, body string) (*http.Response, string) {
 	t.Helper()
 	var bodyReader io.Reader
 	if body != "" {
@@ -46,11 +47,6 @@ func doClientAdminReq(t *testing.T, method, url, hostOverride, bearer, contentTy
 	if contentType != "" {
 		req.Header.Set("Content-Type", contentType)
 	}
-	hc := &http.Client{
-		Timeout:   5 * time.Second,
-		Transport: &http.Transport{DisableKeepAlives: true},
-	}
-	defer hc.CloseIdleConnections()
 	resp, err := hc.Do(req)
 	if err != nil {
 		t.Fatalf("Do(%s %s): %v", method, url, err)
@@ -165,7 +161,8 @@ func TestClientAdminCoreEndpointsAuthStateFileAndShutdown(t *testing.T) {
 		t.Fatalf("unexpected RuntimeState: %+v", st)
 	}
 
-	base := "http://" + st.AdminAddr
+	hc := testutil.AdminTLSClient(t, statePath)
+	base := "https://" + st.AdminAddr
 	auth := "Bearer " + st.Token
 
 	// 1. Every endpoint rejects missing/wrong Bearer token (401) and non-loopback Host (403).
@@ -182,36 +179,36 @@ func TestClientAdminCoreEndpointsAuthStateFileAndShutdown(t *testing.T) {
 		{http.MethodPost, "/api/v1/diag-export"},
 		{http.MethodPost, "/api/v1/shutdown"},
 	} {
-		resp, _ := doClientAdminReq(t, ep.method, base+ep.path, "", "", "application/json", "")
+		resp, _ := doClientAdminReq(t, hc, ep.method, base+ep.path, "", "", "application/json", "")
 		if resp.StatusCode != http.StatusUnauthorized {
 			t.Fatalf("%s %s without token = %d, want 401", ep.method, ep.path, resp.StatusCode)
 		}
-		resp, _ = doClientAdminReq(t, ep.method, base+ep.path, "", "Bearer wrong-token", "application/json", "")
+		resp, _ = doClientAdminReq(t, hc, ep.method, base+ep.path, "", "Bearer wrong-token", "application/json", "")
 		if resp.StatusCode != http.StatusUnauthorized {
 			t.Fatalf("%s %s with wrong token = %d, want 401", ep.method, ep.path, resp.StatusCode)
 		}
-		resp, _ = doClientAdminReq(t, ep.method, base+ep.path, "evil.example:8080", auth, "application/json", "")
+		resp, _ = doClientAdminReq(t, hc, ep.method, base+ep.path, "evil.example:8080", auth, "application/json", "")
 		if resp.StatusCode != http.StatusForbidden {
 			t.Fatalf("%s %s with evil Host = %d, want 403", ep.method, ep.path, resp.StatusCode)
 		}
 	}
 
 	// 2. Method enforcement and Content-Type enforcement.
-	resp, _ := doClientAdminReq(t, http.MethodPost, base+"/api/v1/status", "", auth, "application/json", "")
+	resp, _ := doClientAdminReq(t, hc, http.MethodPost, base+"/api/v1/status", "", auth, "application/json", "")
 	if resp.StatusCode != http.StatusMethodNotAllowed {
 		t.Fatalf("POST /api/v1/status = %d, want 405", resp.StatusCode)
 	}
-	resp, _ = doClientAdminReq(t, http.MethodGet, base+"/api/v1/reconnect", "", auth, "", "")
+	resp, _ = doClientAdminReq(t, hc, http.MethodGet, base+"/api/v1/reconnect", "", auth, "", "")
 	if resp.StatusCode != http.StatusMethodNotAllowed {
 		t.Fatalf("GET /api/v1/reconnect = %d, want 405", resp.StatusCode)
 	}
-	resp, _ = doClientAdminReq(t, http.MethodPost, base+"/api/v1/log-level", "", auth, "text/plain", `{"level":"debug"}`)
+	resp, _ = doClientAdminReq(t, hc, http.MethodPost, base+"/api/v1/log-level", "", auth, "text/plain", `{"level":"debug"}`)
 	if resp.StatusCode != http.StatusUnsupportedMediaType {
 		t.Fatalf("POST with text/plain = %d, want 415", resp.StatusCode)
 	}
 
 	// 3. GET /api/v1/status returns ClientStatusSnapshot with version, log_level, socks_addr, and zero secrets.
-	resp, body := doClientAdminReq(t, http.MethodGet, base+"/api/v1/status", "", auth, "", "")
+	resp, body := doClientAdminReq(t, hc, http.MethodGet, base+"/api/v1/status", "", auth, "", "")
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("GET /api/v1/status = %d, want 200; body=%s", resp.StatusCode, body)
 	}
@@ -227,11 +224,11 @@ func TestClientAdminCoreEndpointsAuthStateFileAndShutdown(t *testing.T) {
 	}
 
 	// 4. POST /api/v1/log-level switches info <-> debug and rejects invalid levels.
-	resp, _ = doClientAdminReq(t, http.MethodPost, base+"/api/v1/log-level", "", auth, "application/json", `{"level":"trace"}`)
+	resp, _ = doClientAdminReq(t, hc, http.MethodPost, base+"/api/v1/log-level", "", auth, "application/json", `{"level":"trace"}`)
 	if resp.StatusCode != http.StatusBadRequest {
 		t.Fatalf("POST invalid log-level = %d, want 400", resp.StatusCode)
 	}
-	resp, body = doClientAdminReq(t, http.MethodPost, base+"/api/v1/log-level", "", auth, "application/json", `{"level":"debug"}`)
+	resp, body = doClientAdminReq(t, hc, http.MethodPost, base+"/api/v1/log-level", "", auth, "application/json", `{"level":"debug"}`)
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("POST log-level debug = %d, want 200; body=%s", resp.StatusCode, body)
 	}
@@ -243,7 +240,7 @@ func TestClientAdminCoreEndpointsAuthStateFileAndShutdown(t *testing.T) {
 	if err := json.Unmarshal([]byte(body), &lvlResp); err != nil || !lvlResp.OK || lvlResp.Level != "debug" || lvlResp.LogLevel != "debug" {
 		t.Fatalf("unexpected POST /api/v1/log-level response: %q err=%v", body, err)
 	}
-	resp, body = doClientAdminReq(t, http.MethodGet, base+"/api/v1/status", "", auth, "", "")
+	resp, body = doClientAdminReq(t, hc, http.MethodGet, base+"/api/v1/status", "", auth, "", "")
 	if err := json.Unmarshal([]byte(body), &snap); err != nil {
 		t.Fatal(err)
 	}
@@ -256,7 +253,7 @@ func TestClientAdminCoreEndpointsAuthStateFileAndShutdown(t *testing.T) {
 	cl.LogStore().Logger("client").Info("adm-marker-2", "psk", secretPSK)
 	cl.LogStore().Logger("client").Debug("adm-marker-3-debug")
 
-	resp, body = doClientAdminReq(t, http.MethodGet, base+"/api/v1/logs", "", auth, "", "")
+	resp, body = doClientAdminReq(t, hc, http.MethodGet, base+"/api/v1/logs", "", auth, "", "")
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("GET /api/v1/logs = %d, want 200", resp.StatusCode)
 	}
@@ -278,7 +275,7 @@ func TestClientAdminCoreEndpointsAuthStateFileAndShutdown(t *testing.T) {
 		t.Fatalf("adm-marker-1 not found in %+v", allLogs)
 	}
 
-	resp, body = doClientAdminReq(t, http.MethodGet, base+"/api/v1/logs?since_seq="+strconv.FormatUint(marker1Seq, 10)+"&level=info&limit=1", "", auth, "", "")
+	resp, body = doClientAdminReq(t, hc, http.MethodGet, base+"/api/v1/logs?since_seq="+strconv.FormatUint(marker1Seq, 10)+"&level=info&limit=1", "", auth, "", "")
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("GET logs since_seq = %d", resp.StatusCode)
 	}
@@ -290,25 +287,25 @@ func TestClientAdminCoreEndpointsAuthStateFileAndShutdown(t *testing.T) {
 		t.Fatalf("paged logs = %+v, want [adm-marker-2]", page)
 	}
 
-	resp, _ = doClientAdminReq(t, http.MethodGet, base+"/api/v1/logs?since_seq=-1", "", auth, "", "")
+	resp, _ = doClientAdminReq(t, hc, http.MethodGet, base+"/api/v1/logs?since_seq=-1", "", auth, "", "")
 	if resp.StatusCode != http.StatusBadRequest {
 		t.Fatalf("bad since_seq = %d, want 400", resp.StatusCode)
 	}
 
 	// 6. POST /api/v1/reconnect triggers reconnect and increments ReconnectCount.
 	beforeReconn := snap.ReconnectCount
-	resp, _ = doClientAdminReq(t, http.MethodPost, base+"/api/v1/reconnect", "", auth, "application/json", "{}")
+	resp, _ = doClientAdminReq(t, hc, http.MethodPost, base+"/api/v1/reconnect", "", auth, "application/json", "{}")
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("POST /api/v1/reconnect = %d, want 200", resp.StatusCode)
 	}
-	resp, body = doClientAdminReq(t, http.MethodGet, base+"/api/v1/status", "", auth, "", "")
+	resp, body = doClientAdminReq(t, hc, http.MethodGet, base+"/api/v1/status", "", auth, "", "")
 	_ = json.Unmarshal([]byte(body), &snap)
 	if snap.ReconnectCount <= beforeReconn {
 		t.Fatalf("ReconnectCount did not increment (%d -> %d)", beforeReconn, snap.ReconnectCount)
 	}
 
 	// 7. POST /api/v1/diag-export returns redacted DiagnosticBundle JSON.
-	resp, body = doClientAdminReq(t, http.MethodPost, base+"/api/v1/diag-export", "", auth, "application/json", `{"privacy":true}`)
+	resp, body = doClientAdminReq(t, hc, http.MethodPost, base+"/api/v1/diag-export", "", auth, "application/json", `{"privacy":true}`)
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("POST /api/v1/diag-export = %d, want 200; body=%s", resp.StatusCode, body)
 	}
@@ -324,7 +321,7 @@ func TestClientAdminCoreEndpointsAuthStateFileAndShutdown(t *testing.T) {
 	}
 
 	// 8. POST /api/v1/shutdown responds 200 OK and asynchronously closes Client and removes state file.
-	resp, body = doClientAdminReq(t, http.MethodPost, base+"/api/v1/shutdown", "", auth, "application/json", "")
+	resp, body = doClientAdminReq(t, hc, http.MethodPost, base+"/api/v1/shutdown", "", auth, "application/json", "")
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("POST /api/v1/shutdown = %d, want 200; body=%s", resp.StatusCode, body)
 	}
@@ -517,12 +514,14 @@ func TestClientAdminPreflightAndSpeedTestConcurrencyAndCancel(t *testing.T) {
 	}()
 
 	const tok = "admin-concurrency-token"
+	statePath := filepath.Join(t.TempDir(), adminapi.ClientStateFile)
 	cl := New(Config{
 		ServerAddr: tarpitLn.Addr().String(),
 		SOCKSAddr:  "127.0.0.1:0",
 		PSK:        []byte("concurrency-psk"),
 		Insecure:   true,
 		AdminAddr:  "127.0.0.1:0",
+		StateFile:  statePath,
 		AdminToken: tok,
 		Logger:     log.New(io.Discard, "", 0),
 	})
@@ -531,15 +530,16 @@ func TestClientAdminPreflightAndSpeedTestConcurrencyAndCancel(t *testing.T) {
 	}
 	defer cl.Close()
 
-	base := "http://" + cl.AdminAddr().String()
+	hc := testutil.AdminTLSClient(t, statePath)
+	base := "https://" + cl.AdminAddr().String()
 	auth := "Bearer " + tok
 
 	// Validation errors reject with 400 without holding lock.
-	resp, _ := doClientAdminReq(t, http.MethodPost, base+"/api/v1/preflight", "", auth, "application/json", `{"target":"bad-target-no-port"}`)
+	resp, _ := doClientAdminReq(t, hc, http.MethodPost, base+"/api/v1/preflight", "", auth, "application/json", `{"target":"bad-target-no-port"}`)
 	if resp.StatusCode != http.StatusBadRequest {
 		t.Fatalf("invalid preflight target = %d, want 400", resp.StatusCode)
 	}
-	resp, _ = doClientAdminReq(t, http.MethodPost, base+"/api/v1/speedtest", "", auth, "application/json", `{"download_bytes":-10}`)
+	resp, _ = doClientAdminReq(t, hc, http.MethodPost, base+"/api/v1/speedtest", "", auth, "application/json", `{"download_bytes":-10}`)
 	if resp.StatusCode != http.StatusBadRequest {
 		t.Fatalf("invalid speedtest bytes = %d, want 400", resp.StatusCode)
 	}
@@ -564,7 +564,8 @@ func TestClientAdminPreflightAndSpeedTestConcurrencyAndCancel(t *testing.T) {
 	}
 	req.Header.Set("Authorization", auth)
 	req.Header.Set("Content-Type", "application/json")
-	streamClient := &http.Client{Transport: &http.Transport{DisableKeepAlives: true}}
+	streamClient := testutil.AdminTLSClient(t, statePath)
+	streamClient.Timeout = 0
 	defer streamClient.CloseIdleConnections()
 
 	streamResp, err := streamClient.Do(req)
@@ -598,12 +599,12 @@ func TestClientAdminPreflightAndSpeedTestConcurrencyAndCancel(t *testing.T) {
 	}
 
 	// While speedtest is active, both preflight and speedtest must return 409 Conflict.
-	respBusy1, _ := doClientAdminReq(t, http.MethodPost, base+"/api/v1/preflight", "", auth, "application/json", "{}")
+	respBusy1, _ := doClientAdminReq(t, hc, http.MethodPost, base+"/api/v1/preflight", "", auth, "application/json", "{}")
 	if respBusy1.StatusCode != http.StatusConflict {
 		cancelStream()
 		t.Fatalf("concurrent preflight during speedtest = %d, want 409", respBusy1.StatusCode)
 	}
-	respBusy2, _ := doClientAdminReq(t, http.MethodPost, base+"/api/v1/speedtest", "", auth, "application/json", "{}")
+	respBusy2, _ := doClientAdminReq(t, hc, http.MethodPost, base+"/api/v1/speedtest", "", auth, "application/json", "{}")
 	if respBusy2.StatusCode != http.StatusConflict {
 		cancelStream()
 		t.Fatalf("concurrent speedtest during speedtest = %d, want 409", respBusy2.StatusCode)
@@ -616,7 +617,7 @@ func TestClientAdminPreflightAndSpeedTestConcurrencyAndCancel(t *testing.T) {
 	var preflightBody string
 	deadline := time.Now().Add(3 * time.Second)
 	for {
-		r, b := doClientAdminReq(t, http.MethodPost, base+"/api/v1/preflight", "", auth, "application/json", `{"timeout":50000000}`)
+		r, b := doClientAdminReq(t, hc, http.MethodPost, base+"/api/v1/preflight", "", auth, "application/json", `{"timeout":50000000}`)
 		if r.StatusCode == http.StatusOK {
 			preflightBody = b
 			break
@@ -644,7 +645,8 @@ func TestClientAdminPreflightAndSpeedTestConcurrencyAndCancel(t *testing.T) {
 	preReq, _ := http.NewRequestWithContext(preCtx, http.MethodPost, base+"/api/v1/preflight", strings.NewReader(`{"timeout":5000000000}`))
 	preReq.Header.Set("Authorization", auth)
 	preReq.Header.Set("Content-Type", "application/json")
-	preClient := &http.Client{Transport: &http.Transport{DisableKeepAlives: true}}
+	preClient := testutil.AdminTLSClient(t, statePath)
+	preClient.Timeout = 0
 	defer preClient.CloseIdleConnections()
 
 	preDone := make(chan int, 1)
@@ -665,7 +667,7 @@ func TestClientAdminPreflightAndSpeedTestConcurrencyAndCancel(t *testing.T) {
 		t.Fatal("preflight never dialed tarpit")
 	}
 
-	respSpeedBusy, _ := doClientAdminReq(t, http.MethodPost, base+"/api/v1/speedtest", "", auth, "application/json", "{}")
+	respSpeedBusy, _ := doClientAdminReq(t, hc, http.MethodPost, base+"/api/v1/speedtest", "", auth, "application/json", "{}")
 	if respSpeedBusy.StatusCode != http.StatusConflict {
 		cancelPre()
 		t.Fatalf("concurrent speedtest during preflight = %d, want 409", respSpeedBusy.StatusCode)
@@ -770,12 +772,14 @@ func TestHandleAdminShutdownRestartQueryAndBody(t *testing.T) {
 	t.Parallel()
 
 	t.Run("invalid_query_returns_400_without_stopping", func(t *testing.T) {
+		statePath := filepath.Join(t.TempDir(), adminapi.ClientStateFile)
 		cl := New(Config{
 			ServerAddr: "127.0.0.1:1",
 			SOCKSAddr:  "127.0.0.1:0",
 			PSK:        []byte("shutdown-query-psk"),
 			Insecure:   true,
 			AdminAddr:  "127.0.0.1:0",
+			StateFile:  statePath,
 			Logger:     log.New(io.Discard, "", 0),
 		})
 		if err := cl.Start(); err != nil {
@@ -783,9 +787,10 @@ func TestHandleAdminShutdownRestartQueryAndBody(t *testing.T) {
 		}
 		defer cl.Close()
 
-		base := "http://" + cl.AdminAddr().String()
+		hc := testutil.AdminTLSClient(t, statePath)
+		base := "https://" + cl.AdminAddr().String()
 		auth := "Bearer " + cl.adminToken
-		resp, _ := doClientAdminReq(t, http.MethodPost, base+"/api/v1/shutdown?restart=maybe", "", auth, "application/json", "")
+		resp, _ := doClientAdminReq(t, hc, http.MethodPost, base+"/api/v1/shutdown?restart=maybe", "", auth, "application/json", "")
 		if resp.StatusCode != http.StatusBadRequest {
 			t.Fatalf("POST /api/v1/shutdown?restart=maybe = %d, want 400", resp.StatusCode)
 		}
@@ -811,12 +816,14 @@ func TestHandleAdminShutdownRestartQueryAndBody(t *testing.T) {
 		{name: "json_body_true", query: "", body: `{"restart":true}`, wantRestart: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			statePath := filepath.Join(t.TempDir(), adminapi.ClientStateFile)
 			cl := New(Config{
 				ServerAddr: "127.0.0.1:1",
 				SOCKSAddr:  "127.0.0.1:0",
 				PSK:        []byte("shutdown-query-psk"),
 				Insecure:   true,
 				AdminAddr:  "127.0.0.1:0",
+				StateFile:  statePath,
 				Logger:     log.New(io.Discard, "", 0),
 			})
 			if err := cl.Start(); err != nil {
@@ -824,9 +831,10 @@ func TestHandleAdminShutdownRestartQueryAndBody(t *testing.T) {
 			}
 			defer cl.Close()
 
-			base := "http://" + cl.AdminAddr().String()
+			hc := testutil.AdminTLSClient(t, statePath)
+			base := "https://" + cl.AdminAddr().String()
 			auth := "Bearer " + cl.adminToken
-			resp, raw := doClientAdminReq(t, http.MethodPost, base+"/api/v1/shutdown"+tc.query, "", auth, "application/json", tc.body)
+			resp, raw := doClientAdminReq(t, hc, http.MethodPost, base+"/api/v1/shutdown"+tc.query, "", auth, "application/json", tc.body)
 			if resp.StatusCode != http.StatusOK {
 				t.Fatalf("status = %d, want 200; body=%s", resp.StatusCode, raw)
 			}
@@ -880,12 +888,14 @@ func TestClientConfigRejectsWhitespaceAdminTokenAndNewTrims(t *testing.T) {
 }
 
 func TestClientAdminPreflightRejectsOverCapTimeout(t *testing.T) {
+	statePath := filepath.Join(t.TempDir(), adminapi.ClientStateFile)
 	cl := New(Config{
 		ServerAddr: "127.0.0.1:1",
 		SOCKSAddr:  "127.0.0.1:0",
 		PSK:        []byte("preflight-cap-psk"),
 		Insecure:   true,
 		AdminAddr:  "127.0.0.1:0",
+		StateFile:  statePath,
 		AdminToken: "preflight-cap-token",
 		Logger:     log.New(io.Discard, "", 0),
 	})
@@ -894,11 +904,12 @@ func TestClientAdminPreflightRejectsOverCapTimeout(t *testing.T) {
 	}
 	defer cl.Close()
 
-	base := "http://" + cl.AdminAddr().String()
+	hc := testutil.AdminTLSClient(t, statePath)
+	base := "https://" + cl.AdminAddr().String()
 	overCap := (MaxPreflightTimeout + time.Second).String()
 	// time.Duration JSON unmarshals nanoseconds.
 	body := fmt.Sprintf(`{"timeout":%d}`, MaxPreflightTimeout+time.Second)
-	resp, raw := doClientAdminReq(t, http.MethodPost, base+"/api/v1/preflight", "", "Bearer preflight-cap-token", "application/json", body)
+	resp, raw := doClientAdminReq(t, hc, http.MethodPost, base+"/api/v1/preflight", "", "Bearer preflight-cap-token", "application/json", body)
 	if resp.StatusCode != http.StatusBadRequest {
 		t.Fatalf("POST /api/v1/preflight (%s) status = %d, want 400; body=%s", overCap, resp.StatusCode, raw)
 	}

@@ -1,15 +1,16 @@
-<?xml version="1.0" encoding="UTF-8"?>
 <Task version="1.3" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
   <RegistrationInfo>
-    <Description>Run rdp-broker-client background daemon (-daemon) without a console window</Description>
+    <Description>Start the rdp-broker client at sign-in for the registered user</Description>
   </RegistrationInfo>
   <Triggers>
     <LogonTrigger>
       <Enabled>true</Enabled>
+      <UserId>REPLACE_WITH_USER_SID</UserId>
     </LogonTrigger>
   </Triggers>
   <Principals>
     <Principal id="Author">
+      <UserId>REPLACE_WITH_USER_SID</UserId>
       <LogonType>InteractiveToken</LogonType>
       <RunLevel>LeastPrivilege</RunLevel>
     </Principal>
@@ -23,7 +24,7 @@
     <RunOnlyIfNetworkAvailable>true</RunOnlyIfNetworkAvailable>
     <AllowStartOnDemand>true</AllowStartOnDemand>
     <Enabled>true</Enabled>
-    <Hidden>true</Hidden>
+    <Hidden>false</Hidden>
     <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>
     <RestartOnFailure>
       <Interval>PT1M</Interval>
@@ -32,7 +33,7 @@
   </Settings>
   <Actions Context="Author">
     <Exec>
-      <Command>%LOCALAPPDATA%\rdp-broker\rdp-broker-client.exe</Command>
+      <Command>%LOCALAPPDATA%\rdp-broker\rdp-broker-background.exe</Command>
       <Arguments>-daemon -link-file &#34;%APPDATA%\rdp-broker\client.link&#34; -socks 127.0.0.1:1080</Arguments>
     </Exec>
   </Actions>

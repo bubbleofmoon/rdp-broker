@@ -323,24 +323,29 @@ func New(opts Options) *Manager {
 func (m *Manager) resolveExecPath() (string, error) {
 	exe := m.execPath
 	if exe == "" {
+		// ValidateExecutablePath resolves symlinks and checks both directory chains.
+		// check:allow-raw-executable
 		raw, err := os.Executable()
 		if err != nil {
 			return "", fmt.Errorf("resolve executable path: %w", err)
 		}
 		exe = raw
 	}
-	if resolved, err := filepath.EvalSymlinks(exe); err == nil && strings.TrimSpace(resolved) != "" {
-		exe = resolved
-	}
 	abs, err := filepath.Abs(exe)
 	if err != nil {
 		return "", fmt.Errorf("resolve absolute executable path: %w", err)
 	}
-	abs = filepath.Clean(abs)
 	if err := validateSafeArgPath(abs, "executable path"); err != nil {
 		return "", err
 	}
-	return abs, nil
+	resolved, err := securefile.ValidateExecutablePath(abs)
+	if err != nil {
+		return "", fmt.Errorf("%w: unsafe autostart executable %q: %w", ErrInvalidConfig, abs, err)
+	}
+	if err := validateSafeArgPath(resolved, "executable path"); err != nil {
+		return "", err
+	}
+	return resolved, nil
 }
 
 func validateSafeArgPath(p, label string) error {

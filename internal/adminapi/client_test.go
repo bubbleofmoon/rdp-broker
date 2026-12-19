@@ -388,6 +388,65 @@ func TestAdminClientPinnedHTTPSAndRuntimeStateReload(t *testing.T) {
 	}
 }
 
+func TestServerAdminReloadRejectsPlaintextState(t *testing.T) {
+	t.Parallel()
+	const token = "test-admin-token"
+	var verifiedRequests atomic.Int32
+	trusted := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer "+token {
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		verifiedRequests.Add(1)
+		WriteJSON(w, http.StatusOK, map[string]bool{"ok": true})
+	}))
+	defer trusted.Close()
+	var plainRequests atomic.Int32
+	plain := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		plainRequests.Add(1)
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer plain.Close()
+
+	statePath := filepath.Join(t.TempDir(), ServerStateFile)
+	lease, err := AcquireRuntimeState(statePath, RuntimeState{
+		AdminAddr: trusted.Listener.Addr().String(), AdminScheme: "https",
+		CertPin: proto.CertPinFromDER(trusted.Certificate().Raw).String(), Token: token,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lease.Release()
+	c, err := NewClient(ClientConfig{StateFile: statePath, AllowStateReload: true, RequireHTTPS: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	poll := func() error { return c.DoJSON(context.Background(), http.MethodGet, "/api/v1/status", nil, nil) }
+	if err := poll(); err != nil {
+		t.Fatal(err)
+	}
+	if err := lease.Release(); err != nil {
+		t.Fatal(err)
+	}
+	replacement, err := AcquireRuntimeState(statePath, RuntimeState{
+		AdminAddr: plain.Listener.Addr().String(), AdminScheme: "http", Token: token,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer replacement.Release()
+	if _, err := c.reloadState(); err == nil {
+		t.Fatal("accepted plaintext endpoint on protected state reload")
+	}
+	if err := poll(); err != nil {
+		t.Fatalf("cached authenticated connection after rejected reload: %v", err)
+	}
+	if plainRequests.Load() != 0 || verifiedRequests.Load() != 2 {
+		t.Fatalf("request counts: plaintext=%d authenticated=%d", plainRequests.Load(), verifiedRequests.Load())
+	}
+}
+
 func TestAdminClientRejectsRedirects(t *testing.T) {
 	t.Parallel()
 

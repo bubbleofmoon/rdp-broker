@@ -15,6 +15,9 @@ import (
 
 // View renders the full interactive CLI dashboard.
 func (m Model) View() string {
+	if m.menu != nil {
+		return m.menu.View()
+	}
 	innerW := m.innerWidth()
 	redactor := m.redactor()
 	snap := m.snap.Redacted(redactor, m.privacy)
@@ -78,6 +81,12 @@ func (m Model) renderHeader(snap client.ClientStatusSnapshot, innerW int) string
 	}
 	ver = redactor.StripSecrets(ver)
 	top := titleStyle.Render(fmt.Sprintf("rdp-broker-client (%s)", obs.SanitizeTerminal(ver)))
+	if m.opts.Unified {
+		top = titleStyle.Render(fmt.Sprintf("rdp-broker · Client (%s)", obs.SanitizeTerminal(ver)))
+	}
+	if m.opts.ServiceUpdate {
+		top += " " + badgeBootStyle.Render("WINDOWS SERVICE")
+	}
 	if attach {
 		top += " " + badgeAttachStyle.Render("ATTACH")
 	}
@@ -366,6 +375,9 @@ func (m Model) renderHelpOverlay(innerW int) string {
 		)
 	} else {
 		lines = append(lines, "  q       Quit (Ctrl+C also quits cleanly)")
+	}
+	if m.settings != nil {
+		lines = append(lines, "  ,       Settings, change link or port, update, uninstall")
 	}
 	return m.renderHelpBox(innerW, lines)
 }

@@ -220,6 +220,39 @@ func TestVerifySafeRootAncestorACL(t *testing.T) {
 	}
 }
 
+func TestExecutablePathRejectsReplaceableTempAncestor(t *testing.T) {
+	root := t.TempDir()
+	t.Setenv("TMP", root)
+	t.Setenv("TEMP", root)
+	user, err := windows.GetCurrentProcessToken().GetTokenUser()
+	if err != nil {
+		t.Fatal(err)
+	}
+	group, err := windows.CreateWellKnownSid(windows.WinBuiltinRemoteDesktopUsersSid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	setInternalDirDACLExtraWithoutPropagation(t, root, user.User.Sid, []struct {
+		sid         *windows.SID
+		mask        windows.ACCESS_MASK
+		inheritance uint32
+	}{{group, windows.DELETE | windows.FILE_APPEND_DATA, windows.SUB_CONTAINERS_AND_OBJECTS_INHERIT}})
+	bin := filepath.Join(root, "portable")
+	if err := os.Mkdir(bin, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	exe := filepath.Join(bin, "client.exe")
+	if err := os.WriteFile(exe, []byte("fixture"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := EnsureOwnerOnlyFile(exe); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ValidateExecutablePath(exe); !errors.Is(err, ErrInsecurePermissions) {
+		t.Fatalf("protected executable under replaceable ancestor: %v", err)
+	}
+}
+
 func TestCanonicalTempMatchingHandles83ShortAliases(t *testing.T) {
 	shortOf := func(p string) string {
 		ptr, err := windows.UTF16PtrFromString(p)

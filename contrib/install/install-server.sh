@@ -3,6 +3,7 @@ set -eu
 
 REPO="bubbleofmoon/rdp-broker"
 VERSION="latest"
+BOOTSTRAP_GH=""
 LISTEN=":3389"
 PUBLIC_HOST=""
 PSK_ARG=""
@@ -13,14 +14,18 @@ FALLBACK="127.0.0.1:33890"
 ADMIN_ADDR="127.0.0.1:9090"
 LOCAL_BIN=""
 UNINSTALL=0
-PURGE=0
+PURGE=1
+RECONFIGURE=0
+MIGRATE=0
 PRINT_LINK=0
 TMP_DIR=""
 TMP_PSK=""
 
-BIN_PATH="/usr/local/bin/rdp-broker-server"
+BIN_PATH="/usr/local/bin/rdp-broker"
 SERVICE_PATH="/etc/systemd/system/rdp-broker-server.service"
 CONF_DIR="/etc/rdp-broker"
+CREDENTIAL_ROOT="$CONF_DIR/xrdp-credentials"
+CREDENTIAL_PAIR=""
 STATE_DIR="/var/lib/rdp-broker"
 PSK_DEST="$CONF_DIR/psk"
 REPLAY_PATH="$STATE_DIR/rdp-broker-replay.log"
@@ -28,25 +33,26 @@ STATE_FILE="$STATE_DIR/server-daemon.json"
 
 usage() {
   cat <<'EOF'
-Install or uninstall rdp-broker-server on Linux (systemd).
+Manage the rdp-broker system service on Linux.
 
 Usage:
   install-server.sh [options]
 
 Options:
-  --version <tag>       Release tag to install (default: latest)
-  --listen <addr>       Control channel listen address (default: :3389)
+  --version <tag>       Release tag to install (default: latest, verified GitHub release)
+  --listen <addr>       Control channel address with numeric port (default: :3389)
   --public-host <host>  Public host[:port] advertised in connection links
   --psk <value>         Pre-shared key (discouraged in argv; prefer --psk-file or RDP_BROKER_PSK; auto-generated if omitted)
   --psk-file <path>     Copy pre-shared key from existing file
   --no-decoy            Skip xrdp decoy setup (uses -fallback "")
   --fallback <addr>     Decoy xrdp endpoint (default: 127.0.0.1:33890)
-  --admin <addr>        Loopback Admin API listen address (default: 127.0.0.1:9090)
-  --binary <path>       Install from a local rdp-broker-server binary instead of downloading
+  --admin <addr>        Loopback Admin API address with numeric port (default: 127.0.0.1:9090)
+  --binary <path>       Install from a local unified rdp-broker executable instead of downloading
+  --migrate             Keep the existing v0.5 public listener, fallback and credentials
   --repo <owner/name>   GitHub repository (default: bubbleofmoon/rdp-broker)
   --print-link          Print connection link to stdout even in non-interactive sessions
-  --uninstall           Stop/disable service and remove binary
-  --purge               With --uninstall, also remove /etc/rdp-broker and /var/lib/rdp-broker
+  --uninstall           Stop/disable service and remove installation, keys and settings
+  --purge               Accepted for compatibility (--uninstall already removes data)
   -h, --help            Show this help message
 EOF
 }
@@ -456,14 +462,108 @@ sha256_file() {
   fi
 }
 
+# Use the installed verifier when available. A clean Linux host can bootstrap
+# a private copy from the exact upstream archives pinned by this installer.
+# Pins match cli/cli v2.108.0, gh_2.108.0_checksums.txt.
+bootstrap_verifier() {
+  if has_cmd gh; then
+    local_gh="$(command -v gh)"
+    case "$local_gh" in /*) ;; *) die "GitHub CLI path must be absolute" ;; esac
+    if [ -L "$local_gh" ]; then local_gh="$(realpath "$local_gh")"; fi
+    validate_root_install_binary "$local_gh"
+    if (unset RDP_BROKER_LINK RDP_BROKER_PSK RDP_BROKER_ADMIN_TOKEN
+        GH_PROMPT_DISABLED=1 GH_NO_UPDATE_NOTIFIER=1 "$local_gh" attestation verify --help </dev/null 2>/dev/null) |
+        grep -q -- '--deny-self-hosted-runners'; then
+      return
+    fi
+  fi
+  [ "${GOOS:-linux}" = linux ] || die "install GitHub CLI with attestation support on macOS"
+  case "${GOARCH:-${ARCH:-}}" in
+    amd64) verifier_arch=amd64; verifier_hash=09e70fd99387e52be0194131aafbac111d3404970ccc0a936f77654bba5f691e ;;
+    arm64) verifier_arch=arm64; verifier_hash=46bb1b078dc84ce817b6a14dc1eeb3e1d7c7e6c16f61a84b73ed8a2f4466df02 ;;
+    *) die "unsupported verifier architecture" ;;
+  esac
+  verifier_name="gh_2.108.0_linux_$verifier_arch"
+  log "Preparing the pinned GitHub release verifier..."
+  fetch_url "https://github.com/cli/cli/releases/download/v2.108.0/$verifier_name.tar.gz" "$TMP_DIR/gh.tar.gz" 33554432 180
+  [ "$(sha256_file "$TMP_DIR/gh.tar.gz")" = "$verifier_hash" ] || die "GitHub CLI digest mismatch"
+  BOOTSTRAP_GH="$TMP_DIR/gh"
+  tar -xOzf "$TMP_DIR/gh.tar.gz" "$verifier_name/bin/gh" > "$BOOTSTRAP_GH"
+  chmod 0700 "$BOOTSTRAP_GH"
+}
+
+install_verifier() {
+  [ -n "${BOOTSTRAP_GH:-}" ] || return 0
+  tools_dir="$1/.rdp-broker-tools"
+  [ -e "$tools_dir" ] || mkdir -m 0755 "$tools_dir"
+  check_safe_root_dir "$tools_dir"
+  [ ! -L "$tools_dir/gh" ] && [ ! -d "$tools_dir/gh" ] || die "unsafe verifier target"
+  tmp_gh="$(mktemp "$tools_dir/.gh.XXXXXX")"
+  cp "$BOOTSTRAP_GH" "$tmp_gh"
+  chmod 0755 "$tmp_gh"
+  mv -f "$tmp_gh" "$tools_dir/gh"
+}
+
+record_installation() {
+  marker="$1/.rdp-broker.install"
+  [ ! -L "$marker" ] && [ ! -d "$marker" ] || die "unsafe installation marker"
+  tmp_record="$(mktemp "$1/.rdp-broker.install.XXXXXX")"
+  printf '%s\n' rdp-broker-v1 > "$tmp_record"
+  chmod 0644 "$tmp_record"
+  mv -f "$tmp_record" "$marker"
+}
+
+remove_verifier() {
+  marker="$1/.rdp-broker.install"
+  [ ! -L "$marker" ] && [ -f "$marker" ] && [ "$(cat "$marker")" = rdp-broker-v1 ] || return 0
+  tools_dir="$1/.rdp-broker-tools"
+  if [ -e "$tools_dir" ] || [ -L "$tools_dir" ]; then
+    check_safe_root_dir "$tools_dir"
+    rm -f "$tools_dir/gh"
+    rmdir "$tools_dir" 2>/dev/null || :
+  fi
+  rm -f "$marker"
+}
+
+fetch_verified_release() {
+  if [ -n "${BOOTSTRAP_GH:-}" ]; then
+    gh_bin="$BOOTSTRAP_GH"
+  else
+    gh_bin="$(command -v gh)" || die "install GitHub CLI (gh) with attestation support to download releases"
+    case "$gh_bin" in
+      /*) ;;
+      *) die "GitHub CLI must be installed on an absolute PATH entry" ;;
+    esac
+    if [ -L "$gh_bin" ]; then
+      gh_bin="$(realpath "$gh_bin")" || die "cannot resolve GitHub CLI path"
+    fi
+    validate_root_install_binary "$gh_bin"
+  fi
+  fetch_url "$BASE_URL/SHA256SUMS.txt" "$TMP_DIR/SHA256SUMS.txt" 1048576 60
+  fetch_url "$BASE_URL/SHA256SUMS.txt.sigstore.json" "$TMP_DIR/SHA256SUMS.txt.sigstore.json" 1048576 60
+  (
+    unset RDP_BROKER_LINK RDP_BROKER_PSK RDP_BROKER_ADMIN_TOKEN
+    GH_HOST=github.com GH_PROMPT_DISABLED=1 GH_NO_UPDATE_NOTIFIER=1 \
+      "$gh_bin" attestation verify "$TMP_DIR/SHA256SUMS.txt" \
+      --bundle "$TMP_DIR/SHA256SUMS.txt.sigstore.json" --repo "$REPO" \
+      --signer-workflow "$REPO/.github/workflows/release.yml" \
+      --source-ref "refs/tags/$TAG" --deny-self-hosted-runners </dev/null
+  ) || die "release attestation verification failed for $REPO $TAG (check the signature and gh version)"
+  fetch_url "$BASE_URL/$ASSET" "$1" 134217728 300
+  verify_checksum "$TMP_DIR/SHA256SUMS.txt" "$ASSET" "$1"
+}
+
 verify_checksum() {
   sums_file="$1"
   asset_name="$2"
   target_file="$3"
   expected="$(awk -v name="$asset_name" '{
-    f=$2; sub(/^\.\//, "", f);
-    if (f == name) { print tolower($1); exit }
-  }' "$sums_file")"
+    f=$2; sub(/^\*/, "", f); sub(/^\.\//, "", f)
+    if (f == name) {
+      if (++seen > 1 || NF != 2 || length($1) != 64 || $1 ~ /[^0-9a-fA-F]/) exit 1
+      print tolower($1)
+    }
+  }' "$sums_file")" || die "invalid or duplicate checksum for $asset_name"
   if [ -z "$expected" ]; then
     die "checksum entry for $asset_name not found in SHA256SUMS.txt"
   fi
@@ -866,6 +966,100 @@ validate_unit_arg() {
   [ "$cleaned" = "$val" ] || die "$label contains invalid control characters"
 }
 
+# Only the two local listeners can need low-port privileges. Port zero asks
+# the kernel for an ephemeral port. The fallback is an outbound connection.
+bind_capability() {
+  first_unprivileged="$1"
+  shift
+  case "$first_unprivileged" in
+    ''|*[!0-9]*|??????*) die "invalid ip_unprivileged_port_start" ;;
+  esac
+  [ "$first_unprivileged" -le 65535 ] || die "invalid ip_unprivileged_port_start"
+  capability=""
+  for address do
+    [ -n "$address" ] || continue
+    case "$address" in
+      *:*) port="${address##*:}" ;;
+      *) die "listener address must include a numeric port" ;;
+    esac
+    case "$port" in
+      ''|*[!0-9]*) die "listener port must be numeric" ;;
+    esac
+    while [ "${port#0}" != "$port" ]; do port="${port#0}"; done
+    [ -n "$port" ] || continue
+    [ "${#port}" -le 5 ] && [ "$port" -le 65535 ] || die "listener port out of range"
+    if [ "$port" -lt "$first_unprivileged" ]; then
+      capability="CAP_NET_BIND_SERVICE"
+    fi
+  done
+  printf '%s' "$capability"
+}
+
+render_service_unit() {
+  printf '[Unit]\n'
+  printf 'Description=rdp-broker server\n'
+  if [ "$NO_DECOY" -eq 0 ]; then
+    printf 'After=network-online.target xrdp.service\n'
+  else
+    printf 'After=network-online.target\n'
+  fi
+  printf 'Wants=network-online.target\n\n'
+  printf '[Service]\n'
+  printf 'Type=notify\n'
+  printf 'NotifyAccess=main\n'
+  printf 'RuntimeDirectory=rdp-broker\n'
+  printf 'RuntimeDirectoryMode=0700\n'
+  printf 'User=rdp-broker-svc\n'
+  printf 'Group=rdp-broker\n'
+  if [ "$NO_DECOY" -eq 0 ]; then
+    printf 'LoadCredential=xrdp-cert:%s/cert.pem\n' "$CREDENTIAL_PAIR"
+    printf 'LoadCredential=xrdp-key:%s/key.pem\n' "$CREDENTIAL_PAIR"
+  fi
+  printf 'WorkingDirectory=%s\n' "$STATE_DIR"
+  printf 'StateDirectory=rdp-broker\n'
+  printf 'StateDirectoryMode=0750\n'
+  printf 'UMask=0077\n'
+  printf 'EnvironmentFile=-%s/server.env\n' "$CONF_DIR"
+  printf 'ExecStart=%s -systemd \\\n' "$BIN_PATH"
+  printf '  -listen %s \\\n' "$LISTEN"
+  if [ -n "$PUBLIC_HOST" ]; then
+    printf '  -public-host %s \\\n' "$PUBLIC_HOST"
+  fi
+  printf '  -fallback=%s \\\n' "$FALLBACK_VAL"
+  if [ "$NO_DECOY" -eq 0 ]; then
+    printf '  -cert %%d/xrdp-cert \\\n'
+    printf '  -key %%d/xrdp-key \\\n'
+  fi
+  printf '  -psk-file %s \\\n' "$PSK_DEST"
+  if [ -n "$ADMIN_ADDR" ]; then
+    printf '  -replay-file %s \\\n' "$REPLAY_PATH"
+    printf '  -admin %s \\\n' "$ADMIN_ADDR"
+    printf '  -state-file %s\n' "$STATE_FILE"
+  else
+    printf '  -replay-file %s\n' "$REPLAY_PATH"
+  fi
+  printf 'ExecReload=%s -systemd-reload\n' "$BIN_PATH"
+  printf 'Restart=on-failure\n'
+  printf 'RestartSec=5s\n'
+  printf 'AmbientCapabilities=%s\n' "$BIND_CAPABILITY"
+  printf 'CapabilityBoundingSet=%s\n' "$BIND_CAPABILITY"
+  printf 'NoNewPrivileges=true\n'
+  printf 'ProtectSystem=strict\n'
+  printf 'ProtectHome=true\n'
+  printf 'PrivateTmp=true\n'
+  printf 'PrivateDevices=true\n'
+  printf 'ProtectKernelTunables=true\n'
+  printf 'ProtectKernelModules=true\n'
+  printf 'ProtectControlGroups=true\n'
+  printf 'RestrictNamespaces=true\n'
+  printf 'RestrictSUIDSGID=true\n'
+  printf 'LockPersonality=true\n'
+  printf 'MemoryDenyWriteExecute=true\n'
+  printf 'RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK\n\n'
+  printf '[Install]\n'
+  printf 'WantedBy=multi-user.target\n'
+}
+
 write_psk_atomically() {
   src_file="$1"
   val="$2"
@@ -896,36 +1090,197 @@ write_psk_atomically() {
   chmod 0640 "$PSK_DEST"
 }
 
+# A credential is opened by PID 1. Pin its installed source to a regular
+# root-controlled path, including when xrdp uses a symlink to a rotated key.
+credential_source() {
+  cred_source="$(readlink -e -- "$1")" || die "missing credential source: $1"
+  check_safe_root_dir "$(dirname "$cred_source")"
+  validate_unit_arg "credential source" "$cred_source" 0
+  [ -f "$cred_source" ] && [ "$(stat -c %u -- "$cred_source")" = 0 ] ||
+    die "credential source must be a root-owned regular file: $cred_source"
+  source_mode="$(stat -c %a -- "$cred_source")"
+  if [ "$2" = key ]; then
+    [ "$((0$source_mode & 07027))" -eq 0 ] || die "unsafe TLS private key permissions: $cred_source"
+  else
+    [ "$((0$source_mode & 07022))" -eq 0 ] || die "unsafe TLS certificate permissions: $cred_source"
+  fi
+  printf '%s\n' "$cred_source"
+}
+
+# Publish the unit only after a complete, matching pair has been staged.
+# Each unit references an immutable generation so a restart sees one pair.
+stage_xrdp_credentials() {
+  if [ ! -e "$CREDENTIAL_ROOT" ]; then
+    mkdir -m 0700 -- "$CREDENTIAL_ROOT"
+  fi
+  check_safe_root_dir "$CREDENTIAL_ROOT"
+  [ "$(stat -c '%u:%a' -- "$CREDENTIAL_ROOT")" = 0:700 ] || die "unsafe credential directory"
+  CREDENTIAL_PAIR="$(umask 077 && mktemp -d "$CREDENTIAL_ROOT/pair.XXXXXX")" # check:allow-bare-mktemp (verified root-only credential directory)
+  install -m 0400 -- "$XRDP_CERT_SOURCE" "$CREDENTIAL_PAIR/cert.pem"
+  install -m 0400 -- "$XRDP_KEY_SOURCE" "$CREDENTIAL_PAIR/key.pem"
+  "$BIN_PATH" server -cert "$CREDENTIAL_PAIR/cert.pem" -key "$CREDENTIAL_PAIR/key.pem" \
+    -psk credential-pair-check -print-link 127.0.0.1 >/dev/null ||
+    die "staged xrdp certificate and key do not form a usable pair"
+}
+
+cleanup_xrdp_credentials() {
+  [ -e "$CREDENTIAL_ROOT" ] || return 0
+  check_safe_root_dir "$CREDENTIAL_ROOT"
+  for pair in "$CREDENTIAL_ROOT"/pair.*; do
+    [ -e "$pair" ] || continue
+    [ "$pair" != "$CREDENTIAL_PAIR" ] || continue
+    check_safe_root_dir "$pair"
+    rm -f -- "$pair/cert.pem" "$pair/key.pem"
+    rmdir -- "$pair"
+  done
+  if [ -z "$CREDENTIAL_PAIR" ]; then
+    rmdir -- "$CREDENTIAL_ROOT"
+  fi
+}
+
+# Earlier releases granted ACLs on paths outside the installation. Remove
+# only grants for the retired UID and preserve all other effective masks.
+remove_legacy_grant() {
+  grant_path="$1"
+  [ -e "$grant_path" ] || return 0
+  grant_mode="$(LC_ALL=C ls -ld -- "$grant_path")" || die "cannot inspect $grant_path"
+  case "${grant_mode%% *}" in
+    *+) ;;
+    *) return 0 ;;
+  esac
+  grant_acl="$(getfacl -cpn -- "$grant_path")" || die "cannot inspect legacy ACL on $grant_path"
+  if printf '%s\n' "$grant_acl" | grep -q "^user:$legacy_uid:"; then
+    setfacl -n -x "u:$legacy_uid" -- "$grant_path" || die "cannot revoke legacy ACL on $grant_path"
+  fi
+}
+
+retire_legacy_account() {
+  legacy_uid="$(id -u rdp-broker 2>/dev/null)" || return 0
+  [ "$legacy_uid" != 0 ] || die "refusing to retire UID 0"
+  legacy_record="$(getent passwd rdp-broker)" || die "cannot inspect legacy account"
+  case "${legacy_record##*:}" in
+    */nologin|*/false) ;;
+    *) die "rdp-broker is an interactive account; migrate the old service account first" ;;
+  esac
+
+  if [ "$(id -Gn rdp-broker)" != rdp-broker-retired ]; then
+    if [ -f "$SERVICE_PATH" ]; then
+      systemctl stop rdp-broker-server.service || die "cannot stop old service for identity migration"
+    fi
+    if ! getent group rdp-broker-retired >/dev/null; then
+      groupadd --system rdp-broker-retired
+    fi
+    # Keep the old UID reserved. Moved keys may retain grants that older
+    # releases never recorded and can no longer locate by name.
+    usermod --lock --expiredate 1 --shell /usr/sbin/nologin --gid rdp-broker-retired --groups '' rdp-broker ||
+      die "cannot retire legacy service identity"
+  fi
+  if [ -d /etc/xrdp ]; then
+    check_safe_root_dir /etc/xrdp
+    legacy_key="$(readlink -f /etc/xrdp/key.pem)" || legacy_key=""
+    if [ -n "$legacy_key" ] && [ -f "$legacy_key" ]; then
+      legacy_parent="$(dirname "$legacy_key")"
+      check_safe_root_dir "$legacy_parent"
+      remove_legacy_grant "$legacy_key"
+      remove_legacy_grant "$legacy_parent"
+    fi
+    remove_legacy_grant /etc/xrdp
+  fi
+}
+
+# Bind this installation to the UID it created. Refuse to adopt an existing
+# account merely because its name matches the service unit.
+check_service_identity() {
+  check_safe_root_dir "$CONF_DIR"
+  service_marker="$CONF_DIR/service.uid"
+  [ ! -L "$service_marker" ] && [ -f "$service_marker" ] &&
+    [ "$(stat -c '%u:%a' "$service_marker")" = 0:600 ] &&
+    [ "$(cat "$service_marker")" = "$(id -u rdp-broker-svc)" ] ||
+    die "rdp-broker-svc does not match the UID recorded by this installer"
+  [ "$(id -u rdp-broker-svc)" != 0 ] &&
+    [ "$(id -Gn rdp-broker-svc)" = rdp-broker ] ||
+    die "unexpected service account privileges"
+  account_record="$(getent passwd rdp-broker-svc)" || die "cannot inspect service account"
+  case "${account_record##*:}" in
+    */nologin|*/false) ;;
+    *) die "service account must have a non-login shell" ;;
+  esac
+}
+
 do_uninstall() {
   need_root
   check_safe_root_dir "$(dirname "$SERVICE_PATH")"
   check_safe_root_dir "$(dirname "$BIN_PATH")"
   [ ! -L "$SERVICE_PATH" ] || die "refusing symlink service path: $SERVICE_PATH"
   [ ! -L "$BIN_PATH" ] || die "refusing symlink binary path: $BIN_PATH"
+  retire_legacy_account
   if [ "$PURGE" -eq 1 ]; then
     check_safe_root_dir "$(dirname "$CONF_DIR")"
     check_safe_root_dir "$(dirname "$STATE_DIR")"
     [ ! -L "$CONF_DIR" ] || die "refusing symlink config directory: $CONF_DIR"
     [ ! -L "$STATE_DIR" ] || die "refusing symlink state directory: $STATE_DIR"
   fi
-  if has_cmd systemctl; then
-    systemctl disable --now rdp-broker-server.service >/dev/null 2>&1 || true
+  if [ -f "$SERVICE_PATH" ]; then
+    systemctl disable --now rdp-broker-server.service || die "cannot stop and disable service"
     rm -f "$SERVICE_PATH"
-    systemctl daemon-reload >/dev/null 2>&1 || true
-  else
-    rm -f "$SERVICE_PATH"
+    systemctl daemon-reload
   fi
   rm -f "$BIN_PATH"
+  if [ "$(readlink /usr/local/bin/rdp-broker-server 2>/dev/null || :)" = rdp-broker ]; then
+    rm -f /usr/local/bin/rdp-broker-server
+  fi
+  remove_verifier "$(dirname "$BIN_PATH")"
+  cleanup_xrdp_credentials
   log "Removed $BIN_PATH and $SERVICE_PATH"
   if [ "$PURGE" -eq 1 ]; then
-    rm -rf "$CONF_DIR" "$STATE_DIR"
-    if id rdp-broker >/dev/null 2>&1; then
-      userdel rdp-broker >/dev/null 2>&1 || true
+    if id rdp-broker-svc >/dev/null 2>&1; then
+      check_service_identity
+      userdel rdp-broker-svc || die "cannot remove service account"
     fi
-    log "Purged $CONF_DIR, $STATE_DIR, and rdp-broker user"
+    rm -rf "$CONF_DIR" "$STATE_DIR"
+    log "Purged $CONF_DIR and $STATE_DIR. Any retired legacy UID remains reserved."
   fi
 }
 
+# Edit only the public endpoint of a known installation. Preserve the
+# bind interface, credential generation, admin address and all other flags.
+reconfigure_service() {
+  check_service_identity
+  check_safe_root_dir /etc/systemd/system
+  [ ! -L "$SERVICE_PATH" ] && [ -f "$SERVICE_PATH" ] &&
+    grep -Fq "ExecStart=$BIN_PATH -systemd " "$SERVICE_PATH" &&
+    grep -Fxq 'User=rdp-broker-svc' "$SERVICE_PATH" || die "not a managed service unit"
+  validate_unit_arg "--public-host" "$PUBLIC_HOST" 0
+  old_listen="$(awk '$1=="-listen"{print $2}' "$SERVICE_PATH")"
+  old_admin="$(awk '$1=="-admin"{print $2}' "$SERVICE_PATH")"
+  [ -n "$old_listen" ] || die "missing service listener"
+  listen="${old_listen%:*}:${LISTEN##*:}"
+  capability="$(bind_capability "$PORT_FLOOR" "$listen" "$old_admin")"
+  tmp_unit="$(mktemp "/etc/systemd/system/.rdp-broker-edit.XXXXXX")"
+  backup_unit="$(mktemp "/etc/systemd/system/.rdp-broker-old.XXXXXX")"
+  trap 'rm -f "$tmp_unit" "$backup_unit"' EXIT
+  cp -p "$SERVICE_PATH" "$backup_unit"
+  awk -v addr="$listen" -v host="$PUBLIC_HOST" -v caps="$capability" '
+    $1=="-listen" {print "  -listen " addr " \\"; print "  -public-host " host " \\"; next}
+    $1=="-public-host" {next}
+    /^(AmbientCapabilities|CapabilityBoundingSet)=/ {sub(/=.*/, "=" caps)}
+    {print}
+  ' "$SERVICE_PATH" > "$tmp_unit"
+  chmod 0644 "$tmp_unit"
+  mv -f "$tmp_unit" "$SERVICE_PATH"
+  if systemctl daemon-reload && systemctl enable rdp-broker-server.service &&
+      systemctl restart rdp-broker-server.service; then
+    return 0
+  fi
+  mv -f "$backup_unit" "$SERVICE_PATH"
+  systemctl daemon-reload
+  systemctl restart rdp-broker-server.service
+  die "could not apply settings, restored the previous service"
+}
+
+# Begin installer entry point. Parse the entire body before making changes,
+# including when the script is piped from curl.
+main() {
 while [ "$#" -gt 0 ]; do
   case "$1" in
     --version)
@@ -959,6 +1314,10 @@ while [ "$#" -gt 0 ]; do
       REPO="$2"; shift 2 ;;
     --print-link)
       PRINT_LINK=1; shift ;;
+    --reconfigure)
+      RECONFIGURE=1; shift ;;
+    --migrate)
+      MIGRATE=1; shift ;;
     --uninstall)
       UNINSTALL=1; shift ;;
     --purge)
@@ -970,13 +1329,57 @@ while [ "$#" -gt 0 ]; do
   esac
 done
 
+need_root
+check_safe_root_dir /run
+[ ! -L /run/rdp-broker-install.lock ] || die "unsafe installation lock"
+old_mask="$(umask)"
+umask 077
+exec 9>>/run/rdp-broker-install.lock
+umask "$old_mask"
+chmod 0600 /run/rdp-broker-install.lock
+flock -x 9 || die "cannot acquire installation lock"
 if [ "$UNINSTALL" -eq 1 ]; then
   do_uninstall
   exit 0
 fi
 
-need_root
 has_cmd systemctl || die "systemd (systemctl) is required by install-server.sh"
+if [ "$MIGRATE" -eq 1 ]; then
+  check_safe_root_dir /etc/systemd/system
+  check_safe_root_dir "$CONF_DIR"
+  [ ! -L "$SERVICE_PATH" ] && [ -f "$SERVICE_PATH" ] &&
+    [ "$(stat -c %u "$SERVICE_PATH")" = 0 ] &&
+    grep -Fq 'ExecStart=/usr/local/bin/rdp-broker-server ' "$SERVICE_PATH" &&
+    grep -Fxq 'User=rdp-broker' "$SERVICE_PATH" &&
+    grep -Fq ' -psk-file /etc/rdp-broker/psk ' "$SERVICE_PATH" ||
+    die "cannot migrate an unrecognized service unit"
+  [ -s "$PSK_DEST" ] && [ ! -L "$PSK_DEST" ] || die "missing legacy PSK"
+  [ "$PSK_ARG_SET" = 0 ] && [ -z "$PSK_FILE_SRC" ] && [ -z "${RDP_BROKER_PSK:-}" ] ||
+    die "do not replace the PSK during migration"
+  LISTEN="$(awk '$1=="-listen" {print $2}' "$SERVICE_PATH")"
+  legacy_host="$(awk '$1=="-public-host" {print $2}' "$SERVICE_PATH")"
+  [ -z "$legacy_host" ] || PUBLIC_HOST="$legacy_host"
+  legacy_admin="$(awk '$1=="-admin" {print $2}' "$SERVICE_PATH")"
+  [ -z "$legacy_admin" ] || ADMIN_ADDR="$legacy_admin"
+  FALLBACK="$(awk '$1~/^-fallback=/ {print substr($1,11)}' "$SERVICE_PATH")"
+  if [ -z "$FALLBACK" ]; then
+    NO_DECOY=1
+    [ -s "$STATE_DIR/rdp-broker-cert.pem" ] && [ -s "$STATE_DIR/rdp-broker-key.pem" ] ||
+      die "missing legacy server certificate or key"
+  else
+    grep -Fq ' -cert /etc/xrdp/cert.pem ' "$SERVICE_PATH" &&
+      grep -Fq ' -key /etc/xrdp/key.pem ' "$SERVICE_PATH" || die "custom TLS files require manual migration"
+    XRDP_CERT_SOURCE="$(credential_source /etc/xrdp/cert.pem cert)"
+    XRDP_KEY_SOURCE="$(credential_source /etc/xrdp/key.pem key)"
+  fi
+fi
+if [ "$NO_DECOY" -eq 0 ] && [ "$RECONFIGURE" -eq 0 ]; then
+  systemd_version="$(systemctl --version | awk 'NR == 1 { print $2 }')"
+  case "$systemd_version" in
+    ''|*[!0-9]*) die "cannot determine systemd version for scoped xrdp credentials" ;;
+  esac
+  [ "$systemd_version" -ge 247 ] || die "decoy mode requires systemd 247+ for LoadCredential"
+fi
 ARCH="$(detect_arch)"
 validate_repo "$REPO"
 if [ "$VERSION" != "latest" ]; then
@@ -991,6 +1394,16 @@ validate_unit_arg "--listen" "$LISTEN" 0
 validate_unit_arg "--public-host" "$PUBLIC_HOST" 1
 validate_unit_arg "--fallback" "$FALLBACK_VAL" "$NO_DECOY"
 validate_unit_arg "--admin" "$ADMIN_ADDR" 1
+PORT_FLOOR=1024
+if [ -r /proc/sys/net/ipv4/ip_unprivileged_port_start ]; then
+  read -r PORT_FLOOR < /proc/sys/net/ipv4/ip_unprivileged_port_start
+fi
+BIND_CAPABILITY="$(bind_capability "$PORT_FLOOR" "$LISTEN" "$ADMIN_ADDR")"
+
+if [ "$RECONFIGURE" -eq 1 ]; then
+  reconfigure_service
+  exit 0
+fi
 
 create_safe_root_tmpdir
 trap 'rm -rf "$TMP_DIR" "$TMP_PSK"' EXIT INT TERM
@@ -1001,32 +1414,31 @@ if [ -n "$LOCAL_BIN" ]; then
     *) LOCAL_BIN="$(pwd -P)/$LOCAL_BIN" ;;
   esac
   validate_root_install_binary "$LOCAL_BIN"
-  cp "$LOCAL_BIN" "$TMP_DIR/rdp-broker-server"
+  cp "$LOCAL_BIN" "$TMP_DIR/rdp-broker"
 else
   TAG="$VERSION"
   if [ "$TAG" = "latest" ]; then
     log "Resolving latest release from github.com/$REPO..."
     TAG="$(resolve_latest_tag)"
   fi
-  ASSET="rdp-broker-server-linux-$ARCH"
+  ASSET="rdp-broker-linux-$ARCH"
   BASE_URL="https://github.com/$REPO/releases/download/$TAG"
   log "Downloading $ASSET ($TAG)..."
-  fetch_url "$BASE_URL/$ASSET" "$TMP_DIR/rdp-broker-server" 134217728 300
-  fetch_url "$BASE_URL/SHA256SUMS.txt" "$TMP_DIR/SHA256SUMS.txt" 1048576 60
-  verify_checksum "$TMP_DIR/SHA256SUMS.txt" "$ASSET" "$TMP_DIR/rdp-broker-server"
+  bootstrap_verifier
+  fetch_verified_release "$TMP_DIR/rdp-broker"
 fi
 
-chmod 0755 "$TMP_DIR/rdp-broker-server"
-ver_out="$("$TMP_DIR/rdp-broker-server" -version)" || die "rdp-broker-server -version failed"
+chmod 0755 "$TMP_DIR/rdp-broker"
+ver_out="$("$TMP_DIR/rdp-broker" -version)" || die "rdp-broker -version failed"
 if [ -n "$LOCAL_BIN" ]; then
   case "$ver_out" in
-    "rdp-broker-server "*) ;;
+    "rdp-broker "*) ;;
     *) die "unexpected -version output from $LOCAL_BIN: $ver_out" ;;
   esac
 else
   case "$ver_out" in
-    "rdp-broker-server $TAG "*) ;;
-    *) die "binary version mismatch: expected prefix 'rdp-broker-server $TAG ', got: $ver_out" ;;
+    "rdp-broker $TAG "*) ;;
+    *) die "binary version mismatch: expected prefix 'rdp-broker $TAG ', got: $ver_out" ;;
   esac
 fi
 BIN_DIR="$(dirname "$BIN_PATH")"
@@ -1036,58 +1448,38 @@ if [ -e "$BIN_PATH" ] && [ ! -f "$BIN_PATH" ]; then
   die "binary destination is not a regular file: $BIN_PATH"
 fi
 TMP_BIN="$(umask 022 && mktemp "$BIN_DIR/.rdp-broker-server.tmp.XXXXXX")"
-cp "$TMP_DIR/rdp-broker-server" "$TMP_BIN"
+cp "$TMP_DIR/rdp-broker" "$TMP_BIN"
 chmod 0755 "$TMP_BIN"
 [ ! -L "$BIN_PATH" ] || { rm -f "$TMP_BIN"; die "refusing symlink binary destination: $BIN_PATH"; }
 mv -f "$TMP_BIN" "$BIN_PATH"
+install_verifier "$BIN_DIR"
+record_installation "$BIN_DIR"
 log "Installed $BIN_PATH ($("$BIN_PATH" -version))"
 
-if [ "$NO_DECOY" -eq 0 ]; then
+# A separate UID prevents older, unrecorded xrdp key ACLs (including on
+# rotated or moved keys) from granting authority to the current service.
+retire_legacy_account
+if [ "$NO_DECOY" -eq 0 ] && [ "$MIGRATE" -eq 0 ]; then
   setup_xrdp_decoy
+  XRDP_CERT_SOURCE="$(credential_source /etc/xrdp/cert.pem cert)"
+  XRDP_KEY_SOURCE="$(credential_source /etc/xrdp/key.pem key)"
 fi
-
-if ! id rdp-broker >/dev/null 2>&1; then
-  useradd --system --no-create-home --shell /usr/sbin/nologin rdp-broker
+if ! getent group rdp-broker >/dev/null; then
+  groupadd --system rdp-broker
 fi
-broker_groups="$(id -Gn rdp-broker)"
-case " $broker_groups " in
-  *" ssl-cert "*) has_ssl_cert=1 ;;
-  *) has_ssl_cert=0 ;;
-esac
-USE_SSL_CERT_GROUP=0
-if [ "$NO_DECOY" -eq 0 ]; then
-  XRDP_KEY="/etc/xrdp/key.pem"
-  key_real="$(readlink -f "$XRDP_KEY" 2>/dev/null || printf '%s' "$XRDP_KEY")"
-  key_real_dir="$(dirname "$key_real")"
-  if has_cmd setfacl && has_cmd setpriv &&
-    setfacl -m u:rdp-broker:rx /etc/xrdp &&
-    { [ "$key_real_dir" = "/etc/xrdp" ] || setfacl -m u:rdp-broker:rx "$key_real_dir"; } &&
-    setfacl -m u:rdp-broker:r "$key_real" &&
-    setpriv --reuid rdp-broker --regid rdp-broker --clear-groups test -r "$XRDP_KEY"; then
-    if [ "$has_ssl_cert" -eq 1 ]; then
-      gpasswd -d rdp-broker ssl-cert
-      broker_groups="$(id -Gn rdp-broker)"
-      case " $broker_groups " in
-        *" ssl-cert "*) die "could not remove rdp-broker from ssl-cert after verifying scoped key access" ;;
-      esac
-    fi
-    log "Verified scoped ACL read access to $XRDP_KEY without ssl-cert"
-  elif getent group ssl-cert >/dev/null 2>&1; then
-    if [ "$has_ssl_cert" -eq 0 ]; then
-      usermod -a -G ssl-cert rdp-broker
-    fi
-    USE_SSL_CERT_GROUP=1
-    log "Scoped ACL access to $XRDP_KEY could not be verified. Using ssl-cert group access."
-  else
-    die "scoped ACL access to $XRDP_KEY could not be verified and ssl-cert is unavailable"
-  fi
-elif [ "$has_ssl_cert" -eq 1 ]; then
-  gpasswd -d rdp-broker ssl-cert || die "could not remove legacy rdp-broker ssl-cert membership"
-  broker_groups="$(id -Gn rdp-broker)"
-  case " $broker_groups " in
-    *" ssl-cert "*) die "rdp-broker still belongs to ssl-cert with --no-decoy" ;;
-  esac
-  log "Removed legacy ssl-cert membership from rdp-broker with --no-decoy"
+if ! id rdp-broker-svc >/dev/null 2>&1; then
+  check_safe_root_dir /etc
+  [ -e "$CONF_DIR" ] || mkdir -m 0750 "$CONF_DIR"
+  check_safe_root_dir "$CONF_DIR"
+  [ ! -e "$CONF_DIR/service.uid" ] && [ ! -L "$CONF_DIR/service.uid" ] || die "stale service UID marker"
+  # Use the regular UID allocator, outside the system UID range used by
+  # the former service, even after a previous installer purged its account.
+  useradd --gid rdp-broker --no-create-home --shell /usr/sbin/nologin rdp-broker-svc
+  (umask 077 && set -C && id -u rdp-broker-svc > "$CONF_DIR/service.uid") || die "cannot record new service UID"
+fi
+check_service_identity
+if id rdp-broker >/dev/null 2>&1; then
+  [ "$(id -u rdp-broker-svc)" != "$(id -u rdp-broker)" ] || die "service UID aliases the retired UID"
 fi
 
 check_safe_root_dir /etc
@@ -1103,7 +1495,8 @@ done
 [ ! -L "$CONF_DIR" ] && [ ! -L "$STATE_DIR" ] || die "refusing symlink state/config directory"
 chown root:rdp-broker "$CONF_DIR"
 chmod 0750 "$CONF_DIR"
-chown rdp-broker:rdp-broker "$STATE_DIR"
+# systemd transfers StateDirectory and its existing replay/certificate files
+# to the unit user on start. Leave the old top-level owner intact until then.
 chmod 0750 "$STATE_DIR"
 
 if [ -n "$PSK_FILE_SRC" ]; then
@@ -1127,80 +1520,14 @@ else
   log "Preserving existing PSK at $PSK_DEST"
 fi
 
-SUPP_GROUP_LINE=""
-AFTER_LINE="After=network-online.target"
-CERT_ARGS=""
 if [ "$NO_DECOY" -eq 0 ]; then
-  AFTER_LINE="After=network-online.target xrdp.service"
-  CERT_ARGS="  -cert /etc/xrdp/cert.pem \\
-  -key /etc/xrdp/key.pem \\"
-  if [ "$USE_SSL_CERT_GROUP" -eq 1 ]; then
-    SUPP_GROUP_LINE="SupplementaryGroups=ssl-cert"
-  fi
-fi
-
-PUBLIC_HOST_ARG=""
-if [ -n "$PUBLIC_HOST" ]; then
-  PUBLIC_HOST_ARG="  -public-host $PUBLIC_HOST \\"
+  stage_xrdp_credentials
 fi
 
 check_safe_root_dir /etc/systemd/system
 [ ! -L "$SERVICE_PATH" ] || die "refusing symlink service file: $SERVICE_PATH"
 TMP_SVC="$(umask 022 && mktemp "${SERVICE_PATH}.tmp.XXXXXX")" # check:allow-bare-mktemp ($SERVICE_PATH is rooted under /etc/systemd/system)
-{
-  printf '[Unit]\n'
-  printf 'Description=rdp-broker server\n'
-  printf '%s\n' "$AFTER_LINE"
-  printf 'Wants=network-online.target\n\n'
-  printf '[Service]\n'
-  printf 'Type=simple\n'
-  printf 'User=rdp-broker\n'
-  printf 'Group=rdp-broker\n'
-  if [ -n "$SUPP_GROUP_LINE" ]; then
-    printf '%s\n' "$SUPP_GROUP_LINE"
-  fi
-  printf 'WorkingDirectory=%s\n' "$STATE_DIR"
-  printf 'StateDirectory=rdp-broker\n'
-  printf 'StateDirectoryMode=0750\n'
-  printf 'UMask=0077\n'
-  printf 'EnvironmentFile=-%s/server.env\n' "$CONF_DIR"
-  printf 'ExecStart=%s \\\n' "$BIN_PATH"
-  printf '  -listen %s \\\n' "$LISTEN"
-  if [ -n "$PUBLIC_HOST_ARG" ]; then
-    printf '%s\n' "$PUBLIC_HOST_ARG"
-  fi
-  printf '  -fallback=%s \\\n' "$FALLBACK_VAL"
-  if [ -n "$CERT_ARGS" ]; then
-    printf '%s\n' "$CERT_ARGS"
-  fi
-  printf '  -psk-file %s \\\n' "$PSK_DEST"
-  if [ -n "$ADMIN_ADDR" ]; then
-    printf '  -replay-file %s \\\n' "$REPLAY_PATH"
-    printf '  -admin %s \\\n' "$ADMIN_ADDR"
-    printf '  -state-file %s\n' "$STATE_FILE"
-  else
-    printf '  -replay-file %s\n' "$REPLAY_PATH"
-  fi
-  printf 'Restart=on-failure\n'
-  printf 'RestartSec=5s\n'
-  printf 'AmbientCapabilities=CAP_NET_BIND_SERVICE\n'
-  printf 'CapabilityBoundingSet=CAP_NET_BIND_SERVICE\n'
-  printf 'NoNewPrivileges=true\n'
-  printf 'ProtectSystem=strict\n'
-  printf 'ProtectHome=true\n'
-  printf 'PrivateTmp=true\n'
-  printf 'PrivateDevices=true\n'
-  printf 'ProtectKernelTunables=true\n'
-  printf 'ProtectKernelModules=true\n'
-  printf 'ProtectControlGroups=true\n'
-  printf 'RestrictNamespaces=true\n'
-  printf 'RestrictSUIDSGID=true\n'
-  printf 'LockPersonality=true\n'
-  printf 'MemoryDenyWriteExecute=true\n'
-  printf 'RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK\n\n'
-  printf '[Install]\n'
-  printf 'WantedBy=multi-user.target\n'
-} > "$TMP_SVC"
+render_service_unit > "$TMP_SVC"
 chmod 0644 "$TMP_SVC"
 [ ! -L "$SERVICE_PATH" ] || { rm -f "$TMP_SVC"; die "refusing symlink service file: $SERVICE_PATH"; }
 mv -f "$TMP_SVC" "$SERVICE_PATH"
@@ -1208,6 +1535,15 @@ mv -f "$TMP_SVC" "$SERVICE_PATH"
 systemctl daemon-reload
 systemctl enable rdp-broker-server.service >/dev/null
 systemctl restart rdp-broker-server.service
+cleanup_xrdp_credentials
+if [ "$MIGRATE" -eq 1 ]; then
+  legacy_bin="/usr/local/bin/rdp-broker-server"
+  if [ -e "$legacy_bin" ] && [ ! -L "$legacy_bin" ]; then
+    validate_root_install_binary "$legacy_bin"
+    mv -f "$legacy_bin" "$TMP_DIR/previous-server"
+    ln -s rdp-broker "$legacy_bin"
+  fi
+fi
 log "rdp-broker-server.service is running (listen=$LISTEN)"
 
 PRINT_HOST="$PUBLIC_HOST"
@@ -1215,10 +1551,10 @@ if [ -z "$PRINT_HOST" ] && has_cmd ip; then
   PRINT_HOST="$(ip -4 route get 1.1.1.1 2>/dev/null | awk '{for (i=1;i<=NF;i++) if ($i=="src") {print $(i+1); exit}}' || true)"
 fi
 
-if [ "$PRINT_LINK" -eq 1 ] || [ -t 1 ]; then
+if [ "$PRINT_LINK" -eq 1 ]; then
   if [ -n "$PRINT_HOST" ]; then
     if [ "$NO_DECOY" -eq 0 ]; then
-      LINK="$(su -s /bin/sh rdp-broker -c 'exec "$1" -listen "$2" -cert "$3" -key "$4" -psk-file "$5" -print-link "$6"' -- _ "$BIN_PATH" "$LISTEN" /etc/xrdp/cert.pem /etc/xrdp/key.pem "$PSK_DEST" "$PRINT_HOST" 2>/dev/null || true)"
+      LINK="$(su -g rdp-broker -s /bin/sh root -c 'exec "$1" -listen "$2" -cert "$3" -key "$4" -psk-file "$5" -print-link "$6"' -- _ "$BIN_PATH" "$LISTEN" "$CREDENTIAL_PAIR/cert.pem" "$CREDENTIAL_PAIR/key.pem" "$PSK_DEST" "$PRINT_HOST" 2>/dev/null || true)"
     else
       i=0
       while [ "$i" -lt 20 ] && { [ ! -s "$STATE_DIR/rdp-broker-cert.pem" ] || [ ! -s "$STATE_DIR/rdp-broker-key.pem" ]; }; do
@@ -1226,7 +1562,7 @@ if [ "$PRINT_LINK" -eq 1 ] || [ -t 1 ]; then
         i=$((i + 1))
       done
       if [ -s "$STATE_DIR/rdp-broker-cert.pem" ] && [ -s "$STATE_DIR/rdp-broker-key.pem" ]; then
-        LINK="$(su -s /bin/sh rdp-broker -c 'exec "$1" -listen "$2" -cert "$3" -key "$4" -psk-file "$5" -print-link "$6"' -- _ "$BIN_PATH" "$LISTEN" "$STATE_DIR/rdp-broker-cert.pem" "$STATE_DIR/rdp-broker-key.pem" "$PSK_DEST" "$PRINT_HOST" 2>/dev/null || true)"
+        LINK="$(su -s /bin/sh rdp-broker-svc -c 'exec "$1" -listen "$2" -cert "$3" -key "$4" -psk-file "$5" -print-link "$6"' -- _ "$BIN_PATH" "$LISTEN" "$STATE_DIR/rdp-broker-cert.pem" "$STATE_DIR/rdp-broker-key.pem" "$PSK_DEST" "$PRINT_HOST" 2>/dev/null || true)"
       else
         LINK=""
       fi
@@ -1236,18 +1572,13 @@ if [ "$PRINT_LINK" -eq 1 ] || [ -t 1 ]; then
     fi
   fi
 else
-  log "Connection link suppressed in non-interactive stdout (pass --print-link to print)."
-  if [ "$NO_DECOY" -eq 0 ]; then
-    printf 'To print client connection link:\n  sudo -u rdp-broker %s -listen %s -cert /etc/xrdp/cert.pem -key /etc/xrdp/key.pem -psk-file %s -print-link %s\n\n' \
-      "$BIN_PATH" "$LISTEN" "$PSK_DEST" "${PRINT_HOST:-<public-host>}"
-  else
-    printf 'To print client connection link:\n  sudo -u rdp-broker %s -listen %s -cert %s/rdp-broker-cert.pem -key %s/rdp-broker-key.pem -psk-file %s -print-link %s\n\n' \
-      "$BIN_PATH" "$LISTEN" "$STATE_DIR" "$STATE_DIR" "$PSK_DEST" "${PRINT_HOST:-<public-host>}"
-  fi
+  log "Connection link suppressed. Use the dashboard to copy it."
 fi
 
-printf 'Useful commands:\n'
-printf '  sudo systemctl status rdp-broker-server\n'
 if [ -n "$ADMIN_ADDR" ]; then
-  printf '  sudo -u rdp-broker rdp-broker-server -attach -state-file %s\n' "$STATE_FILE"
+  printf '\nOpen the dashboard: rdp-broker\n'
+  printf 'Press c to copy the link, u to update, or q to detach.\n'
 fi
+}
+
+main "$@" </dev/null

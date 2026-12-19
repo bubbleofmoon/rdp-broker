@@ -138,7 +138,7 @@ func (u *Updater) verifyStagedBinary(ctx context.Context, tmpPath, expectedVersi
 		}
 		return fmt.Errorf("%w: %v (%s)", ErrSanityCheckFailed, err, detail)
 	}
-	wantBin := "rdp-broker-" + string(u.opts.Role)
+	wantBin := u.opts.Role.BinaryName()
 	return verifyBinaryVersion(string(out), wantBin, expectedVersion)
 }
 
@@ -168,7 +168,7 @@ func (u *Updater) probeTargetVersion(ctx context.Context, targetPath string) (st
 		}
 		return "", false, fmt.Errorf("probe installed target %s -version: %w", targetPath, err)
 	}
-	wantBin := "rdp-broker-" + string(u.opts.Role)
+	wantBin := u.opts.Role.BinaryName()
 	verStr, _, _, ok := version.Parse(string(out), wantBin)
 	if !ok {
 		return "", false, fmt.Errorf("probe installed target %s -version: unexpected output %q", targetPath, strings.TrimSpace(string(out)))
@@ -186,6 +186,33 @@ func verifyBinaryVersion(output, expectedBinary, expectedVersion string) error {
 	ver, _, _, ok := version.Parse(output, expectedBinary)
 	if !ok || ver != expectedVersion {
 		return fmt.Errorf("%w: unexpected -version output %q (want canonical %s %s (commit ..., built ...))", ErrSanityCheckFailed, strings.TrimSpace(output), expectedBinary, expectedVersion)
+	}
+	return nil
+}
+
+// Keep the previous inode reachable without ever removing the executable
+// from its installed path. A rejected reload restores it for future starts.
+func swapAndActivate(tmpPath, targetPath string, activate func() error) error {
+	backup := tmpPath + ".previous"
+	if err := os.Link(targetPath, backup); err != nil {
+		return fmt.Errorf("save previous server binary: %w", err)
+	}
+	if err := os.Rename(tmpPath, targetPath); err != nil {
+		_ = os.Remove(backup)
+		return fmt.Errorf("install new server binary: %w", err)
+	}
+	err := securefile.SyncDir(filepath.Dir(targetPath))
+	if err == nil {
+		err = activate()
+	}
+	if err != nil {
+		if restoreErr := securefile.ReplaceFileDurable(backup, targetPath); restoreErr != nil {
+			return fmt.Errorf("activate: %w, restore %s from %s failed: %v", err, targetPath, backup, restoreErr)
+		}
+		return fmt.Errorf("previous binary restored: %w", err)
+	}
+	if err := os.Remove(backup); err != nil {
+		return fmt.Errorf("service updated, remove backup %s: %w", backup, err)
 	}
 	return nil
 }

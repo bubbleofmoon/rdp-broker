@@ -75,6 +75,33 @@ func ValidateSafeTargetFile(path string) error {
 	return validateSafeTargetFileOS(rawPath)
 }
 
+// ValidateExecutablePath resolves an existing regular file for persistent
+// service registration. Its contents and resolved path must be protected
+// against replacement by other users.
+func ValidateExecutablePath(path string) (string, error) {
+	if _, err := ValidateRegistrationDir(filepath.Dir(path)); err != nil {
+		return "", err
+	}
+	resolved, err := filepath.EvalSymlinks(path)
+	if err != nil {
+		return "", err
+	}
+	dir, err := ValidateRegistrationDir(filepath.Dir(resolved))
+	if err != nil {
+		return "", err
+	}
+	target := filepath.Join(dir, filepath.Base(resolved))
+	if err := validateSafeTargetFileOS(target); err != nil {
+		return "", err
+	}
+	if _, exists, err := StatRegularFileNoFollow(target); err != nil {
+		return "", err
+	} else if !exists {
+		return "", os.ErrNotExist
+	}
+	return target, nil
+}
+
 // RawParentDir returns the raw parent directory of path without cleaning or
 // resolving intermediate symlinks/junctions before "..".
 func RawParentDir(path string) string {

@@ -14,12 +14,13 @@ import (
 	"testing"
 	"unsafe"
 
+	"github.com/bubbleofmoon/rdp-broker/internal/e2e/testutil"
 	"github.com/bubbleofmoon/rdp-broker/internal/securefile"
 	"golang.org/x/sys/windows"
 )
 
 func TestWindowsUpdaterRejectsWritableTempExecutableAndPreservesSharedReadDACL(t *testing.T) {
-	t.Parallel()
+	testutil.InstallTestCLI(t)
 
 	// 1. Executable with inherited extra-SID write ACE in %TEMP% must fail ValidateSafeTargetFile.
 	tu, err := windows.GetCurrentProcessToken().GetTokenUser()
@@ -112,10 +113,12 @@ func TestWindowsUpdaterRejectsWritableTempExecutableAndPreservesSharedReadDACL(t
 			"tag_name": "v2.0.0",
 			"assets": []map[string]any{
 				{"name": "SHA256SUMS.txt", "browser_download_url": baseURL + "/download/SHA256SUMS.txt"},
+				{"name": "SHA256SUMS.txt.sigstore.json", "browser_download_url": baseURL + "/download/SHA256SUMS.txt.sigstore.json"},
 				{"name": assetName, "browser_download_url": baseURL + "/download/" + assetName},
 			},
 		})
 	})
+	mux.HandleFunc("/download/SHA256SUMS.txt.sigstore.json", testutil.ServeTestBundle)
 	mux.HandleFunc("/download/SHA256SUMS.txt", func(w http.ResponseWriter, r *http.Request) {
 		fmt.Fprintf(w, "%s  %s\n", sha256Hex(newBytes), assetName)
 	})

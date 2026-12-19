@@ -12,11 +12,13 @@ import (
 	"testing"
 
 	"github.com/bubbleofmoon/rdp-broker/internal/autostart"
+	"github.com/bubbleofmoon/rdp-broker/internal/e2e/testutil"
 	"github.com/bubbleofmoon/rdp-broker/internal/proto"
 	"github.com/bubbleofmoon/rdp-broker/internal/securefile"
 )
 
 const (
+	testTaskSID             = "S-1-5-21-101-202-303-1001"
 	testSampleLink          = "rdpbroker://secretpsk@203.0.113.10:3389?pin=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
 	testSampleLinkWithLabel = testSampleLink + "#prod"
 	testOtherLink           = "rdpbroker://otherpsk@203.0.113.20:3389?pin=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
@@ -158,13 +160,13 @@ func TestLinkFileResolutionPolicy(t *testing.T) {
 
 	t.Run("explicit_link_file_ignores_default_and_never_overwrites", func(t *testing.T) {
 		t.Parallel()
-		tmp := t.TempDir()
+		tmp := testutil.ExecutableDir(t)
 		home := filepath.Join(tmp, "home")
 		cfgDir := filepath.Join(tmp, "cfg")
 		mgr := autostart.New(autostart.Options{
 			OS:        "linux",
 			Runner:    &fakeRunner{},
-			ExecPath:  filepath.Join(tmp, "rdp-broker-client"),
+			ExecPath:  writeTestExecutable(t, filepath.Join(tmp, "rdp-broker-client")),
 			HomeDir:   home,
 			ConfigDir: cfgDir,
 			UID:       "1000",
@@ -208,11 +210,11 @@ func TestLinkFileResolutionPolicy(t *testing.T) {
 
 	t.Run("matching_existing_link_ignoring_label_reuses_without_save", func(t *testing.T) {
 		t.Parallel()
-		tmp := t.TempDir()
+		tmp := testutil.ExecutableDir(t)
 		mgr := autostart.New(autostart.Options{
 			OS:        "linux",
 			Runner:    &fakeRunner{},
-			ExecPath:  filepath.Join(tmp, "rdp-broker-client"),
+			ExecPath:  writeTestExecutable(t, filepath.Join(tmp, "rdp-broker-client")),
 			HomeDir:   filepath.Join(tmp, "home"),
 			ConfigDir: filepath.Join(tmp, "cfg"),
 			UID:       "1000",
@@ -252,11 +254,11 @@ func TestLinkFileResolutionPolicy(t *testing.T) {
 
 	t.Run("mismatching_or_missing_canonical_link_respects_allow_save", func(t *testing.T) {
 		t.Parallel()
-		tmp := t.TempDir()
+		tmp := testutil.ExecutableDir(t)
 		mgr := autostart.New(autostart.Options{
 			OS:        "linux",
 			Runner:    &fakeRunner{},
-			ExecPath:  filepath.Join(tmp, "rdp-broker-client"),
+			ExecPath:  writeTestExecutable(t, filepath.Join(tmp, "rdp-broker-client")),
 			HomeDir:   filepath.Join(tmp, "home"),
 			ConfigDir: filepath.Join(tmp, "cfg"),
 			UID:       "1000",
@@ -324,11 +326,11 @@ func TestLinkFileResolutionPolicy(t *testing.T) {
 
 	t.Run("missing_canonical_and_missing_disk_reports_actionable_hint_and_blocked_reason", func(t *testing.T) {
 		t.Parallel()
-		tmp := t.TempDir()
+		tmp := testutil.ExecutableDir(t)
 		mgr := autostart.New(autostart.Options{
 			OS:        "linux",
 			Runner:    &fakeRunner{},
-			ExecPath:  filepath.Join(tmp, "rdp-broker-client"),
+			ExecPath:  writeTestExecutable(t, filepath.Join(tmp, "rdp-broker-client")),
 			HomeDir:   filepath.Join(tmp, "home"),
 			ConfigDir: filepath.Join(tmp, "cfg"),
 			UID:       "1000",
@@ -361,12 +363,12 @@ func TestLinkFileResolutionPolicy(t *testing.T) {
 
 	t.Run("insecure_and_non_loopback_blocked_in_status_and_rejected_in_enable", func(t *testing.T) {
 		t.Parallel()
-		tmp := t.TempDir()
+		tmp := testutil.ExecutableDir(t)
 		runner := &fakeRunner{}
 		mgr := autostart.New(autostart.Options{
 			OS:        "linux",
 			Runner:    runner,
-			ExecPath:  filepath.Join(tmp, "rdp-broker-client"),
+			ExecPath:  writeTestExecutable(t, filepath.Join(tmp, "rdp-broker-client")),
 			HomeDir:   filepath.Join(tmp, "home"),
 			ConfigDir: filepath.Join(tmp, "cfg"),
 			UID:       "1000",
@@ -397,7 +399,7 @@ func TestLinkFileResolutionPolicy(t *testing.T) {
 
 	t.Run("blocked_reason_sanitizes_terminal_controls", func(t *testing.T) {
 		t.Parallel()
-		tmp := t.TempDir()
+		tmp := testutil.ExecutableDir(t)
 		dirtyCfgDir := filepath.Join(tmp, "cfg-\x1b[31mred")
 		mgr := autostart.New(autostart.Options{
 			OS: "windows",
@@ -406,7 +408,7 @@ func TestLinkFileResolutionPolicy(t *testing.T) {
 					return autostart.CommandResult{ExitCode: 1}
 				},
 			},
-			ExecPath: filepath.Join(tmp, "rdp-broker-client.exe"),
+			ExecPath: writeTestExecutable(t, filepath.Join(tmp, "rdp-broker-client.exe")),
 			UserConfigDir: func() (string, error) {
 				return dirtyCfgDir, nil
 			},
@@ -444,7 +446,7 @@ func TestLinkFileResolutionPolicy(t *testing.T) {
 					return autostart.CommandResult{ExitCode: 1}
 				},
 			},
-			ExecPath: filepath.Join(tmp, "rdp-broker-client.exe"),
+			ExecPath: writeTestExecutable(t, filepath.Join(tmp, "rdp-broker-client.exe")),
 			UserConfigDir: func() (string, error) {
 				calls++
 				if calls == 1 {
@@ -514,14 +516,14 @@ func TestSaveAndFindLinkFile(t *testing.T) {
 func TestLinkFileSecurityChecksOnReadAndWrite(t *testing.T) {
 	t.Parallel()
 
-	tmp := t.TempDir()
+	tmp := testutil.ExecutableDir(t)
 	runner := &fakeRunner{}
 	home := filepath.Join(tmp, "home")
 	cfgDir := filepath.Join(tmp, "cfg")
 	mgr := autostart.New(autostart.Options{
 		OS:            "linux",
 		Runner:        runner,
-		ExecPath:      filepath.Join(tmp, "rdp-broker-client"),
+		ExecPath:      writeTestExecutable(t, filepath.Join(tmp, "rdp-broker-client")),
 		HomeDir:       home,
 		ConfigDir:     cfgDir,
 		UID:           "1000",
@@ -758,10 +760,13 @@ func TestAdaptersLifecycle(t *testing.T) {
 				if !strings.Contains(capturedXML, "-daemon -link-file "+linkPath+" -socks 127.0.0.1:1080") {
 					t.Fatalf("Task XML missing daemon args for %q:\n%s", linkPath, capturedXML)
 				}
-				for _, want := range []string{"<LogonTrigger>", "<Hidden>true</Hidden>"} {
+				for _, want := range []string{"<LogonTrigger>", "<Hidden>false</Hidden>", "<LogonType>InteractiveToken</LogonType>", "<RunLevel>LeastPrivilege</RunLevel>"} {
 					if !strings.Contains(capturedXML, want) {
 						t.Fatalf("Task XML missing %q:\n%s", want, capturedXML)
 					}
+				}
+				if strings.Count(capturedXML, "<UserId>"+testTaskSID+"</UserId>") != 2 {
+					t.Fatal("both the trigger and principal must specify the user's SID")
 				}
 				if strings.Contains(capturedXML, "secretpsk") || strings.Contains(capturedXML, "rdpbroker://") {
 					t.Fatalf("Task XML must not contain PSK or link URI:\n%s", capturedXML)
@@ -775,10 +780,10 @@ func TestAdaptersLifecycle(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 
-			tmp := t.TempDir()
+			tmp := testutil.ExecutableDir(t)
 			home := filepath.Join(tmp, "home")
 			cfgDir := filepath.Join(tmp, "cfg")
-			exePath := filepath.Join(tmp, "rdp-broker-client"+tc.exeSuffix)
+			exePath := writeTestExecutable(t, filepath.Join(tmp, "rdp-broker-client"+tc.exeSuffix))
 
 			var unitEnabled bool
 			var taskCreated bool
@@ -817,7 +822,10 @@ func TestAdaptersLifecycle(t *testing.T) {
 										if err != nil {
 											return autostart.CommandResult{ExitCode: 1, Err: err}
 										}
-										capturedXML = string(raw)
+										capturedXML, err = testutil.TaskXML(raw)
+										if err != nil {
+											t.Fatal(err)
+										}
 									}
 								}
 								taskCreated = true
@@ -832,13 +840,17 @@ func TestAdaptersLifecycle(t *testing.T) {
 				},
 			}
 
+			uid := "501"
+			if tc.goos == "windows" {
+				uid = testTaskSID
+			}
 			mgr := autostart.New(autostart.Options{
 				OS:            tc.goos,
 				Runner:        runner,
 				ExecPath:      exePath,
 				HomeDir:       home,
 				ConfigDir:     cfgDir,
-				UID:           "501",
+				UID:           uid,
 				Getenv:        func(string) string { return "" },
 				UserConfigDir: func() (string, error) { return cfgDir, nil },
 				GetUID:        func() int { return 501 },
@@ -964,14 +976,14 @@ func TestAdaptersLifecycle(t *testing.T) {
 		ctx := context.Background()
 
 		// launchd: XML-escapes '&' and emits -socks-allow-non-loopback.
-		tmpDarwin := t.TempDir()
+		tmpDarwin := testutil.ExecutableDir(t)
 		homeDarwin := filepath.Join(tmpDarwin, "home")
 		exeDarwin := filepath.Join(tmpDarwin, "Rdp & Broker", "rdp-broker-client")
 		linkDarwin := filepath.Join(tmpDarwin, "My Config & Link", "client.link")
 		mgrDarwin := autostart.New(autostart.Options{
 			OS:        "darwin",
 			Runner:    &fakeRunner{},
-			ExecPath:  exeDarwin,
+			ExecPath:  writeTestExecutable(t, exeDarwin),
 			HomeDir:   homeDarwin,
 			ConfigDir: filepath.Join(tmpDarwin, "cfg"),
 			UID:       "501",
@@ -1005,12 +1017,12 @@ func TestAdaptersLifecycle(t *testing.T) {
 
 		// systemd: escapes embedded quotes in ExecPath/LinkFilePath and emits -socks-allow-non-loopback.
 		if runtime.GOOS != "windows" { // Windows paths forbid '"'
-			tmpLinux := t.TempDir()
+			tmpLinux := testutil.ExecutableDir(t)
 			exeLinux := filepath.Join(tmpLinux, `rdp "broker"`, "rdp-broker-client")
 			mgrLinux := autostart.New(autostart.Options{
 				OS:        "linux",
 				Runner:    &fakeRunner{},
-				ExecPath:  exeLinux,
+				ExecPath:  writeTestExecutable(t, exeLinux),
 				HomeDir:   filepath.Join(tmpLinux, "home"),
 				ConfigDir: filepath.Join(tmpLinux, "cfg"),
 				UID:       "1000",
@@ -1038,7 +1050,7 @@ func TestAdaptersLifecycle(t *testing.T) {
 		}
 
 		// schtasks: XML-escapes '&', quotes spaces in paths, emits opt-in flag, and rejects '"' in paths.
-		tmpWin := t.TempDir()
+		tmpWin := testutil.ExecutableDir(t)
 		var capturedXML string
 		winRunner := &fakeRunner{
 			handler: func(name string, args []string) autostart.CommandResult {
@@ -1049,7 +1061,10 @@ func TestAdaptersLifecycle(t *testing.T) {
 							if err != nil {
 								return autostart.CommandResult{ExitCode: 1, Err: err}
 							}
-							capturedXML = string(raw)
+							capturedXML, err = testutil.TaskXML(raw)
+							if err != nil {
+								t.Fatal(err)
+							}
 						}
 					}
 				}
@@ -1060,8 +1075,9 @@ func TestAdaptersLifecycle(t *testing.T) {
 		linkWin := filepath.Join(tmpWin, "Alice & Bob", "client.link")
 		mgrWin := autostart.New(autostart.Options{
 			OS:        "windows",
+			UID:       testTaskSID,
 			Runner:    winRunner,
-			ExecPath:  exeWin,
+			ExecPath:  writeTestExecutable(t, exeWin),
 			HomeDir:   tmpWin,
 			ConfigDir: filepath.Join(tmpWin, "cfg"),
 		})
@@ -1087,6 +1103,7 @@ func TestAdaptersLifecycle(t *testing.T) {
 
 		badWinMgr := autostart.New(autostart.Options{
 			OS:        "windows",
+			UID:       testTaskSID,
 			Runner:    winRunner,
 			ExecPath:  filepath.Join(tmpWin, `bad"exe`),
 			HomeDir:   tmpWin,
@@ -1103,12 +1120,12 @@ func TestAdaptersLifecycle(t *testing.T) {
 	t.Run("unsupported_platform", func(t *testing.T) {
 		t.Parallel()
 
-		tmp := t.TempDir()
+		tmp := testutil.ExecutableDir(t)
 		runner := &fakeRunner{}
 		mgr := autostart.New(autostart.Options{
 			OS:            "plan9",
 			Runner:        runner,
-			ExecPath:      filepath.Join(tmp, "rdp-broker-client"),
+			ExecPath:      writeTestExecutable(t, filepath.Join(tmp, "rdp-broker-client")),
 			HomeDir:       tmp,
 			Getenv:        func(string) string { return "" },
 			UserConfigDir: func() (string, error) { return tmp, nil },
@@ -1156,7 +1173,7 @@ func TestAdapterHostPathPolicyAndFallbacks(t *testing.T) {
 	t.Run("linux_xdg_and_systemctl_missing_wants_fallback", func(t *testing.T) {
 		t.Parallel()
 
-		tmp := t.TempDir()
+		tmp := testutil.ExecutableDir(t)
 		home := filepath.Join(tmp, "home")
 		xdg := filepath.Join(tmp, "xdg")
 
@@ -1171,7 +1188,7 @@ func TestAdapterHostPathPolicyAndFallbacks(t *testing.T) {
 		mgrXDG := autostart.New(autostart.Options{
 			OS:       "linux",
 			Runner:   runner,
-			ExecPath: filepath.Join(tmp, "rdp-broker-client"),
+			ExecPath: writeTestExecutable(t, filepath.Join(tmp, "rdp-broker-client")),
 			HomeDir:  home,
 			Getenv: func(k string) string {
 				if k == "XDG_CONFIG_HOME" {
@@ -1225,7 +1242,7 @@ func TestAdapterHostPathPolicyAndFallbacks(t *testing.T) {
 		mgrHome := autostart.New(autostart.Options{
 			OS:            "linux",
 			Runner:        &fakeRunner{},
-			ExecPath:      filepath.Join(tmp, "rdp-broker-client"),
+			ExecPath:      writeTestExecutable(t, filepath.Join(tmp, "rdp-broker-client")),
 			HomeDir:       home,
 			Getenv:        func(string) string { return "" },
 			UserConfigDir: func() (string, error) { return filepath.Join(tmp, "unused"), nil },
@@ -1244,7 +1261,7 @@ func TestAdapterHostPathPolicyAndFallbacks(t *testing.T) {
 	t.Run("darwin_alternate_link_path_and_uid_fallback", func(t *testing.T) {
 		t.Parallel()
 
-		tmp := t.TempDir()
+		tmp := testutil.ExecutableDir(t)
 		home := filepath.Join(tmp, "home")
 		appSupport := filepath.Join(home, "Library", "Application Support")
 		runner := &fakeRunner{}
@@ -1252,7 +1269,7 @@ func TestAdapterHostPathPolicyAndFallbacks(t *testing.T) {
 		mgr := autostart.New(autostart.Options{
 			OS:            "darwin",
 			Runner:        runner,
-			ExecPath:      filepath.Join(tmp, "rdp-broker-client"),
+			ExecPath:      writeTestExecutable(t, filepath.Join(tmp, "rdp-broker-client")),
 			HomeDir:       home,
 			Getenv:        func(string) string { return "" },
 			UserConfigDir: func() (string, error) { return appSupport, nil },
@@ -1279,7 +1296,7 @@ func TestAdapterHostPathPolicyAndFallbacks(t *testing.T) {
 		mgrExplicit := autostart.New(autostart.Options{
 			OS:            "darwin",
 			Runner:        &fakeRunner{},
-			ExecPath:      filepath.Join(tmp, "rdp-broker-client"),
+			ExecPath:      writeTestExecutable(t, filepath.Join(tmp, "rdp-broker-client")),
 			HomeDir:       home,
 			ConfigDir:     filepath.Join(tmp, "explicit-cfg"),
 			Getenv:        func(string) string { return "" },
@@ -1305,7 +1322,7 @@ func TestAdapterHostPathPolicyAndFallbacks(t *testing.T) {
 	t.Run("windows_user_config_dir_and_disabled_xml", func(t *testing.T) {
 		t.Parallel()
 
-		tmp := t.TempDir()
+		tmp := testutil.ExecutableDir(t)
 		appData := filepath.Join(tmp, "AppData", "Roaming")
 		runner := &fakeRunner{
 			handler: func(name string, args []string) autostart.CommandResult {
@@ -1319,7 +1336,7 @@ func TestAdapterHostPathPolicyAndFallbacks(t *testing.T) {
 		mgr := autostart.New(autostart.Options{
 			OS:            "windows",
 			Runner:        runner,
-			ExecPath:      filepath.Join(tmp, "rdp-broker-client.exe"),
+			ExecPath:      writeTestExecutable(t, filepath.Join(tmp, "rdp-broker-client.exe")),
 			HomeDir:       tmp,
 			Getenv:        func(string) string { return "" },
 			UserConfigDir: func() (string, error) { return appData, nil },
@@ -1364,13 +1381,13 @@ func TestDefaultAndExplicitLinkErrorsPreserved(t *testing.T) {
 
 	newTestMgr := func(t *testing.T) (*autostart.Manager, string) {
 		t.Helper()
-		tmp := t.TempDir()
+		tmp := testutil.ExecutableDir(t)
 		home := filepath.Join(tmp, "home")
 		cfgDir := filepath.Join(tmp, "cfg")
 		mgr := autostart.New(autostart.Options{
 			OS:            "linux",
 			Runner:        &fakeRunner{},
-			ExecPath:      filepath.Join(tmp, "rdp-broker-client"),
+			ExecPath:      writeTestExecutable(t, filepath.Join(tmp, "rdp-broker-client")),
 			HomeDir:       home,
 			ConfigDir:     cfgDir,
 			UID:           "1000",
@@ -1584,11 +1601,11 @@ func TestDefaultAndExplicitLinkErrorsPreserved(t *testing.T) {
 func TestMalformedLinkErrorsRedactPSK(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
-	tmp := t.TempDir()
+	tmp := testutil.ExecutableDir(t)
 	mgr := autostart.New(autostart.Options{
 		OS:        "linux",
 		Runner:    &fakeRunner{},
-		ExecPath:  filepath.Join(tmp, "rdp-broker-client"),
+		ExecPath:  writeTestExecutable(t, filepath.Join(tmp, "rdp-broker-client")),
 		HomeDir:   filepath.Join(tmp, "home"),
 		ConfigDir: filepath.Join(tmp, "cfg"),
 		UID:       "1000",
@@ -1682,12 +1699,12 @@ func TestModeSaveLinkAndModeStartAcrossBackends(t *testing.T) {
 	ctx := context.Background()
 
 	t.Run("save_link_writes_file_without_touching_service", func(t *testing.T) {
-		tmp := t.TempDir()
+		tmp := testutil.ExecutableDir(t)
 		runner := &fakeRunner{}
 		mgr := autostart.New(autostart.Options{
 			OS:            "linux",
 			Runner:        runner,
-			ExecPath:      filepath.Join(tmp, "rdp-broker-client"),
+			ExecPath:      writeTestExecutable(t, filepath.Join(tmp, "rdp-broker-client")),
 			HomeDir:       filepath.Join(tmp, "home"),
 			ConfigDir:     filepath.Join(tmp, "cfg"),
 			Getenv:        func(string) string { return "" },
@@ -1732,7 +1749,7 @@ func TestModeSaveLinkAndModeStartAcrossBackends(t *testing.T) {
 	})
 
 	t.Run("start_systemd_restart", func(t *testing.T) {
-		tmp := t.TempDir()
+		tmp := testutil.ExecutableDir(t)
 		runner := &fakeRunner{}
 		exe := filepath.Join(tmp, "rdp-broker-client")
 		if err := os.WriteFile(exe, []byte("bin"), 0o700); err != nil {
@@ -1781,7 +1798,7 @@ func TestModeSaveLinkAndModeStartAcrossBackends(t *testing.T) {
 	})
 
 	t.Run("start_launchd_bootout_bootstrap", func(t *testing.T) {
-		tmp := t.TempDir()
+		tmp := testutil.ExecutableDir(t)
 		runner := &fakeRunner{}
 		exe := filepath.Join(tmp, "rdp-broker-client")
 		if err := os.WriteFile(exe, []byte("bin"), 0o700); err != nil {
@@ -1817,7 +1834,7 @@ func TestModeSaveLinkAndModeStartAcrossBackends(t *testing.T) {
 	})
 
 	t.Run("start_windows_schtasks_run", func(t *testing.T) {
-		tmp := t.TempDir()
+		tmp := testutil.ExecutableDir(t)
 		runner := &fakeRunner{}
 		exe := filepath.Join(tmp, "rdp-broker-client.exe")
 		if err := os.WriteFile(exe, []byte("bin"), 0o700); err != nil {
@@ -1825,6 +1842,7 @@ func TestModeSaveLinkAndModeStartAcrossBackends(t *testing.T) {
 		}
 		mgr := autostart.New(autostart.Options{
 			OS:            "windows",
+			UID:           testTaskSID,
 			Runner:        runner,
 			ExecPath:      exe,
 			HomeDir:       filepath.Join(tmp, "home"),
@@ -1854,12 +1872,12 @@ func TestAutostartHardeningXDGAndSymlinksAndControls(t *testing.T) {
 	ctx := context.Background()
 
 	// 1. Relative XDG_CONFIG_HOME is ignored (falls back to home/.config).
-	tmp := t.TempDir()
+	tmp := testutil.ExecutableDir(t)
 	home := filepath.Join(tmp, "home")
 	mgrRel := autostart.New(autostart.Options{
 		OS:       "linux",
 		Runner:   &fakeRunner{},
-		ExecPath: filepath.Join(tmp, "rdp-broker-client"),
+		ExecPath: writeTestExecutable(t, filepath.Join(tmp, "rdp-broker-client")),
 		HomeDir:  home,
 		Getenv: func(k string) string {
 			if k == "XDG_CONFIG_HOME" {
@@ -1942,5 +1960,47 @@ func TestAutostartHardeningXDGAndSymlinksAndControls(t *testing.T) {
 		}); !errors.Is(err, autostart.ErrInvalidConfig) {
 			t.Fatalf("Apply(ExecPath=%q) err = %v, want ErrInvalidConfig", bad, err)
 		}
+	}
+}
+
+func writeTestExecutable(t *testing.T, path string) string {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte("fixture"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+func TestEnableRejectsReplaceableExecutable(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX permission bits")
+	}
+	for _, tc := range []struct {
+		name      string
+		unsafeDir bool
+	}{
+		{"writable file", false},
+		{"writable parent", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			exe := writeTestExecutable(t, filepath.Join(root, "bin", "client"))
+			if tc.unsafeDir {
+				if err := os.Chmod(filepath.Dir(exe), 0o777); err != nil {
+					t.Fatal(err)
+				}
+			} else if err := os.Chmod(exe, 0o766); err != nil {
+				t.Fatal(err)
+			}
+			runner := &fakeRunner{}
+			m := autostart.New(autostart.Options{OS: "linux", Runner: runner, ExecPath: exe, ConfigDir: root})
+			_, err := m.Enable(context.Background(), autostart.Config{SOCKSAddr: autostart.DefaultSOCKSAddr, CanonicalLink: testSampleLink, AllowSave: true})
+			if !errors.Is(err, autostart.ErrInvalidConfig) || len(runner.calls) != 0 {
+				t.Fatalf("Enable = %v, service calls = %v", err, runner.calls)
+			}
+		})
 	}
 }

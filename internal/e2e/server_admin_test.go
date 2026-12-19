@@ -20,6 +20,7 @@ import (
 
 	"github.com/bubbleofmoon/rdp-broker/internal/adminapi"
 	"github.com/bubbleofmoon/rdp-broker/internal/client"
+	"github.com/bubbleofmoon/rdp-broker/internal/e2e/testutil"
 	"github.com/bubbleofmoon/rdp-broker/internal/obs"
 	"github.com/bubbleofmoon/rdp-broker/internal/proto"
 	"github.com/bubbleofmoon/rdp-broker/internal/server"
@@ -27,7 +28,7 @@ import (
 	"github.com/bubbleofmoon/rdp-broker/internal/version"
 )
 
-func adminGet(t *testing.T, url, bearer string) (*http.Response, string) {
+func adminGet(t *testing.T, hc *http.Client, url, bearer string) (*http.Response, string) {
 	t.Helper()
 	req, err := http.NewRequest(http.MethodGet, url, nil)
 	if err != nil {
@@ -36,11 +37,6 @@ func adminGet(t *testing.T, url, bearer string) (*http.Response, string) {
 	if bearer != "" {
 		req.Header.Set("Authorization", "Bearer "+bearer)
 	}
-	hc := &http.Client{
-		Timeout:   3 * time.Second,
-		Transport: &http.Transport{DisableKeepAlives: true},
-	}
-	defer hc.CloseIdleConnections()
 	resp, err := hc.Do(req)
 	if err != nil {
 		t.Fatalf("GET %s: %v", url, err)
@@ -59,11 +55,13 @@ func TestE2EServerTelemetryAdminPprofAndTeardown(t *testing.T) {
 		logger, _ := newLogger(t)
 		decoyAddr, dec := startDecoy(t)
 
+		statePath := filepath.Join(t.TempDir(), adminapi.ServerStateFile)
 		srv, err := server.New(server.Config{
 			ListenAddr:   "127.0.0.1:0",
 			FallbackAddr: decoyAddr,
 			PSK:          testPSK,
 			AdminAddr:    "127.0.0.1:0",
+			StateFile:    statePath,
 			AdminToken:   adminToken,
 			Pprof:        true,
 			Logger:       logger,
@@ -147,8 +145,9 @@ func TestE2EServerTelemetryAdminPprofAndTeardown(t *testing.T) {
 		}
 
 		// 4. Verify /api/v1/status reflects live telemetry and never leaks secrets.
-		base := "http://" + srv.AdminAddr().String()
-		resp, _ := adminGet(t, base+"/api/v1/status", "")
+		hc := testutil.AdminTLSClient(t, statePath)
+		base := "https://" + srv.AdminAddr().String()
+		resp, _ := adminGet(t, hc, base+"/api/v1/status", "")
 		if resp.StatusCode != http.StatusUnauthorized {
 			t.Fatalf("unauthenticated /api/v1/status = %d, want 401", resp.StatusCode)
 		}
@@ -156,7 +155,7 @@ func TestE2EServerTelemetryAdminPprofAndTeardown(t *testing.T) {
 		var snap server.ServerStatusSnapshot
 		deadline := time.Now().Add(3 * time.Second)
 		for {
-			r, body := adminGet(t, base+"/api/v1/status", adminToken)
+			r, body := adminGet(t, hc, base+"/api/v1/status", adminToken)
 			if r.StatusCode != http.StatusOK {
 				t.Fatalf("GET /api/v1/status = %d", r.StatusCode)
 			}
@@ -184,7 +183,7 @@ func TestE2EServerTelemetryAdminPprofAndTeardown(t *testing.T) {
 		}
 
 		// 3. Verify /api/v1/logs and /debug/pprof/
-		rLogs, logsBody := adminGet(t, base+"/api/v1/logs?level=warn&limit=20", adminToken)
+		rLogs, logsBody := adminGet(t, hc, base+"/api/v1/logs?level=warn&limit=20", adminToken)
 		if rLogs.StatusCode != http.StatusOK {
 			t.Fatalf("GET /api/v1/logs = %d", rLogs.StatusCode)
 		}
@@ -199,15 +198,15 @@ func TestE2EServerTelemetryAdminPprofAndTeardown(t *testing.T) {
 			t.Fatal("expected non-empty warn logs")
 		}
 
-		rPprofUnauth, _ := adminGet(t, base+"/debug/pprof/", "")
+		rPprofUnauth, _ := adminGet(t, hc, base+"/debug/pprof/", "")
 		if rPprofUnauth.StatusCode != http.StatusUnauthorized {
 			t.Fatalf("unauthenticated GET /debug/pprof/ = %d, want 401", rPprofUnauth.StatusCode)
 		}
-		rPprof, pprofBody := adminGet(t, base+"/debug/pprof/", adminToken)
+		rPprof, pprofBody := adminGet(t, hc, base+"/debug/pprof/", adminToken)
 		if rPprof.StatusCode != http.StatusOK || !strings.Contains(pprofBody, "goroutine") {
 			t.Fatalf("GET /debug/pprof/ = %d", rPprof.StatusCode)
 		}
-		rCmdline, _ := adminGet(t, base+"/debug/pprof/cmdline", adminToken)
+		rCmdline, _ := adminGet(t, hc, base+"/debug/pprof/cmdline", adminToken)
 		if rCmdline.StatusCode != http.StatusNotFound {
 			t.Fatalf("GET /debug/pprof/cmdline = %d, want 404", rCmdline.StatusCode)
 		}
@@ -275,17 +274,18 @@ func TestE2EServerAdminSinceSeqStateFileAndLeak(t *testing.T) {
 			t.Fatalf("unexpected RuntimeState: %+v", st)
 		}
 
-		base := "http://" + st.AdminAddr
+		hc := testutil.AdminTLSClient(t, statePath)
+		base := "https://" + st.AdminAddr
 
 		// Unauthenticated loopback GET /api/v1/status and /api/v1/logs reject with 401;
 		// per-boot Bearer token from RuntimeState authorizes both.
-		if respUnauth, _ := adminGet(t, base+"/api/v1/status", ""); respUnauth.StatusCode != http.StatusUnauthorized {
+		if respUnauth, _ := adminGet(t, hc, base+"/api/v1/status", ""); respUnauth.StatusCode != http.StatusUnauthorized {
 			t.Fatalf("unauthenticated GET /api/v1/status = %d, want 401", respUnauth.StatusCode)
 		}
-		if respUnauthLogs, _ := adminGet(t, base+"/api/v1/logs", ""); respUnauthLogs.StatusCode != http.StatusUnauthorized {
+		if respUnauthLogs, _ := adminGet(t, hc, base+"/api/v1/logs", ""); respUnauthLogs.StatusCode != http.StatusUnauthorized {
 			t.Fatalf("unauthenticated GET /api/v1/logs = %d, want 401", respUnauthLogs.StatusCode)
 		}
-		respStatus, statusBody := adminGet(t, base+"/api/v1/status", st.Token)
+		respStatus, statusBody := adminGet(t, hc, base+"/api/v1/status", st.Token)
 		if respStatus.StatusCode != http.StatusOK {
 			t.Fatalf("authenticated GET /api/v1/status = %d, want 200", respStatus.StatusCode)
 		}
@@ -298,7 +298,7 @@ func TestE2EServerAdminSinceSeqStateFileAndLeak(t *testing.T) {
 		srv.LogStore().Logger("server").Info("e2e-cursor-2", "psk", string(testPSK))
 		srv.LogStore().Logger("server").Info("e2e-cursor-3")
 
-		rAll, bodyAll := adminGet(t, base+"/api/v1/logs", st.Token)
+		rAll, bodyAll := adminGet(t, hc, base+"/api/v1/logs", st.Token)
 		if rAll.StatusCode != http.StatusOK {
 			t.Fatalf("GET /api/v1/logs = %d, want 200", rAll.StatusCode)
 		}
@@ -320,7 +320,7 @@ func TestE2EServerAdminSinceSeqStateFileAndLeak(t *testing.T) {
 			t.Fatalf("e2e-cursor-1 not found in logs: %+v", allEntries)
 		}
 
-		rPage, bodyPage := adminGet(t, base+"/api/v1/logs?since_seq="+strconv.FormatUint(cursor1, 10)+"&limit=1", st.Token)
+		rPage, bodyPage := adminGet(t, hc, base+"/api/v1/logs?since_seq="+strconv.FormatUint(cursor1, 10)+"&limit=1", st.Token)
 		if rPage.StatusCode != http.StatusOK {
 			t.Fatalf("GET /api/v1/logs?since_seq = %d, want 200", rPage.StatusCode)
 		}
@@ -336,11 +336,6 @@ func TestE2EServerAdminSinceSeqStateFileAndLeak(t *testing.T) {
 		}
 
 		// Non-legacy routes always require the per-boot Bearer token.
-		hc := &http.Client{
-			Timeout:   3 * time.Second,
-			Transport: &http.Transport{DisableKeepAlives: true},
-		}
-		defer hc.CloseIdleConnections()
 		reqUnauth, _ := http.NewRequest(http.MethodPost, base+"/api/v1/link", nil)
 		respUnauth, err := hc.Do(reqUnauth)
 		if err != nil {
@@ -399,12 +394,8 @@ func TestE2EServerAdminLogLevelLinkAndLeak(t *testing.T) {
 		if err != nil {
 			t.Fatalf("ReadRuntimeState: %v", err)
 		}
-		base := "http://" + st.AdminAddr
-		hc := &http.Client{
-			Timeout:   3 * time.Second,
-			Transport: &http.Transport{DisableKeepAlives: true},
-		}
-		defer hc.CloseIdleConnections()
+		hc := testutil.AdminTLSClient(t, statePath)
+		base := "https://" + st.AdminAddr
 
 		// Unauthenticated POST /api/v1/log-level and /api/v1/link must return 401.
 		for _, p := range []string{"/api/v1/log-level", "/api/v1/link"} {
@@ -442,7 +433,7 @@ func TestE2EServerAdminLogLevelLinkAndLeak(t *testing.T) {
 			t.Fatalf("unexpected POST /api/v1/log-level response: %q err=%v", string(lvlBody), err)
 		}
 
-		_, statusBody := adminGet(t, base+"/api/v1/status", st.Token)
+		_, statusBody := adminGet(t, hc, base+"/api/v1/status", st.Token)
 		if strings.Contains(statusBody, string(testPSK)) || strings.Contains(statusBody, "rdpbroker://") {
 			t.Fatalf("GET /api/v1/status leaked secret: %s", statusBody)
 		}
@@ -484,7 +475,7 @@ func TestE2EServerAdminLogLevelLinkAndLeak(t *testing.T) {
 		}
 
 		srv.LogStore().Logger("server").Info("e2e link redaction check", "link", linkOut.Link)
-		_, logsBody := adminGet(t, base+"/api/v1/logs", st.Token)
+		_, logsBody := adminGet(t, hc, base+"/api/v1/logs", st.Token)
 		if strings.Contains(logsBody, string(testPSK)) || strings.Contains(logsBody, "rdpbroker://") {
 			t.Fatalf("GET /api/v1/logs leaked secret/link: %s", logsBody)
 		}
@@ -552,6 +543,7 @@ func TestE2EServerAttachPollRestartAndLeak(t *testing.T) {
 
 		remote, err := tui.NewRemoteServerBackend(adminapi.ClientConfig{
 			AdminAddr:        st1.AdminAddr,
+			CertPin:          st1.CertPin,
 			Token:            st1.Token,
 			StateFile:        statePath,
 			AllowStateReload: true,
@@ -737,7 +729,7 @@ func TestE2EServerAttachPollRestartAndLeak(t *testing.T) {
 func TestE2EServerNonLoopbackAdminPinnedHTTPSAttach(t *testing.T) {
 	// Verify plaintext HTTP to non-loopback fails closed BEFORE dialing.
 	if _, err := tui.NewRemoteServerBackend(adminapi.ClientConfig{
-		AdminAddr: "192.0.2.10:9090",
+		AdminAddr: "http://192.0.2.10:9090",
 		Token:     "e2e-non-loopback-secret",
 	}); err == nil {
 		t.Fatal("expected NewRemoteServerBackend to refuse plaintext non-loopback HTTP")

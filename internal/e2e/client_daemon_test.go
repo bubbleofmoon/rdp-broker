@@ -24,6 +24,7 @@ import (
 
 	"github.com/bubbleofmoon/rdp-broker/internal/adminapi"
 	"github.com/bubbleofmoon/rdp-broker/internal/client"
+	"github.com/bubbleofmoon/rdp-broker/internal/e2e/testutil"
 	"github.com/bubbleofmoon/rdp-broker/internal/obs"
 	"github.com/bubbleofmoon/rdp-broker/internal/proto"
 	"github.com/bubbleofmoon/rdp-broker/internal/server"
@@ -31,7 +32,7 @@ import (
 	"github.com/bubbleofmoon/rdp-broker/internal/version"
 )
 
-func clientAdminRequest(t *testing.T, method, url, bearer, body string) (*http.Response, string) {
+func clientAdminRequest(t *testing.T, hc *http.Client, method, url, bearer, body string) (*http.Response, string) {
 	t.Helper()
 	var bodyReader io.Reader
 	if body != "" {
@@ -47,11 +48,6 @@ func clientAdminRequest(t *testing.T, method, url, bearer, body string) (*http.R
 	if method == http.MethodPost {
 		req.Header.Set("Content-Type", "application/json")
 	}
-	hc := &http.Client{
-		Timeout:   15 * time.Second,
-		Transport: &http.Transport{DisableKeepAlives: true},
-	}
-	defer hc.CloseIdleConnections()
 	resp, err := hc.Do(req)
 	if err != nil {
 		t.Fatalf("Do(%s %s): %v", method, url, err)
@@ -178,16 +174,17 @@ func TestE2EClientDaemonAdminAPIStreamingSpeedTestAndLeak(t *testing.T) {
 			t.Fatalf("socksHTTPGet = %q, want ok:/daemon-ok", got)
 		}
 
-		base := "http://" + st.AdminAddr
+		hc := testutil.AdminTLSClient(t, statePath)
+		base := "https://" + st.AdminAddr
 
 		// 2. Verify unauthenticated request is rejected on client Admin API.
-		unauthResp, _ := clientAdminRequest(t, http.MethodGet, base+"/api/v1/status", "", "")
+		unauthResp, _ := clientAdminRequest(t, hc, http.MethodGet, base+"/api/v1/status", "", "")
 		if unauthResp.StatusCode != http.StatusUnauthorized {
 			t.Fatalf("unauthenticated GET /api/v1/status = %d, want 401", unauthResp.StatusCode)
 		}
 
 		// 3. Verify GET /api/v1/status reports connected state, version, and zero secrets.
-		rStatus, bodyStatus := clientAdminRequest(t, http.MethodGet, base+"/api/v1/status", st.Token, "")
+		rStatus, bodyStatus := clientAdminRequest(t, hc, http.MethodGet, base+"/api/v1/status", st.Token, "")
 		if rStatus.StatusCode != http.StatusOK {
 			t.Fatalf("GET /api/v1/status = %d, body=%s", rStatus.StatusCode, bodyStatus)
 		}
@@ -203,7 +200,7 @@ func TestE2EClientDaemonAdminAPIStreamingSpeedTestAndLeak(t *testing.T) {
 		}
 
 		// 4. Verify POST /api/v1/log-level and GET /api/v1/logs?since_seq=... with redaction.
-		rLvl, lvlBody := clientAdminRequest(t, http.MethodPost, base+"/api/v1/log-level", st.Token, `{"level":"debug"}`)
+		rLvl, lvlBody := clientAdminRequest(t, hc, http.MethodPost, base+"/api/v1/log-level", st.Token, `{"level":"debug"}`)
 		if rLvl.StatusCode != http.StatusOK {
 			t.Fatalf("POST /api/v1/log-level = %d", rLvl.StatusCode)
 		}
@@ -218,7 +215,7 @@ func TestE2EClientDaemonAdminAPIStreamingSpeedTestAndLeak(t *testing.T) {
 		cl.LogStore().Logger("client").Info("e2e-daemon-log-1", "token", st.Token)
 		cl.LogStore().Logger("client").Debug("e2e-daemon-log-2", "psk", string(testPSK))
 
-		_, allLogsBody := clientAdminRequest(t, http.MethodGet, base+"/api/v1/logs", st.Token, "")
+		_, allLogsBody := clientAdminRequest(t, hc, http.MethodGet, base+"/api/v1/logs", st.Token, "")
 		if strings.Contains(allLogsBody, string(testPSK)) || strings.Contains(allLogsBody, st.Token) {
 			t.Fatalf("logs leaked secret: %s", allLogsBody)
 		}
@@ -236,7 +233,7 @@ func TestE2EClientDaemonAdminAPIStreamingSpeedTestAndLeak(t *testing.T) {
 		if seq1 == 0 {
 			t.Fatalf("e2e-daemon-log-1 not found in %+v", entries)
 		}
-		rNext, nextBody := clientAdminRequest(t, http.MethodGet, base+"/api/v1/logs?since_seq="+strconv.FormatUint(seq1, 10)+"&level=debug&limit=1", st.Token, "")
+		rNext, nextBody := clientAdminRequest(t, hc, http.MethodGet, base+"/api/v1/logs?since_seq="+strconv.FormatUint(seq1, 10)+"&level=debug&limit=1", st.Token, "")
 		if rNext.StatusCode != http.StatusOK {
 			t.Fatalf("GET since_seq = %d", rNext.StatusCode)
 		}
@@ -253,7 +250,7 @@ func TestE2EClientDaemonAdminAPIStreamingSpeedTestAndLeak(t *testing.T) {
 			Target:  origin.Listener.Addr().String(),
 			Timeout: 3 * time.Second,
 		})
-		rPre, preBody := clientAdminRequest(t, http.MethodPost, base+"/api/v1/preflight", st.Token, string(preBodyReq))
+		rPre, preBody := clientAdminRequest(t, hc, http.MethodPost, base+"/api/v1/preflight", st.Token, string(preBodyReq))
 		if rPre.StatusCode != http.StatusOK {
 			t.Fatalf("POST /api/v1/preflight = %d: %s", rPre.StatusCode, preBody)
 		}
@@ -277,7 +274,8 @@ func TestE2EClientDaemonAdminAPIStreamingSpeedTestAndLeak(t *testing.T) {
 			LatencyProbes:    2,
 			Timeout:          15 * time.Second,
 		})
-		hcStream := &http.Client{Transport: &http.Transport{DisableKeepAlives: true}}
+		hcStream := testutil.AdminTLSClient(t, statePath)
+		hcStream.Timeout = 0
 		defer hcStream.CloseIdleConnections()
 
 		reqStream, _ := http.NewRequest(http.MethodPost, base+"/api/v1/speedtest", strings.NewReader(string(stReqBytes)))
@@ -364,7 +362,7 @@ func TestE2EClientDaemonAdminAPIStreamingSpeedTestAndLeak(t *testing.T) {
 		}
 
 		// Concurrent preflight must return 409 Conflict while slow speedtest is in flight.
-		rBusy, _ := clientAdminRequest(t, http.MethodPost, base+"/api/v1/preflight", st.Token, "{}")
+		rBusy, _ := clientAdminRequest(t, hc, http.MethodPost, base+"/api/v1/preflight", st.Token, "{}")
 		if rBusy.StatusCode != http.StatusConflict {
 			cancelSlow()
 			_ = respSlow.Body.Close()
@@ -376,7 +374,7 @@ func TestE2EClientDaemonAdminAPIStreamingSpeedTestAndLeak(t *testing.T) {
 		_ = respSlow.Body.Close()
 		lockDeadline := time.Now().Add(3 * time.Second)
 		for {
-			rAfter, _ := clientAdminRequest(t, http.MethodPost, base+"/api/v1/preflight", st.Token, "{}")
+			rAfter, _ := clientAdminRequest(t, hc, http.MethodPost, base+"/api/v1/preflight", st.Token, "{}")
 			if rAfter.StatusCode == http.StatusOK {
 				break
 			}
@@ -390,7 +388,7 @@ func TestE2EClientDaemonAdminAPIStreamingSpeedTestAndLeak(t *testing.T) {
 		}
 
 		// 8. Verify POST /api/v1/diag-export returns redacted DiagnosticBundle JSON.
-		rDiag, diagBody := clientAdminRequest(t, http.MethodPost, base+"/api/v1/diag-export", st.Token, `{"privacy":false}`)
+		rDiag, diagBody := clientAdminRequest(t, hc, http.MethodPost, base+"/api/v1/diag-export", st.Token, `{"privacy":false}`)
 		if rDiag.StatusCode != http.StatusOK {
 			t.Fatalf("POST /api/v1/diag-export = %d", rDiag.StatusCode)
 		}
@@ -406,7 +404,7 @@ func TestE2EClientDaemonAdminAPIStreamingSpeedTestAndLeak(t *testing.T) {
 		}
 
 		// 9. Verify POST /api/v1/reconnect succeeds and SOCKS5 still works.
-		rReconn, _ := clientAdminRequest(t, http.MethodPost, base+"/api/v1/reconnect", st.Token, "{}")
+		rReconn, _ := clientAdminRequest(t, hc, http.MethodPost, base+"/api/v1/reconnect", st.Token, "{}")
 		if rReconn.StatusCode != http.StatusOK {
 			t.Fatalf("POST /api/v1/reconnect = %d", rReconn.StatusCode)
 		}
@@ -415,7 +413,7 @@ func TestE2EClientDaemonAdminAPIStreamingSpeedTestAndLeak(t *testing.T) {
 		}
 
 		// 10. Verify POST /api/v1/shutdown shuts down cleanly and removes state file.
-		rShut, _ := clientAdminRequest(t, http.MethodPost, base+"/api/v1/shutdown", st.Token, "{}")
+		rShut, _ := clientAdminRequest(t, hc, http.MethodPost, base+"/api/v1/shutdown", st.Token, "{}")
 		if rShut.StatusCode != http.StatusOK {
 			t.Fatalf("POST /api/v1/shutdown = %d", rShut.StatusCode)
 		}

@@ -53,6 +53,8 @@ type dashboardShell struct {
 
 	tickInterval time.Duration
 	update       updateState
+	settings     *SetupSession
+	menu         *setupModel
 
 	logs          []obs.LogEntry
 	pausedLogs    []obs.LogEntry
@@ -104,6 +106,9 @@ func (s dashboardShell) innerWidth() int {
 func (s *dashboardShell) handleWindowSize(msg tea.WindowSizeMsg) {
 	s.width = msg.Width
 	s.height = msg.Height
+	if s.menu != nil {
+		s.menu.width, s.menu.height = msg.Width, msg.Height
+	}
 }
 
 func (s *dashboardShell) refreshLogs(store *obs.LogStore) {
@@ -262,6 +267,28 @@ type shellKeyHooks struct {
 // handleShellKey enforces the shared client/server key-precedence pipeline:
 // Ctrl+C -> text editing -> confirm prompts -> log scroll -> Esc -> shared single-key actions.
 func (s *dashboardShell) handleShellKey(msg tea.KeyMsg, h shellKeyHooks) (bool, tea.Cmd) {
+	if s.menu != nil {
+		if s.menu.page == chooseMode && msg.String() == "u" && !msg.Paste {
+			s.menu = nil
+			return true, s.triggerUpdate(h.ctx, h.updateSOCKSAddr)
+		}
+		next, cmd := s.menu.Update(msg)
+		menu := next.(setupModel)
+		s.menu = &menu
+		if cmd == nil {
+			return true, nil
+		}
+		s.menu = nil
+		if menu.result.Action == OpenProfile && menu.result.Settings.Mode == "" {
+			return true, nil
+		}
+		s.settings.Result = menu.result
+		s.quitting = true
+		if h.onQuit != nil {
+			h.onQuit()
+		}
+		return true, tea.Quit
+	}
 	if msg.Type == tea.KeyCtrlC {
 		if h.onQuit != nil {
 			h.onQuit()
@@ -304,6 +331,21 @@ func (s *dashboardShell) handleShellKey(msg tea.KeyMsg, h shellKeyHooks) (bool, 
 	}
 
 	switch msg.String() {
+	case ",":
+		if s.settings == nil || msg.Paste || s.update.phase == updateInstalling {
+			return true, nil
+		}
+		if s.settings.External {
+			s.settings.Result.Action = OpenSettings
+			s.quitting = true
+			return true, tea.Quit
+		}
+		options := s.settings.Options
+		options.Editing = true
+		menu := newSetup(options)
+		menu.width, menu.height = s.width, s.height
+		s.menu = &menu
+		return true, nil
 	case "q":
 		if h.onQuit != nil {
 			h.onQuit()
@@ -505,6 +547,9 @@ func (s dashboardShell) renderHelpBox(innerW int, lines []string) string {
 }
 
 func (s dashboardShell) renderFooterBar(keys, confirmPrompt string, redactor *obs.Redactor, innerW int) string {
+	if s.settings != nil {
+		keys = "[,] settings " + keys
+	}
 	footer := mutedStyle.Render(truncateRunes(obs.SanitizeTerminal(keys), innerW+2))
 	if confirmPrompt != "" {
 		safeConfirm := confirmPrompt

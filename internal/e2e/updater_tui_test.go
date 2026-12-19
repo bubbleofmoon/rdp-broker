@@ -21,6 +21,7 @@ import (
 
 	"github.com/bubbleofmoon/rdp-broker/internal/adminapi"
 	"github.com/bubbleofmoon/rdp-broker/internal/client"
+	"github.com/bubbleofmoon/rdp-broker/internal/e2e/testutil"
 	"github.com/bubbleofmoon/rdp-broker/internal/obs"
 	"github.com/bubbleofmoon/rdp-broker/internal/proto"
 	"github.com/bubbleofmoon/rdp-broker/internal/securefile"
@@ -28,6 +29,10 @@ import (
 	"github.com/bubbleofmoon/rdp-broker/internal/tui"
 	"github.com/bubbleofmoon/rdp-broker/internal/updater"
 )
+
+func TestMain(m *testing.M) {
+	testutil.RunWithTestCLI(m)
+}
 
 func newE2EUpdater(t *testing.T, role updater.BinaryRole, currentVersion, targetPath, ghURL string, tlsCfg *tls.Config) *updater.Updater {
 	t.Helper()
@@ -118,10 +123,12 @@ func startMockGitHubReleaseTLSServer(t *testing.T, tag, assetName string, assetB
 			"html_url":   "https://github.com/bubbleofmoon/rdp-broker/releases/tag/" + tag,
 			"assets": []map[string]any{
 				{"name": "SHA256SUMS.txt", "browser_download_url": "https://objects.githubusercontent.com/download/SHA256SUMS.txt"},
+				{"name": "SHA256SUMS.txt.sigstore.json", "browser_download_url": "https://objects.githubusercontent.com/download/SHA256SUMS.txt.sigstore.json"},
 				{"name": assetName, "browser_download_url": "https://objects.githubusercontent.com/download/" + assetName},
 			},
 		})
 	})
+	mux.HandleFunc("/download/SHA256SUMS.txt.sigstore.json", testutil.ServeTestBundle)
 	mux.HandleFunc("/download/SHA256SUMS.txt", func(w http.ResponseWriter, r *http.Request) {
 		fmt.Fprintf(w, "%s  %s\n", sumHex, assetName)
 	})
@@ -166,6 +173,7 @@ func writeE2ETargetBinary(t *testing.T, path string, data []byte) {
 }
 
 func TestE2ETUISelfUpdateOverSOCKS5AndConservativeRestart(t *testing.T) {
+	testutil.InstallTestCLI(t)
 	ext := ""
 	if runtime.GOOS == "windows" {
 		ext = ".exe"

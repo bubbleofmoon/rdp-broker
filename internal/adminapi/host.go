@@ -33,6 +33,8 @@ type HostConfig struct {
 	Token            string
 	RequireTokenFunc func(r *http.Request) bool
 	TLSConfig        *tls.Config
+	LocalMutualTLS   bool
+	PublishState     func(RuntimeState) error
 	StateFile        string
 	BuildState       func(addr, scheme string) RuntimeState
 	LogStore         *obs.LogStore
@@ -46,22 +48,25 @@ type HostConfig struct {
 }
 
 // Host owns the shared Admin API HTTP/HTTPS server lifecycle: listener binding,
-// optional non-loopback TLS wrapping, Host/Bearer/JSON middleware, per-request
+// optional TLS wrapping, Host/Bearer/JSON middleware, per-request
 // write deadline enforcement, unified /api/v1/logs and /api/v1/log-level routes,
 // runtime state file lease management, and graceful shutdown with serve-goroutine join.
 type Host struct {
-	addr         string
-	loopbackOnly bool
-	token        string
-	tlsConfig    *tls.Config
-	stateFile    string
-	buildState   func(addr, scheme string) RuntimeState
-	logStore     *obs.LogStore
-	honorPrivacy bool
-	setLogLevel  func(level string) error
-	maxBodyBytes int64
-	onServeError func(error)
-	srv          *http.Server
+	addr           string
+	loopbackOnly   bool
+	token          string
+	tlsConfig      *tls.Config
+	localPin       string
+	clientIdentity string
+	publishState   func(RuntimeState) error
+	stateFile      string
+	buildState     func(addr, scheme string) RuntimeState
+	logStore       *obs.LogStore
+	honorPrivacy   bool
+	setLogLevel    func(level string) error
+	maxBodyBytes   int64
+	onServeError   func(error)
+	srv            *http.Server
 
 	mu        sync.Mutex
 	ln        net.Listener
@@ -76,6 +81,9 @@ type Host struct {
 // NewHost validates cfg and constructs an Admin API Host ready to bind via
 // Start/StartWithListener or inspect via Handler.
 func NewHost(cfg HostConfig) (*Host, error) {
+	if cfg.PublishState != nil && cfg.StateFile != "" {
+		return nil, errors.New("specify only one protected admin state destination")
+	}
 	if cfg.Token != "" && strings.TrimSpace(cfg.Token) == "" {
 		return nil, errors.New("admin host token must not be whitespace-only")
 	}
@@ -98,8 +106,17 @@ func NewHost(cfg HostConfig) (*Host, error) {
 	}
 
 	var tlsCfg *tls.Config
-	if cfg.TLSConfig != nil {
+	var pin, identity string
+	if cfg.LocalMutualTLS && cfg.LoopbackOnly {
+		var err error
+		tlsCfg, pin, identity, err = localTLS(cfg.TLSConfig)
+		if err != nil {
+			return nil, fmt.Errorf("prepare local admin TLS: %w", err)
+		}
+	} else if cfg.TLSConfig != nil {
 		tlsCfg = cfg.TLSConfig.Clone()
+	}
+	if tlsCfg != nil {
 		if tlsCfg.MinVersion < tls.VersionTLS12 {
 			tlsCfg.MinVersion = tls.VersionTLS12
 		}
@@ -116,17 +133,20 @@ func NewHost(cfg HostConfig) (*Host, error) {
 	}
 
 	h := &Host{
-		addr:         strings.TrimSpace(cfg.Addr),
-		loopbackOnly: cfg.LoopbackOnly,
-		token:        strings.TrimSpace(cfg.Token),
-		tlsConfig:    tlsCfg,
-		stateFile:    strings.TrimSpace(cfg.StateFile),
-		buildState:   cfg.BuildState,
-		logStore:     cfg.LogStore,
-		honorPrivacy: cfg.HonorPrivacy,
-		setLogLevel:  cfg.SetLogLevel,
-		maxBodyBytes: maxBodyBytes,
-		onServeError: cfg.OnServeError,
+		addr:           strings.TrimSpace(cfg.Addr),
+		loopbackOnly:   cfg.LoopbackOnly,
+		token:          strings.TrimSpace(cfg.Token),
+		tlsConfig:      tlsCfg,
+		localPin:       pin,
+		clientIdentity: identity,
+		publishState:   cfg.PublishState,
+		stateFile:      strings.TrimSpace(cfg.StateFile),
+		buildState:     cfg.BuildState,
+		logStore:       cfg.LogStore,
+		honorPrivacy:   cfg.HonorPrivacy,
+		setLogLevel:    cfg.SetLogLevel,
+		maxBodyBytes:   maxBodyBytes,
+		onServeError:   cfg.OnServeError,
 	}
 
 	mux := http.NewServeMux()
@@ -183,7 +203,7 @@ func (h *Host) Addr() net.Addr {
 }
 
 func (h *Host) wrapListener(ln net.Listener) net.Listener {
-	if h.loopbackOnly || h.tlsConfig == nil {
+	if h.tlsConfig == nil {
 		return ln
 	}
 	return tls.NewListener(ln, h.tlsConfig.Clone())
@@ -229,7 +249,7 @@ func VerifyLoopbackListenerAddr(addr net.Addr) error {
 	return nil
 }
 
-// StartWithListener wraps rawLn with TLS when non-loopback, acquires any
+// StartWithListener wraps rawLn with TLS when configured, acquires any
 // configured RuntimeState lease, and begins serving in a background goroutine.
 func (h *Host) StartWithListener(rawLn net.Listener) error {
 	if h == nil {
@@ -259,12 +279,12 @@ func (h *Host) StartWithListener(rawLn net.Listener) error {
 
 	ln := h.wrapListener(rawLn)
 	scheme := "http"
-	if !h.loopbackOnly && h.tlsConfig != nil {
+	if h.tlsConfig != nil {
 		scheme = "https"
 	}
 
 	var lease *StateLease
-	if h.stateFile != "" {
+	if h.stateFile != "" || h.publishState != nil {
 		var st RuntimeState
 		if h.buildState != nil {
 			st = h.buildState(ln.Addr().String(), scheme)
@@ -277,8 +297,16 @@ func (h *Host) StartWithListener(rawLn net.Listener) error {
 				StartedAt:   time.Now().UTC(),
 			}
 		}
+		if h.clientIdentity != "" {
+			st.CertPin = h.localPin
+			st.ClientIdentity = h.clientIdentity
+		}
 		var err error
-		lease, err = AcquireRuntimeState(h.stateFile, st)
+		if h.publishState != nil {
+			err = h.publishState(st)
+		} else {
+			lease, err = AcquireRuntimeState(h.stateFile, st)
+		}
 		if err != nil {
 			h.mu.Unlock()
 			_ = ln.Close()

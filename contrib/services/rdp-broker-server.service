@@ -4,30 +4,33 @@ After=network-online.target xrdp.service
 Wants=network-online.target
 
 [Service]
-Type=simple
-User=rdp-broker
+Type=notify
+NotifyAccess=main
+RuntimeDirectory=rdp-broker
+RuntimeDirectoryMode=0700
+User=rdp-broker-svc
 Group=rdp-broker
-# Prefer a scoped POSIX ACL on /etc/xrdp/key.pem (e.g. setfacl -m u:rdp-broker:r /etc/xrdp/key.pem)
-# or systemd LoadCredential over host-wide ssl-cert group membership; uncomment SupplementaryGroups=ssl-cert only if using ssl-cert fallback.
-#SupplementaryGroups=ssl-cert
+LoadCredential=xrdp-cert:/etc/rdp-broker/xrdp-credentials/pair.manual/cert.pem
+LoadCredential=xrdp-key:/etc/rdp-broker/xrdp-credentials/pair.manual/key.pem
 WorkingDirectory=/var/lib/rdp-broker
 StateDirectory=rdp-broker
 StateDirectoryMode=0750
 UMask=0077
 EnvironmentFile=-/etc/rdp-broker/server.env
-ExecStart=/usr/local/bin/rdp-broker-server \
+ExecStart=/usr/local/bin/rdp-broker -systemd \
   -listen :3389 \
   -fallback 127.0.0.1:33890 \
-  -cert /etc/xrdp/cert.pem \
-  -key /etc/xrdp/key.pem \
+  -cert %d/xrdp-cert \
+  -key %d/xrdp-key \
   -psk-file /etc/rdp-broker/psk \
   -replay-file /var/lib/rdp-broker/rdp-broker-replay.log \
   -admin 127.0.0.1:9090 \
   -state-file /var/lib/rdp-broker/server-daemon.json
+ExecReload=/usr/local/bin/rdp-broker -systemd-reload
 Restart=on-failure
 RestartSec=5s
-AmbientCapabilities=CAP_NET_BIND_SERVICE
-CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+AmbientCapabilities=
+CapabilityBoundingSet=
 NoNewPrivileges=true
 ProtectSystem=strict
 ProtectHome=true

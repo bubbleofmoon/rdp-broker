@@ -157,6 +157,17 @@ func startLoopbackEchoTarget(t *testing.T) (string, func()) {
 	return ln.Addr().String(), closeFn
 }
 
+func waitForIdleStreams(t *testing.T, cl *client.Client) {
+	t.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	for cl.Snapshot().ActiveStreams != 0 {
+		if time.Now().After(deadline) {
+			t.Fatalf("ActiveStreams did not return to 0: %+v", cl.Snapshot())
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+}
+
 func TestPoolIdleSingleStreamAndPoolOneE2E(t *testing.T) {
 	t.Parallel()
 
@@ -189,6 +200,9 @@ func TestPoolIdleSingleStreamAndPoolOneE2E(t *testing.T) {
 			if got := socksHTTPGet(t, cl.Addr().String(), target.Listener.Addr().String(), path); got != want {
 				t.Fatalf("socksHTTPGet(%s) = %q, want %q", path, got, want)
 			}
+			// Reading the HTTP body can finish before the SOCKS handler
+			// observes EOF. Ensure the next request is actually sequential.
+			waitForIdleStreams(t, cl)
 		}
 		if got := proxy.Count(); got != 1 {
 			t.Fatalf("TCP connections after sequential single streams = %d, want 1", got)

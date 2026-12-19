@@ -60,7 +60,7 @@ func NewLogStore(levelStr string, plainWriter io.Writer) (*obs.LogStore, error) 
 // messages to stdout, and prints restartHint (if non-empty) after a successful
 // update.
 func RunUpdate(ctx context.Context, opts updater.Options, stdout io.Writer, restartHint string) error {
-	binName := "rdp-broker-" + string(opts.Role)
+	binName := opts.Role.BinaryName()
 	fmt.Fprintf(stdout, "Checking for %s updates (current: %s)...\n", binName, opts.CurrentVersion)
 	res, err := updater.New(opts).Update(ctx, "", "")
 	if err != nil {

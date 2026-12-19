@@ -19,12 +19,13 @@ import (
 	"time"
 
 	"github.com/bubbleofmoon/rdp-broker/internal/adminapi"
+	"github.com/bubbleofmoon/rdp-broker/internal/e2e/testutil"
 	"github.com/bubbleofmoon/rdp-broker/internal/obs"
 	"github.com/bubbleofmoon/rdp-broker/internal/proto"
 	"github.com/bubbleofmoon/rdp-broker/internal/version"
 )
 
-func doAdminReq(t *testing.T, method, url, hostOverride, bearer string) (*http.Response, string) {
+func doAdminReq(t *testing.T, hc *http.Client, method, url, hostOverride, bearer string) (*http.Response, string) {
 	t.Helper()
 	req, err := http.NewRequest(method, url, nil)
 	if err != nil {
@@ -36,7 +37,7 @@ func doAdminReq(t *testing.T, method, url, hostOverride, bearer string) (*http.R
 	if bearer != "" {
 		req.Header.Set("Authorization", bearer)
 	}
-	resp, err := (&http.Client{}).Do(req)
+	resp, err := hc.Do(req)
 	if err != nil {
 		t.Fatalf("Do(%s %s): %v", method, url, err)
 	}
@@ -52,10 +53,12 @@ func TestServerAdminLoopbackEndpointsHostCheckAndPprofGating(t *testing.T) {
 	t.Parallel()
 	const secretPSK = "super-secret-psk-admin-test-01"
 
+	statePath := filepath.Join(t.TempDir(), adminapi.ServerStateFile)
 	srv, err := New(Config{
 		ListenAddr: "127.0.0.1:0",
 		PSK:        []byte(secretPSK),
 		AdminAddr:  "127.0.0.1:0",
+		StateFile:  statePath,
 		LogLevel:   "debug",
 		Pprof:      false,
 		Logger:     log.New(io.Discard, "", 0),
@@ -71,7 +74,8 @@ func TestServerAdminLoopbackEndpointsHostCheckAndPprofGating(t *testing.T) {
 	if srv.AdminAddr() == nil {
 		t.Fatal("AdminAddr() = nil")
 	}
-	base := "http://" + srv.AdminAddr().String()
+	hc := testutil.AdminTLSClient(t, statePath)
+	base := "https://" + srv.AdminAddr().String()
 
 	// Emit a debug log and a log that attempts to pass PSK to verify redaction.
 	srv.LogStore().Logger("server").Debug("admin test debug marker", "psk", secretPSK, "client", "198.51.100.77")
@@ -79,14 +83,14 @@ func TestServerAdminLoopbackEndpointsHostCheckAndPprofGating(t *testing.T) {
 
 	// 1. Unauthenticated GET /api/v1/status & /api/v1/logs reject with 401 on loopback.
 	for _, path := range []string{"/api/v1/status", "/api/v1/logs"} {
-		resp, _ := doAdminReq(t, http.MethodGet, base+path, "", "")
+		resp, _ := doAdminReq(t, hc, http.MethodGet, base+path, "", "")
 		if resp.StatusCode != http.StatusUnauthorized {
 			t.Fatalf("unauthenticated GET %s = %d, want 401", path, resp.StatusCode)
 		}
 	}
 
 	// Authenticated GET /api/v1/status succeeds on loopback Host.
-	resp, body := doAdminReq(t, http.MethodGet, base+"/api/v1/status", "", auth)
+	resp, body := doAdminReq(t, hc, http.MethodGet, base+"/api/v1/status", "", auth)
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("GET /api/v1/status = %d, want 200; body=%s", resp.StatusCode, body)
 	}
@@ -105,7 +109,7 @@ func TestServerAdminLoopbackEndpointsHostCheckAndPprofGating(t *testing.T) {
 	}
 
 	// 2. GET /api/v1/logs returns JSON array, supports level, limit & privacy=true, and redacts PSK.
-	resp, body = doAdminReq(t, http.MethodGet, base+"/api/v1/logs", "", auth)
+	resp, body = doAdminReq(t, hc, http.MethodGet, base+"/api/v1/logs", "", auth)
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("GET /api/v1/logs = %d, want 200", resp.StatusCode)
 	}
@@ -120,14 +124,14 @@ func TestServerAdminLoopbackEndpointsHostCheckAndPprofGating(t *testing.T) {
 		t.Fatal("expected non-empty log entries")
 	}
 
-	resp, body = doAdminReq(t, http.MethodGet, base+"/api/v1/logs?privacy=true", "", auth)
+	resp, body = doAdminReq(t, hc, http.MethodGet, base+"/api/v1/logs?privacy=true", "", auth)
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("GET /api/v1/logs?privacy=true = %d, want 200", resp.StatusCode)
 	}
 	if strings.Contains(body, "198.51.100.77") {
 		t.Fatalf("GET /api/v1/logs?privacy=true failed to mask IP: %s", body)
 	}
-	resp, body = doAdminReq(t, http.MethodGet, base+"/api/v1/status?privacy=true", "", auth)
+	resp, body = doAdminReq(t, hc, http.MethodGet, base+"/api/v1/status?privacy=true", "", auth)
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("GET /api/v1/status?privacy=true = %d, want 200", resp.StatusCode)
 	}
@@ -139,7 +143,7 @@ func TestServerAdminLoopbackEndpointsHostCheckAndPprofGating(t *testing.T) {
 		t.Fatalf("GET /api/v1/status?privacy=true did not mask ListenAddr: %q", privSnap.ListenAddr)
 	}
 
-	resp, body = doAdminReq(t, http.MethodGet, base+"/api/v1/logs?level=info&limit=1", "", auth)
+	resp, body = doAdminReq(t, hc, http.MethodGet, base+"/api/v1/logs?level=info&limit=1", "", auth)
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("GET /api/v1/logs?level=info&limit=1 = %d", resp.StatusCode)
 	}
@@ -151,22 +155,22 @@ func TestServerAdminLoopbackEndpointsHostCheckAndPprofGating(t *testing.T) {
 		t.Fatalf("filtered logs = %+v, want 1 non-DEBUG entry", filtered)
 	}
 
-	resp, _ = doAdminReq(t, http.MethodGet, base+"/api/v1/logs?limit=-1", "", auth)
+	resp, _ = doAdminReq(t, hc, http.MethodGet, base+"/api/v1/logs?limit=-1", "", auth)
 	if resp.StatusCode != http.StatusBadRequest {
 		t.Fatalf("negative limit status = %d, want 400", resp.StatusCode)
 	}
-	resp, _ = doAdminReq(t, http.MethodGet, base+"/api/v1/logs?level=bogus", "", auth)
+	resp, _ = doAdminReq(t, hc, http.MethodGet, base+"/api/v1/logs?level=bogus", "", auth)
 	if resp.StatusCode != http.StatusBadRequest {
 		t.Fatalf("invalid level status = %d, want 400", resp.StatusCode)
 	}
 
 	// 3. Read-only method enforcement: POST/PUT/DELETE rejected with 405.
 	for _, method := range []string{http.MethodPost, http.MethodPut, http.MethodDelete} {
-		resp, _ = doAdminReq(t, method, base+"/api/v1/status", "", auth)
+		resp, _ = doAdminReq(t, hc, method, base+"/api/v1/status", "", auth)
 		if resp.StatusCode != http.StatusMethodNotAllowed {
 			t.Fatalf("%s /api/v1/status = %d, want 405", method, resp.StatusCode)
 		}
-		resp, _ = doAdminReq(t, method, base+"/api/v1/logs", "", auth)
+		resp, _ = doAdminReq(t, hc, method, base+"/api/v1/logs", "", auth)
 		if resp.StatusCode != http.StatusMethodNotAllowed {
 			t.Fatalf("%s /api/v1/logs = %d, want 405", method, resp.StatusCode)
 		}
@@ -174,13 +178,13 @@ func TestServerAdminLoopbackEndpointsHostCheckAndPprofGating(t *testing.T) {
 
 	// 4. Loopback Host validation rejects DNS-rebinding Host headers, accepts localhost/127.0.0.1/[::1].
 	for _, goodHost := range []string{"localhost:9090", "localhost", "127.0.0.1:9090", "[::1]:9090"} {
-		resp, _ = doAdminReq(t, http.MethodGet, base+"/api/v1/status", goodHost, auth)
+		resp, _ = doAdminReq(t, hc, http.MethodGet, base+"/api/v1/status", goodHost, auth)
 		if resp.StatusCode != http.StatusOK {
 			t.Fatalf("goodHost %q = %d, want 200", goodHost, resp.StatusCode)
 		}
 	}
 	for _, badHost := range []string{"evil.example:9090", "192.168.1.5:9090", "10.0.0.1"} {
-		resp, _ = doAdminReq(t, http.MethodGet, base+"/api/v1/status", badHost, auth)
+		resp, _ = doAdminReq(t, hc, http.MethodGet, base+"/api/v1/status", badHost, auth)
 		if resp.StatusCode != http.StatusForbidden {
 			t.Fatalf("badHost %q = %d, want 403", badHost, resp.StatusCode)
 		}
@@ -188,11 +192,11 @@ func TestServerAdminLoopbackEndpointsHostCheckAndPprofGating(t *testing.T) {
 
 	// 5. /debug/pprof/ requires Bearer token even when Pprof=false, and returns 404 when authenticated.
 	for _, path := range []string{"/debug/pprof/", "/debug/pprof/goroutine", "/debug/pprof/cmdline"} {
-		resp, _ = doAdminReq(t, http.MethodGet, base+path, "", "")
+		resp, _ = doAdminReq(t, hc, http.MethodGet, base+path, "", "")
 		if resp.StatusCode != http.StatusUnauthorized {
 			t.Fatalf("unauthenticated GET %s with Pprof=false = %d, want 401", path, resp.StatusCode)
 		}
-		resp, _ = doAdminReq(t, http.MethodGet, base+path, "", "Bearer "+srv.adminToken)
+		resp, _ = doAdminReq(t, hc, http.MethodGet, base+path, "", "Bearer "+srv.adminToken)
 		if resp.StatusCode != http.StatusNotFound {
 			t.Fatalf("authenticated GET %s with Pprof=false = %d, want 404", path, resp.StatusCode)
 		}
@@ -203,10 +207,12 @@ func TestServerAdminTokenAuthAndPprofEnabled(t *testing.T) {
 	t.Parallel()
 	const token = "adm-token-constant-time-9876"
 
+	statePath := filepath.Join(t.TempDir(), adminapi.ServerStateFile)
 	srv, err := New(Config{
 		ListenAddr: "127.0.0.1:0",
 		PSK:        []byte("psk-auth-pprof"),
 		AdminAddr:  "127.0.0.1:0",
+		StateFile:  statePath,
 		AdminToken: token,
 		Pprof:      true,
 		Logger:     log.New(io.Discard, "", 0),
@@ -219,12 +225,13 @@ func TestServerAdminTokenAuthAndPprofEnabled(t *testing.T) {
 	}
 	defer srv.Close()
 
-	base := "http://" + srv.AdminAddr().String()
+	hc := testutil.AdminTLSClient(t, statePath)
+	base := "https://" + srv.AdminAddr().String()
 
 	// Missing / wrong bearer token rejected with 401 across status, logs, and pprof.
 	for _, path := range []string{"/api/v1/status", "/api/v1/logs", "/debug/pprof/"} {
 		for _, auth := range []string{"", "Basic dXNlcjpwYXNz", "Bearer wrong-token", "Bearer " + token[:len(token)-1]} {
-			resp, _ := doAdminReq(t, http.MethodGet, base+path, "", auth)
+			resp, _ := doAdminReq(t, hc, http.MethodGet, base+path, "", auth)
 			if resp.StatusCode != http.StatusUnauthorized {
 				t.Fatalf("GET %s with auth=%q = %d, want 401", path, auth, resp.StatusCode)
 			}
@@ -232,20 +239,20 @@ func TestServerAdminTokenAuthAndPprofEnabled(t *testing.T) {
 	}
 
 	// Valid Bearer token succeeds for status, logs, and /debug/pprof/.
-	resp, _ := doAdminReq(t, http.MethodGet, base+"/api/v1/status", "", "Bearer "+token)
+	resp, _ := doAdminReq(t, hc, http.MethodGet, base+"/api/v1/status", "", "Bearer "+token)
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("GET /api/v1/status with valid token = %d, want 200", resp.StatusCode)
 	}
-	resp, body := doAdminReq(t, http.MethodGet, base+"/debug/pprof/", "", "Bearer "+token)
+	resp, body := doAdminReq(t, hc, http.MethodGet, base+"/debug/pprof/", "", "Bearer "+token)
 	if resp.StatusCode != http.StatusOK || !strings.Contains(body, "goroutine") {
 		t.Fatalf("GET /debug/pprof/ = %d, want 200 with pprof index", resp.StatusCode)
 	}
-	resp, _ = doAdminReq(t, http.MethodGet, base+"/debug/pprof/goroutine?debug=1", "", "Bearer "+token)
+	resp, _ = doAdminReq(t, hc, http.MethodGet, base+"/debug/pprof/goroutine?debug=1", "", "Bearer "+token)
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("GET /debug/pprof/goroutine = %d, want 200", resp.StatusCode)
 	}
 	for _, cmdlinePath := range []string{"/debug/pprof/cmdline", "/debug/pprof/cmdline/", "/debug/pprof//cmdline"} {
-		resp, _ = doAdminReq(t, http.MethodGet, base+cmdlinePath, "", "Bearer "+token)
+		resp, _ = doAdminReq(t, hc, http.MethodGet, base+cmdlinePath, "", "Bearer "+token)
 		if resp.StatusCode != http.StatusNotFound {
 			t.Fatalf("GET %s with valid token = %d, want 404", cmdlinePath, resp.StatusCode)
 		}
@@ -253,7 +260,7 @@ func TestServerAdminTokenAuthAndPprofEnabled(t *testing.T) {
 
 	// AdminToken must never leak into logs even if logged as an attr.
 	srv.LogStore().Logger("server").Info("token check", "token", token, "msg_token", token)
-	_, logsBody := doAdminReq(t, http.MethodGet, base+"/api/v1/logs", "", "Bearer "+token)
+	_, logsBody := doAdminReq(t, hc, http.MethodGet, base+"/api/v1/logs", "", "Bearer "+token)
 	if strings.Contains(logsBody, token) {
 		t.Fatalf("logs leaked AdminToken: %s", logsBody)
 	}
@@ -286,29 +293,30 @@ func TestServerAdminPprofAlwaysRequiresBootTokenAndBlocksCmdline(t *testing.T) {
 	if st.Token == "" {
 		t.Fatal("expected non-empty per-boot token in runtime state")
 	}
-	if st.AdminScheme != "http" || st.CertPin != "" {
-		t.Fatalf("loopback RuntimeState scheme/pin = (%q, %q), want (\"http\", \"\")", st.AdminScheme, st.CertPin)
+	if st.AdminScheme != "https" || st.CertPin != srv.CertPin() {
+		t.Fatalf("loopback RuntimeState scheme/pin = (%q, %q), want HTTPS and the server certificate pin", st.AdminScheme, st.CertPin)
 	}
 
-	base := "http://" + srv.AdminAddr().String()
+	hc := testutil.AdminTLSClient(t, statePath)
+	base := "https://" + srv.AdminAddr().String()
 
 	// Loopback status/logs/pprof MUST require the per-boot Bearer token even when -admin-token is unset.
 	for _, p := range []string{"/api/v1/status", "/api/v1/logs", "/debug/pprof/", "/debug/pprof/goroutine", "/debug/pprof/cmdline"} {
-		resp, _ := doAdminReq(t, http.MethodGet, base+p, "", "")
+		resp, _ := doAdminReq(t, hc, http.MethodGet, base+p, "", "")
 		if resp.StatusCode != http.StatusUnauthorized {
 			t.Fatalf("unauthenticated GET %s = %d, want 401", p, resp.StatusCode)
 		}
 	}
-	if resp, _ := doAdminReq(t, http.MethodGet, base+"/api/v1/status", "", "Bearer "+st.Token); resp.StatusCode != http.StatusOK {
+	if resp, _ := doAdminReq(t, hc, http.MethodGet, base+"/api/v1/status", "", "Bearer "+st.Token); resp.StatusCode != http.StatusOK {
 		t.Fatalf("authenticated GET /api/v1/status = %d, want 200", resp.StatusCode)
 	}
 
 	// With the per-boot Bearer token, pprof index/goroutine succeed, but cmdline returns 404.
-	resp, body := doAdminReq(t, http.MethodGet, base+"/debug/pprof/", "", "Bearer "+st.Token)
+	resp, body := doAdminReq(t, hc, http.MethodGet, base+"/debug/pprof/", "", "Bearer "+st.Token)
 	if resp.StatusCode != http.StatusOK || !strings.Contains(body, "goroutine") {
 		t.Fatalf("GET /debug/pprof/ with boot token = %d, want 200", resp.StatusCode)
 	}
-	resp, _ = doAdminReq(t, http.MethodGet, base+"/debug/pprof/cmdline", "", "Bearer "+st.Token)
+	resp, _ = doAdminReq(t, hc, http.MethodGet, base+"/debug/pprof/cmdline", "", "Bearer "+st.Token)
 	if resp.StatusCode != http.StatusNotFound {
 		t.Fatalf("GET /debug/pprof/cmdline with boot token = %d, want 404", resp.StatusCode)
 	}
@@ -519,10 +527,12 @@ func TestServerAdminLogsSinceSeqAndValidation(t *testing.T) {
 	t.Parallel()
 	const secretPSK = "since-seq-secret-psk-99"
 
+	statePath := filepath.Join(t.TempDir(), adminapi.ServerStateFile)
 	srv, err := New(Config{
 		ListenAddr: "127.0.0.1:0",
 		PSK:        []byte(secretPSK),
 		AdminAddr:  "127.0.0.1:0",
+		StateFile:  statePath,
 		LogLevel:   "info",
 		Logger:     log.New(io.Discard, "", 0),
 	})
@@ -539,9 +549,10 @@ func TestServerAdminLogsSinceSeqAndValidation(t *testing.T) {
 	logger.Info("marker-2", "psk", secretPSK)
 	logger.Info("marker-3")
 
-	base := "http://" + srv.AdminAddr().String()
+	hc := testutil.AdminTLSClient(t, statePath)
+	base := "https://" + srv.AdminAddr().String()
 	auth := "Bearer " + srv.adminToken
-	resp, body := doAdminReq(t, http.MethodGet, base+"/api/v1/logs", "", auth)
+	resp, body := doAdminReq(t, hc, http.MethodGet, base+"/api/v1/logs", "", auth)
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("GET /api/v1/logs = %d", resp.StatusCode)
 	}
@@ -561,7 +572,7 @@ func TestServerAdminLogsSinceSeqAndValidation(t *testing.T) {
 	}
 
 	// since_seq=marker1Seq&limit=1 returns only marker-2, with secret redacted.
-	resp, body = doAdminReq(t, http.MethodGet, base+"/api/v1/logs?since_seq="+jsonNumber(marker1Seq)+"&limit=1", "", auth)
+	resp, body = doAdminReq(t, hc, http.MethodGet, base+"/api/v1/logs?since_seq="+jsonNumber(marker1Seq)+"&limit=1", "", auth)
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("GET since_seq&limit=1 = %d", resp.StatusCode)
 	}
@@ -577,7 +588,7 @@ func TestServerAdminLogsSinceSeqAndValidation(t *testing.T) {
 	}
 
 	// Next cursor returns marker-3.
-	resp, body = doAdminReq(t, http.MethodGet, base+"/api/v1/logs?since_seq="+jsonNumber(page1[0].Seq), "", auth)
+	resp, body = doAdminReq(t, hc, http.MethodGet, base+"/api/v1/logs?since_seq="+jsonNumber(page1[0].Seq), "", auth)
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("GET next page = %d", resp.StatusCode)
 	}
@@ -591,7 +602,7 @@ func TestServerAdminLogsSinceSeqAndValidation(t *testing.T) {
 
 	// Invalid since_seq rejected with 400.
 	for _, bad := range []string{"-1", "abc", "1.5"} {
-		resp, _ = doAdminReq(t, http.MethodGet, base+"/api/v1/logs?since_seq="+bad, "", auth)
+		resp, _ = doAdminReq(t, hc, http.MethodGet, base+"/api/v1/logs?since_seq="+bad, "", auth)
 		if resp.StatusCode != http.StatusBadRequest {
 			t.Fatalf("since_seq=%q status = %d, want 400", bad, resp.StatusCode)
 		}
@@ -647,8 +658,9 @@ func TestServerRuntimeStateFileBootTokenAndSingleInstance(t *testing.T) {
 
 	// Boot token must be registered on LogStore().Redactor() so it never leaks in logs.
 	srv1.LogStore().Logger("server").Info("boot token leak probe", "token", st.Token, "raw", st.Token)
-	base := "http://" + st.AdminAddr
-	resp, logsBody := doAdminReq(t, http.MethodGet, base+"/api/v1/logs", "", "Bearer "+st.Token)
+	hc := testutil.AdminTLSClient(t, statePath)
+	base := "https://" + st.AdminAddr
+	resp, logsBody := doAdminReq(t, hc, http.MethodGet, base+"/api/v1/logs", "", "Bearer "+st.Token)
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("GET /api/v1/logs = %d, want 200", resp.StatusCode)
 	}
@@ -657,7 +669,7 @@ func TestServerRuntimeStateFileBootTokenAndSingleInstance(t *testing.T) {
 	}
 
 	// Non-legacy routes require the per-boot Bearer token even when -admin-token was unset.
-	resp, _ = doAdminReq(t, http.MethodPost, base+"/api/v1/link", "", "")
+	resp, _ = doAdminReq(t, hc, http.MethodPost, base+"/api/v1/link", "", "")
 	if resp.StatusCode != http.StatusUnauthorized {
 		t.Fatalf("unauthenticated POST /api/v1/link = %d, want 401", resp.StatusCode)
 	}
@@ -665,7 +677,7 @@ func TestServerRuntimeStateFileBootTokenAndSingleInstance(t *testing.T) {
 	req, _ := http.NewRequest(http.MethodPost, base+"/api/v1/link", strings.NewReader("x=1"))
 	req.Header.Set("Authorization", "Bearer "+st.Token)
 	req.Header.Set("Content-Type", "text/plain")
-	respCT, err := (&http.Client{}).Do(req)
+	respCT, err := hc.Do(req)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -818,7 +830,7 @@ func TestServerAdminStatusReportsVersion(t *testing.T) {
 	checkStatusVersion("v1.9.0")
 }
 
-func doAdminPostJSON(t *testing.T, url, hostOverride, bearer, contentType, rawBody string) (*http.Response, string) {
+func doAdminPostJSON(t *testing.T, hc *http.Client, url, hostOverride, bearer, contentType, rawBody string) (*http.Response, string) {
 	t.Helper()
 	var bodyReader io.Reader
 	if rawBody != "" {
@@ -837,7 +849,7 @@ func doAdminPostJSON(t *testing.T, url, hostOverride, bearer, contentType, rawBo
 	if contentType != "" {
 		req.Header.Set("Content-Type", contentType)
 	}
-	resp, err := (&http.Client{}).Do(req)
+	resp, err := hc.Do(req)
 	if err != nil {
 		t.Fatalf("Do(POST %s): %v", url, err)
 	}
@@ -875,35 +887,36 @@ func TestServerAdminLogLevelAndLinkEndpoints(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ReadRuntimeState: %v", err)
 	}
-	base := "http://" + st.AdminAddr
+	hc := testutil.AdminTLSClient(t, statePath)
+	base := "https://" + st.AdminAddr
 	auth := "Bearer " + st.Token
 
 	// 1. Both POST routes ALWAYS require Bearer token even though GET /api/v1/status is open on loopback.
 	for _, path := range []string{"/api/v1/log-level", "/api/v1/link"} {
-		resp, _ := doAdminPostJSON(t, base+path, "", "", "application/json", "{}")
+		resp, _ := doAdminPostJSON(t, hc, base+path, "", "", "application/json", "{}")
 		if resp.StatusCode != http.StatusUnauthorized {
 			t.Fatalf("unauthenticated POST %s = %d, want 401", path, resp.StatusCode)
 		}
-		resp, _ = doAdminPostJSON(t, base+path, "", "Bearer wrong-token", "application/json", "{}")
+		resp, _ = doAdminPostJSON(t, hc, base+path, "", "Bearer wrong-token", "application/json", "{}")
 		if resp.StatusCode != http.StatusUnauthorized {
 			t.Fatalf("bad-token POST %s = %d, want 401", path, resp.StatusCode)
 		}
-		resp, _ = doAdminPostJSON(t, base+path, "evil.example:9090", auth, "application/json", "{}")
+		resp, _ = doAdminPostJSON(t, hc, base+path, "evil.example:9090", auth, "application/json", "{}")
 		if resp.StatusCode != http.StatusForbidden {
 			t.Fatalf("non-loopback Host POST %s = %d, want 403", path, resp.StatusCode)
 		}
-		resp, _ = doAdminPostJSON(t, base+path, "", auth, "text/plain", "{}")
+		resp, _ = doAdminPostJSON(t, hc, base+path, "", auth, "text/plain", "{}")
 		if resp.StatusCode != http.StatusUnsupportedMediaType {
 			t.Fatalf("bad Content-Type POST %s = %d, want 415", path, resp.StatusCode)
 		}
-		resp, _ = doAdminReq(t, http.MethodGet, base+path, "", auth)
+		resp, _ = doAdminReq(t, hc, http.MethodGet, base+path, "", auth)
 		if resp.StatusCode != http.StatusMethodNotAllowed {
 			t.Fatalf("GET %s = %d, want 405", path, resp.StatusCode)
 		}
 	}
 
 	// 2. POST /api/v1/log-level switches level and updates Status().LogLevel.
-	resp, body := doAdminPostJSON(t, base+"/api/v1/log-level", "", auth, "application/json", `{"level":"debug"}`)
+	resp, body := doAdminPostJSON(t, hc, base+"/api/v1/log-level", "", auth, "application/json", `{"level":"debug"}`)
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("POST /api/v1/log-level debug = %d, body=%s", resp.StatusCode, body)
 	}
@@ -919,7 +932,7 @@ func TestServerAdminLogLevelAndLinkEndpoints(t *testing.T) {
 		t.Fatalf("Status().LogLevel = %q, want debug", got)
 	}
 
-	resp, body = doAdminPostJSON(t, base+"/api/v1/log-level", "", auth, "application/json", `{"level":"info"}`)
+	resp, body = doAdminPostJSON(t, hc, base+"/api/v1/log-level", "", auth, "application/json", `{"level":"info"}`)
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("POST /api/v1/log-level info = %d, body=%s", resp.StatusCode, body)
 	}
@@ -932,14 +945,14 @@ func TestServerAdminLogLevelAndLinkEndpoints(t *testing.T) {
 		t.Fatalf("unexpected log-level info response: %q err=%v", body, err)
 	}
 	for _, bad := range []string{`{"level":"warn"}`, `{"level":""}`, `{bad-json`} {
-		resp, _ = doAdminPostJSON(t, base+"/api/v1/log-level", "", auth, "application/json", bad)
+		resp, _ = doAdminPostJSON(t, hc, base+"/api/v1/log-level", "", auth, "application/json", bad)
 		if resp.StatusCode != http.StatusBadRequest {
 			t.Fatalf("POST /api/v1/log-level %s = %d, want 400", bad, resp.StatusCode)
 		}
 	}
 
 	// 3. POST /api/v1/link returns valid rdpbroker:// link and never leaks it via GET status/logs.
-	resp, body = doAdminPostJSON(t, base+"/api/v1/link", "", auth, "application/json", `{}`)
+	resp, body = doAdminPostJSON(t, hc, base+"/api/v1/link", "", auth, "application/json", `{}`)
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("POST /api/v1/link {} = %d, body=%s", resp.StatusCode, body)
 	}
@@ -966,7 +979,7 @@ func TestServerAdminLogLevelAndLinkEndpoints(t *testing.T) {
 	}
 
 	// Host override works via POST /api/v1/link.
-	resp, body = doAdminPostJSON(t, base+"/api/v1/link", "", auth, "application/json", `{"host":"override.example.org:9443"}`)
+	resp, body = doAdminPostJSON(t, hc, base+"/api/v1/link", "", auth, "application/json", `{"host":"override.example.org:9443"}`)
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("POST /api/v1/link override = %d, body=%s", resp.StatusCode, body)
 	}
@@ -979,7 +992,7 @@ func TestServerAdminLogLevelAndLinkEndpoints(t *testing.T) {
 	}
 
 	// GET /api/v1/status & /api/v1/logs must require auth and never expose PSK or generated links.
-	_, statusBody := doAdminReq(t, http.MethodGet, base+"/api/v1/status", "", auth)
+	_, statusBody := doAdminReq(t, hc, http.MethodGet, base+"/api/v1/status", "", auth)
 	if strings.Contains(statusBody, secretPSK) || strings.Contains(statusBody, "rdpbroker://") {
 		t.Fatalf("GET /api/v1/status leaked secret/link: %s", statusBody)
 	}
@@ -991,17 +1004,19 @@ func TestServerAdminLogLevelAndLinkEndpoints(t *testing.T) {
 		t.Fatalf("unexpected status snapshot: %+v", snap)
 	}
 	srv.LogStore().Logger("server").Info("link leak check", "link", linkResp.Link)
-	_, logsBody := doAdminReq(t, http.MethodGet, base+"/api/v1/logs", "", auth)
+	_, logsBody := doAdminReq(t, hc, http.MethodGet, base+"/api/v1/logs", "", auth)
 	if strings.Contains(logsBody, secretPSK) || strings.Contains(logsBody, "rdpbroker://") {
 		t.Fatalf("GET /api/v1/logs leaked secret/link: %s", logsBody)
 	}
 
 	// 4. Non-wildcard -listen 127.0.0.1:0 resolves public_host to 127.0.0.1 when -public-host is unset.
 	const loopToken = "loopback-link-token"
+	loopStatePath := filepath.Join(t.TempDir(), adminapi.ServerStateFile)
 	srvLoop, err := New(Config{
 		ListenAddr: "127.0.0.1:0",
 		PSK:        []byte(secretPSK),
 		AdminAddr:  "127.0.0.1:0",
+		StateFile:  loopStatePath,
 		AdminToken: loopToken,
 		Logger:     log.New(io.Discard, "", 0),
 	})
@@ -1013,7 +1028,7 @@ func TestServerAdminLogLevelAndLinkEndpoints(t *testing.T) {
 	}
 	defer srvLoop.Close()
 
-	resp, body = doAdminPostJSON(t, "http://"+srvLoop.AdminAddr().String()+"/api/v1/link", "", "Bearer "+loopToken, "application/json", `{}`)
+	resp, body = doAdminPostJSON(t, testutil.AdminTLSClient(t, loopStatePath), "https://"+srvLoop.AdminAddr().String()+"/api/v1/link", "", "Bearer "+loopToken, "application/json", `{}`)
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("loopback POST /api/v1/link = %d, body=%s", resp.StatusCode, body)
 	}

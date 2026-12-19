@@ -710,12 +710,14 @@ func TestServerTUIAttachModeFooterDisconnectBannerAndAutoReattach(t *testing.T) 
 	mock1 := newMockAdminServer(snap1, token1)
 	mock1.requireRead = true
 	mock1.logStore.Logger("server").Info("attach-initial-log")
-	ts1 := httptest.NewServer(mock1.handler())
-	addr1 := strings.TrimPrefix(ts1.URL, "http://")
+	ts1 := httptest.NewTLSServer(mock1.handler())
+	addr1 := strings.TrimPrefix(ts1.URL, "https://")
+	pin1 := proto.CertPinFromDER(ts1.Certificate().Raw).String()
 
 	lease1, err := adminapi.AcquireRuntimeState(statePath, adminapi.RuntimeState{
 		PID:       os.Getpid(),
 		AdminAddr: addr1,
+		CertPin:   pin1,
 		Token:     token1,
 		StartedAt: snap1.StartedAt,
 	})
@@ -727,6 +729,7 @@ func TestServerTUIAttachModeFooterDisconnectBannerAndAutoReattach(t *testing.T) 
 
 	remote, err := NewRemoteServerBackend(adminapi.ClientConfig{
 		AdminAddr:        addr1,
+		CertPin:          pin1,
 		Token:            token1,
 		StateFile:        statePath,
 		AllowStateReload: true,
@@ -789,12 +792,13 @@ func TestServerTUIAttachModeFooterDisconnectBannerAndAutoReattach(t *testing.T) 
 	mock2 := newMockAdminServer(snap2, token2)
 	mock2.requireRead = true
 	mock2.logStore.Logger("server").Info("attach-restarted-log")
-	ts2 := httptest.NewServer(mock2.handler())
+	ts2 := httptest.NewTLSServer(mock2.handler())
 	defer ts2.Close()
 
 	lease2, err := adminapi.AcquireRuntimeState(statePath, adminapi.RuntimeState{
 		PID:       os.Getpid(),
-		AdminAddr: strings.TrimPrefix(ts2.URL, "http://"),
+		AdminAddr: strings.TrimPrefix(ts2.URL, "https://"),
+		CertPin:   proto.CertPinFromDER(ts2.Certificate().Raw).String(),
 		Token:     token2,
 		StartedAt: snap2.StartedAt,
 	})

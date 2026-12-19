@@ -1,5 +1,5 @@
 // Package updater implements GitHub Releases checking, ETag caching,
-// SHA-256 verification, pre-swap -version verification, and atomic binary swap.
+// attested SHA-256 manifests, pre-swap -version checks, and atomic binary swap.
 package updater
 
 import (
@@ -41,7 +41,16 @@ type BinaryRole string
 const (
 	RoleClient BinaryRole = "client"
 	RoleServer BinaryRole = "server"
+	RoleBroker BinaryRole = "broker"
 )
+
+// BinaryName returns the executable name used in release assets and -version.
+func (role BinaryRole) BinaryName() string {
+	if role == RoleBroker {
+		return "rdp-broker"
+	}
+	return "rdp-broker-" + string(role)
+}
 
 var productionAllowedHosts = map[string]struct{}{
 	"api.github.com":                        {},
@@ -66,6 +75,9 @@ type Options struct {
 	GOARCH                       string
 	Now                          func() time.Time
 	TransportFunc                func(socksAddr string) http.RoundTripper
+	// Activate is used by the Linux service launcher. It runs synchronously
+	// under the update lock, after verification and the atomic swap.
+	Activate func() error
 
 	// Test-only unexported overrides so production callers cannot weaken HTTPS
 	// or GitHub host allowlisting.
@@ -365,7 +377,7 @@ func parseReleaseTagFromRepoPath(p, owner, repo string) (string, bool) {
 	return tag, true
 }
 
-// Update checks for the latest stable release, verifies SHA256SUMS.txt,
+// Update checks for the latest stable release, verifies the signed manifest,
 // executes a pre-swap -version check on the staged temp binary, and swaps it
 // into place in the target binary's directory. When socksAddr is non-empty,
 // it overrides Options.SOCKSAddr for this call. When expectedVersion is
@@ -448,7 +460,7 @@ func (u *Updater) Update(ctx context.Context, socksAddr, expectedVersion string)
 	if err != nil {
 		return res, err
 	}
-	sumsURL, assetURL, err := u.resolveDownloadURLs(checkRes, assetName)
+	assetURL, err := u.releaseAssetURL(checkRes, assetName)
 	if err != nil {
 		return res, err
 	}
@@ -478,7 +490,7 @@ func (u *Updater) Update(ctx context.Context, socksAddr, expectedVersion string)
 	}
 	defer client.CloseIdleConnections()
 
-	expectedHash, err := u.fetchExpectedSHA256(ctx, client, sumsURL, assetName)
+	expectedHash, err := u.verifiedChecksum(ctx, client, checkRes, targetDir, assetName, socksAddr)
 	if err != nil {
 		return res, err
 	}
@@ -520,7 +532,18 @@ func (u *Updater) Update(ctx context.Context, socksAddr, expectedVersion string)
 		return res, err
 	}
 
-	backupPath, err := swapBinary(tmpPath, targetPath, runtime.GOOS == "windows")
+	if err := ctx.Err(); err != nil {
+		return res, err
+	}
+	var backupPath string
+	if u.opts.Activate != nil {
+		if runtime.GOOS != "linux" || u.opts.Role != RoleBroker {
+			return res, errors.New("live activation requires a Linux server")
+		}
+		err = swapAndActivate(tmpPath, targetPath, u.opts.Activate)
+	} else {
+		backupPath, err = swapBinary(tmpPath, targetPath, runtime.GOOS == "windows")
+	}
 	if err != nil {
 		return res, err
 	}
@@ -582,7 +605,7 @@ func (u *Updater) resolveTargetPath() (string, error) {
 
 func (u *Updater) assetName() (string, error) {
 	role := u.opts.Role
-	if role != RoleClient && role != RoleServer {
+	if role != RoleClient && role != RoleServer && role != RoleBroker {
 		return "", fmt.Errorf("unsupported binary role %q", role)
 	}
 	goos := strings.TrimSpace(u.opts.GOOS)
@@ -597,30 +620,20 @@ func (u *Updater) assetName() (string, error) {
 	if goos == "windows" {
 		ext = ".exe"
 	}
-	return fmt.Sprintf("rdp-broker-%s-%s-%s%s", role, goos, goarch, ext), nil
+	return fmt.Sprintf("%s-%s-%s%s", role.BinaryName(), goos, goarch, ext), nil
 }
 
-func (u *Updater) resolveDownloadURLs(checkRes CheckResult, assetName string) (sumsURL, assetURL string, err error) {
-	if len(checkRes.assetURLs) > 0 {
-		var ok bool
-		sumsURL, ok = checkRes.assetURLs["SHA256SUMS.txt"]
-		if !ok || sumsURL == "" {
-			return "", "", errors.New("release missing SHA256SUMS.txt asset")
-		}
-		assetURL, ok = checkRes.assetURLs[assetName]
-		if !ok || assetURL == "" {
-			return "", "", fmt.Errorf("release missing asset %s", assetName)
-		}
-	} else {
-		base := strings.TrimRight(u.opts.webBaseURL, "/") + fmt.Sprintf("/%s/%s/releases/download/%s", u.opts.RepoOwner, u.opts.RepoName, checkRes.LatestVersion)
-		sumsURL = base + "/SHA256SUMS.txt"
-		assetURL = base + "/" + assetName
+func (u *Updater) releaseAssetURL(release CheckResult, name string) (string, error) {
+	url := release.assetURLs[name]
+	if len(release.assetURLs) == 0 {
+		// The rate-limit redirect fallback has a tag but no asset metadata.
+		url = strings.TrimRight(u.opts.webBaseURL, "/") + fmt.Sprintf("/%s/%s/releases/download/%s/%s",
+			u.opts.RepoOwner, u.opts.RepoName, release.LatestVersion, name)
+	} else if url == "" {
+		return "", fmt.Errorf("release missing asset %s", name)
 	}
-	if err := u.validateURLString(sumsURL); err != nil {
-		return "", "", fmt.Errorf("unsafe SHA256SUMS.txt URL: %w", err)
+	if err := u.validateURLString(url); err != nil {
+		return "", fmt.Errorf("unsafe %s URL: %w", name, err)
 	}
-	if err := u.validateURLString(assetURL); err != nil {
-		return "", "", fmt.Errorf("unsafe asset URL: %w", err)
-	}
-	return sumsURL, assetURL, nil
+	return url, nil
 }

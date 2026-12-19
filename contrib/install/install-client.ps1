@@ -1,11 +1,14 @@
 <#
 .SYNOPSIS
-Install or uninstall rdp-broker-client on Windows.
+Install or uninstall rdp-broker on Windows.
 
 .DESCRIPTION
-Downloads (or installs from -Binary) rdp-broker-client.exe, verifies SHA-256 checksums,
+Verifies downloaded releases with GitHub CLI (gh) and SHA-256, supports offline -Binary,
 optionally stores a single-line rdpbroker:// connection link with a protected owner-only
-NTFS DACL, and delegates start-on-boot registration/removal to rdp-broker-client.exe.
+NTFS DACL, and delegates start-on-boot registration/removal to rdp-broker.exe.
+A missing GitHub CLI is bootstrapped from a SHA-256 pinned release.
+The installer stages executables under LOCALAPPDATA. Staging, installation, and local
+binary paths require directory permissions that prevent replacement by other users.
 
 To keep pre-shared keys out of process lists and PowerShell history, connection links
 are never accepted as CLI arguments. Supply a link via:
@@ -30,7 +33,7 @@ Read a single-line rdpbroker:// connection link from standard input.
 Local SOCKS5 listen address for autostart/service (default: 127.0.0.1:1080).
 
 .PARAMETER Autostart
-Enable Windows Task Scheduler logon autostart via rdp-broker-client.exe -autostart=on.
+Enable Windows Task Scheduler logon autostart via rdp-broker.exe -autostart=on.
 
 .PARAMETER Start
 Enable autostart and start the registered Windows Task Scheduler task now.
@@ -39,17 +42,17 @@ Enable autostart and start the registered Windows Task Scheduler task now.
 Append InstallDir to the current user's PATH environment variable.
 
 .PARAMETER Binary
-Install from a local rdp-broker-client.exe binary instead of downloading from GitHub Releases.
+Install from a local rdp-broker.exe binary instead of downloading from GitHub Releases.
 
 .PARAMETER Repo
 GitHub repository slug (default: bubbleofmoon/rdp-broker).
 
 .PARAMETER Uninstall
-Stop any running client daemon, unregister autostart via rdp-broker-client.exe -autostart=off,
+Stop any running client daemon, unregister autostart via rdp-broker.exe -autostart=off,
 and remove the installed binary.
 
 .PARAMETER Purge
-With -Uninstall, also remove $env:APPDATA\rdp-broker.
+Retained for compatibility. Uninstall removes personal settings by default.
 
 .EXAMPLE
 .\install-client.ps1 -Autostart -Start -AddToPath
@@ -77,7 +80,8 @@ param(
     [string]$Binary = "",
     [string]$Repo = "bubbleofmoon/rdp-broker",
     [switch]$Uninstall,
-    [switch]$Purge
+    [switch]$Purge,
+    [switch]$SelfRemove
 )
 
 $script:ExpectingPipelineInput = $MyInvocation.ExpectingInput
@@ -290,17 +294,17 @@ function New-ProtectedOwnerOnlyDir {
 function Remove-DirectoryTreeNoReparse {
     param(
         [string]$DirPath,
-        [string]$CurrentUserSid,
-        [hashtable]$TempPolicy
+        [string]$CurrentUserSid
     )
     $winDir = ConvertTo-WinLongPath -Path (Resolve-CanonicalWinPath -Path $DirPath)
     if (Test-IsReparsePoint -Path $winDir) {
         throw "Refusing to purge symlink or reparse point: $DirPath"
     }
     if (-not ([System.Management.Automation.PSTypeName]'RdpBrokerSafePurge').Type) {
-        $baseTemp = if (-not [string]::IsNullOrWhiteSpace($env:TEMP)) { $env:TEMP } else { [System.IO.Path]::GetTempPath() }
+        # Executables and compiler inputs must stay under a trusted directory chain.
+        $baseTemp = Resolve-CanonicalRootedDir -Path $env:LOCALAPPDATA -ParamName "LOCALAPPDATA"
         $compileTmp = Join-Path $baseTemp ("rdp-broker-purge-" + [guid]::NewGuid().ToString("N"))
-        $missingCompile = Test-SafeWindowsDirChain -DirPath $compileTmp -CurrentUserSid $CurrentUserSid -TempPolicy $TempPolicy -Purpose "purge helper temp directory" -RejectRootLeaf $true
+        $missingCompile = Test-SafeWindowsDirChain -DirPath $compileTmp -CurrentUserSid $CurrentUserSid -Purpose "purge helper temp directory" -RejectRootLeaf $true
         if ($missingCompile.Count -ne 1) {
             throw "Unexpected temp staging chain for $compileTmp"
         }
@@ -348,7 +352,6 @@ public static class RdpBrokerSafePurge {
     private const byte ACCESS_ALLOWED_ACE_TYPE = 0;
     private const byte ACCESS_DENIED_ACE_TYPE = 1;
     private const byte INHERIT_ONLY_ACE = 0x08;
-    private const byte INHERITED_ACE = 0x10;
 
     [StructLayout(LayoutKind.Sequential)]
     private struct BY_HANDLE_FILE_INFORMATION {
@@ -511,22 +514,6 @@ public static class RdpBrokerSafePurge {
             sid == "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464";
     }
 
-    // Keep in sync with Test-BroadUntrustedWellKnownSid.
-    private static bool IsBroadUntrustedSid(string sid) {
-        switch (sid) {
-            case "S-1-1-0":
-            case "S-1-5-32-545":
-            case "S-1-5-11":
-            case "S-1-5-32-546":
-            case "S-1-5-7":
-            case "S-1-5-4":
-            case "S-1-5-2":
-                return true;
-            default:
-                return false;
-        }
-    }
-
     private static uint ExpandGeneric(uint rawMask) {
         uint outMask = rawMask;
         if ((outMask & 0x80000000u) != 0) outMask = (outMask & ~0x80000000u) | 0x00120089u;
@@ -537,10 +524,7 @@ public static class RdpBrokerSafePurge {
     }
 
     private static void VerifySafeSubdirHandle(SafeFileHandle hDir, string displayPath, string currentUserSid,
-        bool volumeRoot = false, string canonTemp = null, IDictionary<string, uint[]> tempAllowedMasks = null) {
-        bool useTempPolicy = !volumeRoot && !String.IsNullOrEmpty(canonTemp);
-        bool isTempRoot = useTempPolicy && String.Equals(displayPath, canonTemp, StringComparison.OrdinalIgnoreCase);
-        bool inTemp = useTempPolicy && displayPath.StartsWith(canonTemp + "\\", StringComparison.OrdinalIgnoreCase);
+        bool volumeRoot = false) {
         IntPtr pOwner, pDacl, pSD;
         uint rc = GetSecurityInfo(hDir, SE_FILE_OBJECT, OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION, out pOwner, IntPtr.Zero, out pDacl, IntPtr.Zero, out pSD);
         if (rc != 0) throw new Win32Exception((int)rc);
@@ -572,15 +556,6 @@ public static class RdpBrokerSafePurge {
                 if (volumeRoot && (ace.Header.AceFlags & INHERIT_ONLY_ACE) != 0) continue;
                 uint m = ExpandGeneric(ace.Mask);
                 if ((m & unsafeMask) == 0) continue;
-                if ((m & alwaysForbidden) == 0 && !IsBroadUntrustedSid(sid)) {
-                    if (isTempRoot) continue;
-                    uint[] masks;
-                    if (inTemp && (ace.Header.AceFlags & INHERITED_ACE) != 0 && tempAllowedMasks != null &&
-                        tempAllowedMasks.TryGetValue(sid, out masks) &&
-                        Array.Exists(masks, allowed => (m & ~allowed) == 0)) {
-                        continue;
-                    }
-                }
                 throw new UnauthorizedAccessException("Refusing to purge writable directory (" + sid + "): " + displayPath);
             }
         } finally {
@@ -740,8 +715,7 @@ public static class RdpBrokerSafePurge {
         }
     }
 
-    private static void VerifyPurgeDirectory(SafeFileHandle handle, string expected, string currentUserSid, bool volumeRoot,
-        string canonTemp = null, IDictionary<string, uint[]> tempAllowedMasks = null) {
+    private static void VerifyPurgeDirectory(SafeFileHandle handle, string expected, string currentUserSid, bool volumeRoot) {
         BY_HANDLE_FILE_INFORMATION info;
         if (!GetFileInformationByHandle(handle, out info)) {
             throw new Win32Exception(Marshal.GetLastWin32Error());
@@ -754,7 +728,7 @@ public static class RdpBrokerSafePurge {
         if (!String.Equals(finalPath, expected.TrimEnd('\\'), StringComparison.OrdinalIgnoreCase)) {
             throw new UnauthorizedAccessException("Purge directory handle path mismatch: " + expected);
         }
-        VerifySafeSubdirHandle(handle, finalPath, currentUserSid, volumeRoot, canonTemp, tempAllowedMasks);
+        VerifySafeSubdirHandle(handle, finalPath, currentUserSid, volumeRoot);
     }
 
     private static string ToExtendedPath(string path) {
@@ -763,12 +737,7 @@ public static class RdpBrokerSafePurge {
     }
 
     public static void Purge(string dirPath, string currentUserSid) {
-        Purge(dirPath, currentUserSid, null, null);
-    }
-
-    public static void Purge(string dirPath, string currentUserSid, string canonTemp, IDictionary<string, uint[]> tempAllowedMasks) {
         dirPath = ToExtendedPath(dirPath);
-        if (!String.IsNullOrEmpty(canonTemp)) canonTemp = ToExtendedPath(canonTemp).TrimEnd('\\');
         int rootLength;
         if (dirPath.StartsWith(@"\\?\UNC\", StringComparison.OrdinalIgnoreCase)) {
             int serverEnd = dirPath.IndexOf('\\', 8);
@@ -804,11 +773,7 @@ public static class RdpBrokerSafePurge {
                 if (isTargetRoot) access |= FILE_LIST_DIRECTORY | DELETE;
                 parent = OpenRelative(parent, name, new uint[] { access }, FILE_DIRECTORY_FILE, false);
                 held.Add(parent);
-                if (isTargetRoot) {
-                    VerifyPurgeDirectory(parent, expected, currentUserSid, false);
-                } else {
-                    VerifyPurgeDirectory(parent, expected, currentUserSid, false, canonTemp, tempAllowedMasks);
-                }
+                VerifyPurgeDirectory(parent, expected, currentUserSid, false);
             }
             string rootFinal = GetFinalPath(parent);
             if (!String.Equals(rootFinal, dirPath, StringComparison.OrdinalIgnoreCase)) {
@@ -830,11 +795,7 @@ public static class RdpBrokerSafePurge {
             }
         }
     }
-    $tempMasks = [System.Collections.Generic.Dictionary[string,uint32[]]]::new()
-    foreach ($sid in $TempPolicy.AllowedMasks.Keys) {
-        $tempMasks.Add($sid, [uint32[]]$TempPolicy.AllowedMasks[$sid])
-    }
-    [RdpBrokerSafePurge]::Purge($winDir, $CurrentUserSid, $TempPolicy.CanonTemp, $tempMasks)
+    [RdpBrokerSafePurge]::Purge($winDir, $CurrentUserSid)
 }
 
 function Resolve-CanonicalRootedDir {
@@ -911,19 +872,6 @@ function Test-TrustedWindowsOwnerSid {
         return $true
     }
     return $false
-}
-
-function Test-BroadUntrustedWellKnownSid {
-    param([string]$SidValue)
-    return $SidValue -in @(
-        "S-1-1-0",    # Everyone
-        "S-1-5-32-545", # BUILTIN\Users
-        "S-1-5-11",   # Authenticated Users
-        "S-1-5-32-546", # BUILTIN\Guests
-        "S-1-5-7",    # Anonymous
-        "S-1-5-4",    # Interactive
-        "S-1-5-2"     # Network
-    )
 }
 
 function Expand-FileGenericMask {
@@ -1013,73 +961,11 @@ function Assert-SafeWindowsExecutable {
     }
 }
 
-function Get-TempDirAllowedMasks {
-    param([string]$TempPath)
-    $out = @{}
-    if ([string]::IsNullOrWhiteSpace($TempPath)) {
-        return $out
-    }
-    $winTemp = ConvertTo-WinLongPath -Path $TempPath
-    if (-not [System.IO.Directory]::Exists($winTemp)) {
-        return $out
-    }
-    [int64]$alwaysForbidden = [int64](
-        [int](
-            [System.Security.AccessControl.FileSystemRights]::DeleteSubdirectoriesAndFiles -bor
-            [System.Security.AccessControl.FileSystemRights]::ChangePermissions -bor
-            [System.Security.AccessControl.FileSystemRights]::TakeOwnership
-        )
-    )
-    $acl = Get-WinDirAcl -Path $winTemp
-    foreach ($rule in $acl.GetAccessRules($true, $true, [System.Security.Principal.SecurityIdentifier])) {
-        if ($rule.AccessControlType -ne [System.Security.AccessControl.AccessControlType]::Allow) { continue }
-        if (($rule.InheritanceFlags -band [System.Security.AccessControl.InheritanceFlags]::ContainerInherit) -eq 0) { continue }
-        $sidVal = $rule.IdentityReference.Value
-        if (Test-BroadUntrustedWellKnownSid -SidValue $sidVal) { continue }
-        [int64]$mask = Expand-FileGenericMask -RawMask $rule.FileSystemRights.value__
-        if (($mask -band $alwaysForbidden) -ne 0) { continue }
-        if (-not $out.ContainsKey($sidVal)) {
-            $out[$sidVal] = @()
-        }
-        $out[$sidVal] += $mask
-    }
-    return $out
-}
-
-function Get-WindowsTempPolicy {
-    $tempCandidates = @(
-        [System.IO.Path]::GetTempPath(),
-        $env:TEMP,
-        $env:TMP
-    ) | Where-Object { -not [string]::IsNullOrWhiteSpace($_) }
-
-    $canonTemp = ""
-    foreach ($tc in $tempCandidates) {
-        try {
-            $resolvedTemp = Resolve-CanonicalWinPath -Path $tc
-            if (-not [string]::IsNullOrWhiteSpace($resolvedTemp) -and [System.IO.Directory]::Exists((ConvertTo-WinLongPath -Path $resolvedTemp))) {
-                $canonTemp = $resolvedTemp
-                break
-            }
-        }
-        catch {
-        }
-    }
-    $tempAllowedMasks = Get-TempDirAllowedMasks -TempPath $canonTemp
-    return @{
-        CanonTemp = $canonTemp
-        AllowedMasks = $tempAllowedMasks
-    }
-}
-
 function Assert-SafeWindowsAncestorDir {
     param(
         [string]$DirPath,
         [bool]$IsRoot,
-        [bool]$IsLeaf,
         [string]$CurrentUserSid,
-        [string]$CanonTempPath,
-        [hashtable]$TempAllowedMasks,
         [string]$Purpose = "install directory"
     )
     $winDir = ConvertTo-WinLongPath -Path $DirPath
@@ -1117,10 +1003,6 @@ function Assert-SafeWindowsAncestorDir {
         )
     )
 
-    $plainDir = (Resolve-CanonicalWinPath -Path $DirPath)
-    $isTempRoot = (-not $IsLeaf) -and (-not [string]::IsNullOrWhiteSpace($CanonTempPath)) -and ($plainDir -ieq $CanonTempPath)
-    $inTemp = (-not [string]::IsNullOrWhiteSpace($CanonTempPath)) -and $plainDir.StartsWith($CanonTempPath + "\", [System.StringComparison]::OrdinalIgnoreCase)
-
     foreach ($rule in $acl.GetAccessRules($true, $true, [System.Security.Principal.SecurityIdentifier])) {
         if ($rule.AccessControlType -ne [System.Security.AccessControl.AccessControlType]::Allow) { continue }
         $sidVal = $rule.IdentityReference.Value
@@ -1136,23 +1018,6 @@ function Assert-SafeWindowsAncestorDir {
             continue
         }
         if (($mask -band $unsafeMask) -eq 0) { continue }
-        if (Test-BroadUntrustedWellKnownSid -SidValue $sidVal) {
-            throw "Unsafe directory DACL on $DirPath (grants write/modify access to untrusted SID $sidVal)"
-        }
-        if (($mask -band $alwaysForbidden) -ne 0) {
-            throw "Unsafe directory DACL on $DirPath (grants write/DACL access to untrusted SID $sidVal)"
-        }
-        if ($isTempRoot) { continue }
-        if ($inTemp -and $rule.IsInherited -and $TempAllowedMasks.ContainsKey($sidVal)) {
-            $matched = $false
-            foreach ($allowedMask in $TempAllowedMasks[$sidVal]) {
-                if (($mask -band (-bnot [int64]$allowedMask)) -eq 0) {
-                    $matched = $true
-                    break
-                }
-            }
-            if ($matched) { continue }
-        }
         throw "Unsafe directory DACL on $DirPath (grants write/modify access to untrusted SID $sidVal)"
     }
 }
@@ -1161,7 +1026,6 @@ function Test-SafeWindowsDirChain {
     param(
         [string]$DirPath,
         [string]$CurrentUserSid,
-        [hashtable]$TempPolicy,
         [string]$Purpose = "install directory",
         [bool]$RejectRootLeaf = $true
     )
@@ -1177,7 +1041,7 @@ function Test-SafeWindowsDirChain {
     if ([string]::IsNullOrWhiteSpace($root) -or -not [System.IO.Directory]::Exists((ConvertTo-WinLongPath -Path $root))) {
         throw "Root directory for $Purpose does not exist: $root"
     }
-    Assert-SafeWindowsAncestorDir -DirPath $root -IsRoot $true -IsLeaf ($segs.Count -eq 0) -CurrentUserSid $CurrentUserSid -CanonTempPath $TempPolicy.CanonTemp -TempAllowedMasks $TempPolicy.AllowedMasks -Purpose $Purpose
+    Assert-SafeWindowsAncestorDir -DirPath $root -IsRoot $true -CurrentUserSid $CurrentUserSid -Purpose $Purpose
 
     $cur = $root
     $creating = $false
@@ -1189,10 +1053,9 @@ function Test-SafeWindowsDirChain {
         }
         $cur = $cur.TrimEnd('\') + '\' + $seg
         $winCur = ConvertTo-WinLongPath -Path $cur
-        $isLeaf = ($i -eq ($segs.Count - 1))
         if (-not $creating) {
             if ([System.IO.Directory]::Exists($winCur) -or [System.IO.File]::Exists($winCur) -or (Test-IsReparsePoint -Path $winCur)) {
-                Assert-SafeWindowsAncestorDir -DirPath $cur -IsRoot $false -IsLeaf $isLeaf -CurrentUserSid $CurrentUserSid -CanonTempPath $TempPolicy.CanonTemp -TempAllowedMasks $TempPolicy.AllowedMasks -Purpose $Purpose
+                Assert-SafeWindowsAncestorDir -DirPath $cur -IsRoot $false -CurrentUserSid $CurrentUserSid -Purpose $Purpose
                 continue
             }
             $creating = $true
@@ -1230,6 +1093,21 @@ function Read-LinkFromStdin {
         throw "Connection link is empty"
     } else {
         $line = [Console]::In.ReadLine()
+    }
+    # With -File, PowerShell can decode stdin into $input using the console
+    # code page before the script runs. Only reinterpret an actual UTF-8 BOM.
+    if ($line -and [Console]::IsInputRedirected -and [Console]::InputEncoding.CodePage -ne 65001 -and
+        $line[0] -ne [char]0xFEFF -and $line -notmatch '^\s*rdpbroker://') {
+        try {
+            $encoding = [Text.Encoding]::GetEncoding([Console]::InputEncoding.CodePage,
+                [Text.EncoderFallback]::ExceptionFallback, [Text.DecoderFallback]::ExceptionFallback)
+            $bytes = $encoding.GetBytes($line)
+            if ($bytes.Length -ge 3 -and $bytes[0] -eq 0xEF -and $bytes[1] -eq 0xBB -and $bytes[2] -eq 0xBF) {
+                $line = [Text.UTF8Encoding]::new($false, $true).GetString($bytes, 3, $bytes.Length - 3)
+            }
+        } catch {
+            throw "Connection link input must be valid UTF-8"
+        }
     }
     $trimmed = if ($null -eq $line) { "" } else { $line.TrimStart([char]0xFEFF).Trim() }
     if ([string]::IsNullOrWhiteSpace($trimmed)) {
@@ -1275,7 +1153,7 @@ function Invoke-ClientAutostartWithEnv {
         }
         & $ExePath @CliArgs
         if ($LASTEXITCODE -ne 0) {
-            throw "rdp-broker-client $($CliArgs[0]) failed with exit $LASTEXITCODE"
+            throw "rdp-broker $($CliArgs[0]) failed with exit $LASTEXITCODE"
         }
     }
     finally {
@@ -1292,14 +1170,14 @@ function Assert-ValidGitHubReleaseParams {
         [string]$RepoSlug,
         [string]$TagVersion
     )
-    if ($RepoSlug -notmatch '^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$') {
+    if ($RepoSlug -cnotmatch '^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+\z') {
         throw "Invalid -Repo '$RepoSlug': must match owner/name"
     }
     $slugParts = $RepoSlug -split '/', 2
     if ($slugParts[0] -in @('.', '..') -or $slugParts[1] -in @('.', '..')) {
         throw "Invalid -Repo '$RepoSlug': owner and repository cannot be '.' or '..'"
     }
-    if ($TagVersion -cne "latest" -and $TagVersion -cnotmatch '^v\d+\.\d+\.\d+$') {
+    if ($TagVersion -cne "latest" -and $TagVersion -cnotmatch '^v[0-9]+\.[0-9]+\.[0-9]+\z') {
         throw "Invalid -Version '$TagVersion': must be 'latest' or 'vMAJOR.MINOR.PATCH'"
     }
 }
@@ -1434,6 +1312,167 @@ function Invoke-SafeGitHubDownload {
     }
 }
 
+function Get-PrivateVerifier {
+    param([string]$StageDir)
+    $archive = Join-Path $StageDir "gh.zip"
+    $path = Join-Path $StageDir "gh.exe"
+    # cli/cli v2.108.0, gh_2.108.0_checksums.txt
+    $digest = "fbf16c540c4c167fd0b55da15e52cd62ee47a36bdb54e3092583699eff301ef7"
+    Write-Host "[rdp-broker] Preparing the pinned GitHub release verifier..."
+    Invoke-SafeGitHubDownload -Uri "https://github.com/cli/cli/releases/download/v2.108.0/gh_2.108.0_windows_amd64.zip" -OutFile $archive -MaxBytes 33554432 -TotalTimeoutSeconds 180
+    if ((Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash -ine $digest) { throw "GitHub CLI digest mismatch" }
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    $zip = [IO.Compression.ZipFile]::OpenRead($archive)
+    try {
+        $entry = $zip.GetEntry("bin/gh.exe")
+        if (-not $entry -or $entry.Length -gt 134217728) { throw "Unexpected GitHub CLI archive" }
+        [IO.Compression.ZipFileExtensions]::ExtractToFile($entry, $path)
+    } finally {
+        $zip.Dispose()
+    }
+    return $path
+}
+
+function Get-CheckedAsset {
+    param([string]$Asset, [string]$Manifest, [string]$BaseUrl, [string]$Destination)
+    $expected = $null
+    foreach ($line in Get-Content -LiteralPath $Manifest) {
+        if ($line -match '^\s*([0-9a-fA-F]{64})\s+\*?(\S+)\s*$') {
+            $name = $Matches[2] -replace '^\./', ''
+            if ($name -ceq $Asset) {
+                if ($expected) { throw "Duplicate checksum for $Asset" }
+                $expected = $Matches[1].ToLowerInvariant()
+            }
+        }
+    }
+    if (-not $expected) { throw "Checksum entry for $Asset not found in SHA256SUMS.txt" }
+    Write-Host "[rdp-broker] Downloading $Asset..."
+    Invoke-SafeGitHubDownload -Uri "$BaseUrl/$Asset" -OutFile $Destination -MaxBytes 134217728 -TotalTimeoutSeconds 300
+    $actual = (Get-FileHash -LiteralPath $Destination -Algorithm SHA256).Hash.ToLowerInvariant()
+    if ($actual -ne $expected) { throw "SHA-256 mismatch for $Asset (got $actual, want $expected)" }
+    return $expected
+}
+
+function Get-LauncherVersion {
+    param([string]$Path)
+    $start = [Diagnostics.ProcessStartInfo]::new()
+    $start.FileName = $Path
+    $start.Arguments = "-version"
+    $start.UseShellExecute = $false
+    $start.CreateNoWindow = $true
+    $start.RedirectStandardOutput = $true
+    foreach ($key in @($start.EnvironmentVariables.Keys)) {
+        if ($key -like "RDP_BROKER_*") { $start.EnvironmentVariables.Remove($key) }
+    }
+    $process = [Diagnostics.Process]::Start($start)
+    try {
+        if (-not $process.WaitForExit(10000)) {
+            $process.Kill()
+            throw "Background launcher did not respond to -version"
+        }
+        $output = $process.StandardOutput.ReadToEnd().Trim()
+        if ($process.ExitCode -ne 0 -or $output -cnotmatch '^rdp-broker-background (\S+) \(commit [^()\r\n]+, built [^()\r\n]+\)$') {
+            throw "Background launcher failed -version verification"
+        }
+        return $Matches[1]
+    } finally {
+        $process.Dispose()
+    }
+}
+
+function Install-VerifiedTool {
+    param([string]$Source, [string]$Destination, [string]$CurrentUserSid, [string]$StageDir)
+    if (Test-IsReparsePoint -Path $Destination) { throw "Unsafe tool destination: $Destination" }
+    $tmp = Join-Path (Split-Path -Parent $Destination) (".rdp-broker-" + [guid]::NewGuid().ToString("N") + ".tmp")
+    try {
+        [IO.File]::Copy($Source, $tmp, $false)
+        Assert-SafeWindowsExecutable -ExePath $tmp -CurrentUserSid $CurrentUserSid -Purpose "staged tool"
+        if ((Get-FileHash -LiteralPath $Source -Algorithm SHA256).Hash -cne (Get-FileHash -LiteralPath $tmp -Algorithm SHA256).Hash) {
+            throw "Staged tool changed while copying"
+        }
+        if ((Test-Path -LiteralPath $Destination -PathType Leaf) -and
+            (Get-FileHash -LiteralPath $Source -Algorithm SHA256).Hash -ceq (Get-FileHash -LiteralPath $Destination -Algorithm SHA256).Hash) { return }
+        Invoke-WinMoveFileDurable -SourcePath $tmp -DestinationPath $Destination -SafeTempDir $StageDir
+    } finally {
+        if (Test-Path -LiteralPath $tmp) { Remove-Item -Force -LiteralPath $tmp }
+    }
+}
+
+function Write-InstallRecord {
+    param([string]$Path)
+    if (Test-IsReparsePoint -Path $Path) { throw "Unsafe installation marker: $Path" }
+    if (Test-Path -LiteralPath $Path) {
+        if ([IO.File]::ReadAllText($Path) -cne 'rdp-broker-v1') { throw "Unexpected installation marker: $Path" }
+        return
+    }
+    $stream = [IO.File]::Open($Path, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write)
+    try {
+        $value = [Text.Encoding]::ASCII.GetBytes('rdp-broker-v1')
+        $stream.Write($value,0,$value.Length)
+        $stream.Flush($true)
+    } finally {
+        $stream.Dispose()
+    }
+}
+
+function Get-VerifiedClientRelease {
+    param(
+        [string]$RepoSlug,
+        [string]$TagVersion,
+        [string]$StageDir,
+        [string]$OutFile,
+        [string]$CurrentUserSid,
+        [string]$LauncherFile
+    )
+    Assert-ValidGitHubReleaseParams -RepoSlug $RepoSlug -TagVersion $TagVersion
+    $gh = Get-Command -Name gh.exe -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+    $verifierPath = if ($gh) { $gh.Source } else { Get-PrivateVerifier -StageDir $StageDir }
+    $null = Test-SafeWindowsDirChain -DirPath (Split-Path -Parent $verifierPath) -CurrentUserSid $CurrentUserSid -Purpose "GitHub CLI directory"
+    Assert-SafeWindowsExecutable -ExePath $verifierPath -CurrentUserSid $CurrentUserSid -Purpose "GitHub CLI"
+
+    # Windows ARM64 runs the amd64 release via x64 emulation.
+    $asset = "rdp-broker-windows-amd64.exe"
+    $baseUrl = "https://github.com/$RepoSlug/releases/download/$TagVersion"
+    $sumsPath = Join-Path $StageDir "SHA256SUMS.txt"
+    Invoke-SafeGitHubDownload -Uri "$baseUrl/SHA256SUMS.txt" -OutFile $sumsPath -MaxBytes 1048576 -TotalTimeoutSeconds 60
+    Invoke-SafeGitHubDownload -Uri "$baseUrl/SHA256SUMS.txt.sigstore.json" -OutFile "$sumsPath.sigstore.json" -MaxBytes 1048576 -TotalTimeoutSeconds 60
+
+    # Use fixed filenames in the private directory. Only the validated slug
+    # and version vary in the native argument string on PowerShell 5.1.
+    $start = [Diagnostics.ProcessStartInfo]::new()
+    $start.FileName = $verifierPath
+    $start.WorkingDirectory = $StageDir
+    $start.Arguments = "attestation verify SHA256SUMS.txt --bundle SHA256SUMS.txt.sigstore.json --repo $RepoSlug --signer-workflow $RepoSlug/.github/workflows/release.yml --source-ref refs/tags/$TagVersion --deny-self-hosted-runners"
+    $start.UseShellExecute = $false
+    $start.CreateNoWindow = $true
+    $start.RedirectStandardInput = $true
+    foreach ($key in @($start.EnvironmentVariables.Keys)) {
+        if ($key -like "RDP_BROKER_*") { $start.EnvironmentVariables.Remove($key) }
+    }
+    $start.EnvironmentVariables["GH_HOST"] = "github.com"
+    $start.EnvironmentVariables["GH_PROMPT_DISABLED"] = "1"
+    $start.EnvironmentVariables["GH_NO_UPDATE_NOTIFIER"] = "1"
+    $verifier = [Diagnostics.Process]::Start($start)
+    try {
+        $verifier.StandardInput.Close()
+        if (-not $verifier.WaitForExit(60000)) {
+            $verifier.Kill()
+            throw "Release attestation verification timed out"
+        }
+        if ($verifier.ExitCode -ne 0) {
+            throw "Release attestation verification failed for $RepoSlug $TagVersion (check the signature and gh version)"
+        }
+    } finally {
+        $verifier.Dispose()
+    }
+
+    $digest = Get-CheckedAsset -Asset $asset -Manifest $sumsPath -BaseUrl $baseUrl -Destination $OutFile
+    if ($LauncherFile) {
+        $null = Get-CheckedAsset -Asset "rdp-broker-background-windows-amd64.exe" -Manifest $sumsPath -BaseUrl $baseUrl -Destination $LauncherFile
+    }
+    return $digest
+}
+
 function Resolve-LatestTag {
     param([string]$RepoSlug)
     $latestUrl = "https://github.com/$RepoSlug/releases/latest"
@@ -1495,10 +1534,15 @@ function Resolve-LatestTag {
 
 Assert-ValidGitHubReleaseParams -RepoSlug $Repo -TagVersion $Version
 $InstallDir = Resolve-CanonicalRootedDir -Path $InstallDir -ParamName "InstallDir"
-$targetExe = Join-Path $InstallDir "rdp-broker-client.exe"
+$targetExe = Join-Path $InstallDir "rdp-broker.exe"
 $configDir = Join-Path $env:APPDATA "rdp-broker"
+$launcherExe = Join-Path $InstallDir "rdp-broker-background.exe"
+$toolDir = Join-Path $InstallDir ".rdp-broker-tools"
+$installMarker = Join-Path $InstallDir ".rdp-broker.install"
+$pathMarker = Join-Path $InstallDir ".rdp-broker.path"
+if (-not $PSBoundParameters.ContainsKey("InstallDir") -and -not $PSBoundParameters.ContainsKey("AddToPath")) { $AddToPath = $true }
+if ($SelfRemove -and -not $Uninstall) { throw "SelfRemove requires Uninstall" }
 $currentSid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
-$tempPolicy = Get-WindowsTempPolicy
 $resolvedBinary = ""
 if (-not [string]::IsNullOrWhiteSpace($Binary)) {
     $resolvedBinary = [System.IO.Path]::GetFullPath(
@@ -1507,9 +1551,10 @@ if (-not [string]::IsNullOrWhiteSpace($Binary)) {
 }
 
 if ($Uninstall) {
-    $null = Test-SafeWindowsDirChain -DirPath $InstallDir -CurrentUserSid $currentSid -TempPolicy $tempPolicy -Purpose "install directory" -RejectRootLeaf $true
+    if (Test-Path -LiteralPath $targetExe -PathType Leaf) { $Purge = $true }
+    $null = Test-SafeWindowsDirChain -DirPath $InstallDir -CurrentUserSid $currentSid -Purpose "install directory" -RejectRootLeaf $true
     if ($Purge) {
-        $null = Test-SafeWindowsDirChain -DirPath $configDir -CurrentUserSid $currentSid -TempPolicy $tempPolicy -Purpose "config directory" -RejectRootLeaf $true
+        $null = Test-SafeWindowsDirChain -DirPath $configDir -CurrentUserSid $currentSid -Purpose "config directory" -RejectRootLeaf $true
     }
     $uninstExe = $null
     if (Test-Path -LiteralPath $targetExe -PathType Leaf) {
@@ -1522,10 +1567,10 @@ if ($Uninstall) {
         if (Test-IsReparsePoint -Path $resolvedBinary) {
             throw "Refusing to execute symlink or reparse point: $resolvedBinary"
         }
-        $null = Test-SafeWindowsDirChain -DirPath (Split-Path -Parent $resolvedBinary) -CurrentUserSid $currentSid -TempPolicy $tempPolicy -Purpose "local binary directory" -RejectRootLeaf $true
+        $null = Test-SafeWindowsDirChain -DirPath (Split-Path -Parent $resolvedBinary) -CurrentUserSid $currentSid -Purpose "local binary directory" -RejectRootLeaf $true
         Assert-SafeWindowsExecutable -ExePath $resolvedBinary -CurrentUserSid $currentSid -Purpose "local client binary"
         $binVer = @(& $resolvedBinary -version)
-        if ($LASTEXITCODE -ne 0 -or $binVer.Count -ne 1 -or ([string]$binVer[0]).Trim() -cnotmatch '^rdp-broker-client ') {
+        if ($LASTEXITCODE -ne 0 -or $binVer.Count -ne 1 -or ([string]$binVer[0]).Trim() -cnotmatch '^rdp-broker ') {
             throw "Binary failed -version check: $resolvedBinary"
         }
         $uninstExe = $resolvedBinary
@@ -1534,22 +1579,65 @@ if ($Uninstall) {
         Stop-ClientDaemonBestEffort -ClientExe $uninstExe
         & $uninstExe -autostart=off
         if ($LASTEXITCODE -ne 0) {
-            throw "rdp-broker-client -autostart=off failed with exit $LASTEXITCODE"
+            throw "rdp-broker -autostart=off failed with exit $LASTEXITCODE"
         }
     } else {
-        Write-Host "[install-client] rdp-broker-client.exe not found; skipping daemon stop and autostart removal"
-    }
-    if (Test-Path -LiteralPath $targetExe) {
-        if ((Test-IsReparsePoint -Path $InstallDir) -or (Test-IsReparsePoint -Path $targetExe)) {
-            throw "Refusing to remove symlink or reparse point: $targetExe"
-        }
-        Remove-Item -LiteralPath $targetExe -Force
-        Write-Host "[install-client] Removed $targetExe"
+        Write-Host "[rdp-broker] rdp-broker.exe not found; skipping daemon stop and autostart removal"
     }
     if ($Purge -and (Test-Path -LiteralPath $configDir)) {
-        Remove-DirectoryTreeNoReparse -DirPath $configDir -CurrentUserSid $currentSid -TempPolicy $tempPolicy
-        Write-Host "[install-client] Purged $configDir"
+        Remove-DirectoryTreeNoReparse -DirPath $configDir -CurrentUserSid $currentSid
+        Write-Host "[rdp-broker] Purged $configDir"
     }
+    if ((Test-IsReparsePoint -Path $InstallDir) -or (Test-IsReparsePoint -Path $targetExe)) {
+        throw "Refusing to remove symlink or reparse point: $targetExe"
+    }
+    if ((Test-Path -LiteralPath $installMarker -PathType Leaf) -and -not (Test-IsReparsePoint -Path $installMarker) -and
+        [IO.File]::ReadAllText($installMarker) -ceq "rdp-broker-v1") {
+        if ((Test-Path -LiteralPath $pathMarker -PathType Leaf) -and -not (Test-IsReparsePoint -Path $pathMarker) -and
+            [IO.File]::ReadAllText($pathMarker) -ceq "rdp-broker-v1") {
+            $userPath = [Environment]::GetEnvironmentVariable("Path", "User")
+            $remaining = @($userPath -split ';' | Where-Object { $_ -ine $InstallDir })
+            [Environment]::SetEnvironmentVariable("Path", ($remaining -join ';'), "User")
+            $env:Path = ($env:Path -split ';' | Where-Object { $_ -ine $InstallDir }) -join ';'
+            Remove-Item -LiteralPath $pathMarker -Force
+        }
+        if (Test-Path -LiteralPath $toolDir) {
+            $null = Test-SafeWindowsDirChain -DirPath $toolDir -CurrentUserSid $currentSid -Purpose "verifier directory" -RejectRootLeaf $true
+            $privateTool = Join-Path $toolDir "gh.exe"
+            if (Test-Path -LiteralPath $privateTool -PathType Leaf) { Remove-Item -LiteralPath $privateTool -Force }
+            if (-not [IO.Directory]::GetFileSystemEntries($toolDir).Length) { [IO.Directory]::Delete($toolDir) }
+        }
+        if (Test-Path -LiteralPath $launcherExe -PathType Leaf) {
+            Assert-SafeWindowsExecutable -ExePath $launcherExe -CurrentUserSid $currentSid -Purpose "background launcher"
+            Remove-Item -LiteralPath $launcherExe -Force
+        }
+    }
+    $pendingDelete = $null
+    if (Test-Path -LiteralPath $targetExe -PathType Leaf) {
+        if ($SelfRemove) {
+            $pendingDelete = Join-Path $InstallDir (".rdp-broker-uninstall-" + [guid]::NewGuid().ToString("N"))
+            Move-Item -LiteralPath $targetExe -Destination $pendingDelete
+        } else {
+            Remove-Item -LiteralPath $targetExe -Force
+        }
+        if (Test-Path -LiteralPath $installMarker -PathType Leaf) { Remove-Item -LiteralPath $installMarker -Force }
+        Write-Host "[rdp-broker] Removed $targetExe"
+    }
+    if ($pendingDelete) {
+        [Console]::Out.WriteLine("RDP_BROKER_REMOVAL_READY")
+        [Console]::Out.Flush()
+        for ($attempt = 0; ; $attempt++) {
+            try {
+                [IO.File]::Delete($pendingDelete)
+                break
+            } catch {
+                if ($attempt -ge 100) { throw }
+                Start-Sleep -Milliseconds 100
+            }
+        }
+    }
+    if ((Split-Path -Leaf $InstallDir) -ieq "rdp-broker" -and [IO.Directory]::Exists($InstallDir) -and
+        -not [IO.Directory]::GetFileSystemEntries($InstallDir).Length) { [IO.Directory]::Delete($InstallDir) }
     exit 0
 }
 
@@ -1557,58 +1645,37 @@ if ($Start) {
     $Autostart = $true
 }
 
-$baseTemp = if (-not [string]::IsNullOrWhiteSpace($env:TEMP)) { $env:TEMP } else { [System.IO.Path]::GetTempPath() }
+# Executables and compiler inputs must stay under a trusted directory chain.
+$baseTemp = Resolve-CanonicalRootedDir -Path $env:LOCALAPPDATA -ParamName "LOCALAPPDATA"
 $tmpDir = Join-Path $baseTemp ("rdp-broker-install-" + [guid]::NewGuid().ToString("N"))
-$missingTmpDirs = Test-SafeWindowsDirChain -DirPath $tmpDir -CurrentUserSid $currentSid -TempPolicy $tempPolicy -Purpose "temp staging directory" -RejectRootLeaf $true
+$missingTmpDirs = Test-SafeWindowsDirChain -DirPath $tmpDir -CurrentUserSid $currentSid -Purpose "temp staging directory" -RejectRootLeaf $true
 if ($missingTmpDirs.Count -ne 1) {
     throw "Unexpected temp staging directory chain for $tmpDir"
 }
 New-ProtectedOwnerOnlyDir -Path $tmpDir -OwnerSid $currentSid
-$tmpExe = Join-Path $tmpDir "rdp-broker-client.exe"
+$tmpExe = Join-Path $tmpDir "rdp-broker.exe"
+$tmpLauncher = Join-Path $tmpDir "rdp-broker-background.exe"
 
 try {
     $tag = $Version
     $expectedHash = ""
     if (-not [string]::IsNullOrWhiteSpace($resolvedBinary)) {
-        $missingSourceDirs = Test-SafeWindowsDirChain -DirPath (Split-Path -Parent $resolvedBinary) -CurrentUserSid $currentSid -TempPolicy $tempPolicy -Purpose "local binary directory" -RejectRootLeaf $true
+        $missingSourceDirs = Test-SafeWindowsDirChain -DirPath (Split-Path -Parent $resolvedBinary) -CurrentUserSid $currentSid -Purpose "local binary directory" -RejectRootLeaf $true
         if ($missingSourceDirs.Count -ne 0) {
             throw "Local binary directory does not exist: $resolvedBinary"
         }
         Assert-SafeWindowsExecutable -ExePath $resolvedBinary -CurrentUserSid $currentSid -Purpose "local client binary"
+        $sourceLauncher = Join-Path (Split-Path -Parent $resolvedBinary) "rdp-broker-background.exe"
+        Assert-SafeWindowsExecutable -ExePath $sourceLauncher -CurrentUserSid $currentSid -Purpose "local background launcher"
+        Copy-Item -LiteralPath $sourceLauncher -Destination $tmpLauncher
         Copy-Item -Force -LiteralPath $resolvedBinary -Destination $tmpExe
         $expectedHash = (Get-FileHash -LiteralPath $tmpExe -Algorithm SHA256).Hash.ToLowerInvariant()
     } else {
         if ($tag -ceq "latest") {
-            Write-Host "[install-client] Resolving latest release from github.com/$Repo..."
+            Write-Host "[rdp-broker] Resolving latest release from github.com/$Repo..."
             $tag = Resolve-LatestTag -RepoSlug $Repo
         }
-        # Releases publish windows-amd64 only; Windows ARM64 runs it via x64 emulation.
-        $asset = "rdp-broker-client-windows-amd64.exe"
-        $baseUrl = "https://github.com/$Repo/releases/download/$tag"
-        $sumsPath = Join-Path $tmpDir "SHA256SUMS.txt"
-
-        Write-Host "[install-client] Downloading $asset ($tag)..."
-        Invoke-SafeGitHubDownload -Uri "$baseUrl/$asset" -OutFile $tmpExe -MaxBytes 134217728 -TotalTimeoutSeconds 300
-        Invoke-SafeGitHubDownload -Uri "$baseUrl/SHA256SUMS.txt" -OutFile $sumsPath -MaxBytes 1048576 -TotalTimeoutSeconds 60
-
-        $expected = $null
-        foreach ($line in Get-Content -LiteralPath $sumsPath) {
-            if ($line -match '^\s*([0-9a-fA-F]{64})\s+\*?(\S+)\s*$') {
-                $name = $Matches[2] -replace '^\./', ''
-                if ($name -eq $asset) {
-                    $expected = $Matches[1].ToLowerInvariant()
-                    break
-                }
-            }
-        }
-        if (-not $expected) {
-            throw "Checksum entry for $asset not found in SHA256SUMS.txt"
-        }
-        $actual = (Get-FileHash -LiteralPath $tmpExe -Algorithm SHA256).Hash.ToLowerInvariant()
-        if ($actual -ne $expected) {
-            throw "SHA-256 mismatch for $asset (got $actual, want $expected)"
-        }
-        $expectedHash = $expected
+        $expectedHash = Get-VerifiedClientRelease -RepoSlug $Repo -TagVersion $tag -StageDir $tmpDir -OutFile $tmpExe -CurrentUserSid $currentSid -LauncherFile $tmpLauncher
     }
 
     if (Test-IsReparsePoint -Path $tmpExe) {
@@ -1620,22 +1687,27 @@ try {
         throw "Staged binary SHA-256 changed before verification (got $preExecHash, want $expectedHash)"
     }
 
+    Assert-SafeWindowsExecutable -ExePath $tmpLauncher -CurrentUserSid $currentSid -Purpose "staged background launcher"
+    $launcherVersion = Get-LauncherVersion -Path $tmpLauncher
     $rawVer = @(& $tmpExe -version)
     if ($LASTEXITCODE -ne 0) {
         throw "Downloaded binary failed -version check (exit $LASTEXITCODE)"
     }
     $verOut = if ($rawVer.Count -eq 1) { ([string]$rawVer[0]).Trim() } else { ($rawVer -join "`n").Trim() }
     if ([string]::IsNullOrWhiteSpace($resolvedBinary)) {
-        $expectedVerPattern = "^rdp-broker-client $([regex]::Escape($tag)) \(commit .*, built .*\)$"
+        $expectedVerPattern = "^rdp-broker $([regex]::Escape($tag)) \(commit .*, built .*\)$"
         if ($rawVer.Count -ne 1 -or $verOut -cnotmatch $expectedVerPattern) {
             throw "Downloaded binary -version output '$verOut' does not match expected release tag '$tag'"
         }
     } else {
-        if ($rawVer.Count -ne 1 -or $verOut -cnotmatch '^rdp-broker-client ') {
-            throw "Local binary -version output '$verOut' does not start with 'rdp-broker-client '"
+        if ($rawVer.Count -ne 1 -or $verOut -cnotmatch '^rdp-broker ') {
+            throw "Local binary -version output '$verOut' does not start with 'rdp-broker '"
         }
     }
 
+    if ($verOut -cnotmatch "^rdp-broker $([regex]::Escape($launcherVersion)) ") {
+        throw "The application and its background launcher must have the same version"
+    }
     if (Test-IsReparsePoint -Path $tmpExe) {
         throw "Refusing staged symlink or reparse point before install: $tmpExe"
     }
@@ -1643,7 +1715,7 @@ try {
     if ($preCopyHash -ne $expectedHash) {
         throw "Staged binary SHA-256 changed before copy (got $preCopyHash, want $expectedHash)"
     }
-    $missingInstallDirs = Test-SafeWindowsDirChain -DirPath $InstallDir -CurrentUserSid $currentSid -TempPolicy $tempPolicy -Purpose "install directory" -RejectRootLeaf $true
+    $missingInstallDirs = Test-SafeWindowsDirChain -DirPath $InstallDir -CurrentUserSid $currentSid -Purpose "install directory" -RejectRootLeaf $true
 
     $winTargetExe = ConvertTo-WinLongPath -Path $targetExe
     if (Test-IsReparsePoint -Path $winTargetExe) {
@@ -1665,17 +1737,25 @@ try {
         }
     }
     if ($missingInstallDirs.Count -gt 0) {
-        Assert-SafeWindowsAncestorDir -DirPath $InstallDir -IsRoot $false -IsLeaf $true -CurrentUserSid $currentSid -CanonTempPath $tempPolicy.CanonTemp -TempAllowedMasks $tempPolicy.AllowedMasks -Purpose "install directory"
+        $null = Test-SafeWindowsDirChain -DirPath $InstallDir -CurrentUserSid $currentSid -Purpose "install directory"
     }
     if (Test-IsReparsePoint -Path $InstallDir) {
         throw "Refusing to install into symlink or reparse-point directory: $InstallDir"
     }
 
-    $stageExe = Join-Path $InstallDir (".rdp-broker-client." + [guid]::NewGuid().ToString("N") + ".tmp")
+    Install-VerifiedTool -Source $tmpLauncher -Destination $launcherExe -CurrentUserSid $currentSid -StageDir $tmpDir
+    $privateVerifier = Join-Path $tmpDir "gh.exe"
+    if (Test-Path -LiteralPath $privateVerifier -PathType Leaf) {
+        if (-not (Test-Path -LiteralPath $toolDir)) { New-ProtectedOwnerOnlyDir -Path $toolDir -OwnerSid $currentSid }
+        $null = Test-SafeWindowsDirChain -DirPath $toolDir -CurrentUserSid $currentSid -Purpose "verifier directory" -RejectRootLeaf $true
+        Install-VerifiedTool -Source $privateVerifier -Destination (Join-Path $toolDir "gh.exe") -CurrentUserSid $currentSid -StageDir $tmpDir
+    }
+    $stageExe = Join-Path $InstallDir (".rdp-broker." + [guid]::NewGuid().ToString("N") + ".tmp")
     $winStageExe = ConvertTo-WinLongPath -Path $stageExe
     $winTmpExe = ConvertTo-WinLongPath -Path $tmpExe
     try {
         [System.IO.File]::Copy($winTmpExe, $winStageExe, $true)
+        Assert-SafeWindowsExecutable -ExePath $winStageExe -CurrentUserSid $currentSid -Purpose "staged install executable"
         if (Test-IsReparsePoint -Path $winTargetExe) {
             throw "Refusing to overwrite symlink or reparse-point binary: $targetExe"
         }
@@ -1689,7 +1769,8 @@ try {
             [System.IO.File]::Delete($winStageExe)
         }
     }
-    Write-Host "[install-client] Installed $targetExe ($verOut)"
+    Write-InstallRecord -Path $installMarker
+    Write-Host "[rdp-broker] Installed $targetExe ($verOut)"
 }
 finally {
     if (Test-Path -LiteralPath $tmpDir) {
@@ -1718,7 +1799,7 @@ if (-not [string]::IsNullOrWhiteSpace($linkValue) -and ($explicitLinkFile -or $a
         $saveArgs += @("-link-file", $LinkFile)
     }
     Invoke-ClientAutostartWithEnv -ExePath $targetExe -CliArgs $saveArgs -LinkOverride $linkValue -ClearAmbientEnv $false
-    Write-Host "[install-client] Saved connection link to $LinkFile"
+    Write-Host "[rdp-broker] Saved connection link to $LinkFile"
     $linkValue = ""
 }
 
@@ -1731,7 +1812,7 @@ if ($autostartMode -ne "") {
     $clearEnv = [string]::IsNullOrWhiteSpace($linkValue)
     Invoke-ClientAutostartWithEnv -ExePath $targetExe -CliArgs $modeArgs -LinkOverride $linkValue -ClearAmbientEnv $clearEnv
     if ($Start) {
-        Write-Host "[install-client] Enabled autostart and started client service"
+        Write-Host "[rdp-broker] Enabled autostart and started client service"
     }
 }
 
@@ -1759,20 +1840,17 @@ if ($AddToPath) {
     if (-not $already) {
         $newPath = if ([string]::IsNullOrWhiteSpace($userPath)) { $InstallDir } else { $userPath.TrimEnd(';') + ";$InstallDir" }
         [Environment]::SetEnvironmentVariable("Path", $newPath, "User")
-        Write-Host "[install-client] Added $InstallDir to user PATH (open a new shell to use it)"
+        Write-InstallRecord -Path $pathMarker
+        Write-Host "[rdp-broker] Added $InstallDir to user PATH"
+
     }
 }
 
+if ($AddToPath -and $InstallDir -notin ($env:Path -split ";")) { $env:Path += ";$InstallDir" }
 Write-Host ""
-if (-not (Test-Path -LiteralPath $LinkFile)) {
-    Write-Host "Next steps (supply link via RDP_BROKER_LINK or press b in TUI to save client.link & toggle autostart):"
-    Write-Host "  `$sec = Read-Host -AsSecureString -Prompt 'rdpbroker:// link'; `$env:RDP_BROKER_LINK = (New-Object System.Net.NetworkCredential('', `$sec)).Password"
-    Write-Host "  `"$targetExe`" -socks $Socks"
+if ($InstallDir -in ($env:Path -split ";")) {
+    Write-Host "Open the dashboard: rdp-broker"
 } else {
-    Write-Host "Run interactive TUI (press b anytime to toggle start on boot):"
-    Write-Host "  `"$targetExe`" -link-file `"$LinkFile`" -socks $Socks"
+    Write-Host "Open the dashboard: & '$targetExe'"
 }
-if ($Start) {
-    Write-Host "Attach to running background daemon:"
-    Write-Host "  `"$targetExe`" -attach"
-}
+Write-Host "Use comma for settings, u for updates, and D in settings to uninstall."

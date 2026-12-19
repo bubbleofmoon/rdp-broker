@@ -1,7 +1,6 @@
 package server
 
 import (
-	"crypto/tls"
 	"errors"
 	"net/http"
 	"net/http/pprof"
@@ -27,26 +26,22 @@ func validateAdminConfig(adminAddr, adminToken string, pprofEnabled bool) (loopb
 }
 
 func (s *Server) newAdminHost(loopbackOnly bool, startedAt time.Time) (*adminapi.Host, error) {
-	var tlsCfg *tls.Config
-	if !loopbackOnly && s.gate != nil {
-		tlsCfg = s.gate.tlsCfg
+	if s.gate == nil || s.gate.tlsCfg == nil {
+		return nil, errors.New("server admin listener requires a TLS identity")
 	}
 	return adminapi.NewHost(adminapi.HostConfig{
-		Addr:         s.cfg.AdminAddr,
-		LoopbackOnly: loopbackOnly,
-		Token:        s.adminToken,
-		TLSConfig:    tlsCfg,
-		StateFile:    s.cfg.StateFile,
+		Addr:           s.cfg.AdminAddr,
+		LoopbackOnly:   loopbackOnly,
+		Token:          s.adminToken,
+		LocalMutualTLS: true,
+		TLSConfig:      s.gate.tlsCfg,
+		StateFile:      s.cfg.StateFile,
 		BuildState: func(addr, scheme string) adminapi.RuntimeState {
-			certPin := ""
-			if scheme == "https" {
-				certPin = s.CertPin()
-			}
 			return adminapi.RuntimeState{
 				PID:         os.Getpid(),
 				AdminAddr:   addr,
 				AdminScheme: scheme,
-				CertPin:     certPin,
+				CertPin:     s.CertPin(),
 				Token:       s.adminToken,
 				StartedAt:   startedAt,
 			}

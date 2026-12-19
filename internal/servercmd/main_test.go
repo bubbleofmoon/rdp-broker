@@ -1,4 +1,4 @@
-package main
+package servercmd
 
 import (
 	"bytes"
@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/bubbleofmoon/rdp-broker/internal/adminapi"
+	"github.com/bubbleofmoon/rdp-broker/internal/e2e/testutil"
 	"github.com/bubbleofmoon/rdp-broker/internal/obs"
 	"github.com/bubbleofmoon/rdp-broker/internal/proto"
 	"github.com/bubbleofmoon/rdp-broker/internal/securefile"
@@ -440,12 +441,13 @@ func TestServerCLIAdminAndPprofFlags(t *testing.T) {
 			t.Fatalf("unexpected state: %+v", st)
 		}
 
-		req, err := http.NewRequest(http.MethodGet, "http://"+srv.AdminAddr().String()+"/api/v1/status", nil)
+		hc := testutil.AdminTLSClient(t, wantStatePath)
+		req, err := http.NewRequest(http.MethodGet, "https://"+srv.AdminAddr().String()+"/api/v1/status", nil)
 		if err != nil {
 			t.Fatal(err)
 		}
 		req.Header.Set("Authorization", "Bearer "+token)
-		resp, err := (&http.Client{}).Do(req)
+		resp, err := hc.Do(req)
 		if err != nil {
 			t.Fatalf("GET status: %v", err)
 		}
@@ -454,11 +456,11 @@ func TestServerCLIAdminAndPprofFlags(t *testing.T) {
 			t.Fatalf("GET /api/v1/status = %d, want 200", resp.StatusCode)
 		}
 
-		reqPprofUnauth, err := http.NewRequest(http.MethodGet, "http://"+srv.AdminAddr().String()+"/debug/pprof/", nil)
+		reqPprofUnauth, err := http.NewRequest(http.MethodGet, "https://"+srv.AdminAddr().String()+"/debug/pprof/", nil)
 		if err != nil {
 			t.Fatal(err)
 		}
-		respPprofUnauth, err := (&http.Client{}).Do(reqPprofUnauth)
+		respPprofUnauth, err := hc.Do(reqPprofUnauth)
 		if err != nil {
 			t.Fatalf("GET pprof unauth: %v", err)
 		}
@@ -467,12 +469,12 @@ func TestServerCLIAdminAndPprofFlags(t *testing.T) {
 			t.Fatalf("unauthenticated GET /debug/pprof/ = %d, want 401", respPprofUnauth.StatusCode)
 		}
 
-		reqPprof, err := http.NewRequest(http.MethodGet, "http://"+srv.AdminAddr().String()+"/debug/pprof/", nil)
+		reqPprof, err := http.NewRequest(http.MethodGet, "https://"+srv.AdminAddr().String()+"/debug/pprof/", nil)
 		if err != nil {
 			t.Fatal(err)
 		}
 		reqPprof.Header.Set("Authorization", "Bearer "+token)
-		respPprof, err := (&http.Client{}).Do(reqPprof)
+		respPprof, err := hc.Do(reqPprof)
 		if err != nil {
 			t.Fatalf("GET pprof: %v", err)
 		}
@@ -481,12 +483,12 @@ func TestServerCLIAdminAndPprofFlags(t *testing.T) {
 			t.Fatalf("GET /debug/pprof/ = %d, want 200", respPprof.StatusCode)
 		}
 
-		reqCmdline, err := http.NewRequest(http.MethodGet, "http://"+srv.AdminAddr().String()+"/debug/pprof/cmdline", nil)
+		reqCmdline, err := http.NewRequest(http.MethodGet, "https://"+srv.AdminAddr().String()+"/debug/pprof/cmdline", nil)
 		if err != nil {
 			t.Fatal(err)
 		}
 		reqCmdline.Header.Set("Authorization", "Bearer "+token)
-		respCmdline, err := (&http.Client{}).Do(reqCmdline)
+		respCmdline, err := hc.Do(reqCmdline)
 		if err != nil {
 			t.Fatalf("GET pprof cmdline: %v", err)
 		}
@@ -506,12 +508,8 @@ func TestServerCLIAdminAndPprofFlags(t *testing.T) {
 		dir := t.TempDir()
 		t.Chdir(dir)
 
-		cfgDisabled, err := parseServerArgs([]string{"-psk", "admin-test-psk", "-admin", "127.0.0.1:0", "-state-file="}, io.Discard)
-		if err != nil {
-			t.Fatalf("parseServerArgs(-state-file=): %v", err)
-		}
-		if cfgDisabled.StateFile != "" {
-			t.Fatalf("StateFile = %q, want empty when -state-file= passed", cfgDisabled.StateFile)
+		if _, err := parseServerArgs([]string{"-psk", "admin-test-psk", "-admin", "127.0.0.1:0", "-state-file="}, io.Discard); err == nil {
+			t.Fatal("loopback admin TLS credentials require protected runtime state")
 		}
 
 		customState := filepath.Join(dir, "custom", "server.json")
@@ -548,8 +546,8 @@ func TestServerCLIAdminAndPprofFlags(t *testing.T) {
 		}
 
 		// Loopback GET /api/v1/status & /api/v1/logs require per-boot Bearer token.
-		hc := &http.Client{Timeout: 2 * time.Second}
-		if respUnauth, uerr := hc.Get("http://" + st.AdminAddr + "/api/v1/status"); uerr != nil {
+		hc := testutil.AdminTLSClient(t, customState)
+		if respUnauth, uerr := hc.Get("https://" + st.AdminAddr + "/api/v1/status"); uerr != nil {
 			t.Fatalf("unauthenticated GET status: %v", uerr)
 		} else {
 			_ = respUnauth.Body.Close()
@@ -558,7 +556,7 @@ func TestServerCLIAdminAndPprofFlags(t *testing.T) {
 			}
 		}
 
-		reqStatus, _ := http.NewRequest(http.MethodGet, "http://"+st.AdminAddr+"/api/v1/status", nil)
+		reqStatus, _ := http.NewRequest(http.MethodGet, "https://"+st.AdminAddr+"/api/v1/status", nil)
 		reqStatus.Header.Set("Authorization", "Bearer "+st.Token)
 		resp, err := hc.Do(reqStatus)
 		if err != nil {
@@ -569,7 +567,7 @@ func TestServerCLIAdminAndPprofFlags(t *testing.T) {
 			t.Fatalf("GET /api/v1/status = %d, want 200", resp.StatusCode)
 		}
 
-		reqLogs, _ := http.NewRequest(http.MethodGet, "http://"+st.AdminAddr+"/api/v1/logs?since_seq=0", nil)
+		reqLogs, _ := http.NewRequest(http.MethodGet, "https://"+st.AdminAddr+"/api/v1/logs?since_seq=0", nil)
 		reqLogs.Header.Set("Authorization", "Bearer "+st.Token)
 		respLogs, err := hc.Do(reqLogs)
 		if err != nil {
@@ -1179,11 +1177,13 @@ func TestServerCLIAttachDiscoveryOverridesAndLifecycle(t *testing.T) {
 		isolateConfigDirEnv(t, t.TempDir())
 
 		const explicitTok = "explicit-override-token-99"
+		attachStatePath := filepath.Join(t.TempDir(), adminapi.ServerStateFile)
 		srv, err := server.New(server.Config{
 			ListenAddr: "127.0.0.1:0",
 			PublicHost: "override.example.test",
 			PSK:        []byte("override-cli-psk"),
 			AdminAddr:  "127.0.0.1:0",
+			StateFile:  attachStatePath,
 			AdminToken: explicitTok,
 		})
 		if err != nil {
@@ -1216,6 +1216,8 @@ func TestServerCLIAttachDiscoveryOverridesAndLifecycle(t *testing.T) {
 		code := runServerWithDeps([]string{
 			"-attach",
 			"-admin", srv.AdminAddr().String(),
+			"-state-file", attachStatePath,
+			"-admin-cert-pin", srv.CertPin(),
 			"-admin-token", "wrong-flag-token",
 			"-admin-token-file", tokPath,
 		}, &stdout, &stderr, nil, deps)
@@ -1229,6 +1231,8 @@ func TestServerCLIAttachDiscoveryOverridesAndLifecycle(t *testing.T) {
 		codeBad := runServerWithDeps([]string{
 			"-attach",
 			"-admin", srv.AdminAddr().String(),
+			"-state-file", attachStatePath,
+			"-admin-cert-pin", srv.CertPin(),
 			"-admin-token", "wrong-flag-token",
 		}, &stdout, &stderr, nil, deps)
 		if codeBad == 0 {
@@ -1238,7 +1242,7 @@ func TestServerCLIAttachDiscoveryOverridesAndLifecycle(t *testing.T) {
 
 	t.Run("initial_attach_auth_error_redacts_token_and_sanitizes_terminal_escapes", func(t *testing.T) {
 		const secret = "server-attach-secret-tok"
-		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "unauthorized \x1b[31m\x1b]52;c;evil\x07 tok="+secret, http.StatusUnauthorized)
 		}))
 		defer srv.Close()
@@ -1247,7 +1251,8 @@ func TestServerCLIAttachDiscoveryOverridesAndLifecycle(t *testing.T) {
 		code := runServer([]string{
 			"-attach",
 			"-state-file=",
-			"-admin", strings.TrimPrefix(srv.URL, "http://"),
+			"-admin", srv.URL,
+			"-admin-cert-pin", proto.CertPinFromDER(srv.Certificate().Raw).String(),
 			"-admin-token", secret,
 		}, &stdout, &stderr, nil)
 		if code == 0 {
@@ -1311,11 +1316,13 @@ func TestServerCLINoUpdateCheckAndHeadlessZeroRequests(t *testing.T) {
 			t.Fatalf("foreground runServer exit=%d stderr=%s", code, stderr.String())
 		}
 
+		attachStatePath := filepath.Join(t.TempDir(), adminapi.ServerStateFile)
 		srv, err := server.New(server.Config{
 			ListenAddr: "127.0.0.1:0",
 			PublicHost: "attach.example.test",
 			PSK:        []byte("attach-no-update-psk"),
 			AdminAddr:  "127.0.0.1:0",
+			StateFile:  attachStatePath,
 			AdminToken: "tok",
 		})
 		if err != nil {
@@ -1331,6 +1338,8 @@ func TestServerCLINoUpdateCheckAndHeadlessZeroRequests(t *testing.T) {
 		if code := runServerWithDeps([]string{
 			"-attach",
 			"-admin", srv.AdminAddr().String(),
+			"-state-file", attachStatePath,
+			"-admin-cert-pin", srv.CertPin(),
 			"-admin-token", "tok",
 			"-no-update-check",
 		}, &stdout, &stderr, nil, deps); code != 0 {
@@ -1404,9 +1413,9 @@ func TestServerCLINoUpdateCheckAndHeadlessZeroRequests(t *testing.T) {
 func TestServerCLIAttachRejectsNonLoopbackHTTPAndSupportsPinnedHTTPS(t *testing.T) {
 	t.Run("refuses_non_loopback_http_attach_before_dialing", func(t *testing.T) {
 		for _, target := range []string{
-			"192.0.2.10:9090",
+			"http://127.0.0.1:9090",
 			"http://192.0.2.10:9090",
-			"example.com:9090",
+			"http://example.com:9090",
 		} {
 			var stdout, stderr bytes.Buffer
 			code := runServer([]string{

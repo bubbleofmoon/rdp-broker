@@ -39,18 +39,18 @@ var (
 	ErrStaleRuntimeState = errors.New("no running daemon / removed stale runtime state file")
 )
 
-// RuntimeState stores zero-secret discovery metadata for a running Admin API
-// daemon or server so -attach can connect without flags. It never stores PSK
-// or connection links.
+// RuntimeState contains private, per-boot management credentials. It never
+// stores the tunnel PSK, connection link or server private key.
 type RuntimeState struct {
-	PID         int       `json:"pid"`
-	AdminAddr   string    `json:"admin_addr"`
-	AdminScheme string    `json:"admin_scheme,omitempty"`
-	CertPin     string    `json:"cert_pin,omitempty"`
-	Token       string    `json:"token"`
-	SOCKSAddr   string    `json:"socks_addr,omitempty"`
-	ExecID      string    `json:"exec_id,omitempty"`
-	StartedAt   time.Time `json:"started_at"`
+	PID            int       `json:"pid"`
+	AdminAddr      string    `json:"admin_addr"`
+	AdminScheme    string    `json:"admin_scheme,omitempty"`
+	CertPin        string    `json:"cert_pin,omitempty"`
+	ClientIdentity string    `json:"client_identity,omitempty"`
+	Token          string    `json:"token"`
+	SOCKSAddr      string    `json:"socks_addr,omitempty"`
+	ExecID         string    `json:"exec_id,omitempty"`
+	StartedAt      time.Time `json:"started_at"`
 }
 
 // CurrentExecID returns a non-secret SHA-256 digest of the current process's
@@ -111,7 +111,7 @@ func looksLikeRuntimeStateData(raw []byte) bool {
 			return false
 		}
 		switch k {
-		case "admin_addr", "socks_addr", "exec_id", "pid", "token", "admin_scheme", "cert_pin", "started_at":
+		case "admin_addr", "socks_addr", "exec_id", "pid", "token", "admin_scheme", "cert_pin", "client_identity", "started_at":
 		default:
 			return false
 		}

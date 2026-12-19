@@ -136,6 +136,7 @@ func NewServerModel(backend ServerBackend, opts Options) ServerModel {
 	snap := backend.Snapshot()
 	upd := newUpdateState(updater.RoleServer, backend.AttachMode(), nil, opts)
 	shell := newDashboardShell(opts.TickInterval, upd)
+	shell.settings = opts.Settings
 	shell.refreshLogs(backend.LogStore())
 	disconnected, disconnectErr := backend.Disconnected()
 	m := ServerModel{

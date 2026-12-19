@@ -296,11 +296,18 @@ func validateExistingBaseComponents(absBase string, isLeaf bool, tempCache *winT
 }
 
 func ensurePrivateDirOS(dir string) (string, error) {
-	return walkWinDirChain(dir, true)
+	return walkWinDirChain(dir, true, &winTempPolicyCache{})
 }
 
 func validateExistingSafeDirOS(dir string, _ bool) (string, error) {
-	return walkWinDirChain(dir, false)
+	return walkWinDirChain(dir, false, &winTempPolicyCache{})
+}
+
+// ValidateRegistrationDir checks the entire directory chain used for service registration.
+func ValidateRegistrationDir(dir string) (string, error) {
+	// A service can reopen this path on every login. Temporary staging
+	// exceptions cannot establish its long-term integrity.
+	return walkWinDirChain(dir, false, nil)
 }
 
 func createProtectedOwnerOnlyWinDir(path string) error {
@@ -321,7 +328,7 @@ func createProtectedOwnerOnlyWinDir(path string) error {
 	return windows.CreateDirectory(p16, sa)
 }
 
-func walkWinDirChain(dir string, allowCreate bool) (string, error) {
+func walkWinDirChain(dir string, allowCreate bool, tempCache *winTempPolicyCache) (string, error) {
 	if strings.TrimSpace(dir) == "" {
 		return "", errors.New("empty private dir")
 	}
@@ -339,8 +346,6 @@ func walkWinDirChain(dir string, allowCreate bool) (string, error) {
 			lastEffective = i
 		}
 	}
-
-	tempCache := &winTempPolicyCache{}
 
 	var cur string
 	rooted := strings.HasPrefix(rest, `\`) || strings.HasPrefix(rest, "/") ||
@@ -719,7 +724,7 @@ func verifySafeExistingDirACL(path string, isLeaf bool, tempCache *winTempPolicy
 		return err
 	}
 	defer windows.CloseHandle(h)
-	return verifySafeExistingObjectACL(h, path, stripWinExtendedPrefix(path), "private dir", isLeaf, true, true, tempCache)
+	return verifySafeExistingObjectACL(h, path, stripWinExtendedPrefix(path), "private dir", isLeaf, true, tempCache != nil, tempCache)
 }
 
 func verifySafeExistingObjectACL(

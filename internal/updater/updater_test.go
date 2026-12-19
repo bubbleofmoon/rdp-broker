@@ -24,9 +24,14 @@ import (
 	"testing"
 	"time"
 
+	"github.com/bubbleofmoon/rdp-broker/internal/e2e/testutil"
 	"github.com/bubbleofmoon/rdp-broker/internal/proto"
 	"github.com/bubbleofmoon/rdp-broker/internal/securefile"
 )
+
+func TestMain(m *testing.M) {
+	testutil.RunWithTestCLI(m)
+}
 
 func writeTestTargetBinary(t *testing.T, path string, data []byte) {
 	t.Helper()
@@ -618,6 +623,7 @@ func sha256Hex(data []byte) string {
 }
 
 func TestUpdateVerificationAndSwap(t *testing.T) {
+	testutil.InstallTestCLI(t)
 	ext := ""
 	if runtime.GOOS == "windows" {
 		ext = ".exe"
@@ -629,6 +635,106 @@ func TestUpdateVerificationAndSwap(t *testing.T) {
 	oldBinBytes := compileTestVersionBinary(t, filepath.Join(binDir, "old"+ext), "rdp-broker-client v1.0.0 (commit old, built 2026-12-01)", 0)
 	newBinBytes := compileTestVersionBinary(t, filepath.Join(binDir, "new"+ext), "rdp-broker-client v2.0.0 (commit new, built 2026-12-02)", 0)
 	badExitBinBytes := compileTestVersionBinary(t, filepath.Join(binDir, "badexit"+ext), "rdp-broker-client v2.0.0 (commit bad, built 2026-12-02)", 2)
+
+	t.Run("provenance_failure_prevents_binary_download", func(t *testing.T) {
+		manifest := sha256Hex(newBinBytes) + "  " + assetName + "\n"
+		for _, tc := range []struct {
+			name string
+			want string
+		}{
+			{"unlisted", "missing asset SHA256SUMS.txt.sigstore.json"},
+			{"unsafe_url", "unsafe SHA256SUMS.txt.sigstore.json URL"},
+			{"empty", "is empty"},
+			{"oversized", "exceeds size limit"},
+			{"invalid", "could not verify"},
+			{"changed_manifest", "could not verify"},
+			{"wrong_tag", "could not verify"},
+			{"no_cli", "install GitHub CLI"},
+			{"fallback_unsigned", "returned HTTP 404"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				dir := t.TempDir()
+				target := filepath.Join(dir, "rdp-broker-client"+ext)
+				writeTestTargetBinary(t, target, oldBinBytes)
+				t.Setenv("TEST_GH_MANIFEST", manifest)
+				if tc.name == "no_cli" {
+					t.Setenv("PATH", t.TempDir())
+				}
+				var binaryDownloads atomic.Int32
+				ts, tlsCfg := newMockTLSServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					switch filepath.Base(r.URL.Path) {
+					case "latest":
+						if tc.name == "fallback_unsigned" {
+							if strings.HasPrefix(r.URL.Path, "/repos/") {
+								w.WriteHeader(http.StatusTooManyRequests)
+							} else {
+								http.Redirect(w, r, "/bubbleofmoon/rdp-broker/releases/tag/v2.0.0", http.StatusFound)
+							}
+							return
+						}
+						tag := "v2.0.0"
+						if tc.name == "wrong_tag" {
+							tag = "v2.0.1"
+						}
+						base := "https://" + r.Host + "/download/"
+						assets := []map[string]string{
+							{"name": manifestName, "browser_download_url": base + manifestName},
+							{"name": assetName, "browser_download_url": base + assetName},
+						}
+						if tc.name != "unlisted" {
+							bundleURL := base + bundleName
+							if tc.name == "unsafe_url" {
+								bundleURL = "http://example.invalid/" + bundleName
+							}
+							assets = append(assets, map[string]string{"name": bundleName, "browser_download_url": bundleURL})
+						}
+						_ = json.NewEncoder(w).Encode(map[string]any{"tag_name": tag, "assets": assets})
+					case manifestName:
+						io.WriteString(w, manifest)
+						if tc.name == "changed_manifest" {
+							io.WriteString(w, "# changed\n")
+						}
+					case bundleName:
+						switch tc.name {
+						case "empty":
+							return
+						case "oversized":
+							io.WriteString(w, strings.Repeat("x", int(maxChecksumFileBytes)+1))
+						case "invalid":
+							io.WriteString(w, "invalid-bundle")
+						case "fallback_unsigned":
+							http.NotFound(w, r)
+						default:
+							testutil.ServeTestBundle(w, r)
+						}
+					case assetName:
+						binaryDownloads.Add(1)
+						w.Write(newBinBytes)
+					default:
+						http.NotFound(w, r)
+					}
+				}))
+				u := New(Options{
+					Role: RoleClient, CurrentVersion: "v1.0.0", TargetPath: target,
+					CachePath: filepath.Join(t.TempDir(), "cache.json"), apiBaseURL: ts.URL,
+					webBaseURL: ts.URL, tlsConfig: tlsCfg, allowedHosts: []string{"127.0.0.1"},
+				})
+				res, err := u.Update(context.Background(), "", "")
+				if err == nil || !strings.Contains(err.Error(), tc.want) || res.Updated {
+					t.Fatalf("Update = (%+v, %v), want error containing %q", res, err, tc.want)
+				}
+				if binaryDownloads.Load() != 0 {
+					t.Fatal("requested the binary before verifying release provenance")
+				}
+				if got, err := os.ReadFile(target); err != nil || !bytes.Equal(got, oldBinBytes) {
+					t.Fatalf("installed binary changed (read error %v)", err)
+				}
+				if entries, err := os.ReadDir(dir); err != nil || len(entries) != 1 {
+					t.Fatalf("expected only the original target, got %v, %v", entries, err)
+				}
+			})
+		}
+	})
 
 	t.Run("checksum_mismatch_aborts_without_touching_target", func(t *testing.T) {
 		targetDir := t.TempDir()
@@ -643,10 +749,12 @@ func TestUpdateVerificationAndSwap(t *testing.T) {
 				"tag_name": "v2.0.0",
 				"assets": []map[string]any{
 					{"name": "SHA256SUMS.txt", "browser_download_url": baseURL + "/download/SHA256SUMS.txt"},
+					{"name": "SHA256SUMS.txt.sigstore.json", "browser_download_url": baseURL + "/download/SHA256SUMS.txt.sigstore.json"},
 					{"name": assetName, "browser_download_url": baseURL + "/download/" + assetName},
 				},
 			})
 		})
+		mux.HandleFunc("/download/SHA256SUMS.txt.sigstore.json", testutil.ServeTestBundle)
 		mux.HandleFunc("/download/SHA256SUMS.txt", func(w http.ResponseWriter, r *http.Request) {
 			fmt.Fprintf(w, "%s  %s\n", strings.Repeat("0", 64), assetName)
 		})
@@ -697,10 +805,12 @@ func TestUpdateVerificationAndSwap(t *testing.T) {
 				"tag_name": "v2.0.0",
 				"assets": []map[string]any{
 					{"name": "SHA256SUMS.txt", "browser_download_url": baseURL + "/download/SHA256SUMS.txt"},
+					{"name": "SHA256SUMS.txt.sigstore.json", "browser_download_url": baseURL + "/download/SHA256SUMS.txt.sigstore.json"},
 					{"name": assetName, "browser_download_url": baseURL + "/download/" + assetName},
 				},
 			})
 		})
+		mux.HandleFunc("/download/SHA256SUMS.txt.sigstore.json", testutil.ServeTestBundle)
 		mux.HandleFunc("/download/SHA256SUMS.txt", func(w http.ResponseWriter, r *http.Request) {
 			fmt.Fprintf(w, "%s  %s\n", sha256Hex(badExitBinBytes), assetName)
 		})
@@ -781,10 +891,12 @@ func TestUpdateVerificationAndSwap(t *testing.T) {
 				"tag_name": "v2.0.0",
 				"assets": []map[string]any{
 					{"name": "SHA256SUMS.txt", "browser_download_url": baseURL + "/download/SHA256SUMS.txt"},
+					{"name": "SHA256SUMS.txt.sigstore.json", "browser_download_url": baseURL + "/download/SHA256SUMS.txt.sigstore.json"},
 					{"name": assetName, "browser_download_url": baseURL + "/download/" + assetName},
 				},
 			})
 		})
+		mux.HandleFunc("/download/SHA256SUMS.txt.sigstore.json", testutil.ServeTestBundle)
 		mux.HandleFunc("/download/SHA256SUMS.txt", func(w http.ResponseWriter, r *http.Request) {
 			fmt.Fprintf(w, "%s  %s\n", sha256Hex(newBinBytes), assetName)
 		})
@@ -811,6 +923,8 @@ func TestUpdateVerificationAndSwap(t *testing.T) {
 			allowedHosts:   []string{"127.0.0.1"},
 		})
 
+		t.Setenv("NO_PROXY", "*")
+		t.Setenv("TEST_GH_EXPECT_PROXY", "socks5h://"+socksAddr)
 		res, err := u.Update(context.Background(), "", "")
 		if err != nil {
 			t.Fatalf("Update: %v", err)
@@ -908,6 +1022,7 @@ func TestUpdateVerificationAndSwap(t *testing.T) {
 			w.Header().Set("Location", "/bubbleofmoon/rdp-broker/releases/tag/v2.0.0")
 			w.WriteHeader(http.StatusFound)
 		})
+		mux.HandleFunc("/bubbleofmoon/rdp-broker/releases/download/v2.0.0/SHA256SUMS.txt.sigstore.json", testutil.ServeTestBundle)
 		mux.HandleFunc("/bubbleofmoon/rdp-broker/releases/download/v2.0.0/SHA256SUMS.txt", func(w http.ResponseWriter, r *http.Request) {
 			fmt.Fprintf(w, "%s  %s\n", sha256Hex(newBinBytes), assetName)
 		})
@@ -1027,10 +1142,12 @@ func main() {
 				"tag_name": "v2.0.0",
 				"assets": []map[string]any{
 					{"name": "SHA256SUMS.txt", "browser_download_url": baseURL + "/download/SHA256SUMS.txt"},
+					{"name": "SHA256SUMS.txt.sigstore.json", "browser_download_url": baseURL + "/download/SHA256SUMS.txt.sigstore.json"},
 					{"name": assetName, "browser_download_url": baseURL + "/download/" + assetName},
 				},
 			})
 		})
+		mux.HandleFunc("/download/SHA256SUMS.txt.sigstore.json", testutil.ServeTestBundle)
 		mux.HandleFunc("/download/SHA256SUMS.txt", func(w http.ResponseWriter, r *http.Request) {
 			fmt.Fprintf(w, "%s  %s\n", sha256Hex(newBinBytes), assetName)
 		})
@@ -1395,10 +1512,12 @@ func TestUpdateVersionBindingAndNoDowngradeUnderLock(t *testing.T) {
 			"tag_name": "v2.0.0",
 			"assets": []map[string]any{
 				{"name": "SHA256SUMS.txt", "browser_download_url": baseURL + "/download/SHA256SUMS.txt"},
+				{"name": "SHA256SUMS.txt.sigstore.json", "browser_download_url": baseURL + "/download/SHA256SUMS.txt.sigstore.json"},
 				{"name": assetName, "browser_download_url": baseURL + "/download/" + assetName},
 			},
 		})
 	})
+	mux.HandleFunc("/download/SHA256SUMS.txt.sigstore.json", testutil.ServeTestBundle)
 	mux.HandleFunc("/download/SHA256SUMS.txt", func(w http.ResponseWriter, r *http.Request) {
 		fmt.Fprintf(w, "%s  %s\n", sha256Hex(releaseV200Bytes), assetName)
 	})
@@ -1450,6 +1569,7 @@ func TestUpdateVersionBindingAndNoDowngradeUnderLock(t *testing.T) {
 }
 
 func TestUpdateFailsClosedOnUnreadableInstalledVersion(t *testing.T) {
+	testutil.InstallTestCLI(t)
 	ext := ""
 	if runtime.GOOS == "windows" {
 		ext = ".exe"
@@ -1467,10 +1587,12 @@ func TestUpdateFailsClosedOnUnreadableInstalledVersion(t *testing.T) {
 			"tag_name": "v2.0.0",
 			"assets": []map[string]any{
 				{"name": "SHA256SUMS.txt", "browser_download_url": baseURL + "/download/SHA256SUMS.txt"},
+				{"name": "SHA256SUMS.txt.sigstore.json", "browser_download_url": baseURL + "/download/SHA256SUMS.txt.sigstore.json"},
 				{"name": assetName, "browser_download_url": baseURL + "/download/" + assetName},
 			},
 		})
 	})
+	mux.HandleFunc("/download/SHA256SUMS.txt.sigstore.json", testutil.ServeTestBundle)
 	mux.HandleFunc("/download/SHA256SUMS.txt", func(w http.ResponseWriter, r *http.Request) {
 		downloadHits.Add(1)
 		fmt.Fprintf(w, "%s  %s\n", sha256Hex(releaseV200Bytes), assetName)
@@ -1594,6 +1716,7 @@ func main() {
 }
 
 func TestUpdateVersionProbesIgnoreStderrDiagnostics(t *testing.T) {
+	testutil.InstallTestCLI(t)
 	ext := ""
 	if runtime.GOOS == "windows" {
 		ext = ".exe"
@@ -1621,10 +1744,12 @@ func TestUpdateVersionProbesIgnoreStderrDiagnostics(t *testing.T) {
 			"tag_name": "v2.0.0",
 			"assets": []map[string]any{
 				{"name": "SHA256SUMS.txt", "browser_download_url": baseURL + "/download/SHA256SUMS.txt"},
+				{"name": "SHA256SUMS.txt.sigstore.json", "browser_download_url": baseURL + "/download/SHA256SUMS.txt.sigstore.json"},
 				{"name": assetName, "browser_download_url": baseURL + "/download/" + assetName},
 			},
 		})
 	})
+	mux.HandleFunc("/download/SHA256SUMS.txt.sigstore.json", testutil.ServeTestBundle)
 	mux.HandleFunc("/download/SHA256SUMS.txt", func(w http.ResponseWriter, r *http.Request) {
 		fmt.Fprintf(w, "%s  %s\n", sha256Hex(releaseBytes), assetName)
 	})
@@ -1655,7 +1780,27 @@ func TestUpdateVersionProbesIgnoreStderrDiagnostics(t *testing.T) {
 	}
 }
 
+// Observe reads at the client body boundary. Server writes can fill TCP
+// buffers even when the downloader rejects the Content-Length immediately.
+type assetReadTransport struct {
+	*http.Transport
+	assetPath string
+	read      bytes.Buffer
+}
+
+func (tr *assetReadTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	resp, err := tr.Transport.RoundTrip(req)
+	if err == nil && req.URL.Path == tr.assetPath {
+		resp.Body = struct {
+			io.Reader
+			io.Closer
+		}{io.TeeReader(resp.Body, &tr.read), resp.Body}
+	}
+	return resp, err
+}
+
 func TestUpdateRejectsOversizedAsset(t *testing.T) {
+	testutil.InstallTestCLI(t)
 	ext := ""
 	if runtime.GOOS == "windows" {
 		ext = ".exe"
@@ -1665,7 +1810,6 @@ func TestUpdateRejectsOversizedAsset(t *testing.T) {
 	sumHex := sha256Hex(oversized)
 
 	var chunked atomic.Bool
-	var writtenBytes atomic.Int64
 	mux := http.NewServeMux()
 	var baseURL string
 	mux.HandleFunc("/repos/bubbleofmoon/rdp-broker/releases/latest", func(w http.ResponseWriter, r *http.Request) {
@@ -1674,10 +1818,12 @@ func TestUpdateRejectsOversizedAsset(t *testing.T) {
 			"tag_name": "v2.0.0",
 			"assets": []map[string]any{
 				{"name": "SHA256SUMS.txt", "browser_download_url": baseURL + "/download/SHA256SUMS.txt"},
+				{"name": "SHA256SUMS.txt.sigstore.json", "browser_download_url": baseURL + "/download/SHA256SUMS.txt.sigstore.json"},
 				{"name": assetName, "browser_download_url": baseURL + "/download/" + assetName},
 			},
 		})
 	})
+	mux.HandleFunc("/download/SHA256SUMS.txt.sigstore.json", testutil.ServeTestBundle)
 	mux.HandleFunc("/download/SHA256SUMS.txt", func(w http.ResponseWriter, r *http.Request) {
 		fmt.Fprintf(w, "%s  %s\n", sumHex, assetName)
 	})
@@ -1691,42 +1837,23 @@ func TestUpdateRejectsOversizedAsset(t *testing.T) {
 			_, _ = w.Write(oversized[64:])
 			return
 		}
-		const declaredLen = 10 << 20
-		w.Header().Set("Content-Length", strconv.Itoa(declaredLen))
-		chunk := bytes.Repeat([]byte("B"), 64*1024)
-		flusher, _ := w.(http.Flusher)
-		for written := 0; written < declaredLen; {
-			if r.Context().Err() != nil {
-				return
-			}
-			toWrite := len(chunk)
-			if declaredLen-written < toWrite {
-				toWrite = declaredLen - written
-			}
-			n, werr := w.Write(chunk[:toWrite])
-			writtenBytes.Add(int64(n))
-			written += n
-			if flusher != nil {
-				flusher.Flush()
-			}
-			if werr != nil {
-				return
-			}
-		}
+		w.Header().Set("Content-Length", strconv.Itoa(len(oversized)))
+		_, _ = w.Write(oversized)
 	})
 	ts, tlsCfg := newMockTLSServer(t, mux)
 	baseURL = ts.URL
 
 	for _, tc := range []struct {
-		name    string
-		chunked bool
+		name     string
+		chunked  bool
+		wantRead int
 	}{
-		{name: "content_length_exceeds_limit", chunked: false},
-		{name: "streaming_body_exceeds_limit", chunked: true},
+		{name: "content_length_exceeds_limit", wantRead: 0},
+		{name: "streaming_body_exceeds_limit", chunked: true, wantRead: 65},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			chunked.Store(tc.chunked)
-			writtenBytes.Store(0)
+			tr := &assetReadTransport{Transport: &http.Transport{TLSClientConfig: tlsCfg}, assetPath: "/download/" + assetName}
 			targetDir := t.TempDir()
 			targetPath := filepath.Join(targetDir, "rdp-broker-client"+ext)
 			writeTestTargetBinary(t, targetPath, []byte("original-binary"))
@@ -1738,7 +1865,7 @@ func TestUpdateRejectsOversizedAsset(t *testing.T) {
 				AllowUnknownInstalledVersion: true,
 				apiBaseURL:                   ts.URL,
 				webBaseURL:                   ts.URL,
-				tlsConfig:                    tlsCfg,
+				TransportFunc:                func(string) http.RoundTripper { return tr },
 				allowedHosts:                 []string{"127.0.0.1"},
 				maxAssetBytes:                64,
 			})
@@ -1746,8 +1873,8 @@ func TestUpdateRejectsOversizedAsset(t *testing.T) {
 			if !errors.Is(err, errAssetTooLarge) {
 				t.Fatalf("Update err = %v, want errors.Is(errAssetTooLarge)", err)
 			}
-			if !tc.chunked && writtenBytes.Load() >= 2<<20 {
-				t.Fatalf("downloader consumed %d bytes despite oversized Content-Length", writtenBytes.Load())
+			if got := tr.read.Len(); got != tc.wantRead {
+				t.Fatalf("asset body bytes read = %d, want %d", got, tc.wantRead)
 			}
 			got, rerr := os.ReadFile(targetPath)
 			if rerr != nil || string(got) != "original-binary" {
@@ -2017,6 +2144,12 @@ func TestUpdaterReadCacheRejectsSymlinkOversizedAndInsecureFile(t *testing.T) {
 	if err := os.WriteFile(insecurePath, validBytes, 0o644); err != nil {
 		t.Fatal(err)
 	}
+	if runtime.GOOS != "windows" {
+		// A restrictive umask can make the negative fixture owner-only.
+		if err := os.Chmod(insecurePath, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
 	if _, ok := readCache(insecurePath); ok {
 		t.Fatal("readCache(insecure file) = ok, want false")
 	}
@@ -2058,6 +2191,10 @@ func TestUpdaterRejectsFutureCacheAndMalformedChecksumLines(t *testing.T) {
 	}
 	if _, err := parseSHA256SUMS(strings.NewReader(strings.Repeat("a", 64) + "  bin extra\n")); err == nil {
 		t.Fatal("parseSHA256SUMS accepted line with >2 fields, want error")
+	}
+	duplicate := strings.Repeat("a", 64) + "  bin\n" + strings.Repeat("b", 64) + "  *./bin\n"
+	if _, err := parseSHA256SUMS(strings.NewReader(duplicate)); err == nil {
+		t.Fatal("accepted duplicate checksum names")
 	}
 }
 
@@ -2107,10 +2244,12 @@ func TestUpdaterRejectsSymlinkAndWorldWritableTargetDir(t *testing.T) {
 			"tag_name": "v2.0.0",
 			"assets": []map[string]any{
 				{"name": "SHA256SUMS.txt", "browser_download_url": baseURL + "/download/SHA256SUMS.txt"},
+				{"name": "SHA256SUMS.txt.sigstore.json", "browser_download_url": baseURL + "/download/SHA256SUMS.txt.sigstore.json"},
 				{"name": assetName, "browser_download_url": baseURL + "/download/" + assetName},
 			},
 		})
 	})
+	mux.HandleFunc("/download/SHA256SUMS.txt.sigstore.json", testutil.ServeTestBundle)
 	mux.HandleFunc("/download/SHA256SUMS.txt", func(w http.ResponseWriter, r *http.Request) {
 		hits.Add(1)
 		_, _ = io.WriteString(w, sumLine)

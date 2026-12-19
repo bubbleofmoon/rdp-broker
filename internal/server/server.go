@@ -104,6 +104,8 @@ type Server struct {
 	lifecycleMu        sync.RWMutex
 	started            bool
 	tcpLn              net.Listener
+	acceptDone         chan struct{}
+	draining           atomic.Bool
 	adminHost          *adminapi.Host
 	startedAt          atomic.Pointer[time.Time]
 	activeSessions     atomic.Int64
@@ -353,6 +355,7 @@ func (s *Server) Start() error {
 	}
 
 	s.tcpLn = tcpLn
+	s.acceptDone = make(chan struct{})
 	s.adminHost = adminHost
 	s.started = true
 	s.startedAt.Store(&now)
@@ -361,7 +364,7 @@ func (s *Server) Start() error {
 		s.slog.Info("[server] admin endpoint listening",
 			"admin_addr", adminHost.Addr().String(),
 			"loopback_only", s.adminLoopback,
-			"tls", !s.adminLoopback,
+			"tls", true,
 			"token_auth", true,
 			"pprof", s.cfg.Pprof,
 		)
@@ -384,6 +387,7 @@ func (s *Server) Start() error {
 	s.wg.Add(1)
 	go func() {
 		defer s.wg.Done()
+		defer close(s.acceptDone)
 		s.acceptLoop(tcpLn)
 	}()
 	return nil
@@ -454,7 +458,7 @@ func (s *Server) Close() error {
 		if ah != nil {
 			_ = ah.Close()
 		}
-		if ln != nil {
+		if ln != nil && !s.draining.Load() {
 			err = ln.Close()
 		}
 		s.replay.Close()
@@ -493,6 +497,9 @@ func (s *Server) acceptLoop(tcpLn net.Listener) {
 	for {
 		conn, err := tcpLn.Accept()
 		if err != nil {
+			if s.draining.Load() {
+				return
+			}
 			select {
 			case <-s.closed:
 				return

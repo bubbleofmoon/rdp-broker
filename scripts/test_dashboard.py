@@ -1,0 +1,204 @@
+"""Linux PTY smoke test for the actual first-run and attached dashboards."""
+
+import base64
+import fcntl
+import json
+import os
+from pathlib import Path
+import pty
+import select
+import signal
+import socket
+import struct
+import subprocess
+import sys
+import termios
+import time
+
+
+binary, root = sys.argv[1], Path(sys.argv[2])
+config = Path(os.environ["XDG_CONFIG_HOME"]) / "rdp-broker"
+secret = "ui-test-secret-237"
+
+
+def free_port():
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+def address(port):
+    return "127.0.0.1:" + str(port)
+
+
+def wait_for(path):
+    until = time.monotonic() + 10
+    while time.monotonic() < until:
+        if path.is_file() and path.stat().st_size:
+            return
+        time.sleep(0.02)
+    raise AssertionError(f"no {path.name}")
+
+
+class Dashboard:
+    def __init__(self, *args):
+        self.args = args
+
+    def __enter__(self):
+        self.pid, self.fd = pty.fork()
+        if self.pid == 0:
+            os.environ.update(TERM="xterm-256color", COLORFGBG="15;0")
+            os.execv(binary, [binary, *self.args])
+        fcntl.ioctl(self.fd, termios.TIOCSWINSZ, struct.pack("HHHH", 32, 112, 0, 0))
+        self.seen = b""
+        return self
+
+    def send(self, data):
+        os.write(self.fd, data)
+
+    def wait(self, marker):
+        until = time.monotonic() + 10
+        while time.monotonic() < until:
+            if marker in self.seen:
+                self.seen = self.seen.split(marker, 1)[1]
+                return
+            if select.select([self.fd], [], [], 0.25)[0]:
+                try:
+                    data = os.read(self.fd, 65536)
+                except OSError:
+                    break
+                if b"\x1b]11;?" in data:
+                    self.send(b"\x1b]11;rgb:0000/0000/0000\x1b\\")
+                self.seen += data
+                assert secret.encode() not in self.seen, "link visible on terminal"
+        raise AssertionError(f"missing dashboard text {marker!r}")
+
+    def __exit__(self, error, *_):
+        try:
+            if not error:
+                self.send(b"q")
+            until = time.monotonic() + 4
+            while not error and time.monotonic() < until:
+                pid, status = os.waitpid(self.pid, os.WNOHANG)
+                if pid:
+                    assert status == 0, f"dashboard exited with {status}"
+                    return
+                time.sleep(0.05)
+            os.kill(self.pid, signal.SIGKILL)
+            os.waitpid(self.pid, 0)
+            if not error:
+                raise AssertionError("dashboard did not exit on q")
+        finally:
+            os.close(self.fd)
+
+
+def recv(sock, count):
+    data = b""
+    while len(data) < count:
+        chunk = sock.recv(count - len(data))
+        assert chunk, "unexpected end of stream"
+        data += chunk
+    return data
+
+
+def roundtrip(port):
+    with socket.socket() as origin:
+        origin.bind(("127.0.0.1", 0))
+        origin.settimeout(5)
+        origin.listen()
+        with socket.create_connection(("127.0.0.1", port), 5) as local:
+            local.sendall(b"\x05\x01\x00")
+            assert recv(local, 2) == b"\x05\x00"
+            local.sendall(b"\x05\x01\x00\x01\x7f\x00\x00\x01" + struct.pack("!H", origin.getsockname()[1]))
+            assert recv(local, 10)[:2] == b"\x05\x00"
+            peer, _ = origin.accept()
+            with peer:
+                peer.settimeout(5)
+                peer.sendall(b"roundtrip")
+                assert recv(local, 9) == b"roundtrip"
+                local.sendall(b"response")
+                assert recv(peer, 8) == b"response"
+
+
+def exercise():
+    with Dashboard() as ui:
+        ui.wait(b"Import a connection link")
+        ui.send(b"\x1b[200~" + link.encode() + b"\x1b[201~")
+        ui.wait(b"hidden")
+        ui.send(b"\t" + str(port).encode() + b"\r")
+        ui.wait(b"Save this private link")
+        ui.send(b"y")
+        ui.wait(b"[,] settings")
+        roundtrip(port)
+        ui.send(b",")
+        ui.wait(b"Edit connection")
+        ui.send(b"\x1b")
+        ui.wait(b"[,] settings")
+        roundtrip(port)
+    assert (config / "client.link").read_text().strip() == link
+    assert (config / "client.link").stat().st_mode & 0o777 == 0o600
+    assert secret not in (config / "settings.json").read_text()
+    assert json.loads((config / "settings.json").read_text())["port"] == port
+    with Dashboard() as ui:
+        ui.wait(b"[,] settings")
+        roundtrip(port)
+        ui.send(b",")
+        ui.wait(b"Edit connection")
+        ui.send(b"1")
+        ui.wait(b"Use saved link")
+        ui.send(b"\t" + str(next_port).encode() + b"\r")
+        ui.wait(b"Save this private link")
+        ui.send(b"y")
+        ui.wait(("socks=" + address(next_port)).encode())
+        ui.wait(b"[,] settings")
+        roundtrip(next_port)
+    assert json.loads((config / "settings.json").read_text())["port"] == next_port
+
+
+def create_and_reopen():
+    os.environ["XDG_CONFIG_HOME"] = str(root / "publisher")
+    public_port = free_port()
+    with Dashboard() as ui:
+        ui.wait(b"Import a connection link")
+        # The last entry always creates a foreground server.
+        ui.send(b"\x1b[A")
+        ui.send(b"\r")
+        ui.wait(b"Public host")
+        ui.send(b"127.0.0.1\t" + str(public_port).encode() + b"\r")
+        ui.wait(b"Save the server settings")
+        ui.send(b"y")
+        ui.wait(b"[,] settings")
+        ui.send(b"c")
+        ui.wait(b"\x1b]52;c;")
+        encoded = ui.seen.split(b"\x07", 1)[0]
+        copied = base64.b64decode(encoded, validate=True).decode()
+        assert copied.startswith("rdpbroker://")
+        assert "@" + address(public_port) + "?pin=" in copied
+    with Dashboard() as ui:
+        ui.wait(b"[,] settings")
+        subprocess.run([binary, "-doctor"], check=True, timeout=15,
+                       env=dict(os.environ, RDP_BROKER_LINK=copied),
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+os.chdir(root)
+psk = root / "external.psk"
+psk.write_text(secret)
+psk.chmod(0o600)
+server_port = free_port()
+server = [binary, "server", "-listen", address(server_port), "-psk-file", str(psk)]
+link = subprocess.check_output(server + ["-print-link", "127.0.0.1"], text=True).strip()
+assert secret in link
+state = root / "test-state.json"
+with subprocess.Popen(server + ["-tui=off", "-fallback=", "-allow-private",
+                                "-admin", "127.0.0.1:0", "-state-file", str(state)],
+                      stderr=subprocess.DEVNULL) as proc:
+    try:
+        wait_for(state)
+        port = free_port()
+        next_port = free_port()
+        exercise()
+        create_and_reopen()
+    finally:
+        proc.terminate()
+        proc.wait(timeout=10)

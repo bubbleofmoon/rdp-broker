@@ -1,0 +1,269 @@
+package main
+
+import (
+	"errors"
+	"fmt"
+	"net"
+	"os"
+	"runtime"
+
+	"github.com/bubbleofmoon/rdp-broker/internal/adminapi"
+	"github.com/bubbleofmoon/rdp-broker/internal/autostart"
+	"github.com/bubbleofmoon/rdp-broker/internal/cli"
+	"github.com/bubbleofmoon/rdp-broker/internal/clientcmd"
+	"github.com/bubbleofmoon/rdp-broker/internal/profile"
+	"github.com/bubbleofmoon/rdp-broker/internal/servercmd"
+	"github.com/bubbleofmoon/rdp-broker/internal/tui"
+)
+
+var errSettings = errors.New("open service settings")
+
+type desktop struct {
+	store                    profile.Store
+	signals                  <-chan os.Signal
+	clientState, serverState string
+	current                  profile.Settings
+	onceLink                 string
+}
+
+func dashboard(setup bool, signals <-chan os.Signal) (int, error) {
+	store, err := profile.DefaultStore()
+	if err != nil {
+		return 1, err
+	}
+	d := &desktop{store: store, signals: signals}
+	if d.clientState, err = adminapi.DefaultStatePath(adminapi.ClientStateFile); err != nil {
+		return 1, err
+	}
+	if d.serverState, err = adminapi.DefaultStatePath(adminapi.ServerStateFile); err != nil {
+		return 1, err
+	}
+	d.current, err = store.Load()
+	notice := ""
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			if err := d.discover(); err != nil {
+				return 1, err
+			}
+		} else {
+			d.current = profile.Settings{}
+			notice = "Could not load your settings. Check permissions or set up a connection."
+		}
+	}
+	legacy := legacyService()
+	if legacy && d.current.Mode == "" {
+		d.current = installedSettings()
+	}
+	show := setup || d.current.Mode == "" || (legacy && d.current.Mode == profile.Service)
+	fromService := false
+	for {
+		session := &tui.SetupSession{Options: tui.SetupOptions{
+			LinkPath: store.LinkPath(), CanInstallService: canInstallService(), ExistingService: hasService(),
+			LegacyService: legacyService(),
+			HasSavedLink:  autostart.New(autostart.Options{}).FindExistingLinkFile() != "",
+			Installed:     isInstalled(), Current: d.current, Editing: d.current.Mode != "", Notice: notice,
+		}}
+		notice = ""
+		if show {
+			ctx, cancel := cli.SignalContext(signals)
+			session.Result, err = tui.RunSetup(ctx, session.Options)
+			cancel()
+			if err != nil {
+				return 1, err
+			}
+			if session.Result.Action == tui.OpenProfile && session.Result.Settings.Mode == "" {
+				if fromService && hasService() {
+					show = false
+					continue
+				}
+				return 0, nil
+			}
+		} else {
+			code, err := d.open(session)
+			if errors.Is(err, errSettings) {
+				fromService = true
+				show = true
+				continue
+			}
+			if err != nil || code != 0 {
+				notice = "Could not open the saved connection. Check its port and settings."
+				if err != nil {
+					notice = cli.SanitizeStartupError(err)
+				}
+				show = true
+				fromService = false
+				continue
+			}
+			if session.Result.Action == tui.OpenProfile && session.Result.Settings.Mode == "" {
+				return 0, nil
+			}
+		}
+		result := session.Result
+		switch result.Action {
+		case tui.CheckUpdate:
+			return run([]string{"update"}, signals)
+		case tui.RemoveInstallation:
+			return 0, confirmUninstall(true)
+		case tui.OpenSettings:
+			show = true
+			continue
+		}
+		if err := d.apply(result); err != nil {
+			show = true
+			notice = cli.SanitizeStartupError(err)
+			continue
+		}
+		show = false
+		fromService = false
+		setup = false
+	}
+}
+
+func (d *desktop) discover() error {
+	switch {
+	case serviceDefault():
+		d.current = installedSettings()
+		return nil
+	case windowsClientInstalled():
+		d.current = profile.Settings{Mode: profile.Client, Port: 1080}
+		return nil
+	}
+	for _, path := range []string{d.clientState, d.serverState} {
+		live, err := liveState(path)
+		if err != nil {
+			return err
+		}
+		if live {
+			d.current = profile.Settings{Mode: profile.Client, Port: 1080}
+			if path == d.serverState {
+				d.current = profile.Settings{Mode: profile.Server, Port: 3389}
+			}
+			return nil
+		}
+	}
+	if env := os.Getenv(cli.EnvLink); env != "" {
+		d.current = profile.Settings{Mode: profile.Client, Port: 1080}
+		d.onceLink = env
+	} else if autostart.New(autostart.Options{}).FindExistingLinkFile() != "" {
+		d.current = profile.Settings{Mode: profile.Client, Port: 1080}
+	}
+	return nil
+}
+
+func (d *desktop) open(session *tui.SetupSession) (int, error) {
+	switch d.current.Mode {
+	case profile.Service:
+		return 0, manageService("open", d.signals)
+	case profile.Server:
+		if live, err := liveState(d.serverState); err != nil {
+			return 1, err
+		} else if live {
+			return servercmd.Run([]string{"-attach"}, "", nil, d.signals, session), nil
+		}
+		args, err := d.store.ServerArgs(d.current, d.serverState)
+		if err != nil {
+			return 1, err
+		}
+		return servercmd.Run(args, d.store.ServerDir(), nil, d.signals, session), nil
+	case profile.Client:
+		if d.onceLink == "" && windowsClientInstalled() {
+			return d.openWindowsClient(session)
+		}
+		if live, err := liveState(d.clientState); err != nil {
+			return 1, err
+		} else if live {
+			return clientcmd.Run([]string{"-attach"}, "", d.signals, session), nil
+		}
+		args := []string{"-socks", d.current.Address()}
+		if d.onceLink == "" {
+			path := autostart.New(autostart.Options{}).FindExistingLinkFile()
+			if path == "" {
+				return 1, errors.New("missing or unreadable saved link, run rdp-broker setup")
+			}
+			args = append(args, "-link-file", path)
+		}
+		return clientcmd.Run(args, d.onceLink, d.signals, session), nil
+	}
+	return 1, errors.New("unknown connection type")
+}
+
+func (d *desktop) apply(result tui.SetupResult) error {
+	next := result.Settings
+	if err := next.Validate(); err != nil {
+		return err
+	}
+	if next.Mode == profile.Client && result.Link == "" {
+		path := autostart.New(autostart.Options{}).FindExistingLinkFile()
+		if path == "" {
+			return errors.New("saved connection is unavailable")
+		}
+		link, _, err := cli.ResolveLink(path, "", false)
+		if err != nil {
+			return err
+		}
+		result.Link = link
+	}
+	// Catch port conflicts before changing a saved link, disabling a
+	// registration or asking the service manager to stop a running process.
+	if next.Mode == profile.Client && (d.current.Mode != profile.Client || d.current.Port != next.Port) {
+		ln, err := net.Listen("tcp", next.Address())
+		if err != nil {
+			return fmt.Errorf("local port %d is unavailable, choose another port", next.Port)
+		}
+		_ = ln.Close()
+	}
+	next.ManagedService = d.current.ManagedService
+	if d.current.Mode == profile.Service && next.Mode != profile.Service && hasService() {
+		if err := manageService("disable", d.signals); err != nil {
+			return err
+		}
+	}
+	if d.current.Mode == profile.Client {
+		if next.Mode != profile.Client && windowsClientInstalled() {
+			if err := removeWindowsClient(); err != nil {
+				return err
+			}
+		}
+		live, err := liveState(d.clientState)
+		if err != nil {
+			return err
+		}
+		if live {
+			if clientcmd.Run([]string{"-stop"}, "", d.signals, nil) != 0 {
+				return errors.New("could not stop the background client")
+			}
+		}
+		if next.Mode != profile.Client {
+			mgr := autostart.New(autostart.Options{})
+			ctx, cancel := cli.SignalContext(d.signals)
+			defer cancel()
+			if status, err := mgr.Status(ctx); err == nil && status.Enabled {
+				if _, err := mgr.Disable(ctx); err != nil {
+					return err
+				}
+			}
+		}
+	}
+	if next.Mode == profile.Service {
+		if err := installService(next); err != nil {
+			return err
+		}
+		next = installedSettings()
+		next.ManagedService = true
+	}
+	if result.Save {
+		if err := d.store.Save(next, result.Link); err != nil {
+			return err
+		}
+		d.onceLink = ""
+	} else {
+		d.onceLink = result.Link
+	}
+	d.current = next
+	if next.Mode == profile.Client && result.Save && runtime.GOOS == "windows" {
+		if err := d.saveWindowsClient(result.Link); err != nil {
+			return fmt.Errorf("connection saved, background setup failed: %w", err)
+		}
+	}
+	return nil
+}

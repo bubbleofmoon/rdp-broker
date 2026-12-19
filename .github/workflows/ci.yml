@@ -17,6 +17,14 @@ jobs:
         with:
           go-version-file: go.mod
           cache-dependency-path: go.sum
+      - name: Check dependency integrity and published advisories
+        run: sh scripts/check_dependencies.sh
+      - name: Test Linux service credentials and capabilities
+        run: sh scripts/test_server_credentials.sh contrib/install/install-server.sh
+      - name: Test installer release verification
+        run: sh scripts/test_release_verification.sh
+      - name: Test unified installer and command
+        run: sh scripts/test_unified.sh
       - name: Check formatting
         run: |
           unformatted=$(gofmt -l .)
@@ -69,6 +77,9 @@ jobs:
       - name: Check & smoke suite
         shell: powershell
         run: powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/check.ps1 -Smoke
+      - name: Test Windows service lifecycle
+        shell: powershell
+        run: powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/test_windows_service.ps1
       - name: Cross-compile release binaries
         run: |
           mkdir -p bin
@@ -80,10 +91,10 @@ jobs:
               ext=".exe"
             fi
             CGO_ENABLED=0 GOOS="$goos" GOARCH="$goarch" go build -trimpath \
-              -o "bin/rdp-broker-client-${goos}-${goarch}${ext}" ./cmd/client
-            CGO_ENABLED=0 GOOS="$goos" GOARCH="$goarch" go build -trimpath \
-              -o "bin/rdp-broker-server-${goos}-${goarch}${ext}" ./cmd/server
+              -o "bin/rdp-broker-${goos}-${goarch}${ext}" ./cmd/rdp-broker
           done
+          CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -trimpath -ldflags="-H=windowsgui" \
+            -o "bin/rdp-broker-background-windows-amd64.exe" ./cmd/rdp-broker-background
         shell: bash
 
   test-macos:

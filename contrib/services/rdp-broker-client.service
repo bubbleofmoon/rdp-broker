@@ -5,8 +5,8 @@ Wants=network-online.target
 
 [Service]
 Type=simple
-ExecStart="/home/REPLACE_WITH_USERNAME/.local/bin/rdp-broker-client" "-daemon" "-link-file" "/home/REPLACE_WITH_USERNAME/.config/rdp-broker/client.link" "-socks" "127.0.0.1:1080"
-ExecStop="/home/REPLACE_WITH_USERNAME/.local/bin/rdp-broker-client" "-stop"
+ExecStart="/home/REPLACE_WITH_USERNAME/.local/bin/rdp-broker" "-daemon" "-link-file" "/home/REPLACE_WITH_USERNAME/.config/rdp-broker/client.link" "-socks" "127.0.0.1:1080"
+ExecStop="/home/REPLACE_WITH_USERNAME/.local/bin/rdp-broker" "-stop"
 Restart=on-failure
 RestartSec=5s
 

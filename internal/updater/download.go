@@ -23,29 +23,48 @@ const (
 
 var errAssetTooLarge = errors.New("release asset exceeds size limit")
 
-func (u *Updater) fetchExpectedSHA256(ctx context.Context, client *http.Client, sumsURL, assetName string) (string, error) {
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, sumsURL, nil)
+func (u *Updater) fetchReleaseMetadata(ctx context.Context, client *http.Client, release CheckResult, name string) ([]byte, error) {
+	url, err := u.releaseAssetURL(release, name)
 	if err != nil {
-		return "", err
+		return nil, err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	if err != nil {
+		return nil, err
 	}
 	req.Header.Set("User-Agent", "rdp-broker-updater")
 	resp, err := client.Do(req)
 	if err != nil {
-		return "", fmt.Errorf("download SHA256SUMS.txt: %w", err)
+		return nil, fmt.Errorf("download %s: %w", name, err)
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return "", fmt.Errorf("download SHA256SUMS.txt returned HTTP %d", resp.StatusCode)
+		return nil, fmt.Errorf("download %s returned HTTP %d", name, resp.StatusCode)
 	}
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxChecksumFileBytes+1))
 	if err != nil {
-		return "", fmt.Errorf("read SHA256SUMS.txt: %w", err)
+		return nil, fmt.Errorf("read %s: %w", name, err)
 	}
 	if int64(len(raw)) > maxChecksumFileBytes {
-		return "", fmt.Errorf("SHA256SUMS.txt exceeds size limit (%d bytes)", maxChecksumFileBytes)
+		return nil, fmt.Errorf("%s exceeds size limit (%d bytes)", name, maxChecksumFileBytes)
+	}
+	if len(raw) == 0 {
+		return nil, fmt.Errorf("%s is empty", name)
+	}
+	return raw, nil
+}
+
+func (u *Updater) verifiedChecksum(ctx context.Context, client *http.Client, release CheckResult, dir, assetName, socksAddr string) (string, error) {
+	raw, err := u.fetchReleaseMetadata(ctx, client, release, manifestName)
+	if err != nil {
+		return "", err
+	}
+	bundle, err := u.fetchReleaseMetadata(ctx, client, release, bundleName)
+	if err != nil {
+		return "", fmt.Errorf("release provenance required: %w", err)
+	}
+	if err := u.verifyManifest(ctx, dir, release.LatestVersion, socksAddr, raw, bundle); err != nil {
+		return "", fmt.Errorf("verify release provenance: %w", err)
 	}
 	sums, err := parseSHA256SUMS(bytes.NewReader(raw))
 	if err != nil {
@@ -80,6 +99,9 @@ func parseSHA256SUMS(r io.Reader) (map[string]string, error) {
 		name := strings.TrimPrefix(fields[1], "*")
 		name = strings.TrimPrefix(name, "./")
 		if name != "" {
+			if _, duplicate := sums[name]; duplicate {
+				return nil, errors.New("duplicate checksum entry in SHA256SUMS.txt")
+			}
 			sums[name] = digest
 		}
 	}

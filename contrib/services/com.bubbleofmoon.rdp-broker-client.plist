@@ -6,7 +6,7 @@
   <string>com.bubbleofmoon.rdp-broker-client</string>
   <key>ProgramArguments</key>
   <array>
-    <string>/usr/local/bin/rdp-broker-client</string>
+    <string>/usr/local/bin/rdp-broker</string>
     <string>-daemon</string>
     <string>-link-file</string>
     <string>/Users/REPLACE_WITH_USERNAME/.config/rdp-broker/client.link</string>

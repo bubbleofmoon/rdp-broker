@@ -1,4 +1,4 @@
-package main
+package clientcmd
 
 import (
 	"bytes"
@@ -24,6 +24,8 @@ import (
 	"github.com/bubbleofmoon/rdp-broker/internal/adminapi"
 	"github.com/bubbleofmoon/rdp-broker/internal/autostart"
 	"github.com/bubbleofmoon/rdp-broker/internal/client"
+	"github.com/bubbleofmoon/rdp-broker/internal/e2e/testutil"
+	"github.com/bubbleofmoon/rdp-broker/internal/proto"
 	"github.com/bubbleofmoon/rdp-broker/internal/securefile"
 	"github.com/bubbleofmoon/rdp-broker/internal/tui"
 	"github.com/bubbleofmoon/rdp-broker/internal/updater"
@@ -598,13 +600,8 @@ func TestClientCLIDaemonAndStopFlagValidation(t *testing.T) {
 			t.Fatalf("default daemon StateFile = %q, want %q", opts.Config.StateFile, wantState)
 		}
 
-		// Explicit -state-file= disables state file writing.
-		optsNoState, err := parseClientCLI([]string{"-insecure", "-psk", "daemon-test-psk", "-daemon", "-state-file="}, io.Discard)
-		if err != nil {
-			t.Fatalf("parseClientCLI(-daemon -state-file=): %v", err)
-		}
-		if optsNoState.Config.StateFile != "" {
-			t.Fatalf("StateFile = %q, want empty", optsNoState.Config.StateFile)
+		if _, err := parseClientCLI([]string{"-insecure", "-psk", "daemon-test-psk", "-daemon", "-state-file="}, io.Discard); err == nil {
+			t.Fatal("local TLS credentials require a protected state destination")
 		}
 
 		// Admin token precedence: -admin-token-file > -admin-token > RDP_BROKER_ADMIN_TOKEN.
@@ -725,9 +722,9 @@ func TestClientCLIDaemonLifecycleAndStopCommand(t *testing.T) {
 			t.Fatalf("unexpected daemon RuntimeState: %+v", st)
 		}
 
-		req, _ := http.NewRequest(http.MethodGet, "http://"+st.AdminAddr+"/api/v1/status", nil)
+		req, _ := http.NewRequest(http.MethodGet, "https://"+st.AdminAddr+"/api/v1/status", nil)
 		req.Header.Set("Authorization", "Bearer "+st.Token)
-		resp, err := (&http.Client{Timeout: 2 * time.Second}).Do(req)
+		resp, err := testutil.AdminTLSClient(t, statePath).Do(req)
 		if err != nil {
 			sigCh <- os.Interrupt
 			<-doneCh
@@ -1120,7 +1117,7 @@ func TestClientCLIAttachSessionLifecycle(t *testing.T) {
 		// Attach via explicit -admin and -admin-token override.
 		aOut.Reset()
 		aErr.Reset()
-		if code := runClientWithDeps([]string{"-attach", "-admin", st.AdminAddr, "-admin-token", st.Token}, &aOut, &aErr, nil, deps); code != 0 {
+		if code := runClientWithDeps([]string{"-attach", "-admin", st.AdminAddr, "-admin-token", st.Token, "-state-file", statePath}, &aOut, &aErr, nil, deps); code != 0 {
 			t.Fatalf("runClient(-attach -admin) = %d, want 0; stderr=%s", code, aErr.String())
 		}
 		if attachCount != 2 {
@@ -1355,9 +1352,10 @@ func TestClientDaemonShutdownRestartExitCodes(t *testing.T) {
 		}
 
 		apiClient, err := adminapi.NewClient(adminapi.ClientConfig{
-			AdminAddr: st.AdminAddr,
-			Token:     st.Token,
-			Timeout:   2 * time.Second,
+			AdminAddr:      st.AdminAddr,
+			ClientIdentity: st.ClientIdentity, CertPin: st.CertPin,
+			Token:   st.Token,
+			Timeout: 2 * time.Second,
 		})
 		if err != nil {
 			t.Fatalf("adminapi.NewClient: %v", err)
@@ -1408,9 +1406,10 @@ func TestClientDaemonShutdownRestartExitCodes(t *testing.T) {
 		}
 
 		apiClient, err := adminapi.NewClient(adminapi.ClientConfig{
-			AdminAddr: st.AdminAddr,
-			Token:     st.Token,
-			Timeout:   2 * time.Second,
+			AdminAddr:      st.AdminAddr,
+			ClientIdentity: st.ClientIdentity, CertPin: st.CertPin,
+			Token:   st.Token,
+			Timeout: 2 * time.Second,
 		})
 		if err != nil {
 			t.Fatalf("adminapi.NewClient: %v", err)
@@ -1500,7 +1499,10 @@ func (f *fakeAutostartRunner) Run(_ context.Context, name string, args ...string
 		for i := 0; i+1 < len(args); i++ {
 			if args[i] == "/XML" {
 				if raw, err := os.ReadFile(args[i+1]); err == nil {
-					f.lastTaskXML = string(raw)
+					f.lastTaskXML, err = testutil.TaskXML(raw)
+					if err != nil {
+						return autostart.CommandResult{ExitCode: 1, Err: err}
+					}
 				}
 			}
 		}
@@ -1551,15 +1553,15 @@ func TestClientCLIAutostartAndAdapter(t *testing.T) {
 		}
 	}
 
-	tmp := t.TempDir()
+	tmp := testutil.ExecutableDir(t)
 	runner := &fakeAutostartRunner{}
 	mgrOpts := autostart.Options{
 		OS:        "windows",
 		Runner:    runner,
-		ExecPath:  filepath.Join(tmp, "rdp-broker-client.exe"),
+		ExecPath:  writeTestExecutable(t, filepath.Join(tmp, "rdp-broker-client.exe")),
 		HomeDir:   filepath.Join(tmp, "home"),
 		ConfigDir: filepath.Join(tmp, "cfg"),
-		UID:       "1000",
+		UID:       "S-1-5-21-101-202-303-1001",
 	}
 	deps := clientRunnerDeps{
 		newAutostart: func() *autostart.Manager {
@@ -1652,10 +1654,10 @@ func TestClientCLIAutostartAndAdapter(t *testing.T) {
 			return autostart.New(autostart.Options{
 				OS:        "windows",
 				Runner:    runner2,
-				ExecPath:  filepath.Join(tmp, "rdp-broker-client.exe"),
+				ExecPath:  writeTestExecutable(t, filepath.Join(tmp, "rdp-broker-client.exe")),
 				HomeDir:   filepath.Join(tmp, "home2"),
 				ConfigDir: filepath.Join(tmp, "cfg2"),
-				UID:       "1000",
+				UID:       "S-1-5-21-101-202-303-1001",
 			})
 		},
 		runTUI: func(ctx context.Context, tc tui.Client, opts tui.Options) error {
@@ -1749,7 +1751,7 @@ func TestClientCLIAutostartAndAdapter(t *testing.T) {
 	var daemonSOCKS atomic.Value
 	var daemonAllowNonLoopback atomic.Bool
 	daemonSOCKS.Store("127.0.0.1:1080")
-	daemonSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	daemonSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/api/v1/status":
 			_ = json.NewEncoder(w).Encode(client.ClientStatusSnapshot{
@@ -1764,17 +1766,23 @@ func TestClientCLIAutostartAndAdapter(t *testing.T) {
 		}
 	}))
 	defer daemonSrv.Close()
-	adminAddr := strings.TrimPrefix(daemonSrv.URL, "http://")
+	adminAddr := strings.TrimPrefix(daemonSrv.URL, "https://")
+	daemonStatePath := filepath.Join(t.TempDir(), adminapi.ClientStateFile)
+	lease, err := adminapi.AcquireRuntimeState(daemonStatePath, adminapi.RuntimeState{AdminAddr: adminAddr, AdminScheme: "https", CertPin: proto.CertPinFromDER(daemonSrv.Certificate().Raw).String(), Token: attachTok})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lease.Release()
 
 	depsAttachEmpty := clientRunnerDeps{
 		newAutostart: func() *autostart.Manager {
 			return autostart.New(autostart.Options{
 				OS:        "windows",
 				Runner:    &fakeAutostartRunner{},
-				ExecPath:  filepath.Join(tmp, "rdp-broker-client.exe"),
+				ExecPath:  writeTestExecutable(t, filepath.Join(tmp, "rdp-broker-client.exe")),
 				HomeDir:   filepath.Join(tmp, "home3"),
 				ConfigDir: filepath.Join(tmp, "cfg3"),
-				UID:       "1000",
+				UID:       "S-1-5-21-101-202-303-1001",
 			})
 		},
 		runTUI: func(ctx context.Context, tc tui.Client, opts tui.Options) error {
@@ -1794,7 +1802,7 @@ func TestClientCLIAutostartAndAdapter(t *testing.T) {
 	}
 	out.Reset()
 	errBuf.Reset()
-	if code := runClientWithDeps([]string{"-attach", "-state-file=", "-admin", adminAddr, "-admin-token", attachTok}, &out, &errBuf, nil, depsAttachEmpty); code != 0 {
+	if code := runClientWithDeps([]string{"-attach", "-state-file", daemonStatePath, "-admin", adminAddr, "-admin-token", attachTok}, &out, &errBuf, nil, depsAttachEmpty); code != 0 {
 		t.Fatalf("attach empty link TUI flow exited %d; stderr=%s", code, errBuf.String())
 	}
 
@@ -1806,10 +1814,10 @@ func TestClientCLIAutostartAndAdapter(t *testing.T) {
 	mgrAttach := autostart.New(autostart.Options{
 		OS:        "windows",
 		Runner:    runnerAttachNonLoop,
-		ExecPath:  filepath.Join(tmp, "rdp-broker-client.exe"),
+		ExecPath:  writeTestExecutable(t, filepath.Join(tmp, "rdp-broker-client.exe")),
 		HomeDir:   filepath.Join(tmp, "home4"),
 		ConfigDir: filepath.Join(tmp, "cfg4"),
-		UID:       "1000",
+		UID:       "S-1-5-21-101-202-303-1001",
 	})
 	if _, err := mgrAttach.SaveLinkFile("", sampleLink); err != nil {
 		t.Fatal(err)
@@ -1856,7 +1864,7 @@ func TestClientCLIAutostartAndAdapter(t *testing.T) {
 
 	out.Reset()
 	errBuf.Reset()
-	if code := runClientWithDeps([]string{"-attach", "-state-file=", "-admin", adminAddr, "-admin-token", attachTok}, &out, &errBuf, nil, clientRunnerDeps{
+	if code := runClientWithDeps([]string{"-attach", "-state-file", daemonStatePath, "-admin", adminAddr, "-admin-token", attachTok}, &out, &errBuf, nil, clientRunnerDeps{
 		newAutostart: func() *autostart.Manager { return mgrAttach },
 		runTUI:       driveAutostartPressB(false),
 	}); code != 0 {
@@ -1869,7 +1877,7 @@ func TestClientCLIAutostartAndAdapter(t *testing.T) {
 	daemonAllowNonLoopback.Store(true)
 	out.Reset()
 	errBuf.Reset()
-	if code := runClientWithDeps([]string{"-attach", "-state-file=", "-admin", adminAddr, "-admin-token", attachTok}, &out, &errBuf, nil, clientRunnerDeps{
+	if code := runClientWithDeps([]string{"-attach", "-state-file", daemonStatePath, "-admin", adminAddr, "-admin-token", attachTok}, &out, &errBuf, nil, clientRunnerDeps{
 		newAutostart: func() *autostart.Manager { return mgrAttach },
 		runTUI:       driveAutostartPressB(false),
 	}); code != 0 {
@@ -1885,7 +1893,7 @@ func TestClientCLIAutostartAndAdapter(t *testing.T) {
 	}
 	out.Reset()
 	errBuf.Reset()
-	if code := runClientWithDeps([]string{"-attach", "-state-file=", "-admin", adminAddr, "-admin-token", attachTok}, &out, &errBuf, nil, depsAttachNonLoop); code != 0 {
+	if code := runClientWithDeps([]string{"-attach", "-state-file", daemonStatePath, "-admin", adminAddr, "-admin-token", attachTok}, &out, &errBuf, nil, depsAttachNonLoop); code != 0 {
 		t.Fatalf("attach non-loopback TUI flow exited %d; stderr=%s", code, errBuf.String())
 	}
 	if !strings.Contains(runnerAttachNonLoop.lastTaskXML, "-socks 0.0.0.0:1080 -socks-allow-non-loopback") {
@@ -1907,15 +1915,15 @@ func TestClientCLIAutostartErrorAndTerminalSanitization(t *testing.T) {
 	}
 
 	// 2. Insecure default client.link fails with actionable permissions error instead of missing-link error.
-	tmp := t.TempDir()
+	tmp := testutil.ExecutableDir(t)
 	cfgDir := filepath.Join(tmp, "cfg-\u009b31mansi")
 	mgr := autostart.New(autostart.Options{
 		OS:        "windows",
 		Runner:    &fakeAutostartRunner{},
-		ExecPath:  filepath.Join(tmp, "rdp-broker-client.exe"),
+		ExecPath:  writeTestExecutable(t, filepath.Join(tmp, "rdp-broker-client.exe")),
 		HomeDir:   filepath.Join(tmp, "home"),
 		ConfigDir: cfgDir,
-		UID:       "1000",
+		UID:       "S-1-5-21-101-202-303-1001",
 	})
 	defLink, err := mgr.DefaultLinkFilePath()
 	if err != nil {
@@ -1969,7 +1977,7 @@ func TestClientCLIAutostartErrorAndTerminalSanitization(t *testing.T) {
 	linuxMgr := autostart.New(autostart.Options{
 		OS:        "linux",
 		Runner:    &fakeAutostartRunner{},
-		ExecPath:  filepath.Join(tmp, "rdp-broker-client"),
+		ExecPath:  writeTestExecutable(t, filepath.Join(tmp, "rdp-broker-client")),
 		HomeDir:   filepath.Join(tmp, "home-linux"),
 		ConfigDir: filepath.Join(tmp, "cfg-\u009b31mansi"),
 		UID:       "1000",
@@ -2143,17 +2151,17 @@ func TestClientCLIAttachAndStopModeIsolationAndLogLevel(t *testing.T) {
 
 func TestClientCLIAutostartSaveLinkAndStartModes(t *testing.T) {
 	const sampleLink = "rdpbroker://cli-save-link-psk@203.0.113.10:3389?pin=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
-	tmp := t.TempDir()
+	tmp := testutil.ExecutableDir(t)
 	runner := &fakeAutostartRunner{}
 	deps := clientRunnerDeps{
 		newAutostart: func() *autostart.Manager {
 			return autostart.New(autostart.Options{
 				OS:        "windows",
 				Runner:    runner,
-				ExecPath:  filepath.Join(tmp, "rdp-broker-client.exe"),
+				ExecPath:  writeTestExecutable(t, filepath.Join(tmp, "rdp-broker-client.exe")),
 				HomeDir:   filepath.Join(tmp, "home"),
 				ConfigDir: filepath.Join(tmp, "cfg"),
-				UID:       "1000",
+				UID:       "S-1-5-21-101-202-303-1001",
 			})
 		},
 	}
@@ -2237,4 +2245,15 @@ func TestClientCLISanitizesFlagAndStartupSecrets(t *testing.T) {
 	if strings.Contains(errBuf.String(), leakTok) {
 		t.Fatalf("startup stderr leaked admin token:\n%s", errBuf.String())
 	}
+}
+
+func writeTestExecutable(t *testing.T, path string) string {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte("fixture"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	return path
 }

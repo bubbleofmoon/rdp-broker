@@ -75,13 +75,17 @@ func (e *StatusError) Unwrap() error {
 
 // ClientConfig configures an Admin API HTTP/HTTPS client.
 type ClientConfig struct {
-	AdminAddr        string
-	AdminScheme      string
-	CertPin          string
-	ExplicitCertPin  bool
-	Token            string
-	ExplicitToken    bool
-	StateFile        string
+	AdminAddr       string
+	AdminScheme     string
+	RequireHTTPS    bool
+	CertPin         string
+	ExplicitCertPin bool
+	Token           string
+	ExplicitToken   bool
+	StateFile       string
+	// LoadState is a protected alternative to a state file for the Windows service.
+	LoadState        func() (RuntimeState, error)
+	ClientIdentity   string
 	AllowStateReload bool
 	TLSConfig        *tls.Config
 	HTTPClient       *http.Client
@@ -95,10 +99,13 @@ type ClientConfig struct {
 // supporting Bearer authentication, JSON requests, NDJSON streaming, runtime
 // state file reload on disconnect, and cursor-based log synchronization.
 type Client struct {
-	stateFile          string
+	loadState          func() (RuntimeState, error)
+	clientIdentity     string
+	identityGeneration uint64
 	allowStateReload   bool
 	explicitToken      bool
 	explicitCertPin    bool
+	requireHTTPS       bool
 	baseTLSConfig      *tls.Config
 	timeout            time.Duration
 	httpTimeout        time.Duration
@@ -246,12 +253,19 @@ func newAdminHTTPClients(tlsCfg *tls.Config) (hc, sc *http.Client) {
 // NewClient validates cfg and constructs an Admin API Client.
 func NewClient(cfg ClientConfig) (*Client, error) {
 	stateFile := strings.TrimSpace(cfg.StateFile)
+	lookup := cfg.LoadState
+	if stateFile != "" {
+		if lookup != nil {
+			return nil, errors.New("specify a single state source")
+		}
+		lookup = func() (RuntimeState, error) { return LookupLiveRuntimeState(stateFile) }
+	}
 	rawAddr := strings.TrimSpace(cfg.AdminAddr)
 	token := strings.TrimSpace(cfg.Token)
 	if cfg.Token != "" && token == "" {
 		return nil, errors.New("admin client token must not be whitespace-only")
 	}
-	if stateFile == "" && rawAddr == "" {
+	if lookup == nil && rawAddr == "" {
 		return nil, errors.New("admin client requires AdminAddr or StateFile")
 	}
 
@@ -260,13 +274,13 @@ func NewClient(cfg ClientConfig) (*Client, error) {
 		return nil, fmt.Errorf("invalid admin scheme %q (expected http or https)", cfg.AdminScheme)
 	}
 
-	tlsCfg, normPin, err := buildAdminTLSConfig(cfg.TLSConfig, cfg.CertPin)
+	tlsCfg, normPin, err := adminTransportTLS(cfg.TLSConfig, cfg.CertPin, cfg.ClientIdentity)
 	if err != nil {
 		return nil, err
 	}
 
 	var baseURL, addr, resolvedScheme string
-	useTLS := tlsCfg != nil || adminScheme == "https"
+	useTLS := cfg.RequireHTTPS || tlsCfg != nil || adminScheme == "https"
 	if rawAddr != "" {
 		baseURL, addr, resolvedScheme, err = normalizeAdminBaseURL(rawAddr, adminScheme, useTLS)
 		if err != nil {
@@ -340,10 +354,12 @@ func NewClient(cfg ClientConfig) (*Client, error) {
 	}
 
 	return &Client{
-		stateFile:          stateFile,
+		loadState:          lookup,
+		clientIdentity:     cfg.ClientIdentity,
 		allowStateReload:   cfg.AllowStateReload,
 		explicitToken:      cfg.ExplicitToken,
 		explicitCertPin:    cfg.ExplicitCertPin,
+		requireHTTPS:       cfg.RequireHTTPS,
 		baseTLSConfig:      baseTLSConfig,
 		timeout:            timeout,
 		httpTimeout:        httpTimeout,
@@ -400,7 +416,7 @@ func normalizeAdminBaseURL(raw, adminScheme string, useTLS bool) (baseURL, addr,
 		return "", "", "", fmt.Errorf("admin scheme %q conflicts with explicit URL scheme %q", adminScheme, u.Scheme)
 	}
 	if useTLS && u.Scheme != "https" {
-		return "", "", "", fmt.Errorf("admin TLS configuration requires https:// (got %q)", raw)
+		return "", "", "", fmt.Errorf("refusing plaintext http admin connection: TLS configuration requires https:// (got %q)", raw)
 	}
 	u.Host = NormalizeLoopbackAddr(u.Host)
 	if err := validateAdminURLSecurity(u); err != nil {
@@ -511,6 +527,7 @@ func applyRuntimeStateDefaults(cfg *ClientConfig, st RuntimeState, discoverAddr 
 	if !cfg.ExplicitCertPin && strings.TrimSpace(cfg.CertPin) == "" && strings.TrimSpace(st.CertPin) != "" {
 		cfg.CertPin = strings.TrimSpace(st.CertPin)
 	}
+	cfg.ClientIdentity = st.ClientIdentity
 	return nil
 }
 
@@ -553,12 +570,12 @@ func HydrateClientConfig(cfg ClientConfig) (ClientConfig, error) {
 }
 
 func (c *Client) reloadState() (bool, error) {
-	if c.stateFile == "" {
+	if c.loadState == nil {
 		return false, errors.New("no state file configured")
 	}
 	c.reloadMu.Lock()
 	defer c.reloadMu.Unlock()
-	st, err := LookupLiveRuntimeState(c.stateFile)
+	st, err := c.loadState()
 	if err != nil {
 		return false, err
 	}
@@ -571,11 +588,11 @@ func (c *Client) reloadState() (bool, error) {
 	if c.explicitCertPin {
 		rawPin = curCertPin
 	}
-	tlsCfg, normPin, err := buildAdminTLSConfig(c.baseTLSConfig, rawPin)
+	tlsCfg, normPin, err := adminTransportTLS(c.baseTLSConfig, rawPin, st.ClientIdentity)
 	if err != nil {
 		return false, err
 	}
-	useTLS := tlsCfg != nil || strings.EqualFold(strings.TrimSpace(st.AdminScheme), "https")
+	useTLS := c.requireHTTPS || tlsCfg != nil || strings.EqualFold(strings.TrimSpace(st.AdminScheme), "https")
 	newBase, newAddr, newScheme, err := normalizeAdminBaseURL(st.AdminAddr, st.AdminScheme, useTLS)
 	if err != nil {
 		return false, err
@@ -597,7 +614,11 @@ func (c *Client) reloadState() (bool, error) {
 	addrChanged := (c.allowStateReload || c.baseURL == "") && newBase != c.baseURL
 	pinChanged := !c.explicitCertPin && normPin != c.certPin
 	tokenChanged := !c.explicitToken && st.Token != "" && st.Token != c.token
-	changed := addrChanged || pinChanged || tokenChanged || runtimeStateChanged(c.lastState, st)
+	identityChanged := st.ClientIdentity != c.clientIdentity
+	if identityChanged && c.clientIdentity != "" && st.ClientIdentity == "" {
+		return false, errors.New("refusing to discard the local admin identity")
+	}
+	changed := addrChanged || pinChanged || identityChanged || tokenChanged || runtimeStateChanged(c.lastState, st)
 	if changed {
 		if c.httpClient != nil {
 			c.httpClient.CloseIdleConnections()
@@ -606,17 +627,16 @@ func (c *Client) reloadState() (bool, error) {
 			c.streamClient.CloseIdleConnections()
 		}
 	}
+	if pinChanged || identityChanged {
+		c.rebuildDefaultClientsLocked(tlsCfg)
+		c.certPin = normPin
+		c.clientIdentity = st.ClientIdentity
+		c.identityGeneration++
+	}
 	if c.allowStateReload || c.baseURL == "" {
-		if pinChanged {
-			c.rebuildDefaultClientsLocked(tlsCfg)
-			c.certPin = normPin
-		}
 		c.baseURL = newBase
 		c.adminAddr = newAddr
 		c.adminScheme = newScheme
-	} else if pinChanged {
-		c.rebuildDefaultClientsLocked(tlsCfg)
-		c.certPin = normPin
 	}
 	if tokenChanged {
 		c.token = st.Token
@@ -686,24 +706,27 @@ func runtimeStateChanged(prev, cur RuntimeState) bool {
 		prev.AdminAddr != cur.AdminAddr ||
 		prev.AdminScheme != cur.AdminScheme ||
 		prev.CertPin != cur.CertPin ||
+		prev.ClientIdentity != cur.ClientIdentity ||
 		prev.ExecID != cur.ExecID ||
 		prev.Token != cur.Token ||
 		!prev.StartedAt.Equal(cur.StartedAt)
 }
 
 type authSnapshot struct {
-	baseURL string
-	token   string
-	certPin string
+	baseURL            string
+	token              string
+	certPin            string
+	identityGeneration uint64
 }
 
 func (c *Client) target(stream bool) (snap authSnapshot, hc *http.Client) {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 	snap = authSnapshot{
-		baseURL: c.baseURL,
-		token:   c.token,
-		certPin: c.certPin,
+		baseURL:            c.baseURL,
+		token:              c.token,
+		certPin:            c.certPin,
+		identityGeneration: c.identityGeneration,
 	}
 	if stream {
 		return snap, c.streamClient

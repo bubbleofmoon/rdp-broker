@@ -65,6 +65,7 @@ type controlGate struct {
 	fallbackPerIP map[string]int
 
 	pendingInUse        atomic.Int64
+	pending             sync.WaitGroup
 	fallbackInUse       atomic.Int64
 	decoyNonTLSX224     atomic.Uint64
 	decoyMalformedHello atomic.Uint64
@@ -173,6 +174,7 @@ func (g *controlGate) tryAcquirePending(addrs ...net.Addr) bool {
 	g.pendingPerIP[key]++
 	g.ipMu.Unlock()
 	g.pendingInUse.Add(1)
+	g.pending.Add(1)
 	return true
 }
 
@@ -187,6 +189,7 @@ func (g *controlGate) releasePending(addr net.Addr) {
 	g.ipMu.Unlock()
 	g.pendingInUse.Add(-1)
 	<-g.pendingSem
+	g.pending.Done()
 }
 
 func (g *controlGate) tryAcquireFallback(addr net.Addr) bool {

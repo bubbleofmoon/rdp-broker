@@ -21,11 +21,11 @@ type SyncOptions[T any] struct {
 }
 
 func (c *Client) canReloadOnUnauthorized() bool {
-	return c != nil && c.stateFile != "" && !c.explicitToken
+	return c != nil && c.loadState != nil && !c.explicitToken
 }
 
 func (c *Client) canReloadOnTransportLoss() bool {
-	if c == nil || c.stateFile == "" {
+	if c == nil || c.loadState == nil {
 		return false
 	}
 	if c.allowStateReload || !c.explicitToken {
@@ -41,9 +41,10 @@ func (c *Client) authTargetSnapshot() authSnapshot {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 	return authSnapshot{
-		baseURL: c.baseURL,
-		token:   c.token,
-		certPin: c.certPin,
+		baseURL:            c.baseURL,
+		token:              c.token,
+		certPin:            c.certPin,
+		identityGeneration: c.identityGeneration,
 	}
 }
 
@@ -55,11 +56,11 @@ func (c *Client) reloadStateForUnauthorized(used authSnapshot) bool {
 		return false
 	}
 	cur := c.authTargetSnapshot()
-	return cur.baseURL != used.baseURL || cur.token != used.token || cur.certPin != used.certPin
+	return cur != used
 }
 
 func (c *Client) ensureTargetLoaded() error {
-	if c == nil || c.hasTarget() || c.stateFile == "" {
+	if c == nil || c.hasTarget() || c.loadState == nil {
 		return nil
 	}
 	_, err := c.reloadState()
@@ -79,7 +80,7 @@ func (c *Client) handleObservedStartedAt(observed time.Time) {
 	c.mu.Unlock()
 	if restarted {
 		c.resetLogCursor()
-		if c.stateFile != "" {
+		if c.loadState != nil {
 			_, _ = c.reloadState()
 		}
 	}

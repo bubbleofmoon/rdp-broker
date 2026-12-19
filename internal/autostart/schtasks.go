@@ -3,11 +3,14 @@ package autostart
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"os"
 	"os/exec"
+	"os/user"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"unicode/utf16"
 
@@ -117,7 +120,28 @@ func (b *schtasksBackend) status(ctx context.Context) (Status, error) {
 }
 
 func (b *schtasksBackend) enable(ctx context.Context, cfg resolvedEnableConfig) (Status, error) {
-	xmlText, err := renderWindowsTaskXML(cfg)
+	if strings.EqualFold(filepath.Base(cfg.execPath), "rdp-broker.exe") {
+		launcher := filepath.Join(filepath.Dir(cfg.execPath), "rdp-broker-background.exe")
+		if err := securefile.ValidateSafeTargetFile(launcher); err != nil {
+			return Status{}, err
+		}
+		if _, err := securefile.ValidateExecutablePath(launcher); err != nil {
+			return Status{}, fmt.Errorf("install the Windows background launcher with the rdp-broker installer: %w", err)
+		}
+		cfg.execPath = launcher
+	}
+	sid := b.cfg.uid
+	if sid == "" {
+		current, err := user.Current()
+		if err != nil {
+			return Status{}, fmt.Errorf("resolve Task Scheduler user: %w", err)
+		}
+		sid = current.Uid
+	}
+	if !windowsSID.MatchString(sid) {
+		return Status{}, fmt.Errorf("%w: missing or invalid Windows user SID", ErrInvalidConfig)
+	}
+	xmlText, err := renderWindowsTaskXML(cfg, sid)
 	if err != nil {
 		return Status{}, err
 	}
@@ -129,7 +153,10 @@ func (b *schtasksBackend) enable(ctx context.Context, cfg resolvedEnableConfig) 
 	if err != nil {
 		return Status{}, fmt.Errorf("prepare Task Scheduler config dir: %w", err)
 	}
-	tmpXML, err := securefile.StageFile(safeAppDir, ".rdp-broker-task-*.xml.tmp", []byte(xmlText), 0o600)
+	if _, err := securefile.ValidateRegistrationDir(safeAppDir); err != nil {
+		return Status{}, fmt.Errorf("validate Task Scheduler config dir: %w", err)
+	}
+	tmpXML, err := securefile.StageFile(safeAppDir, ".rdp-broker-task-*.xml.tmp", encodeWindowsTask(xmlText), 0o600)
 	if err != nil {
 		return Status{}, fmt.Errorf("write temporary Task Scheduler XML: %w", err)
 	}
@@ -186,7 +213,21 @@ func windowsTaskQuote(arg string) (string, error) {
 	return arg, nil
 }
 
-func renderWindowsTaskXML(cfg resolvedEnableConfig) (string, error) {
+var windowsSID = regexp.MustCompile(`^S-1-[0-9]+(-[0-9]+){1,15}$`)
+
+// schtasks reads task files as Windows Unicode. The declaration, byte
+// order mark and payload must all agree, including non-ASCII profile paths.
+func encodeWindowsTask(body string) []byte {
+	const header = "\ufeff" + `<?xml version="1.0" encoding="UTF-16"?>` + "\r\n"
+	units := utf16.Encode([]rune(header + body))
+	out := make([]byte, len(units)*2)
+	for i, u := range units {
+		binary.LittleEndian.PutUint16(out[i*2:], u)
+	}
+	return out
+}
+
+func renderWindowsTaskXML(cfg resolvedEnableConfig, sid string) (string, error) {
 	if strings.ContainsAny(cfg.execPath, "\"\r\n\x00") {
 		return "", fmt.Errorf("%w: executable path %q contains unsupported characters", ErrInvalidConfig, cfg.execPath)
 	}
@@ -209,18 +250,19 @@ func renderWindowsTaskXML(cfg resolvedEnableConfig) (string, error) {
 	}
 
 	var b strings.Builder
-	b.WriteString(`<?xml version="1.0" encoding="UTF-8"?>` + "\n")
 	b.WriteString(`<Task version="1.3" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">` + "\n")
 	b.WriteString("  <RegistrationInfo>\n")
-	b.WriteString("    <Description>Run rdp-broker-client background daemon (-daemon) without a console window</Description>\n")
+	b.WriteString("    <Description>Start the rdp-broker client at sign-in for the registered user</Description>\n")
 	b.WriteString("  </RegistrationInfo>\n")
 	b.WriteString("  <Triggers>\n")
 	b.WriteString("    <LogonTrigger>\n")
 	b.WriteString("      <Enabled>true</Enabled>\n")
+	b.WriteString("      <UserId>" + sid + "</UserId>\n")
 	b.WriteString("    </LogonTrigger>\n")
 	b.WriteString("  </Triggers>\n")
 	b.WriteString("  <Principals>\n")
 	b.WriteString(`    <Principal id="Author">` + "\n")
+	b.WriteString("      <UserId>" + sid + "</UserId>\n")
 	b.WriteString("      <LogonType>InteractiveToken</LogonType>\n")
 	b.WriteString("      <RunLevel>LeastPrivilege</RunLevel>\n")
 	b.WriteString("    </Principal>\n")
@@ -234,7 +276,7 @@ func renderWindowsTaskXML(cfg resolvedEnableConfig) (string, error) {
 	b.WriteString("    <RunOnlyIfNetworkAvailable>true</RunOnlyIfNetworkAvailable>\n")
 	b.WriteString("    <AllowStartOnDemand>true</AllowStartOnDemand>\n")
 	b.WriteString("    <Enabled>true</Enabled>\n")
-	b.WriteString("    <Hidden>true</Hidden>\n")
+	b.WriteString("    <Hidden>false</Hidden>\n")
 	b.WriteString("    <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>\n")
 	b.WriteString("    <RestartOnFailure>\n")
 	b.WriteString("      <Interval>PT1M</Interval>\n")

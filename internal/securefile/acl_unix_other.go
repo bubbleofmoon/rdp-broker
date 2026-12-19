@@ -10,8 +10,6 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-func checkPOSIXAccessACL(int, string, int) error { return nil }
-
 func repairMode000OwnerOnlyFileOS(path string, linfo os.FileInfo) error {
 	parent, base, err := splitRawPath(path)
 	if err != nil {

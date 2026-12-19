@@ -128,13 +128,7 @@ func TestE2EClientSnapshotActiveStreamAndTargetUnreachable(t *testing.T) {
 	}
 	_ = sock.Close()
 
-	deadline = time.Now().Add(2 * time.Second)
-	for cl.Snapshot().ActiveStreams != 0 {
-		if time.Now().After(deadline) {
-			t.Fatalf("ActiveStreams did not return to 0: %+v", cl.Snapshot())
-		}
-		time.Sleep(15 * time.Millisecond)
-	}
+	waitForIdleStreams(t, cl)
 	if cl.Snapshot().TotalStreams < 1 {
 		t.Fatalf("TotalStreams = %d, want >= 1", cl.Snapshot().TotalStreams)
 	}

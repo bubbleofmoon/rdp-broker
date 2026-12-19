@@ -13,11 +13,12 @@ import (
 )
 
 var (
-	releaseTargetPattern = regexp.MustCompile(`"([a-zA-Z0-9_]+)/([a-zA-Z0-9_]+)"`)
-	assetTargetPattern   = regexp.MustCompile(`(?i)\brdp-broker-(?:client|server)-([a-z0-9_]+)-([a-z0-9_]+)(?:\.exe)?\b`)
-	envAssignPattern     = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*=`)
-	redirPrefixPattern   = regexp.MustCompile(`^(?:[0-9]+)?(?:>>?|<<?|<&|>&|<>)$`)
-	shellFuncDefPattern  = regexp.MustCompile(`^\s*([A-Za-z_][A-Za-z0-9_]*)\s*\(\s*\)\s*\{`)
+	releaseTargetPattern    = regexp.MustCompile(`"([a-zA-Z0-9_]+)/([a-zA-Z0-9_]+)"`)
+	releaseAssetListPattern = regexp.MustCompile(`(?m)^  RELEASE_ASSETS: \|-\n((?:    [^\n]+\n)+)`)
+	assetTargetPattern      = regexp.MustCompile(`(?i)\brdp-broker-(?:(?:background|client|server)-)?[a-z0-9_]+-[a-z0-9_]+(?:\.exe)?\b`)
+	envAssignPattern        = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*=`)
+	redirPrefixPattern      = regexp.MustCompile(`^(?:[0-9]+)?(?:>>?|<<?|<&|>&|<>)$`)
+	shellFuncDefPattern     = regexp.MustCompile(`^\s*([A-Za-z_][A-Za-z0-9_]*)\s*\(\s*\)\s*\{`)
 )
 
 type logicalLine struct {
@@ -605,7 +606,7 @@ func parseReleaseTargets(yamlSrc string) (map[string]struct{}, error) {
 	norm := strings.ReplaceAll(yamlSrc, "\r\n", "\n")
 	for _, rawLine := range strings.Split(norm, "\n") {
 		line := stripYAMLComment(rawLine)
-		if strings.TrimSpace(line) == "" {
+		if !strings.HasPrefix(strings.TrimSpace(line), "for os_arch in ") {
 			continue
 		}
 		for _, m := range releaseTargetPattern.FindAllStringSubmatch(line, -1) {
@@ -617,6 +618,56 @@ func parseReleaseTargets(yamlSrc string) (map[string]struct{}, error) {
 		return nil, fmt.Errorf("no active OS/arch build targets found in release workflow")
 	}
 	return targets, nil
+}
+
+// parseReleaseAssets checks the explicit manifest inventory against the build
+// matrix. Installer references are then checked against exact release filenames.
+func parseReleaseAssets(yamlSrc string) (map[string]struct{}, error) {
+	targets, err := parseReleaseTargets(yamlSrc)
+	if err != nil {
+		return nil, err
+	}
+	expected := map[string]struct{}{
+		"rdp-broker-background-windows-amd64.exe": {},
+		"install.sh":        {},
+		"install.ps1":       {},
+		"install-server.sh": {},
+	}
+	for pair := range targets {
+		name := "rdp-broker-" + strings.ReplaceAll(pair, "/", "-")
+		if strings.HasPrefix(pair, "windows/") {
+			name += ".exe"
+		}
+		expected[name] = struct{}{}
+	}
+
+	norm := strings.ReplaceAll(yamlSrc, "\r\n", "\n")
+	match := releaseAssetListPattern.FindStringSubmatch(norm)
+	if match == nil {
+		return nil, fmt.Errorf("no RELEASE_ASSETS manifest inventory found in release workflow")
+	}
+	assets := make(map[string]struct{})
+	for _, line := range strings.Split(strings.TrimSuffix(match[1], "\n"), "\n") {
+		name := strings.TrimPrefix(line, "    ")
+		if _, want := expected[name]; !want {
+			return nil, fmt.Errorf("unexpected release asset %q in manifest inventory", name)
+		}
+		if _, dup := assets[name]; dup {
+			return nil, fmt.Errorf("duplicate release asset %q in manifest inventory", name)
+		}
+		assets[name] = struct{}{}
+	}
+	var missing []string
+	for name := range expected {
+		if _, found := assets[name]; !found {
+			missing = append(missing, name)
+		}
+	}
+	if len(missing) > 0 {
+		sort.Strings(missing)
+		return nil, fmt.Errorf("manifest inventory missing release assets: %s", strings.Join(missing, ", "))
+	}
+	return assets, nil
 }
 
 func stripYAMLComment(line string) string {
@@ -657,7 +708,7 @@ func stripYAMLComment(line string) string {
 	return line
 }
 
-func checkInstallerReleaseAssets(path, src string, releaseTargets map[string]struct{}) []string {
+func checkInstallerReleaseAssets(path, src string, releaseAssets map[string]struct{}) []string {
 	norm := strings.ReplaceAll(src, "\r\n", "\n")
 	var errs []string
 	for idx, line := range strings.Split(norm, "\n") {
@@ -668,10 +719,9 @@ func checkInstallerReleaseAssets(path, src string, releaseTargets map[string]str
 		if strings.Contains(line, "check:allow-release-target") {
 			continue
 		}
-		for _, m := range assetTargetPattern.FindAllStringSubmatch(line, -1) {
-			pair := strings.ToLower(m[1] + "/" + m[2])
-			if _, ok := releaseTargets[pair]; !ok {
-				errs = append(errs, fmt.Sprintf("%s:%d: installer references release asset target %q not built in release workflow", path, idx+1, pair))
+		for _, name := range assetTargetPattern.FindAllString(line, -1) {
+			if _, ok := releaseAssets[name]; !ok {
+				errs = append(errs, fmt.Sprintf("%s:%d: installer references release asset %q not in release manifest inventory", path, idx+1, name))
 			}
 		}
 	}
@@ -698,7 +748,7 @@ func runChecks(installDir, releaseWorkflow string) error {
 		if err != nil {
 			return err
 		}
-		targets, err := parseReleaseTargets(string(wfBytes))
+		assets, err := parseReleaseAssets(string(wfBytes))
 		if err != nil {
 			return fmt.Errorf("%s: %w", releaseWorkflow, err)
 		}
@@ -715,7 +765,7 @@ func runChecks(installDir, releaseWorkflow string) error {
 			if err != nil {
 				return err
 			}
-			allErrs = append(allErrs, checkInstallerReleaseAssets(p, string(data), targets)...)
+			allErrs = append(allErrs, checkInstallerReleaseAssets(p, string(data), assets)...)
 		}
 	}
 
@@ -781,6 +831,14 @@ f="$(mktemp -p "$parent" file.XXXXXX")"
 	}
 
 	wfYAML := `
+env:
+  RELEASE_ASSETS: |-
+    rdp-broker-windows-amd64.exe
+    rdp-broker-linux-amd64
+    rdp-broker-background-windows-amd64.exe
+    install.sh
+    install.ps1
+    install-server.sh
 steps:
   - name: Build
     run: |
@@ -796,18 +854,43 @@ steps:
 	if _, commented := targets["windows/arm64"]; commented {
 		return fmt.Errorf("self-test counted commented windows/arm64 target as active")
 	}
-	if errs := checkInstallerReleaseAssets("good.ps1", `$a = "rdp-broker-client-windows-amd64.exe"`, targets); len(errs) != 0 {
-		return fmt.Errorf("self-test unexpected asset mismatch: %v", errs)
+	assets, err := parseReleaseAssets(wfYAML)
+	if err != nil {
+		return fmt.Errorf("self-test parseReleaseAssets failed: %w", err)
+	}
+	for _, name := range []string{"rdp-broker-windows-amd64.exe", "rdp-broker-linux-amd64", "rdp-broker-background-windows-amd64.exe"} {
+		if errs := checkInstallerReleaseAssets("good.ps1", fmt.Sprintf("$a = %q", name), assets); len(errs) != 0 {
+			return fmt.Errorf("self-test unexpected asset mismatch: %v", errs)
+		}
 	}
 	for _, tc := range []struct {
 		name string
 		src  string
 	}{
-		{"unrecognized_arch", `$a = "rdp-broker-client-linux-386"`},
-		{"commented_target", `$a = "rdp-broker-client-windows-arm64.exe"`},
-		{"second_asset_on_line", `$a = "rdp-broker-client-windows-amd64.exe"; $b = "rdp-broker-client-darwin-arm64"`},
+		{"missing_launcher", strings.Replace(wfYAML, "    rdp-broker-background-windows-amd64.exe\n", "", 1)},
+		{"extra_asset", strings.Replace(wfYAML, "    install.sh", "    rdp-broker-client-linux-amd64\n    install.sh", 1)},
+		{"duplicate_asset", strings.Replace(wfYAML, "    install.sh", "    install.sh\n    install.sh", 1)},
+		{"missing_installer", strings.Replace(wfYAML, "    install.ps1\n", "", 1)},
 	} {
-		if errs := checkInstallerReleaseAssets(tc.name, tc.src, targets); len(errs) == 0 {
+		if _, err := parseReleaseAssets(tc.src); err == nil {
+			return fmt.Errorf("self-test accepted invalid manifest inventory: %s", tc.name)
+		}
+	}
+	for _, tc := range []struct {
+		name string
+		src  string
+	}{
+		{"unrecognized_arch", `$a = "rdp-broker-linux-386"`},
+		{"commented_target", `$a = "rdp-broker-windows-arm64.exe"`},
+		{"second_asset_on_line", `$a = "rdp-broker-windows-amd64.exe"; $b = "rdp-broker-darwin-arm64"`},
+		{"legacy_client", `$a = "rdp-broker-client-windows-amd64.exe"`},
+		{"legacy_server", `$a = "rdp-broker-server-linux-amd64"`},
+		{"background_wrong_os", `$a = "rdp-broker-background-linux-amd64"`},
+		{"windows_missing_extension", `$a = "rdp-broker-windows-amd64"`},
+		{"windows_background_wrong_arch", `$a = "rdp-broker-background-windows-arm64.exe"`},
+		{"linux_extra_extension", `$a = "rdp-broker-linux-amd64.exe"`},
+	} {
+		if errs := checkInstallerReleaseAssets(tc.name, tc.src, assets); len(errs) == 0 {
 			return fmt.Errorf("self-test missed unbuilt asset case %s", tc.name)
 		}
 	}

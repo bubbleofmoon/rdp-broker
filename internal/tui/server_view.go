@@ -15,6 +15,9 @@ import (
 
 // View renders the full interactive server CLI dashboard.
 func (m ServerModel) View() string {
+	if m.menu != nil {
+		return m.menu.View()
+	}
 	innerW := m.innerWidth()
 	redactor := m.redactor()
 	snap := m.snap.Redacted(redactor, m.privacy)
@@ -64,6 +67,9 @@ func (m ServerModel) renderHeader(snap server.ServerStatusSnapshot, innerW int) 
 	}
 
 	top := titleStyle.Render(fmt.Sprintf("rdp-broker-server (%s)", obs.SanitizeTerminal(ver)))
+	if m.opts.Unified {
+		top = titleStyle.Render(fmt.Sprintf("rdp-broker · Server (%s)", obs.SanitizeTerminal(ver)))
+	}
 	if attach {
 		top += " " + badgeAttachStyle.Render("ATTACH")
 	}
@@ -228,6 +234,9 @@ func (m ServerModel) renderHelpOverlay(innerW int) string {
 		"  x       Toggle privacy redaction (masks listen/public host, cert pin, logs)",
 		"  ?       Toggle this help overlay",
 		quitHelp,
+	}
+	if m.settings != nil {
+		lines = append(lines, "  ,       Settings, change host or port, update, uninstall")
 	}
 	return m.renderHelpBox(innerW, lines)
 }

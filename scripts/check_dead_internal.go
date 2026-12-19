@@ -948,7 +948,7 @@ func main() {
 	if refsNoMod["internal/probe"]["ParamType"] != 4 {
 		return fmt.Errorf("no-gomod: ParamType refs = %d, want 4 (FuncDecl param, call arg, FuncLit param, TypeSwitch case)", refsNoMod["internal/probe"]["ParamType"])
 	}
-	if err := os.WriteFile(filepath.Join(tmpDir, "go.mod"), []byte("module example.com\n\ngo 1.27.4\n"), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(tmpDir, "go.mod"), []byte("module example.com\n\ngo 1.27.5\n"), 0o644); err != nil {
 		return err
 	}
 	findingsMod, err := findDeadInternalFuncs(tmpDir)

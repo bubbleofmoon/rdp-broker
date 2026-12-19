@@ -19,7 +19,7 @@ func TestClientServiceTemplatesMatchAdapters(t *testing.T) {
 			filename: "rdp-broker-client.service",
 			render: func() (string, error) {
 				return renderSystemdUnit(resolvedEnableConfig{
-					execPath:  "/home/REPLACE_WITH_USERNAME/.local/bin/rdp-broker-client",
+					execPath:  "/home/REPLACE_WITH_USERNAME/.local/bin/rdp-broker",
 					linkFile:  "/home/REPLACE_WITH_USERNAME/.config/rdp-broker/client.link",
 					socksAddr: DefaultSOCKSAddr,
 				}), nil
@@ -29,7 +29,7 @@ func TestClientServiceTemplatesMatchAdapters(t *testing.T) {
 			filename: "com.bubbleofmoon.rdp-broker-client.plist",
 			render: func() (string, error) {
 				return renderLaunchdPlist(resolvedEnableConfig{
-					execPath:  "/usr/local/bin/rdp-broker-client",
+					execPath:  "/usr/local/bin/rdp-broker",
 					linkFile:  "/Users/REPLACE_WITH_USERNAME/.config/rdp-broker/client.link",
 					socksAddr: DefaultSOCKSAddr,
 				}, "/Users/REPLACE_WITH_USERNAME/Library/Logs")
@@ -39,10 +39,10 @@ func TestClientServiceTemplatesMatchAdapters(t *testing.T) {
 			filename: "rdp-broker-client-task.xml",
 			render: func() (string, error) {
 				return renderWindowsTaskXML(resolvedEnableConfig{
-					execPath:  `%LOCALAPPDATA%\rdp-broker\rdp-broker-client.exe`,
+					execPath:  `%LOCALAPPDATA%\rdp-broker\rdp-broker-background.exe`,
 					linkFile:  `%APPDATA%\rdp-broker\client.link`,
 					socksAddr: DefaultSOCKSAddr,
-				})
+				}, "REPLACE_WITH_USER_SID")
 			},
 		},
 	}

@@ -54,7 +54,10 @@ func createStageTempFile(dir, pattern string, perm os.FileMode) (*os.File, error
 }
 
 func restrictNewOwnerOnlyDir(path string) error {
-	return os.Chmod(path, 0o700)
+	if err := os.Chmod(path, 0o700); err != nil {
+		return err
+	}
+	return checkPathIntegrityACL(path, nil)
 }
 
 func splitRawPath(rawPath string) (rawDir, base string, err error) {
@@ -120,6 +123,11 @@ func ensureUnixPrivateDirWithPolicy(dir string, isAllowedSymlink func(string, os
 		cur = nextCur
 	}
 	return cur, nil
+}
+
+// ValidateRegistrationDir checks the entire directory chain used for service registration.
+func ValidateRegistrationDir(dir string) (string, error) {
+	return ValidateExistingSafeDir(dir)
 }
 
 func validateExistingSafeDirOS(dir string, allowLeafSticky bool) (string, error) {
@@ -291,7 +299,7 @@ func validateUnixDirInfo(path string, info os.FileInfo, isLeaf, allowLeafSticky 
 			return fmt.Errorf("private dir %q has unsafe permissions %#o (group/world writable without sticky bit)", path, perm)
 		}
 	}
-	return nil
+	return checkPathIntegrityACL(path, info)
 }
 
 func joinUnixSegment(base, seg string) string {
@@ -622,5 +630,5 @@ func validateSafeTargetFileOS(path string) error {
 	if mode&unixSpecialModeMask != 0 || mode.Perm()&0o022 != 0 {
 		return fmt.Errorf("refuse target file %q: %w (mode %#o allows group/world write or special bits)", path, ErrInsecurePermissions, mode)
 	}
-	return nil
+	return checkPathIntegrityACL(path, info)
 }

@@ -153,11 +153,12 @@ func TestRemoteServerBackendPollSyncsStatusAndLogsWithoutDuplicates(t *testing.T
 	mock.logStore.Logger("server").Info("first remote entry", "token", token)
 	mock.logStore.Logger("server").Info("second remote entry")
 
-	ts := httptest.NewServer(mock.handler())
+	ts := httptest.NewTLSServer(mock.handler())
 	defer ts.Close()
 
 	b, err := NewRemoteServerBackend(adminapi.ClientConfig{
-		AdminAddr: strings.TrimPrefix(ts.URL, "http://"),
+		AdminAddr: ts.URL,
+		CertPin:   proto.CertPinFromDER(ts.Certificate().Raw).String(),
 		Token:     token,
 		LogLimit:  50,
 	})
@@ -215,11 +216,12 @@ func TestRemoteServerBackendErrorMappingAndRedaction(t *testing.T) {
 	mock := newMockAdminServer(snap, token)
 	mock.linkHostErr = server.ErrPublicHostUnresolved
 
-	ts := httptest.NewServer(mock.handler())
+	ts := httptest.NewTLSServer(mock.handler())
 	defer ts.Close()
 
 	b, err := NewRemoteServerBackend(adminapi.ClientConfig{
-		AdminAddr: strings.TrimPrefix(ts.URL, "http://"),
+		AdminAddr: ts.URL,
+		CertPin:   proto.CertPinFromDER(ts.Certificate().Raw).String(),
 		Token:     token,
 	})
 	if err != nil {
@@ -243,7 +245,8 @@ func TestRemoteServerBackendErrorMappingAndRedaction(t *testing.T) {
 
 	// Missing/bad token returns clean auth error without crashing or leaking token.
 	bBad, err := NewRemoteServerBackend(adminapi.ClientConfig{
-		AdminAddr: strings.TrimPrefix(ts.URL, "http://"),
+		AdminAddr: ts.URL,
+		CertPin:   proto.CertPinFromDER(ts.Certificate().Raw).String(),
 		Token:     "wrong-token-value",
 	})
 	if err != nil {
@@ -258,7 +261,7 @@ func TestRemoteServerBackendErrorMappingAndRedaction(t *testing.T) {
 	}
 
 	// Renamed/missing response keys on POST /api/v1/log-level must fail closed instead of falling back.
-	srvNoKey := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srvNoKey := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/api/v1/log-level" {
 			adminapi.WriteJSON(w, http.StatusOK, map[string]any{"ok": true})
 			return
@@ -267,7 +270,8 @@ func TestRemoteServerBackendErrorMappingAndRedaction(t *testing.T) {
 	}))
 	defer srvNoKey.Close()
 	bNoKey, err := NewRemoteServerBackend(adminapi.ClientConfig{
-		AdminAddr: strings.TrimPrefix(srvNoKey.URL, "http://"),
+		AdminAddr: srvNoKey.URL,
+		CertPin:   proto.CertPinFromDER(srvNoKey.Certificate().Raw).String(),
 		Token:     token,
 	})
 	if err != nil {
@@ -294,12 +298,13 @@ func TestRemoteServerBackendDisconnectAndStateFileAutoReattach(t *testing.T) {
 	mock1.requireRead = true
 	mock1.logStore.Logger("server").Info("srv1-entry-1")
 	mock1.logStore.Logger("server").Info("srv1-entry-2")
-	ts1 := httptest.NewServer(mock1.handler())
+	ts1 := httptest.NewTLSServer(mock1.handler())
 
-	addr1 := strings.TrimPrefix(ts1.URL, "http://")
+	addr1 := ts1.Listener.Addr().String()
 	lease1, err := adminapi.AcquireRuntimeState(statePath, adminapi.RuntimeState{
 		PID:       os.Getpid(),
 		AdminAddr: addr1,
+		CertPin:   proto.CertPinFromDER(ts1.Certificate().Raw).String(),
 		Token:     token1,
 		StartedAt: snap1.StartedAt,
 	})
@@ -311,6 +316,7 @@ func TestRemoteServerBackendDisconnectAndStateFileAutoReattach(t *testing.T) {
 
 	b, err := NewRemoteServerBackend(adminapi.ClientConfig{
 		AdminAddr:        addr1,
+		CertPin:          proto.CertPinFromDER(ts1.Certificate().Raw).String(),
 		Token:            token1,
 		StateFile:        statePath,
 		AllowStateReload: true,
@@ -353,13 +359,14 @@ func TestRemoteServerBackendDisconnectAndStateFileAutoReattach(t *testing.T) {
 	mock2 := newMockAdminServer(snap2, token2)
 	mock2.requireRead = true
 	mock2.logStore.Logger("server").Info("srv2-fresh-entry")
-	ts2 := httptest.NewServer(mock2.handler())
+	ts2 := httptest.NewTLSServer(mock2.handler())
 	defer ts2.Close()
 
-	addr2 := strings.TrimPrefix(ts2.URL, "http://")
+	addr2 := ts2.Listener.Addr().String()
 	lease2, err := adminapi.AcquireRuntimeState(statePath, adminapi.RuntimeState{
 		PID:       os.Getpid(),
 		AdminAddr: addr2,
+		CertPin:   proto.CertPinFromDER(ts2.Certificate().Raw).String(),
 		Token:     token2,
 		StartedAt: snap2.StartedAt,
 	})
@@ -395,14 +402,15 @@ func TestRemoteServerBackendSharesSuppliedRedactor(t *testing.T) {
 	const extraSecret = "server-caller-secret-xyz"
 	mock := newMockAdminServer(testServerSnapshot(), token)
 	mock.logStore.Logger("server").Info("contains " + extraSecret)
-	ts := httptest.NewServer(mock.handler())
+	ts := httptest.NewTLSServer(mock.handler())
 	defer ts.Close()
 
 	callerRedactor := &obs.Redactor{}
 	callerRedactor.RegisterSecretString(extraSecret)
 
 	b, err := NewRemoteServerBackend(adminapi.ClientConfig{
-		AdminAddr: strings.TrimPrefix(ts.URL, "http://"),
+		AdminAddr: ts.URL,
+		CertPin:   proto.CertPinFromDER(ts.Certificate().Raw).String(),
 		Token:     token,
 		Redactor:  callerRedactor,
 	})
@@ -443,15 +451,16 @@ func TestRemoteServerBackendReloadsTokenOnFastLoopbackRestart(t *testing.T) {
 	var activeMock atomic.Pointer[mockAdminServer]
 	activeMock.Store(mock1)
 
-	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	ts := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		activeMock.Load().handler().ServeHTTP(w, r)
 	}))
 	defer ts.Close()
 
-	addr := strings.TrimPrefix(ts.URL, "http://")
+	addr := ts.Listener.Addr().String()
 	lease, err := adminapi.AcquireRuntimeState(statePath, adminapi.RuntimeState{
 		PID:       os.Getpid(),
 		AdminAddr: addr,
+		CertPin:   proto.CertPinFromDER(ts.Certificate().Raw).String(),
 		Token:     token1,
 		StartedAt: snap1.StartedAt,
 	})
@@ -463,6 +472,7 @@ func TestRemoteServerBackendReloadsTokenOnFastLoopbackRestart(t *testing.T) {
 	b, err := NewRemoteServerBackend(adminapi.ClientConfig{
 		StateFile: statePath,
 		AdminAddr: addr,
+		CertPin:   proto.CertPinFromDER(ts.Certificate().Raw).String(),
 		Token:     token1,
 	})
 	if err != nil {
@@ -480,6 +490,7 @@ func TestRemoteServerBackendReloadsTokenOnFastLoopbackRestart(t *testing.T) {
 	lease2, err := adminapi.AcquireRuntimeState(statePath, adminapi.RuntimeState{
 		PID:       os.Getpid(),
 		AdminAddr: addr,
+		CertPin:   proto.CertPinFromDER(ts.Certificate().Raw).String(),
 		Token:     token2,
 		StartedAt: snap2.StartedAt,
 	})
@@ -510,6 +521,7 @@ func TestRemoteServerBackendReloadsTokenOnFastLoopbackRestart(t *testing.T) {
 	lease3, err := adminapi.AcquireRuntimeState(statePath, adminapi.RuntimeState{
 		PID:       os.Getpid(),
 		AdminAddr: addr,
+		CertPin:   proto.CertPinFromDER(ts.Certificate().Raw).String(),
 		Token:     token3,
 		StartedAt: snap3.StartedAt,
 	})
@@ -548,11 +560,12 @@ func TestRemoteServerBackendLoopbackURLTokenlessAttach(t *testing.T) {
 	mock := newMockAdminServer(snap, "")
 	mock.logStore.Logger("server").Info("loopback url attach entry")
 
-	ts := httptest.NewServer(mock.handler())
+	ts := httptest.NewTLSServer(mock.handler())
 	defer ts.Close()
 
 	b, err := NewRemoteServerBackend(adminapi.ClientConfig{
 		AdminAddr: ts.URL,
+		CertPin:   proto.CertPinFromDER(ts.Certificate().Raw).String(),
 	})
 	if err != nil {
 		t.Fatalf("NewRemoteServerBackend(%q) = %v, want nil", ts.URL, err)
@@ -568,8 +581,8 @@ func TestRemoteServerBackendLoopbackURLTokenlessAttach(t *testing.T) {
 	}
 
 	for _, okCfg := range []adminapi.ClientConfig{
-		{AdminAddr: "http://localhost:9090"},
-		{AdminAddr: "http://[::1]:9090"},
+		{AdminAddr: "https://localhost:9090"},
+		{AdminAddr: "https://[::1]:9090"},
 		{
 			AdminAddr: "https://127.0.0.1:9090",
 			CertPin:   "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
@@ -599,11 +612,11 @@ func TestRemoteServerBackendLoopbackURLTokenlessAttach(t *testing.T) {
 		},
 		{
 			cfg:     adminapi.ClientConfig{AdminAddr: "http://0.0.0.0:9090"},
-			wantErr: "non-loopback remote server attach requires Token or StateFile",
+			wantErr: "refusing plaintext",
 		},
 		{
 			cfg:     adminapi.ClientConfig{AdminAddr: "http://[::]:9090"},
-			wantErr: "non-loopback remote server attach requires Token or StateFile",
+			wantErr: "refusing plaintext",
 		},
 		{
 			cfg:     adminapi.ClientConfig{AdminAddr: "0.0.0.0:9090"},
@@ -661,7 +674,7 @@ func TestRemoteServerBuildConnectionLinkValidatesAndCanonicalizes(t *testing.T) 
 
 	const tok = "link-validate-tok"
 	var replyLink string
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/api/v1/link" {
 			adminapi.WriteJSON(w, http.StatusOK, map[string]string{
 				"link":        replyLink,
@@ -674,7 +687,8 @@ func TestRemoteServerBuildConnectionLinkValidatesAndCanonicalizes(t *testing.T) 
 	defer srv.Close()
 
 	b, err := NewRemoteServerBackend(adminapi.ClientConfig{
-		AdminAddr:     strings.TrimPrefix(srv.URL, "http://"),
+		AdminAddr:     srv.URL,
+		CertPin:       proto.CertPinFromDER(srv.Certificate().Raw).String(),
 		Token:         tok,
 		ExplicitToken: true,
 	})

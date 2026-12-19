@@ -52,14 +52,32 @@ func makeTestCC(negType uint8, sel uint32) []byte {
 func TestClientControlHandshakeSuccessAndSelectedProtocols(t *testing.T) {
 	psk := []byte("control-test-psk")
 	cert, pin := selfSignedControlCert(t)
-	tlsCfg := &tls.Config{Certificates: []tls.Certificate{cert}, MinVersion: tls.VersionTLS12}
 	wantGrant := SessionGrant{
 		Version:   GrantVersion,
 		Flags:     0,
 		SessionID: 0xaabbccdd,
 	}
 
-	for _, sel := range []uint32{RDPProtocolSSL, RDPProtocolHybrid, RDPProtocolHybridEx} {
+	// A TLS 1.3 peer can select a later key share. Exercise P-384 even if
+	// Go's default curve order changes again.
+	for _, test := range []struct {
+		protocol uint32
+		curves   []tls.CurveID
+	}{
+		{RDPProtocolSSL, nil},
+		{RDPProtocolHybrid, nil},
+		{RDPProtocolHybridEx, nil},
+		{RDPProtocolSSL, []tls.CurveID{tls.CurveP384}},
+	} {
+		sel := test.protocol
+		tlsCfg := &tls.Config{
+			Certificates:     []tls.Certificate{cert},
+			MinVersion:       tls.VersionTLS12,
+			CurvePreferences: test.curves,
+		}
+		if test.curves != nil {
+			tlsCfg.MinVersion = tls.VersionTLS13
+		}
 		cSide, sSide := net.Pipe()
 		srvErr := make(chan error, 1)
 		go func() {
@@ -107,7 +125,7 @@ func TestClientControlHandshakeSuccessAndSelectedProtocols(t *testing.T) {
 		})
 		if err != nil {
 			_ = cSide.Close()
-			t.Fatalf("sel=%#x: ClientControlHandshake: %v", sel, err)
+			t.Fatalf("sel=%#x curves=%v: ClientControlHandshake: %v", sel, test.curves, err)
 		}
 		if grant != wantGrant {
 			_ = conn.Close()

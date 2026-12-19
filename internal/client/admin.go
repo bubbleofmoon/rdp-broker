@@ -15,10 +15,12 @@ import (
 
 func (c *Client) newAdminHost(socksAddr string) (*adminapi.Host, error) {
 	return adminapi.NewHost(adminapi.HostConfig{
-		Addr:         c.cfg.AdminAddr,
-		LoopbackOnly: c.adminLoopback,
-		Token:        c.adminToken,
-		StateFile:    c.cfg.StateFile,
+		Addr:           c.cfg.AdminAddr,
+		LoopbackOnly:   c.adminLoopback,
+		Token:          c.adminToken,
+		StateFile:      c.cfg.StateFile,
+		LocalMutualTLS: true,
+		PublishState:   c.cfg.PublishState,
 		BuildState: func(addr, scheme string) adminapi.RuntimeState {
 			return adminapi.RuntimeState{
 				PID:         os.Getpid(),
