@@ -90,10 +90,38 @@ try {
     # exceed it. Exercise the actual copy, rehash, rename and cleanup on 5.1/7.
     $longDir = $StageRoot.TrimEnd('\') + '\' + ('x' * [Math]::Max(1, 221 - $StageRoot.TrimEnd('\').Length))
     & $Installer -Binary $nativeApp -InstallDir $longDir | Out-Null
+    $launcherSource = Join-Path $StageRoot "src\rdp-broker-background.exe"
+    $launcherHash = (Get-FileHash -LiteralPath $launcherSource -Algorithm SHA256).Hash
+    $installedLauncher = Join-Path $longDir "rdp-broker-background.exe"
+    $destination = @{ Destination = $installedLauncher; CurrentUserSid = $sid; StageDir = $StageRoot }
+
+    # A running launcher cannot be replaced. An identical image must reuse
+    # the destination and remove the temporary copy on the early return.
+    $held = [IO.File]::OpenRead((ConvertTo-WinLongPath -Path $installedLauncher))
+    try {
+        Install-VerifiedImage @destination -Source $launcherSource -ExpectedHash $launcherHash -KeepIdentical
+    } finally {
+        $held.Dispose()
+    }
+    # Reject a different image with an invalid digest before moving it. The
+    # launcher must still have its original bytes, and both temp names must
+    # be gone for the non-recursive directory removal below to succeed.
+    try {
+        Install-VerifiedImage @destination -Source $nativeApp -ExpectedHash ('0' * 64)
+        throw "Long-path staging accepted a wrong digest"
+    } catch {
+        if ($_.Exception.Message -ne "Staged executable SHA-256 changed while copying") { throw }
+    }
+    if ((Get-WinFileDigest -Path $installedLauncher) -ine $launcherHash) {
+        throw "A rejected copy changed the installed launcher"
+    }
+    # A different destination must still be replaced on upgrade.
+    [IO.File]::WriteAllText((ConvertTo-WinLongPath -Path $installedLauncher), "older launcher")
+    Install-VerifiedImage @destination -Source $launcherSource -ExpectedHash $launcherHash -KeepIdentical
     foreach ($name in @("rdp-broker.exe", "rdp-broker-background.exe")) {
         $dest = Join-Path $longDir $name
         $src = Join-Path $StageRoot "src\$name"
-        if ((Get-WinFileDigest -Path $dest) -cne (Get-WinFileDigest -Path $src)) {
+        if ((Get-WinFileDigest -Path $dest) -ine (Get-FileHash -LiteralPath $src -Algorithm SHA256).Hash) {
             throw "Wrong installed image after long-path staging"
         }
         [IO.File]::Delete((ConvertTo-WinLongPath -Path $dest))
