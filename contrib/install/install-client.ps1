@@ -291,16 +291,9 @@ function New-ProtectedOwnerOnlyDir {
     }
 }
 
-function Remove-DirectoryTreeNoReparse {
-    param(
-        [string]$DirPath,
-        [string]$CurrentUserSid
-    )
-    $winDir = ConvertTo-WinLongPath -Path (Resolve-CanonicalWinPath -Path $DirPath)
-    if (Test-IsReparsePoint -Path $winDir) {
-        throw "Refusing to purge symlink or reparse point: $DirPath"
-    }
-    if (-not ([System.Management.Automation.PSTypeName]'RdpBrokerSafePurge').Type) {
+function Initialize-BrokerRemoval {
+    param([string]$CurrentUserSid)
+    if (-not ([System.Management.Automation.PSTypeName]'RdpBrokerSafeRemoval').Type) {
         # Executables and compiler inputs must stay under a trusted directory chain.
         $baseTemp = Resolve-CanonicalRootedDir -Path $env:LOCALAPPDATA -ParamName "LOCALAPPDATA"
         $compileTmp = Join-Path $baseTemp ("rdp-broker-purge-" + [guid]::NewGuid().ToString("N"))
@@ -318,7 +311,7 @@ using System.Runtime.InteropServices;
 using System.Text;
 using Microsoft.Win32.SafeHandles;
 
-public static class RdpBrokerSafePurge {
+public static class RdpBrokerSafeRemoval {
     private const uint FILE_LIST_DIRECTORY = 0x0001;
     private const uint FILE_TRAVERSE = 0x0020;
     private const uint FILE_READ_ATTRIBUTES = 0x0080;
@@ -356,9 +349,10 @@ public static class RdpBrokerSafePurge {
     [StructLayout(LayoutKind.Sequential)]
     private struct BY_HANDLE_FILE_INFORMATION {
         public uint FileAttributes;
-        public long CreationTime;
-        public long LastAccessTime;
-        public long LastWriteTime;
+        // FILETIME has two DWORDs and four-byte alignment on Win64.
+        public System.Runtime.InteropServices.ComTypes.FILETIME CreationTime;
+        public System.Runtime.InteropServices.ComTypes.FILETIME LastAccessTime;
+        public System.Runtime.InteropServices.ComTypes.FILETIME LastWriteTime;
         public uint VolumeSerialNumber;
         public uint FileSizeHigh;
         public uint FileSizeLow;
@@ -736,7 +730,42 @@ public static class RdpBrokerSafePurge {
         return path.StartsWith(@"\\", StringComparison.Ordinal) ? @"\\?\UNC\" + path.Substring(2) : @"\\?\" + path;
     }
 
+    // Update metadata can share a directory with binaries and unrelated
+    // files. Only the fixed cache entry is removable, never its siblings.
+    private static bool OwnedByUser(SafeFileHandle handle, string sid) {
+        IntPtr owner, descriptor, unusedDacl;
+        uint rc = GetSecurityInfo(handle, SE_FILE_OBJECT, OWNER_SECURITY_INFORMATION, out owner,
+            IntPtr.Zero, out unusedDacl, IntPtr.Zero, out descriptor);
+        if (rc != 0) throw new Win32Exception((int)rc);
+        try { return String.Equals(SidToString(owner), sid, StringComparison.OrdinalIgnoreCase); }
+        finally { LocalFree(descriptor); }
+    }
+
+    private static void RemoveCacheEntry(SafeFileHandle parent, string root, string sid) {
+        const string name = "update-check.json";
+        if (!OwnedByUser(parent, sid)) return;
+        uint access = FILE_READ_ATTRIBUTES | DELETE | SYNCHRONIZE | READ_CONTROL;
+        using (SafeFileHandle child = OpenRelative(parent, name, new uint[] { access }, 0, true)) {
+            if (child == null) return;
+            BY_HANDLE_FILE_INFORMATION info;
+            if (!GetFileInformationByHandle(child, out info)) throw new Win32Exception(Marshal.GetLastWin32Error());
+            if ((info.FileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) != 0 ||
+                info.NumberOfLinks != 1 || !OwnedByUser(child, sid) ||
+                !String.Equals(GetFinalPath(child), root + "\\" + name, StringComparison.OrdinalIgnoreCase)) return;
+            DeleteByHandle(child);
+        }
+        if (EnumerateChildNames(parent).Count == 0) DeleteByHandle(parent);
+    }
+
     public static void Purge(string dirPath, string currentUserSid) {
+        Remove(dirPath, currentUserSid, false);
+    }
+
+    public static void RemoveUpdateCache(string dirPath, string currentUserSid) {
+        Remove(dirPath, currentUserSid, true);
+    }
+
+    private static void Remove(string dirPath, string currentUserSid, bool cacheOnly) {
         dirPath = ToExtendedPath(dirPath);
         int rootLength;
         if (dirPath.StartsWith(@"\\?\UNC\", StringComparison.OrdinalIgnoreCase)) {
@@ -779,8 +808,12 @@ public static class RdpBrokerSafePurge {
             if (!String.Equals(rootFinal, dirPath, StringComparison.OrdinalIgnoreCase)) {
                 throw new UnauthorizedAccessException("Purge root path mismatch: " + dirPath);
             }
-            PurgeHandle(parent, rootFinal, currentUserSid);
-            DeleteByHandle(parent);
+            if (cacheOnly) {
+                RemoveCacheEntry(parent, rootFinal, currentUserSid);
+            } else {
+                PurgeHandle(parent, rootFinal, currentUserSid);
+                DeleteByHandle(parent);
+            }
         } finally {
             for (int i = held.Count - 1; i >= 0; i--) held[i].Dispose();
         }
@@ -795,7 +828,28 @@ public static class RdpBrokerSafePurge {
             }
         }
     }
-    [RdpBrokerSafePurge]::Purge($winDir, $CurrentUserSid)
+}
+
+function Remove-DirectoryTreeNoReparse {
+    param([string]$DirPath, [string]$CurrentUserSid)
+    $winDir = ConvertTo-WinLongPath -Path (Resolve-CanonicalWinPath -Path $DirPath)
+    if (Test-IsReparsePoint -Path $winDir) {
+        throw "Refusing to purge symlink or reparse point: $DirPath"
+    }
+    Initialize-BrokerRemoval -CurrentUserSid $CurrentUserSid
+    [RdpBrokerSafeRemoval]::Purge($winDir, $CurrentUserSid)
+}
+
+function Remove-UpdateCache {
+    param([string]$CurrentUserSid)
+    # os.UserCacheDir() on Windows uses LocalAppData, even with a custom InstallDir.
+    if ([string]::IsNullOrWhiteSpace($env:LOCALAPPDATA)) { return }
+    $cacheBase = Resolve-CanonicalRootedDir -Path $env:LOCALAPPDATA -ParamName "LOCALAPPDATA"
+    $cacheDir = Join-Path $cacheBase "rdp-broker"
+    $missing = Test-SafeWindowsDirChain -DirPath $cacheDir -CurrentUserSid $CurrentUserSid -Purpose "update cache" -RejectRootLeaf $true
+    if ($missing.Count -ne 0) { return }
+    Initialize-BrokerRemoval -CurrentUserSid $CurrentUserSid
+    [RdpBrokerSafeRemoval]::RemoveUpdateCache((ConvertTo-WinLongPath -Path $cacheDir), $CurrentUserSid)
 }
 
 function Resolve-CanonicalRootedDir {
@@ -1583,6 +1637,9 @@ if ($Uninstall) {
         }
     } else {
         Write-Host "[rdp-broker] rdp-broker.exe not found; skipping daemon stop and autostart removal"
+    }
+    if ($Purge) {
+        Remove-UpdateCache -CurrentUserSid $currentSid
     }
     if ($Purge -and (Test-Path -LiteralPath $configDir)) {
         Remove-DirectoryTreeNoReparse -DirPath $configDir -CurrentUserSid $currentSid

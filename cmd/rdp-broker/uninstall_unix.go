@@ -6,11 +6,9 @@ import (
 	"os"
 	"os/exec"
 	"strings"
-	"syscall"
 
 	"github.com/bubbleofmoon/rdp-broker/contrib/install"
 	"github.com/bubbleofmoon/rdp-broker/internal/profile"
-	"github.com/bubbleofmoon/rdp-broker/internal/securefile"
 )
 
 func removeInstall(dir string, purge bool) error {
@@ -25,27 +23,28 @@ func removeInstall(dir string, purge bool) error {
 			return err
 		}
 		if dir == "/usr/local/bin" {
-			if _, err := securefile.ValidateExistingSafeDir(store.Dir); err == nil {
-				// Remove only the operator's broker profile, never root's
-				// personal configuration on behalf of a sudo caller.
-				if err := os.RemoveAll(store.Dir); err != nil {
-					return err
-				}
-			}
-			return nil
+			return removeUserFiles("--uninstall-user-data")
 		}
 	}
-	if dir == "/usr/local/bin" {
-		if os.Geteuid() != 0 {
-			args := []string{"/usr/bin/sudo", "-H", "--", "/usr/local/bin/rdp-broker", "uninstall", "--yes"}
-			return syscall.Exec(args[0], args, os.Environ())
+	if dir == "/usr/local/bin" && os.Geteuid() != 0 {
+		cmd := exec.Command("/usr/bin/sudo", "-H", "--", "/usr/local/bin/rdp-broker", "uninstall", "--yes")
+		cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
+		if err := cmd.Run(); err != nil {
+			return err
 		}
+		return removeUserFiles("--uninstall-user-data")
 	}
-	args := []string{"-s", "--", "--uninstall", "--install-dir", dir}
+	args := []string{"--uninstall", "--install-dir", dir}
 	if purge {
 		args = append(args, "--purge")
 	}
-	cmd := exec.Command("/bin/sh", args...)
+	return removeUserFiles(args...)
+}
+
+// Use the same uninstall policy as the standalone installer and keep
+// per-user cleanup in the caller's original account.
+func removeUserFiles(args ...string) error {
+	cmd := exec.Command("/bin/sh", append([]string{"-s", "--"}, args...)...)
 	cmd.Stdin = strings.NewReader(install.User)
 	cmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr
 	return cmd.Run()

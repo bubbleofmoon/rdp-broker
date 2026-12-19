@@ -1565,9 +1565,32 @@ func runSchtasksShim() {
     if (-not $blankLinkFailed) {
         throw "install-client.ps1 -Autostart with whitespace/BOM-only RDP_BROKER_LINK unexpectedly succeeded"
     }
+    $cacheFile = Join-Path $instDir "update-check.json"
+    $sibling = Join-Path $instDir "keep.txt"
+    [IO.File]::WriteAllText($cacheFile, "{}")
+    [IO.File]::WriteAllText($sibling, "keep")
     & $installScript -InstallDir $instDir -Uninstall | Out-Null
+    if ((Test-Path -LiteralPath $cacheFile) -or [IO.File]::ReadAllText($sibling) -ne "keep") {
+        throw "Uninstall must remove only the update cache and leave unrelated files"
+    }
     if ($LASTEXITCODE -ne 0 -or (Test-Path $installedExe) -or (Test-Path $installedBackgroundExe) -or (Test-Path $installedConfDir) -or (Test-Path $schState)) {
         throw "install-client.ps1 -Uninstall left binaries, config or task registration behind"
+    }
+
+    # Also exercise the script embedded in the current build. The executable
+    # can manage a machine-wide registration, so only run this fixture when
+    # no actual Windows client service is present.
+    if (-not (Test-Path -LiteralPath 'HKLM:\SYSTEM\CurrentControlSet\Services\rdp-broker')) {
+        Remove-Item -LiteralPath $sibling
+        & $installScript -Binary $smokeSafeBin -InstallDir $instDir | Out-Null
+        [IO.File]::WriteAllText($cacheFile, "{}")
+        & $installedExe uninstall --yes | Out-Null
+        if ($LASTEXITCODE -ne 0) { throw "Embedded Windows uninstaller failed" }
+        $deadline = [DateTime]::UtcNow.AddSeconds(15)
+        while ((Test-Path -LiteralPath $instDir) -and [DateTime]::UtcNow -lt $deadline) {
+            Start-Sleep -Milliseconds 100
+        }
+        if (Test-Path -LiteralPath $instDir) { throw "Embedded Windows uninstaller left the default directory behind" }
     }
 
     # -Uninstall must not execute a decoy rdp-broker-client (.exe or .cmd) on PATH when $installedExe is absent.
@@ -1767,6 +1790,7 @@ trap cleanup EXIT INT TERM
 
 export HOME="$WORK/home"
 export XDG_CONFIG_HOME="$WORK/cfg"
+export XDG_CACHE_HOME="$WORK/cache"
 BIN_DIR="$WORK/bin"
 SHIM_DIR="$WORK/shim"
 export SMOKE_SYSTEMCTL_LOG="$WORK/systemctl.log"

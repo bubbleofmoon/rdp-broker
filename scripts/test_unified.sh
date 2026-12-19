@@ -6,6 +6,7 @@ trap 'rm -rf "$work"' EXIT
 mkdir -m 0700 "$work/src" "$work/home" "$work/config" "$work/shim"
 go build -trimpath -o "$work/src/rdp-broker" ./cmd/rdp-broker
 export HOME="$work/home" XDG_CONFIG_HOME="$work/config" SHELL=/bin/bash
+unset XDG_CACHE_HOME
 export PATH="$work/shim:/usr/bin:/bin"
 unset RDP_BROKER_LINK RDP_BROKER_ADMIN_TOKEN RDP_BROKER_PSK INVOCATION_ID
 # Allow the installer to observe systemd while keeping the real user manager isolated.
@@ -33,11 +34,25 @@ if "$exe" </dev/null > "$work/headless" 2>&1; then
 fi
 test ! -e "$XDG_CONFIG_HOME/rdp-broker"
 python3 -I scripts/test_dashboard.py "$exe" "$work"
+mkdir -m 0700 -p "$HOME/.cache/rdp-broker"
+printf '{}\n' > "$HOME/.cache/rdp-broker/update-check.json"
 "$exe" uninstall --yes
+test ! -e "$HOME/.cache/rdp-broker"
 test ! -e "$exe"
 test ! -e "$work/bin/.rdp-broker.install"
 test ! -e "$XDG_CONFIG_HOME/rdp-broker"
 test "$(cat "$HOME/.bashrc")" = '# keep me'
 test -s "$work/external.psk"
 sh contrib/install/install-client.sh --uninstall --install-dir "$work/bin"
+# After a global installation has been removed by the privileged process,
+# only the invoking user's settings and update cache should be removed.
+mkdir -p "$HOME/.cache/rdp-broker" "$XDG_CONFIG_HOME/rdp-broker"
+printf '{}' > "$HOME/.cache/rdp-broker/update-check.json"
+printf keep > "$HOME/.cache/rdp-broker/sibling"
+printf '{}' > "$XDG_CONFIG_HOME/rdp-broker/settings.json"
+sh contrib/install/install-client.sh --uninstall-user-data
+test ! -e "$HOME/.cache/rdp-broker/update-check.json"
+test "$(cat "$HOME/.cache/rdp-broker/sibling")" = keep
+test ! -e "$XDG_CONFIG_HOME/rdp-broker"
+test -s "$work/external.psk"
 echo "Unified command, settings, end-to-end connection and removal passed"

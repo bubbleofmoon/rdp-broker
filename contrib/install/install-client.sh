@@ -669,6 +669,50 @@ default_config_dir() {
   fi
 }
 
+# Follow os.UserCacheDir, independently of the install and config paths.
+# Keep the checked directory as the working directory during unlink. Only
+# this user's single-link regular cache file is eligible for removal.
+remove_update_cache() (
+  case "$GOOS" in
+    darwin) cache_base="$HOME/Library/Caches" ;;
+    linux) cache_base="${XDG_CACHE_HOME:-$HOME/.cache}" ;;
+    *) exit 0 ;;
+  esac
+  case "$cache_base" in /*) ;; *) exit 0 ;; esac
+  cache_dir="$cache_base/rdp-broker"
+  [ ! -L "$cache_dir" ] && [ -d "$cache_dir" ] || exit 0
+  cache_dir="$(validate_existing_safe_dir "$cache_dir")" || exit 1
+  check_safe_unix_dir "$cache_dir" 1 0
+  CDPATH=
+  cd -P "$cache_dir" || exit 1
+  [ "$(pwd -P)" = "$cache_dir" ] || die "update cache directory changed"
+  cache_file=./update-check.json
+  [ ! -L "$cache_file" ] && [ -f "$cache_file" ] || exit 0
+  case "$GOOS" in
+    darwin) identity="$(stat -f '%u:%l' "$cache_file")" ;;
+    linux) identity="$(stat -c '%u:%h' "$cache_file")" ;;
+  esac
+  [ "$identity" = "$(id -u):1" ] || exit 0
+  rm -f "$cache_file"
+  # Other files belong to the user. rmdir succeeds only for an empty folder.
+  rmdir "$cache_dir" 2>/dev/null || :
+)
+
+remove_user_data() {
+  # A sudo handoff removes the program. The calling process handles its
+  # own personal files after elevation ends.
+  if [ "$(id -u)" = 0 ] && [ "${SUDO_UID:-0}" != 0 ]; then return 0; fi
+  remove_update_cache
+  if [ -L "$CONF_DIR" ]; then
+    die "refusing to purge symlink config directory: $CONF_DIR"
+  fi
+  if [ -d "$CONF_DIR" ]; then
+    check_safe_unix_dir "$CONF_DIR" 1 0
+    rm -rf "$CONF_DIR"
+    log "Purged $CONF_DIR"
+  fi
+}
+
 cleanup() {
   if [ -n "${SAVED_STTY:-}" ] && [ -n "${SAVED_TTY:-}" ]; then
     stty "$SAVED_STTY" < "$SAVED_TTY" 2>/dev/null || true
@@ -1074,6 +1118,10 @@ while [ "$#" -gt 0 ]; do
       REPO="$2"; shift 2 ;;
     --uninstall)
       UNINSTALL=1; shift ;;
+    --uninstall-user-data)
+      # Used by the unified command after a system installation was removed.
+      [ "$#" -eq 1 ] || die "--uninstall-user-data takes no additional arguments"
+      UNINSTALL=2; PURGE=1; shift ;;
     --purge)
       PURGE=1; shift ;;
     -h|--help)
@@ -1102,7 +1150,7 @@ fi
 
 trap cleanup EXIT INT TERM
 
-if [ "$UNINSTALL" -eq 1 ]; then
+if [ "$UNINSTALL" -ne 0 ]; then
   if [ -e "$INSTALL_DIR" ] || [ -L "$INSTALL_DIR" ]; then
     INSTALL_DIR="$(validate_existing_safe_dir "$INSTALL_DIR")"
     BIN_PATH="$INSTALL_DIR/rdp-broker"
@@ -1110,6 +1158,10 @@ if [ "$UNINSTALL" -eq 1 ]; then
   if [ -f "$BIN_PATH" ]; then PURGE=1; fi
   if [ "$PURGE" -eq 1 ] && { [ -e "$CONF_DIR" ] || [ -L "$CONF_DIR" ]; }; then
     CONF_DIR="$(validate_existing_safe_dir "$CONF_DIR")"
+  fi
+  if [ "$UNINSTALL" -eq 2 ]; then
+    remove_user_data
+    exit 0
   fi
   if [ "$INSTALL_DIR" = /usr/local/bin ] && [ -f /etc/systemd/system/rdp-broker-server.service ] &&
       grep -q '^ExecStart=/usr/local/bin/rdp-broker -systemd ' /etc/systemd/system/rdp-broker-server.service; then
@@ -1132,11 +1184,7 @@ if [ "$UNINSTALL" -eq 1 ]; then
   remove_shell_path
   remove_verifier "$INSTALL_DIR"
   if [ "$PURGE" -eq 1 ]; then
-    if [ -L "$CONF_DIR" ]; then
-      die "refusing to purge symlink config directory: $CONF_DIR"
-    fi
-    rm -rf "$CONF_DIR"
-    log "Purged $CONF_DIR"
+    remove_user_data
   fi
   exit 0
 fi
