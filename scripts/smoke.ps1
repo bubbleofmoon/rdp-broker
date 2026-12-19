@@ -159,6 +159,7 @@ function Set-OwnerOnlyWinFileAcl {
     param([string]$Path)
     $sec = New-Object System.Security.AccessControl.FileSecurity
     $sec.SetAccessRuleProtection($true, $false)
+    $sec.SetOwner([System.Security.Principal.WindowsIdentity]::GetCurrent().User)
     $sec.SetAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule(
         [System.Security.Principal.WindowsIdentity]::GetCurrent().User,
         [System.Security.AccessControl.FileSystemRights]::FullControl,
@@ -1568,6 +1569,23 @@ func runSchtasksShim() {
     $cacheFile = Join-Path $instDir "update-check.json"
     $sibling = Join-Path $instDir "keep.txt"
     [IO.File]::WriteAllText($cacheFile, "{}")
+    # A bare WriteAllText under an elevated token may assign the local
+    # Administrators group. Match the real updater's owner and DACL.
+    $fileIsUserOwned = (Get-Acl -LiteralPath $cacheFile).GetOwner([System.Security.Principal.SecurityIdentifier]).Value -eq $currentSid
+    Write-Host "[smoke] Cache fixture created with current SID as owner: $fileIsUserOwned"
+    if (-not $fileIsUserOwned) {
+        $savedRoaming = $env:APPDATA
+        try {
+            $env:APPDATA = Join-Path $instRoot "empty-roaming"
+            & $installScript -InstallDir (Join-Path $instRoot "empty-install") -Uninstall -Purge | Out-Null
+            if (-not (Test-Path -LiteralPath $cacheFile)) {
+                throw "Uninstaller removed a cache file owned by another principal"
+            }
+        } finally {
+            $env:APPDATA = $savedRoaming
+        }
+    }
+    Set-OwnerOnlyWinFileAcl -Path $cacheFile
     [IO.File]::WriteAllText($sibling, "keep")
     & $installScript -InstallDir $instDir -Uninstall | Out-Null
     if ((Test-Path -LiteralPath $cacheFile) -or [IO.File]::ReadAllText($sibling) -ne "keep") {
@@ -1584,6 +1602,7 @@ func runSchtasksShim() {
         Remove-Item -LiteralPath $sibling
         & $installScript -Binary $smokeSafeBin -InstallDir $instDir | Out-Null
         [IO.File]::WriteAllText($cacheFile, "{}")
+        Set-OwnerOnlyWinFileAcl -Path $cacheFile
         & $installedExe uninstall --yes | Out-Null
         if ($LASTEXITCODE -ne 0) { throw "Embedded Windows uninstaller failed" }
         $deadline = [DateTime]::UtcNow.AddSeconds(15)

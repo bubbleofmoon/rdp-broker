@@ -272,6 +272,7 @@ function New-ProtectedOwnerOnlyDir {
     $dirSec = New-Object System.Security.AccessControl.DirectorySecurity
     $dirSec.SetAccessRuleProtection($true, $false)
     $sidObj = New-Object System.Security.Principal.SecurityIdentifier($OwnerSid)
+    $dirSec.SetOwner($sidObj)
     $rule = New-Object System.Security.AccessControl.FileSystemAccessRule(
         $sidObj,
         [System.Security.AccessControl.FileSystemRights]::FullControl,
@@ -743,7 +744,9 @@ public static class RdpBrokerSafeRemoval {
 
     private static void RemoveCacheEntry(SafeFileHandle parent, string root, string sid) {
         const string name = "update-check.json";
-        if (!OwnedByUser(parent, sid)) return;
+        // The directory chain has already passed VerifyPurgeDirectory.
+        // Older elevated installers could leave an Administrators-owned
+        // parent. The updater always sets the current SID on its file.
         uint access = FILE_READ_ATTRIBUTES | DELETE | SYNCHRONIZE | READ_CONTROL;
         using (SafeFileHandle child = OpenRelative(parent, name, new uint[] { access }, 0, true)) {
             if (child == null) return;
@@ -754,7 +757,7 @@ public static class RdpBrokerSafeRemoval {
                 !String.Equals(GetFinalPath(child), root + "\\" + name, StringComparison.OrdinalIgnoreCase)) return;
             DeleteByHandle(child);
         }
-        if (EnumerateChildNames(parent).Count == 0) DeleteByHandle(parent);
+        if (OwnedByUser(parent, sid) && EnumerateChildNames(parent).Count == 0) DeleteByHandle(parent);
     }
 
     public static void Purge(string dirPath, string currentUserSid) {
