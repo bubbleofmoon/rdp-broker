@@ -941,7 +941,13 @@ func TestAdaptersLifecycle(t *testing.T) {
 			if !reflect.DeepEqual(runner.calls, tc.wantStatusCalls) {
 				t.Fatalf("status calls mismatch:\ngot:  %#v\nwant: %#v", runner.calls, tc.wantStatusCalls)
 			}
-			tc.verifyConfig(t, st, linkPath, exePath, home, capturedXML)
+			// Registration pins the resolved executable. On macOS /var
+			// resolves to /private/var, while link and log paths stay literal.
+			resolvedExe, err := filepath.EvalSymlinks(exePath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			tc.verifyConfig(t, st, linkPath, resolvedExe, home, capturedXML)
 
 			runner.calls = nil
 			st, err = mgr.Disable(ctx)
