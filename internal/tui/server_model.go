@@ -64,6 +64,27 @@ type syncWriter struct {
 	w  io.Writer
 }
 
+// Bubble Tea checks for a terminal file on its output to obtain the window
+// size and enable Windows terminal processing. Preserve that interface while
+// serializing clipboard writes with the dashboard renderer.
+type terminalHandle interface {
+	io.ReadCloser
+	Fd() uintptr
+}
+
+type syncedTerminal struct {
+	terminalHandle
+	*syncWriter
+}
+
+func synchronizedOutput(out io.Writer) io.Writer {
+	sw := &syncWriter{w: out}
+	if file, ok := out.(terminalHandle); ok {
+		return syncedTerminal{file, sw}
+	}
+	return sw
+}
+
 func (s *syncWriter) Write(p []byte) (int, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -164,7 +185,7 @@ func RunServer(ctx context.Context, backend ServerBackend, opts Options) error {
 	if out == nil {
 		out = os.Stdout
 	}
-	sw := &syncWriter{w: out}
+	sw := synchronizedOutput(out)
 	m := NewServerModel(backend, opts)
 	if ctx != nil {
 		m.ctx = ctx

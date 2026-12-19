@@ -42,15 +42,16 @@ def wait_for(path):
 
 
 class Dashboard:
-    def __init__(self, *args):
+    def __init__(self, *args, rows=32, cols=112):
         self.args = args
+        self.rows, self.cols = rows, cols
 
     def __enter__(self):
         self.pid, self.fd = pty.fork()
         if self.pid == 0:
             os.environ.update(TERM="xterm-256color", COLORFGBG="15;0")
             os.execv(binary, [binary, *self.args])
-        fcntl.ioctl(self.fd, termios.TIOCSWINSZ, struct.pack("HHHH", 32, 112, 0, 0))
+        fcntl.ioctl(self.fd, termios.TIOCSWINSZ, struct.pack("HHHH", self.rows, self.cols, 0, 0))
         self.seen = b""
         return self
 
@@ -75,6 +76,8 @@ class Dashboard:
                     break
                 if b"\x1b]11;?" in data:
                     self.send(b"\x1b]11;rgb:0000/0000/0000\x1b\\")
+                if b"\x1b[6n" in data:
+                    self.send(b"\x1b[1;1R")
                 self.seen += data
                 assert secret.encode() not in self.seen, "link visible on terminal"
         raise AssertionError(f"missing dashboard text {marker!r}")
@@ -83,6 +86,7 @@ class Dashboard:
         try:
             if not error:
                 self.send(b"q")
+                self.wait(b"\x1b[?1006l")
             until = time.monotonic() + 4
             while not error and time.monotonic() < until:
                 pid, status = os.waitpid(self.pid, os.WNOHANG)
@@ -207,7 +211,13 @@ def create_and_reopen():
         copied = base64.b64decode(encoded, validate=True).decode()
         assert copied.startswith("rdpbroker://")
         assert "@" + address(public_port) + "?pin=" in copied
-    with Dashboard() as ui:
+    # Server output is synchronized with clipboard writes. The wrapper must
+    # still report the true terminal size instead of the model's 100x32 default.
+    with Dashboard(rows=24, cols=80) as ui:
+        ui.wait(b"[,] settings")
+        ui.click(6, 23)
+        ui.wait(b"Type to filter")
+        ui.send(b"\x1b[D")
         ui.wait(b"[,] settings")
         subprocess.run([binary, "-doctor"], check=True, timeout=15,
                        env=dict(os.environ, RDP_BROKER_LINK=copied),
