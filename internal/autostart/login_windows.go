@@ -31,7 +31,10 @@ type LoginTask struct {
 	owner       *Manager
 }
 
-var ErrTaskMismatch = errors.New("login task does not match this installation or user, check Task Scheduler")
+var (
+	ErrTaskMismatch = errors.New("login task does not match this installation or user, check Task Scheduler")
+	ErrTaskDisabled = errors.New("login task disabled, review its settings in Task Scheduler")
+)
 
 type scheduledTask struct {
 	XMLName  xml.Name `xml:"Task"`
@@ -98,9 +101,6 @@ func (m *Manager) LoginTask(ctx context.Context) (*LoginTask, error) {
 	if err := decoder.Decode(&task); err != nil {
 		return nil, errors.New("cannot read Windows login task")
 	}
-	if task.Enabled != nil && !*task.Enabled || task.OnDemand != nil && !*task.OnDemand {
-		return nil, errors.New("login task disabled, review its settings in Task Scheduler")
-	}
 	if len(task.Principals) != 1 || len(task.Actions.Items) != 1 {
 		return nil, ErrTaskMismatch
 	}
@@ -108,7 +108,7 @@ func (m *Manager) LoginTask(ctx context.Context) (*LoginTask, error) {
 	if err != nil {
 		return nil, err
 	}
-	if len(task.Logons) != 1 || task.Logons[0].User != sid || (task.Logons[0].Enabled != nil && !*task.Logons[0].Enabled) {
+	if len(task.Logons) != 1 || task.Logons[0].User != sid {
 		return nil, ErrTaskMismatch
 	}
 	p := task.Principals[0]
@@ -129,6 +129,10 @@ func (m *Manager) LoginTask(ctx context.Context) (*LoginTask, error) {
 	launcher := filepath.Join(filepath.Dir(exe), "rdp-broker-background.exe")
 	if !strings.EqualFold(a.Command, launcher) && !strings.EqualFold(a.Command, exe) {
 		return nil, ErrTaskMismatch
+	}
+	// Establish registration ownership before reporting the enabled state.
+	if (task.Enabled != nil && !*task.Enabled) || (task.OnDemand != nil && !*task.OnDemand) || (task.Logons[0].Enabled != nil && !*task.Logons[0].Enabled) {
+		return nil, ErrTaskDisabled
 	}
 	if err := securefile.ValidateSafeTargetFile(a.Command); err != nil {
 		return nil, err

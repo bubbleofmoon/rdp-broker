@@ -74,7 +74,7 @@ func Running(ctx context.Context, mgr *autostart.Manager) (*RunningTask, error) 
 		return nil, err
 	}
 	task, err := mgr.LoginTask(ctx)
-	if errors.Is(err, autostart.ErrTaskMismatch) {
+	if errors.Is(err, autostart.ErrTaskMismatch) || errors.Is(err, autostart.ErrTaskDisabled) {
 		return nil, nil
 	}
 	if err != nil || !matches(task, st) {

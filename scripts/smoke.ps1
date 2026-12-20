@@ -1311,6 +1311,12 @@ func runSchtasksShim() {
     Copy-Item -Force $helperExe (Join-Path $shimDir "schtasks.exe")
     Copy-Item -LiteralPath $helperExe -Destination (Join-Path $shimDir "pinned-app.exe")
 
+    $testConsole = Join-Path $instRoot "test-console.exe"
+    & go vet (Join-Path $PSScriptRoot "test_windows_console.go")
+    if ($LASTEXITCODE) { throw "Windows dashboard helper vet failed" }
+    & go build -o $testConsole (Join-Path $PSScriptRoot "test_windows_console.go")
+    if ($LASTEXITCODE) { throw "Windows dashboard helper build failed" }
+
     $helpText = (Get-Help $installScript -Full | Out-String)
     if ($helpText -match '(?m)\s-Link\b(?!File|Stdin)') {
         throw "install-client.ps1 Get-Help still exposes -Link"
@@ -1323,6 +1329,24 @@ func runSchtasksShim() {
     $env:SMOKE_SCHTASKS_STATE = $schState
     $env:RDP_BROKER_LINK = $printedLink
     try {
+        if (-not (Test-Path -LiteralPath 'HKLM:\SYSTEM\CurrentControlSet\Services\rdp-broker')) {
+            # An unusable same-name registration must never block first run.
+            # Only the per-test scheduler shim reads or runs this fixture.
+            if ((Get-Command schtasks.exe | Select-Object -First 1).Source -ine (Join-Path $shimDir 'schtasks.exe')) {
+                throw "Unexpected Task Scheduler test path"
+            }
+            [IO.File]::WriteAllText($schState, '<Task><Settings><Enabled>false</Enabled></Settings></Task>')
+            try {
+                & $testConsole $smokeSafeBin "Import a connection link"
+                if ($LASTEXITCODE) { throw "A foreign task blocked first use" }
+                [IO.File]::WriteAllText($schState, '<incomplete')
+                & $testConsole $smokeSafeBin "Import a connection link" setup
+                if ($LASTEXITCODE) { throw "An unreadable task blocked explicit setup" }
+                if (Select-String -LiteralPath $schLog -SimpleMatch 'argv:/Run') { throw "Unexpected login task start" }
+            } finally {
+                [IO.File]::Delete($schState)
+            }
+        }
         & (Join-Path $PSScriptRoot "test_release_verification.ps1") -Installer $installScript -StageRoot $instRoot
         # Exercise the real Program Files ACL without installing or removing anything there.
         if ($env:ProgramFiles -and (Test-Path -LiteralPath $env:ProgramFiles -PathType Container)) {

@@ -85,12 +85,15 @@ try {
     if ((Test-Path -LiteralPath $lease) -or (Get-ScheduledTask -TaskName $taskName -TaskPath "\").State -eq "Running") {
         throw "Explicitly stopped task was restarted during repair"
     }
-    $env:RDP_BROKER_TEST_LOGIN_OPEN = "1"
-    try {
-        go test -count=1 -run "^TestHostedOpenStoppedLoginTask$" ./internal/winclient
-        if ($LASTEXITCODE) { throw "Automatic activation did not reuse the login task" }
-    } finally {
-        Remove-Item Env:RDP_BROKER_TEST_LOGIN_OPEN -ErrorAction SilentlyContinue
+    $console = Join-Path $dir "console-test.exe"
+    go build -o $console (Join-Path $PSScriptRoot "test_windows_console.go")
+    if ($LASTEXITCODE) { throw "Cannot build Windows console test" }
+    & $console $target "ATTACH"
+    if ($LASTEXITCODE) { throw "Opening the dashboard failed to start the task" }
+    $running = Wait-TestLoginClient $after
+    & $console $target "ATTACH"
+    if ($LASTEXITCODE -or (Wait-TestLoginClient 0) -ne $running) {
+        throw "A second dashboard failed to reuse the running task"
     }
     Write-Host "Running task restored, stopped task preserved, two dashboard opens reused one process"
 } finally {

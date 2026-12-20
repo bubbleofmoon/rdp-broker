@@ -50,6 +50,13 @@ func dashboard(setup bool, signals <-chan os.Signal) (int, error) {
 			if err := d.discover(); err != nil {
 				return 1, err
 			}
+			// A login task can reference a custom link file.
+			// Broken or unrelated registrations must leave setup accessible.
+			if d.current.Mode == "" && !setup {
+				if err := d.discoverLoginTask(); err != nil {
+					notice = cli.SanitizeStartupError(err)
+				}
+			}
 		} else {
 			d.current = profile.Settings{}
 			notice = "Could not load your settings. Check permissions or set up a connection."
@@ -160,8 +167,6 @@ func (d *desktop) discover() error {
 		d.onceLink = env
 	} else if autostart.New(autostart.Options{}).FindExistingLinkFile() != "" {
 		d.current = profile.Settings{Mode: profile.Client, Port: 1080}
-	} else {
-		return d.discoverLoginTask()
 	}
 	return nil
 }

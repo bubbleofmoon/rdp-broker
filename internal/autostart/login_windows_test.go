@@ -66,6 +66,14 @@ func TestLoginTaskResumePreservesRegistration(t *testing.T) {
 		t.Fatal("ran a task on a busy port")
 	}
 	l.Close()
+	current = strings.Replace(valid, "<Enabled>true", "<Enabled>false", 1)
+	if task, err := mgr.LoginTask(ctx); task != nil || !errors.Is(err, autostart.ErrTaskDisabled) {
+		t.Fatal("disabled task must have a distinct result")
+	}
+	current = strings.Replace(current, testTaskSID, "S-1-5-18", 1)
+	if task, err := mgr.LoginTask(ctx); task != nil || !errors.Is(err, autostart.ErrTaskMismatch) {
+		t.Fatal("foreign owner takes precedence over disabled state")
+	}
 	for _, change := range [][2]string{{testTaskSID, "S-1-5-18"}, {"LeastPrivilege", "HighestAvailable"}, {"true", "false"}, {"rdp-broker-background.exe", "different.exe"}, {"-pool", "-unknown"}, {"</Actions>", "<Exec/></Actions>"}, {"-daemon", "-update"}, {"127.0.0.1", "192.0.2.3"}} {
 		current = strings.Replace(valid, change[0], change[1], 1)
 		if t2, err := mgr.LoginTask(ctx); t2 != nil || err == nil {

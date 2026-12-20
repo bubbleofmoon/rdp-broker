@@ -2,7 +2,7 @@ package winclient_test
 
 import (
 	"context"
-	"errors"
+	"encoding/binary"
 	"net"
 	"net/http"
 	"os"
@@ -11,6 +11,7 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+	"unicode/utf16"
 
 	"github.com/bubbleofmoon/rdp-broker/internal/adminapi"
 	"github.com/bubbleofmoon/rdp-broker/internal/autostart"
@@ -64,7 +65,7 @@ func (s *scheduler) Run(ctx context.Context, name string, args ...string) autost
 }
 
 func TestRecoverLoginClient(t *testing.T) {
-	for _, scenario := range []string{"running", "stopped", "different-executable", "different-generation", "stop-rejected", "open-stopped", "not-ready"} {
+	for _, scenario := range []string{"running", "stopped", "disabled", "disabled-foreign", "different-executable", "different-generation", "stop-rejected", "open-stopped", "not-ready"} {
 		t.Run(scenario, func(t *testing.T) {
 			root := testutil.ExecutableDir(t)
 			t.Setenv("APPDATA", root)
@@ -167,13 +168,24 @@ func TestRecoverLoginClient(t *testing.T) {
 				}
 				return
 			}
+			if strings.HasPrefix(scenario, "disabled") {
+				var decoded []uint16
+				for i := 2; i < len(sch.xml); i += 2 {
+					decoded = append(decoded, binary.LittleEndian.Uint16(sch.xml[i:]))
+				}
+				doc := strings.ReplaceAll(string(utf16.Decode(decoded)), "<Enabled>true</Enabled>", "<Enabled>false</Enabled>")
+				if scenario == "disabled-foreign" {
+					doc = strings.Replace(doc, "<UserId>", "<UserId>foreign-", 1)
+				}
+				sch.xml = []byte(doc)
+			}
 			sch.running.Store(scenario != "stopped")
 			h := start()
 			active, err := winclient.Running(t.Context(), mgr)
 			if err != nil {
 				t.Fatal(err)
 			}
-			if scenario == "stopped" || scenario == "different-executable" {
+			if scenario == "stopped" || strings.HasPrefix(scenario, "disabled") || scenario == "different-executable" {
 				if active != nil || sch.runs != 0 || stopped.Load() != 0 {
 					t.Fatal("selected unmanaged process")
 				}
@@ -219,45 +231,5 @@ func TestRecoverLoginClient(t *testing.T) {
 				t.Fatal("missing restored client state")
 			}
 		})
-	}
-}
-
-// This fixture is registered by scripts/test_windows_task_repair.ps1.
-// Ordinary workstation tests use the scheduler double above.
-func TestHostedOpenStoppedLoginTask(t *testing.T) {
-	if os.Getenv("RDP_BROKER_TEST_LOGIN_OPEN") != "1" || os.Getenv("GITHUB_ACTIONS") != "true" || os.Getenv("RUNNER_ENVIRONMENT") != "github-hosted" {
-		t.Skip("requires an isolated, preconfigured Windows runner")
-	}
-	root, err := os.UserCacheDir()
-	if err != nil {
-		t.Fatal(err)
-	}
-	mgr := autostart.New(autostart.Options{ExecPath: filepath.Join(root, "rdp-broker", "rdp-broker.exe")})
-	path, err := adminapi.DefaultStatePath(adminapi.ClientStateFile)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := adminapi.LookupLiveRuntimeState(path); !errors.Is(err, adminapi.ErrNoRuntimeState) {
-		t.Fatal("unexpected running client")
-	}
-	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
-	defer cancel()
-	task, err := mgr.LoginTask(ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if task == nil || task.PoolSize != 13 || task.StreamIdle != "2h" {
-		t.Fatal("expected the hosted fixture registration")
-	}
-	var previous int
-	for range 2 {
-		if err := winclient.Start(ctx, task); err != nil {
-			t.Fatal(err)
-		}
-		st, err := adminapi.LookupLiveRuntimeState(path)
-		if err != nil || st.PID <= 0 || st.SOCKSAddr != task.Address || previous != 0 && previous != st.PID {
-			t.Fatal("dashboard did not reuse the running task")
-		}
-		previous = st.PID
 	}
 }
