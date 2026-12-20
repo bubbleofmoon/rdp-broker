@@ -86,6 +86,9 @@ func TestLoginTaskResumePreservesRegistration(t *testing.T) {
 	if err := os.Remove(link); err != nil {
 		t.Fatal(err)
 	}
+	if current, err := mgr.LoginTask(ctx); current != nil || !errors.Is(err, autostart.ErrLinkRequired) {
+		t.Fatalf("missing file must preserve ErrLinkRequired before restart: %v", err)
+	}
 	if err := task.Start(ctx); err == nil || !errors.Is(err, autostart.ErrLinkRequired) || runs != 1 {
 		t.Fatal("ran with a missing link")
 	}

@@ -18,6 +18,15 @@ const (
 	schema    = "rdp-broker-history-v1"
 )
 
+type Action string
+
+const (
+	Show    Action = "show"
+	Enable  Action = "enable"
+	Disable Action = "disable"
+	Clear   Action = "clear"
+)
+
 type Mode string
 
 const (
@@ -222,7 +231,7 @@ func (r *Recorder) Close() { r.flush(true) }
 
 // Manage is used from a background command or an authenticated admin
 // handler. A clear or disable drains queued writes before returning.
-func (r *Recorder) Manage(action string) (Report, error) {
+func (r *Recorder) Manage(action Action) (Report, error) {
 	if r == nil {
 		return Report{}, ErrUnavailable
 	}
@@ -234,19 +243,19 @@ func (r *Recorder) Manage(action string) (Report, error) {
 		return Report{}, ErrUnavailable
 	}
 	switch action {
-	case "show":
+	case Show:
 		rep := r.report.Validated()
 		r.mu.Unlock()
 		return rep, nil
-	case "enable":
+	case Enable:
 		if !r.report.Enabled {
 			r.report.Enabled = true
 			r.report.Events = []Event{{When: time.Now().UTC(), Kind: Enabled, Mode: r.mode}}
 		}
-	case "disable":
+	case Disable:
 		r.report.Enabled = false
 		r.report.Events = nil
-	case "clear":
+	case Clear:
 		r.report.Events = nil
 	default:
 		r.mu.Unlock()

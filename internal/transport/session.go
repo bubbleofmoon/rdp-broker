@@ -299,7 +299,7 @@ func (c *ClientSession) OpenProxyStream(ctx context.Context, rawAddr []byte) (ne
 // Only the queue before WriteProxyHeader is eligible for early failover.
 // Once a destination is submitted, wait for its status on the original stream.
 func (c *ClientSession) openProxyStream(ctx context.Context, rawAddr []byte, queueLimit time.Duration, timing *setupClock) (net.Conn, error) {
-	timing.enter("open")
+	timing.enter(SetupOpen)
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -380,13 +380,13 @@ func (c *ClientSession) openProxyStream(ctx context.Context, rawAddr []byte, que
 		_ = stream.SetDeadline(deadline)
 	}
 
-	timing.enter("request")
+	timing.enter(SetupRequest)
 	if err := proto.WriteProxyHeader(stream, rawAddr); err != nil {
 		stop()
 		closeStreamBounded()
 		return nil, err
 	}
-	timing.enter("status")
+	timing.enter(SetupStatus)
 	if err := proto.ReadProxyDialStatus(stream); err != nil {
 		stop()
 		closeStreamBounded()
@@ -405,7 +405,7 @@ func (c *ClientSession) openProxyStream(ctx context.Context, rawAddr []byte, que
 		return nil, err
 	}
 	_ = stream.SetDeadline(time.Time{})
-	timing.enter("ready")
+	timing.enter(SetupReady)
 	return stream, nil
 }
 

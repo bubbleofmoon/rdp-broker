@@ -289,7 +289,7 @@ func (t *Tunnel) OpenMeasuredStream(ctx context.Context, rawAddr []byte) (net.Co
 }
 
 func (t *Tunnel) openStream(ctx context.Context, rawAddr []byte, timing *setupClock) (net.Conn, error) {
-	timing.enter("pool")
+	timing.enter(SetupPool)
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -305,7 +305,7 @@ func (t *Tunnel) openStream(ctx context.Context, rawAddr []byte, timing *setupCl
 
 	var avoid *poolSlot
 	for attempt := 0; ; attempt++ {
-		timing.enter("pool")
+		timing.enter(SetupPool)
 		timing.SessionID = 0
 		slot, err := t.acquireSession(opCtx, ctx, attempt == 0 || avoid != nil, avoid)
 		if err != nil {
@@ -324,7 +324,7 @@ func (t *Tunnel) openStream(ctx context.Context, rawAddr []byte, timing *setupCl
 		}
 		t.release(slot)
 		if errors.Is(err, errOpenQueued) && opCtx.Err() == nil {
-			timing.Retry = "queue"
+			timing.Retry = RetryQueue
 			timing.PreviousSessionID = timing.SessionID
 			avoid = slot
 			continue
@@ -335,7 +335,7 @@ func (t *Tunnel) openStream(ctx context.Context, rawAddr []byte, timing *setupCl
 		if errors.Is(err, proto.ErrTargetUnreachable) || opCtx.Err() != nil || !slot.session.IsClosed() || attempt >= min(2, t.poolSize) {
 			return nil, err
 		}
-		timing.Retry = "closed"
+		timing.Retry = RetryClosed
 		timing.PreviousSessionID = timing.SessionID
 	}
 }

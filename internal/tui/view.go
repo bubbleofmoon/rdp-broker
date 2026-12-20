@@ -222,7 +222,7 @@ func streamLabel(id uint64, setup transport.StreamSetup) string {
 		return label
 	}
 	info := setup.Validated()
-	if info.Stage != "pool" && info.Attempts > 0 {
+	if info.Stage != transport.SetupPool && info.Attempts > 0 {
 		label += fmt.Sprintf(" s=%08x", info.SessionID)
 	}
 	label += fmt.Sprintf(" %s %s", info.Stage, formatRTT(info.Elapsed()))

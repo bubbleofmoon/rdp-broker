@@ -166,14 +166,6 @@ func (d *desktop) discover() error {
 	return nil
 }
 
-func (d *desktop) adoptClientAddress(addr string) {
-	if host, port, err := net.SplitHostPort(addr); err == nil && host == "127.0.0.1" {
-		if n, err := strconv.Atoi(port); err == nil && n > 0 && n <= 65535 {
-			d.current.Port = n
-		}
-	}
-}
-
 func (d *desktop) open(session *tui.SetupSession) (int, error) {
 	switch d.current.Mode {
 	case profile.Service:
@@ -194,7 +186,7 @@ func (d *desktop) open(session *tui.SetupSession) (int, error) {
 			return d.openWindowsClient(session)
 		}
 		if st, err := adminapi.LookupLiveRuntimeState(d.clientState); err == nil {
-			d.adoptClientAddress(st.SOCKSAddr)
+			d.current.AdoptClientAddress(st.SOCKSAddr)
 			return clientcmd.Run([]string{"-attach"}, "", d.signals, session), nil
 		} else if !errors.Is(err, adminapi.ErrNoRuntimeState) && !errors.Is(err, adminapi.ErrStaleRuntimeState) {
 			return 1, err

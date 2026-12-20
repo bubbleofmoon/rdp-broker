@@ -10,12 +10,12 @@ import (
 )
 
 type historyController interface {
-	ManageHistory(action string) (history.Report, error)
+	ManageHistory(action history.Action) (history.Report, error)
 }
 
 type historyPanel struct {
 	open, busy, failed bool
-	pending            string
+	pending            history.Action
 	confirm            confirmation
 	report             history.Report
 	back               int
@@ -28,7 +28,7 @@ type historyResult struct {
 	err     error
 }
 
-func (m *Model) requestHistory(action string) tea.Cmd {
+func (m *Model) requestHistory(action history.Action) tea.Cmd {
 	ctrl, ok := m.client.(historyController)
 	if !ok || !m.snap.SupportsHistory {
 		m.setToast(toastError, "Update the client to use diagnostic history.")
@@ -75,7 +75,7 @@ func (m Model) historyKey(k tea.KeyMsg) (tea.Model, tea.Cmd) {
 	}
 	switch k.String() {
 	case "r":
-		cmd := m.requestHistory("show")
+		cmd := m.requestHistory(history.Show)
 		return m, cmd
 	case "up", "pgup":
 		h.back = min(max(0, len(h.report.Events)-1), h.back+1)
@@ -83,14 +83,14 @@ func (m Model) historyKey(k tea.KeyMsg) (tea.Model, tea.Cmd) {
 		h.back = max(0, h.back-1)
 	case "t":
 		if !h.failed {
-			h.pending = "enable"
+			h.pending = history.Enable
 			if h.report.Enabled {
-				h.pending = "disable"
+				h.pending = history.Disable
 			}
 		}
 	case "D":
 		if !h.failed && len(h.report.Events) > 0 {
-			h.pending = "clear"
+			h.pending = history.Clear
 		}
 	}
 	return m, nil
@@ -144,11 +144,11 @@ func (h historyPanel) layout(width, height int) screen {
 	l.add("")
 	if h.pending != "" {
 		switch h.pending {
-		case "enable":
+		case history.Enable:
 			line("Save private diagnostic history on this device? [y/N]")
-		case "disable":
+		case history.Disable:
 			line("Turn off recording and delete saved history? [y/N]")
-		case "clear":
+		case history.Clear:
 			line("Delete all saved events and keep this setting? [y/N]")
 		}
 		l.buttons(width, true, h.confirm.controls("Cancel", "Confirm")...)

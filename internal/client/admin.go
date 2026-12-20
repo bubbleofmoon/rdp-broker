@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/bubbleofmoon/rdp-broker/internal/adminapi"
+	"github.com/bubbleofmoon/rdp-broker/internal/history"
 )
 
 func (c *Client) newAdminHost(socksAddr string) (*adminapi.Host, error) {
@@ -299,7 +300,7 @@ func (c *Client) handleHistory(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req struct {
-		Action string `json:"action"`
+		Action history.Action `json:"action"`
 	}
 	if err := adminapi.DecodeJSONBody(w, r, 256, &req); err != nil {
 		adminapi.WriteError(w, http.StatusBadRequest, "invalid history request")

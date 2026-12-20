@@ -353,10 +353,10 @@ func preflightErrorReport(serverAddr, target, detail, remediation string) client
 	}
 }
 
-func (r *RemoteClient) ManageHistory(action string) (history.Report, error) {
+func (r *RemoteClient) ManageHistory(action history.Action) (history.Report, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), defaultRemoteHTTPTimeout)
 	defer cancel()
 	var rep history.Report
-	err := r.api.DoJSON(ctx, http.MethodPost, "/api/v1/diagnostic-history", map[string]string{"action": action}, &rep)
+	err := r.api.DoJSON(ctx, http.MethodPost, "/api/v1/diagnostic-history", map[string]history.Action{"action": action}, &rep)
 	return rep.Validated(), err
 }

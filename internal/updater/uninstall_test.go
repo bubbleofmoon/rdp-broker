@@ -14,6 +14,8 @@ import (
 	"time"
 
 	"github.com/bubbleofmoon/rdp-broker/internal/e2e/testutil"
+	"github.com/bubbleofmoon/rdp-broker/internal/history"
+	"github.com/bubbleofmoon/rdp-broker/internal/profile"
 	"github.com/bubbleofmoon/rdp-broker/internal/securefile"
 )
 
@@ -180,5 +182,44 @@ func TestUninstallPreservesExternalCacheEntries(t *testing.T) {
 				t.Error("uninstaller removed an unrelated entry")
 			}
 		})
+	}
+}
+
+func TestUninstallRemovesPrivateHistoryAndAbandonedLock(t *testing.T) {
+	root, _ := uninstallFixture(t)
+	home, err := profile.DefaultStore()
+	if err != nil {
+		t.Fatal(err)
+	}
+	rel, err := filepath.Rel(root, home.Dir)
+	if err != nil || !filepath.IsLocal(rel) {
+		t.Fatal("expected private test home")
+	}
+	path := filepath.Join(home.Dir, history.FileName)
+	rec := history.New(history.File(path), history.Foreground)
+	if _, err := rec.Manage(history.Enable); err != nil {
+		t.Fatal(err)
+	}
+	rec.Close()
+	if _, err := securefile.ReadOwnerOnlyFile(path, history.MaxBytes); err != nil {
+		t.Fatal(err)
+	}
+	if err := securefile.WriteOwnerOnlyFile(path+".lock", nil); err != nil {
+		t.Fatal(err)
+	}
+	saved := filepath.Join(root, "separate-exports", history.FileName)
+	if err := securefile.WriteOwnerOnlyFile(saved, []byte("keep")); err != nil {
+		t.Fatal(err)
+	}
+	if err := runInstallerUninstall(t, root); err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range []string{path, path + ".lock", home.Dir} {
+		if _, err := os.Lstat(p); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("history residue %q: %v", p, err)
+		}
+	}
+	if data, err := os.ReadFile(saved); err != nil || string(data) != "keep" {
+		t.Fatal("uninstall touched external files")
 	}
 }

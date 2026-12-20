@@ -51,6 +51,8 @@ try {
     & $exe -windows-admin remove $identity.User.Value
     if ($LASTEXITCODE -ne 0) { throw "Windows service removal failed" }
 }
+# The service history is a protected value in the Runtime subkey.
+if (Test-Path -LiteralPath (Join-Path $key "Runtime")) { throw "Service history store survived removal" }
 if ((Test-Path -LiteralPath $dir) -or (Test-Path -LiteralPath $key) -or (Get-Service -Name rdp-broker -ErrorAction SilentlyContinue)) {
     throw "Service removal left files, registration or protected data"
 }

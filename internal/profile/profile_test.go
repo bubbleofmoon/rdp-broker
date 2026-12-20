@@ -70,3 +70,22 @@ func TestProfileEndpointValidation(t *testing.T) {
 		}
 	}
 }
+
+func TestAdoptClientAddress(t *testing.T) {
+	for _, addr := range []string{"192.0.2.4:1111", "127.0.0.1:65536", "127.0.0.1:0", "bad", "127.0.0.1:3091"} {
+		cfg := profile.Settings{Mode: profile.Client, Port: 1080}
+		cfg.AdoptClientAddress(addr)
+		expected := 1080
+		if addr == "127.0.0.1:3091" {
+			expected = 3091
+		}
+		if cfg.Port != expected {
+			t.Errorf("%q: port %d", addr, cfg.Port)
+		}
+	}
+	srv := profile.Settings{Mode: profile.Server, Port: 3389}
+	srv.AdoptClientAddress("127.0.0.1:3091")
+	if srv.Port != 3389 {
+		t.Fatal("changed server address")
+	}
+}

@@ -37,7 +37,7 @@ func platformCommand(args []string, signals <-chan os.Signal) (int, bool, error)
 		ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
 		defer cancel()
 		result, err := winclient.InstallerTask(ctx, args[1], args[2])
-		if result != "" {
+		if err == nil && result != "" {
 			fmt.Println(result)
 		}
 		return 0, true, err
@@ -174,7 +174,7 @@ func (d *desktop) openWindowsClient(session *tui.SetupSession) (int, error) {
 	if err := remote.Sync(ctx); err != nil {
 		return 1, errors.New(remote.LogStore().Redactor().SanitizeError(err))
 	}
-	d.adoptClientAddress(remote.Snapshot().SOCKSAddr)
+	d.current.AdoptClientAddress(remote.Snapshot().SOCKSAddr)
 	return 0, tui.Run(ctx, remote, tui.Options{Unified: true, Settings: session, ServiceUpdate: true, Updater: newWindowsUpdater(), Version: version.Version})
 }
 
@@ -196,7 +196,7 @@ func (d *desktop) offerLoginTask(session *tui.SetupSession) (int, bool, error) {
 		}
 		return 1, true, err
 	}
-	d.adoptClientAddress(task.Address)
+	d.current.AdoptClientAddress(task.Address)
 	result, err := tui.RunSetup(ctx, tui.SetupOptions{LoginAddress: task.Address})
 	if err != nil {
 		return 1, true, err
@@ -229,7 +229,7 @@ func (d *desktop) discoverLoginTask() error {
 	}
 	if task != nil {
 		d.current = profile.Settings{Mode: profile.Client, Port: 1080, PoolSize: task.PoolSize, StreamIdle: task.StreamIdle}
-		d.adoptClientAddress(task.Address)
+		d.current.AdoptClientAddress(task.Address)
 	}
 	return nil
 }

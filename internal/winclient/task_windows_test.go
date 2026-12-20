@@ -63,7 +63,7 @@ func (s *scheduler) Run(ctx context.Context, name string, args ...string) autost
 }
 
 func TestRecoverLoginClient(t *testing.T) {
-	for _, scenario := range []string{"running", "stopped", "different-executable", "different-generation", "not-ready"} {
+	for _, scenario := range []string{"running", "stopped", "different-executable", "different-generation", "stop-rejected", "not-ready"} {
 		t.Run(scenario, func(t *testing.T) {
 			root := testutil.ExecutableDir(t)
 			t.Setenv("APPDATA", root)
@@ -121,6 +121,10 @@ func TestRecoverLoginClient(t *testing.T) {
 							adminapi.WriteJSON(w, 200, map[string]string{"socks_addr": listen})
 						})
 						m.HandleFunc("/api/v1/shutdown", func(w http.ResponseWriter, r *http.Request) {
+							if scenario == "stop-rejected" {
+								adminapi.WriteError(w, http.StatusConflict, "busy")
+								return
+							}
 							stopped.Add(1)
 							adminapi.WriteJSON(w, 200, struct{}{})
 							go func() { local.Close(); sch.running.Store(false); _ = h.Close() }()
@@ -149,6 +153,16 @@ func TestRecoverLoginClient(t *testing.T) {
 			}
 			if active == nil {
 				t.Fatal("missing running login task")
+			}
+			if scenario == "stop-rejected" {
+				digest, err := active.PauseForInstall(t.Context())
+				if err == nil || digest != "" || sch.runs != 0 || stopped.Load() != 0 {
+					t.Fatal("failed prepare allowed an unintended start")
+				}
+				if _, err := adminapi.LookupLiveRuntimeState(path); err != nil {
+					t.Fatal("original client lost after failed prepare")
+				}
+				return
 			}
 			if scenario == "different-generation" {
 				_ = h.Close()

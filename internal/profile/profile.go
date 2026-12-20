@@ -50,6 +50,21 @@ func (s Settings) Address() string {
 	return net.JoinHostPort(host, strconv.Itoa(s.Port))
 }
 
+// AdoptClientAddress preserves a live loopback port when the user edits
+// an unrelated setting or opens a pre-profile Windows registration.
+func (s *Settings) AdoptClientAddress(addr string) {
+	if s.Mode != Client {
+		return
+	}
+	host, port, err := net.SplitHostPort(addr)
+	if err != nil || host != "127.0.0.1" {
+		return
+	}
+	if n, err := strconv.Atoi(port); err == nil && n > 0 && n <= 65535 {
+		s.Port = n
+	}
+}
+
 func (s Settings) Validate() error {
 	if _, err := s.StreamIdle.Duration(); err != nil {
 		return err

@@ -1864,10 +1864,11 @@ try {
         if ((-not $sameApp -or -not $sameLauncher -or $refreshService) -and (Test-Path -LiteralPath $installMarker -PathType Leaf) -and
             $launcherVersion -cnotmatch '^v0\.(?:[0-5]\.|6\.[0-3]$)') {
             Write-Host "[rdp-broker] Checking the existing background client. A running client may briefly reconnect."
-            $priorClient = & $tmpExe -windows-installer-task $targetExe prepare
-            if ($LASTEXITCODE -ne 0 -or $priorClient -isnot [string] -or $priorClient -cnotmatch '^(inactive|service|[a-f0-9]{64})\z') {
-                throw "Could not verify the current background client. Check its dashboard before retrying."
+            $prepared = & $tmpExe -windows-installer-task $targetExe prepare
+            if ($LASTEXITCODE -ne 0 -or $prepared -isnot [string] -or $prepared -cnotmatch '^(inactive|service|[a-f0-9]{64})\z') {
+                throw "Could not prepare the current background client. Check its dashboard before retrying."
             }
+            $priorClient = $prepared
         }
     }
 

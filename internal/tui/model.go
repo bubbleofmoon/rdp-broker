@@ -6,8 +6,6 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
-	"net"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -15,6 +13,7 @@ import (
 	tea "github.com/charmbracelet/bubbletea"
 
 	"github.com/bubbleofmoon/rdp-broker/internal/client"
+	"github.com/bubbleofmoon/rdp-broker/internal/history"
 	"github.com/bubbleofmoon/rdp-broker/internal/obs"
 	"github.com/bubbleofmoon/rdp-broker/internal/profile"
 	"github.com/bubbleofmoon/rdp-broker/internal/updater"
@@ -573,11 +572,7 @@ func (m Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			// An attached daemon may have been started with command-line
 			// overrides. Keep them when the user edits an unrelated field.
 			if o.Current.Mode == profile.Client && m.snap.PoolSize > 0 {
-				if host, port, err := net.SplitHostPort(m.snap.SOCKSAddr); err == nil && host == "127.0.0.1" {
-					if n, err := strconv.Atoi(port); err == nil && n > 0 && n <= 65535 {
-						o.Current.Port = n
-					}
-				}
+				o.Current.AdoptClientAddress(m.snap.SOCKSAddr)
 				o.Current.PoolSize = m.snap.PoolSize
 				o.Current.StreamIdle = m.snap.StreamIdle
 			}
@@ -721,7 +716,7 @@ func (m Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		}
 
 	case "h":
-		cmd := m.requestHistory("show")
+		cmd := m.requestHistory(history.Show)
 		return m, cmd
 	case "e":
 		c := m.client

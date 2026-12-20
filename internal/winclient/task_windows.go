@@ -188,6 +188,16 @@ func (r *RunningTask) Restart() error {
 	return Start(ctx, r.task)
 }
 
+// PauseForInstall returns the exact registration digest only after a
+// successful, verified stop. Failed preparation must not authorize a
+// later automatic start from the installer's cleanup path.
+func (r *RunningTask) PauseForInstall(ctx context.Context) (string, error) {
+	if err := r.pause(ctx); err != nil {
+		return "", err
+	}
+	return r.task.Fingerprint, nil
+}
+
 // InstallerTask is called by the already verified, version-checked installer
 // image. Only the matching running task can return a registration digest.
 // No task contents, link or management credentials leave this process.
@@ -219,7 +229,7 @@ func InstallerTask(ctx context.Context, exe, action string) (string, error) {
 		if running == nil {
 			return "inactive", nil
 		}
-		return running.task.Fingerprint, running.pause(ctx)
+		return running.PauseForInstall(ctx)
 	}
 	task, err := mgr.LoginTask(ctx)
 	if err != nil {

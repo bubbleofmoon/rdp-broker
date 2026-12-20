@@ -242,6 +242,6 @@ func WriteDiagnosticBundleFile(path string, bundle DiagnosticBundle) (string, er
 }
 
 // ManageHistory accepts only the four local history actions.
-func (c *Client) ManageHistory(action string) (history.Report, error) {
+func (c *Client) ManageHistory(action history.Action) (history.Report, error) {
 	return c.history.Manage(action)
 }
