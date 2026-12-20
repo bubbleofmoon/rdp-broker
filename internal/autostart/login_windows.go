@@ -9,6 +9,7 @@ import (
 	"flag"
 	"io"
 	"os/exec"
+	"os/user"
 	"path/filepath"
 	"strings"
 
@@ -56,6 +57,21 @@ type scheduledTask struct {
 			Arguments string
 		} `xml:",any"`
 	}
+}
+
+// Task Scheduler sometimes exports the logon trigger as DOMAIN\user
+// while retaining the principal SID. Compare with the process owner's
+// qualified name, never resolve a name supplied by an unrelated task.
+func matchesLogonUser(trigger, sid string) bool {
+	if trigger == sid {
+		return true
+	}
+	current, err := user.Current()
+	if err != nil || current.Uid != sid {
+		return false
+	}
+	domain, name, _ := strings.Cut(current.Username, "\\")
+	return domain != "" && name != "" && strings.EqualFold(trigger, current.Username)
 }
 
 // LoginTask returns nil for a missing registration. A task
@@ -108,7 +124,7 @@ func (m *Manager) LoginTask(ctx context.Context) (*LoginTask, error) {
 	if err != nil {
 		return nil, err
 	}
-	if len(task.Logons) != 1 || task.Logons[0].User != sid {
+	if len(task.Logons) != 1 || !matchesLogonUser(task.Logons[0].User, sid) {
 		return nil, ErrTaskMismatch
 	}
 	p := task.Principals[0]

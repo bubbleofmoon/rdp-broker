@@ -68,4 +68,7 @@ func TestWindowsTaskRegistration(t *testing.T) {
 	if status, err := manager.Status(t.Context()); err != nil || !status.Enabled {
 		t.Fatalf("scheduled task is not enabled: %+v %v", status, err)
 	}
+	if task, err := manager.LoginTask(t.Context()); err != nil || task == nil {
+		t.Fatalf("cannot recognize the scheduler's exported registration: %v", err)
+	}
 }

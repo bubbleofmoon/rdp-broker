@@ -62,10 +62,10 @@ try {
     $trigger = $registered.Task.Triggers.LogonTrigger
     $action = $registered.Task.Actions.Exec
     $expected = Join-Path $install "rdp-broker-background.exe"
-    Write-Host ("Task identity check: ownerSID={0}, ownerName={1}, triggerSID={2}, triggerName={3}, interactive={4}, leastPrivilege={5}, launcher={6}" -f
+    Write-Host ("Task identity check: ownerSID={0}, ownerName={1}, triggerSID={2}, triggerName={3}, interactive={4}, defaultOrLeastPrivilege={5}, launcher={6}" -f
         ($owner.UserId -eq $identity.User.Value), ($owner.UserId -eq $identity.Name),
         ($trigger.UserId -eq $identity.User.Value), ($trigger.UserId -eq $identity.Name),
-        ($owner.LogonType -eq "InteractiveToken"), ($owner.RunLevel -eq "LeastPrivilege"), ($action.Command -eq $expected))
+        ($owner.LogonType -eq "InteractiveToken"), (-not $owner.RunLevel -or $owner.RunLevel -eq "LeastPrivilege"), ($action.Command -eq $expected))
     # Block replacement of the main image after the launcher has changed.
     # The old pair and the original running task must be restored.
     $blocked = $false

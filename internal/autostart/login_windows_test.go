@@ -7,6 +7,7 @@ import (
 	"net"
 	"os"
 	"os/exec"
+	"os/user"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -75,6 +76,44 @@ func TestLoginTaskResumePreservesRegistration(t *testing.T) {
 			t.Fatalf("expected a task mismatch, got %v", err)
 		}
 	}
+	t.Run("native trigger account", func(t *testing.T) {
+		u, err := user.Current()
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, account, ok := strings.Cut(u.Username, "\\")
+		if !ok || account == "" {
+			t.Fatal("expected a qualified Windows account")
+		}
+		windowsManager := autostart.New(autostart.Options{Runner: runner, ExecPath: exe})
+		defer func() { current = valid }()
+		// Exported XML can omit the default run level and spell the trigger
+		// as DOMAIN\user while retaining the principal SID.
+		export := strings.Replace(valid, "<RunLevel>LeastPrivilege</RunLevel>", "", 1)
+		for _, tc := range []struct {
+			label, trigger, principal string
+			match                     bool
+		}{
+			{"qualified", u.Username, u.Uid, true},
+			{"bare name", account, u.Uid, false},
+			{"other domain", "other-" + u.Username, u.Uid, false},
+			{"other name", u.Username + "-other", u.Uid, false},
+			{"any login", "", u.Uid, false},
+			{"foreign principal", u.Username, testTaskSID, false},
+			{"named principal", u.Username, u.Username, false},
+		} {
+			current = strings.Replace(export, testTaskSID, escape(tc.trigger), 1)
+			current = strings.Replace(current, testTaskSID, escape(tc.principal), 1)
+			got, err := windowsManager.LoginTask(ctx)
+			if tc.match {
+				if err != nil || got == nil || got.Application != task.Application {
+					t.Errorf("%s trigger did not recover the registered app: %v", tc.label, err)
+				}
+			} else if got != nil || !errors.Is(err, autostart.ErrTaskMismatch) {
+				t.Errorf("accepted %s", tc.label)
+			}
+		}
+	})
 	t.Run("8.3 registration", func(t *testing.T) {
 		ptr, err := windows.UTF16PtrFromString(dir)
 		if err != nil {
