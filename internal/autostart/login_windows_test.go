@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -30,16 +31,17 @@ func TestLoginTaskResumePreservesRegistration(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer l.Close()
-	var cmd strings.Builder
-	if err := xml.EscapeText(&cmd, []byte(launcher)); err != nil {
-		t.Fatal(err)
+	escape := func(value string) string {
+		t.Helper()
+		var b strings.Builder
+		if err := xml.EscapeText(&b, []byte(value)); err != nil {
+			t.Fatal(err)
+		}
+		return b.String()
 	}
 	args := windows.ComposeCommandLine([]string{"-daemon", "-link-file", link, "-socks", l.Addr().String(), "-pool", "13", "-stream-idle", "2h"})
-	var escaped strings.Builder
-	if err := xml.EscapeText(&escaped, []byte(args)); err != nil {
-		t.Fatal(err)
-	}
-	valid := "<?xml version=\"1.0\" encoding=\"UTF-16\"?><Task><Triggers><LogonTrigger><UserId>" + testTaskSID + "</UserId></LogonTrigger></Triggers><Principals><Principal><UserId>" + testTaskSID + "</UserId><LogonType>InteractiveToken</LogonType><RunLevel>LeastPrivilege</RunLevel></Principal></Principals><Settings><Enabled>true</Enabled></Settings><Actions><Exec><Command>" + cmd.String() + "</Command><Arguments>" + escaped.String() + "</Arguments></Exec></Actions></Task>"
+	command := escape(launcher)
+	valid := "<?xml version=\"1.0\" encoding=\"UTF-16\"?><Task><Triggers><LogonTrigger><UserId>" + testTaskSID + "</UserId></LogonTrigger></Triggers><Principals><Principal><UserId>" + testTaskSID + "</UserId><LogonType>InteractiveToken</LogonType><RunLevel>LeastPrivilege</RunLevel></Principal></Principals><Settings><Enabled>true</Enabled></Settings><Actions><Exec><Command>" + command + "</Command><Arguments>" + escape(args) + "</Arguments></Exec></Actions></Task>"
 	current := valid
 	runs := 0
 	runner := &fakeRunner{handler: func(name string, args []string) autostart.CommandResult {
@@ -62,40 +64,62 @@ func TestLoginTaskResumePreservesRegistration(t *testing.T) {
 	if err != nil || task == nil || task.PoolSize != 13 || task.StreamIdle != "2h" || task.Address != l.Addr().String() || task.LinkFile != link {
 		t.Fatalf("did not recognize saved task: %v", err)
 	}
-	// Task Scheduler can store an 8.3 spelling of the same checked
-	// directory. Exercise that boundary even when TEMP is already long.
-	ptr, err := windows.UTF16PtrFromString(dir)
-	if err != nil {
-		t.Fatal(err)
+	withCommand := func(path string) string {
+		return strings.Replace(valid, command, escape(path), 1)
 	}
-	buf := make([]uint16, 32768)
-	n, err := windows.GetShortPathName(ptr, &buf[0], uint32(len(buf)))
-	if err != nil || n == 0 || int(n) >= len(buf) {
-		t.Fatalf("short path: %v", err)
+	reject := func(t *testing.T, path string) {
+		t.Helper()
+		current = withCommand(path)
+		defer func() { current = valid }()
+		if found, err := mgr.LoginTask(ctx); found != nil || !errors.Is(err, autostart.ErrTaskMismatch) {
+			t.Fatalf("expected a task mismatch, got %v", err)
+		}
 	}
-	shortDir := windows.UTF16ToString(buf[:n])
-	if !strings.EqualFold(shortDir, dir) {
-		var alt strings.Builder
-		if err := xml.EscapeText(&alt, []byte(filepath.Join(shortDir, filepath.Base(launcher)))); err != nil {
+	t.Run("8.3 registration", func(t *testing.T) {
+		ptr, err := windows.UTF16PtrFromString(dir)
+		if err != nil {
 			t.Fatal(err)
 		}
-		current = strings.Replace(valid, cmd.String(), alt.String(), 1)
+		buf := make([]uint16, 32768)
+		n, err := windows.GetShortPathName(ptr, &buf[0], uint32(len(buf)))
+		if err != nil || n == 0 || int(n) >= len(buf) {
+			t.Fatalf("short path: %v", err)
+		}
+		shortDir := windows.UTF16ToString(buf[:n])
+		if strings.EqualFold(shortDir, dir) {
+			t.Skip("no 8.3 alias on this volume")
+		}
+		current = withCommand(filepath.Join(shortDir, filepath.Base(launcher)))
+		defer func() { current = valid }()
 		same, err := mgr.LoginTask(ctx)
 		if err != nil || same == nil || same.Application != task.Application {
 			t.Fatalf("8.3 registration did not match: %v", err)
 		}
-		current = valid
-	}
-	other := writeTestExecutable(t, filepath.Join(root, "Other App", filepath.Base(launcher)))
-	var foreign strings.Builder
-	if err := xml.EscapeText(&foreign, []byte(other)); err != nil {
-		t.Fatal(err)
-	}
-	current = strings.Replace(valid, cmd.String(), foreign.String(), 1)
-	if found, err := mgr.LoginTask(ctx); found != nil || !errors.Is(err, autostart.ErrTaskMismatch) {
-		t.Fatal("accepted a same-name launcher in a different directory")
-	}
-	current = valid
+	})
+	t.Run("other installation", func(t *testing.T) {
+		reject(t, writeTestExecutable(t, filepath.Join(root, "Other App", filepath.Base(launcher))))
+	})
+	t.Run("directory instead of executable", func(t *testing.T) {
+		reject(t, dir)
+	})
+	t.Run("junction to installation", func(t *testing.T) {
+		makeJunction := exec.Command("cmd.exe", "/d", "/c", "mklink", "/J", "linked", "Client App")
+		makeJunction.Dir = root
+		if err := makeJunction.Run(); err != nil {
+			t.Fatalf("create test junction: %v", err)
+		}
+		reject(t, filepath.Join(root, "linked", filepath.Base(launcher)))
+		reject(t, filepath.Join(root, "linked"))
+	})
+	t.Run("symlink to launcher", func(t *testing.T) {
+		alias := filepath.Join(dir, "linked.exe")
+		if err := os.Symlink(launcher, alias); errors.Is(err, windows.ERROR_PRIVILEGE_NOT_HELD) {
+			t.Skip("this Windows account cannot create symlinks")
+		} else if err != nil {
+			t.Fatal(err)
+		}
+		reject(t, alias)
+	})
 	if err := task.Start(ctx); err == nil || runs != 0 {
 		t.Fatal("ran a task on a busy port")
 	}

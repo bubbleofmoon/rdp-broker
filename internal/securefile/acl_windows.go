@@ -310,6 +310,28 @@ func ValidateRegistrationDir(dir string) (string, error) {
 	return walkWinDirChain(dir, false, nil)
 }
 
+// ValidateExecutablePathNoFollow checks the original registration directory
+// and rejects reparse points, including at the leaf. Resolve any 8.3 names
+// through the same open file whose ownership and permissions we checked.
+func ValidateExecutablePathNoFollow(path string) (string, error) {
+	dir, _, err := splitRawPath(path)
+	if err != nil {
+		return "", err
+	}
+	if _, err := ValidateRegistrationDir(dir); err != nil {
+		return "", err
+	}
+	h, _, winPath, err := openRegularFileNoReparse(path, windows.READ_CONTROL, "inspect")
+	if err != nil {
+		return "", err
+	}
+	defer windows.CloseHandle(h)
+	if err := verifySafeExistingFileACL(h, path, winPath); err != nil {
+		return "", err
+	}
+	return normalizedHandlePath(h)
+}
+
 func createProtectedOwnerOnlyWinDir(path string) error {
 	winPath, err := ToWinLongPath(path)
 	if err != nil {
@@ -1285,5 +1307,9 @@ func validateSafeTargetFileOS(path string) error {
 		return err
 	}
 	defer windows.CloseHandle(h)
+	return verifySafeExistingFileACL(h, path, winPath)
+}
+
+func verifySafeExistingFileACL(h windows.Handle, path, winPath string) error {
 	return verifySafeExistingObjectACL(h, path, stripWinExtendedPrefix(winPath), "target file", true, true, false, nil)
 }

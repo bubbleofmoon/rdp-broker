@@ -21,7 +21,7 @@ foreach ($item in @(@{ Path=$exe; Subsystem=3 },@{ Path=$launcher; Subsystem=2 }
     if ([BitConverter]::ToUInt16($bytes,$pe + 24 + 68) -ne $item.Subsystem) { throw "Unexpected executable subsystem: $($item.Path)" }
 }
 $env:RDP_BROKER_TEST_SCHTASKS = "1"
-go test -count=1 -run "^TestWindowsTaskRegistration$" ./internal/autostart
+go test -count=1 -v -run "^Test(WindowsTaskRegistration|LoginTaskResumePreservesRegistration)$" ./internal/autostart
 if ($LASTEXITCODE -ne 0) { throw "Windows task import failed" }
 & (Join-Path $PSScriptRoot "test_windows_task_repair.ps1")
 if ($LASTEXITCODE -ne 0) { throw "Windows login task repair failed" }

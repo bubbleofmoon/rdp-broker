@@ -251,6 +251,9 @@ func TestExecutablePathRejectsReplaceableTempAncestor(t *testing.T) {
 	if _, err := ValidateExecutablePath(exe); !errors.Is(err, ErrInsecurePermissions) {
 		t.Fatalf("protected executable under replaceable ancestor: %v", err)
 	}
+	if _, err := ValidateExecutablePathNoFollow(exe); !errors.Is(err, ErrInsecurePermissions) {
+		t.Fatalf("registered executable under replaceable ancestor: %v", err)
+	}
 }
 
 func TestCanonicalTempMatchingHandles83ShortAliases(t *testing.T) {

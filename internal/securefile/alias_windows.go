@@ -35,7 +35,10 @@ func finalPathByHandle(cur string) (string, error) {
 		return "", &os.PathError{Op: "open", Path: cur, Err: err}
 	}
 	defer windows.CloseHandle(h)
+	return normalizedHandlePath(h)
+}
 
+func normalizedHandlePath(h windows.Handle) (string, error) {
 	const winFileNameNormalized = 0x0 // FILE_NAME_NORMALIZED
 	buf := make([]uint16, 260)
 	for {

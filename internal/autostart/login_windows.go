@@ -131,16 +131,9 @@ func (m *Manager) LoginTask(ctx context.Context) (*LoginTask, error) {
 		!strings.EqualFold(filepath.VolumeName(a.Command), filepath.VolumeName(exe)) {
 		return nil, ErrTaskMismatch
 	}
-	// The scheduler can return an 8.3 alias even when the installed
-	// application resolves to its long path. Validate the original chain
-	// and reject leaf reparse points before comparing resolved images.
-	if _, err := securefile.ValidateRegistrationDir(filepath.Dir(a.Command)); err != nil {
-		return nil, ErrTaskMismatch
-	}
-	if err := securefile.ValidateSafeTargetFile(a.Command); err != nil {
-		return nil, err
-	}
-	command, err := securefile.ValidateExecutablePath(a.Command)
+	// Compare only checked executables, including 8.3 spellings returned
+	// by Task Scheduler. An invalid action cannot establish ownership.
+	command, err := securefile.ValidateExecutablePathNoFollow(a.Command)
 	if err != nil || (!strings.EqualFold(command, launcher) && !strings.EqualFold(command, exe)) {
 		return nil, ErrTaskMismatch
 	}
