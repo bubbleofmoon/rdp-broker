@@ -96,7 +96,8 @@ func TestLoginTaskResumePreservesRegistration(t *testing.T) {
 			match                     bool
 		}{
 			{"qualified", u.Username, u.Uid, true},
-			{"case variant", strings.ToUpper(u.Username), u.Uid, true},
+			{"uppercase", strings.ToUpper(u.Username), u.Uid, true},
+			{"lowercase", strings.ToLower(u.Username), u.Uid, true},
 			{"bare name", account, u.Uid, false},
 			{"other domain", "other-" + u.Username, u.Uid, false},
 			{"other name", u.Username + "-other", u.Uid, false},
