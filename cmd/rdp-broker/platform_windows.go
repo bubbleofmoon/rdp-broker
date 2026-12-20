@@ -5,14 +5,12 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"strconv"
 	"strings"
 	"time"
 
 	"github.com/bubbleofmoon/rdp-broker/internal/adminapi"
 	"github.com/bubbleofmoon/rdp-broker/internal/autostart"
 	"github.com/bubbleofmoon/rdp-broker/internal/cli"
-	"github.com/bubbleofmoon/rdp-broker/internal/client"
 	"github.com/bubbleofmoon/rdp-broker/internal/clientcmd"
 	"github.com/bubbleofmoon/rdp-broker/internal/profile"
 	"github.com/bubbleofmoon/rdp-broker/internal/releaseverify"
@@ -178,44 +176,29 @@ func (d *desktop) openWindowsClient(session *tui.SetupSession) (int, error) {
 	return 0, tui.Run(ctx, remote, tui.Options{Unified: true, Settings: session, ServiceUpdate: true, Updater: newWindowsUpdater(), Version: version.Version})
 }
 
-func (d *desktop) offerLoginTask(session *tui.SetupSession) (int, bool, error) {
+// A normal dashboard open is an explicit request to use the registered
+// client. Never fall back to a foreground listener after a failed start.
+func (d *desktop) startLoginTask() (bool, error) {
 	ctx, cancel := cli.SignalContext(d.signals)
 	defer cancel()
 	lookup, stop := context.WithTimeout(ctx, 5*time.Second)
 	task, err := autostart.New(autostart.Options{}).LoginTask(lookup)
 	stop()
 	if err != nil {
-		return 1, true, err
+		return false, fmt.Errorf("cannot open your login task: %w", err)
 	}
 	if task == nil {
-		return 0, false, nil
-	}
-	if err := client.CheckLocalPort(task.Address); err != nil {
-		if live, _ := liveState(d.clientState); live {
-			return clientcmd.Run([]string{"-attach"}, "", d.signals, session), true, nil
-		}
-		return 1, true, err
+		return false, nil
 	}
 	d.current.AdoptClientAddress(task.Address)
-	result, err := tui.RunSetup(ctx, tui.SetupOptions{LoginAddress: task.Address})
+	fmt.Println("Starting the registered login task and attaching to the client…")
+	start, finish := context.WithTimeout(ctx, 20*time.Second)
+	err = winclient.Start(start, task)
+	finish()
 	if err != nil {
-		return 1, true, err
+		return false, fmt.Errorf("login task failed to start: %w", err)
 	}
-	switch result.Action {
-	case tui.ResumeLoginTask:
-		start, stop := context.WithTimeout(ctx, 20*time.Second)
-		err := winclient.Start(start, task)
-		stop()
-		if err != nil {
-			return 1, true, err
-		}
-		return clientcmd.Run([]string{"-attach"}, "", d.signals, session), true, nil
-	case tui.ForegroundOnce:
-		args := []string{"-link-file", task.LinkFile, "-socks", task.Address, "-pool", strconv.Itoa(task.PoolSize), "-stream-idle", task.StreamIdle.String()}
-		return clientcmd.Run(args, "", d.signals, session), true, nil
-	default:
-		return 0, true, nil
-	}
+	return true, nil
 }
 
 // Registrations created by older installers may use a custom link path

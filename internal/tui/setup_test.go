@@ -222,29 +222,6 @@ func TestBBRShowsEffectiveStateAndActionableFallback(t *testing.T) {
 	}
 }
 
-func TestStoppedLoginTaskChoice(t *testing.T) {
-	opts := SetupOptions{LoginAddress: "127.0.0.1:3180"}
-	m := newSetup(opts)
-	if !strings.Contains(m.View(), "login task is stopped") || !strings.Contains(m.View(), "3180") {
-		t.Fatal("missing stopped-task notice")
-	}
-	enter := tea.KeyMsg{Type: tea.KeyEnter}
-	for _, tc := range []struct {
-		keys   []tea.KeyMsg
-		action SetupAction
-	}{
-		{[]tea.KeyMsg{enter}, ResumeLoginTask},
-		{[]tea.KeyMsg{{Type: tea.KeyDown}, enter}, ForegroundOnce},
-		{[]tea.KeyMsg{{Type: tea.KeyEsc}}, OpenProfile},
-		{[]tea.KeyMsg{{Type: tea.KeyRunes, Runes: []rune("1"), Paste: true}}, OpenProfile},
-	} {
-		got := setupKeys(t, opts, tc.keys...)
-		if got.result.Action != tc.action || got.result.Save || got.result.Link != "" {
-			t.Fatal("choice changed settings or selected an unexpected action")
-		}
-	}
-}
-
 func TestClientRuntimeBadges(t *testing.T) {
 	snap := client.ClientStatusSnapshot{State: client.StateConnected}
 	for _, tc := range []struct {
@@ -261,13 +238,5 @@ func TestClientRuntimeBadges(t *testing.T) {
 		if !strings.Contains(view, tc.badge) {
 			t.Fatalf("missing %s", tc.badge)
 		}
-	}
-}
-
-func TestLoginTaskChoiceFromMouse(t *testing.T) {
-	m := newSetup(SetupOptions{LoginAddress: "127.0.0.1:3456"})
-	next, cmd := m.Update(pointAt(t, m, "Use the foreground once", tea.MouseButtonLeft))
-	if cmd == nil || next.(setupModel).result.Action != ForegroundOnce {
-		t.Fatal("wrong login choice")
 	}
 }

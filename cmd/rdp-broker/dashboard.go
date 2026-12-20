@@ -192,8 +192,10 @@ func (d *desktop) open(session *tui.SetupSession) (int, error) {
 			return 1, err
 		}
 		if d.onceLink == "" && runtime.GOOS == "windows" {
-			if code, handled, err := d.offerLoginTask(session); handled {
-				return code, err
+			if started, err := d.startLoginTask(); err != nil {
+				return 1, err
+			} else if started {
+				return clientcmd.Run([]string{"-attach"}, "", d.signals, session), nil
 			}
 		}
 		if err := client.CheckLocalPort(d.current.Address()); err != nil {

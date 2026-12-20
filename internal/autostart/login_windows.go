@@ -31,6 +31,8 @@ type LoginTask struct {
 	owner       *Manager
 }
 
+var ErrTaskMismatch = errors.New("login task does not match this installation or user, check Task Scheduler")
+
 type scheduledTask struct {
 	XMLName  xml.Name `xml:"Task"`
 	Enabled  *bool    `xml:"Settings>Enabled"`
@@ -53,7 +55,7 @@ type scheduledTask struct {
 	}
 }
 
-// LoginTask returns nil for a missing, disabled or unrelated task. A task
+// LoginTask returns nil for a missing registration. A task
 // name alone is never sufficient authority to start it during an update.
 func (m *Manager) LoginTask(ctx context.Context) (*LoginTask, error) {
 	b, ok := m.backend.(*schtasksBackend)
@@ -68,7 +70,17 @@ func (m *Manager) LoginTask(ctx context.Context) (*LoginTask, error) {
 		return nil, errors.New("Task Scheduler unavailable")
 	}
 	if result.Err != nil || result.ExitCode != 0 {
-		return nil, nil
+		// schtasks uses the same localized, nonzero result for a missing
+		// task and for access or service failures. Never assume a free
+		// foreground profile on a failed lookup.
+		state, err := b.taskState(ctx)
+		if err != nil {
+			return nil, err
+		}
+		if state == taskMissing {
+			return nil, nil
+		}
+		return nil, errors.New("cannot verify the login task, check Task Scheduler and retry")
 	}
 	if len(result.Output) > 256<<10 {
 		return nil, errors.New("oversized login task")
@@ -86,34 +98,37 @@ func (m *Manager) LoginTask(ctx context.Context) (*LoginTask, error) {
 	if err := decoder.Decode(&task); err != nil {
 		return nil, errors.New("cannot read Windows login task")
 	}
-	if task.Enabled != nil && !*task.Enabled || task.OnDemand != nil && !*task.OnDemand || len(task.Principals) != 1 || len(task.Actions.Items) != 1 {
-		return nil, nil
+	if task.Enabled != nil && !*task.Enabled || task.OnDemand != nil && !*task.OnDemand {
+		return nil, errors.New("login task disabled, review its settings in Task Scheduler")
+	}
+	if len(task.Principals) != 1 || len(task.Actions.Items) != 1 {
+		return nil, ErrTaskMismatch
 	}
 	sid, err := b.currentSID()
 	if err != nil {
 		return nil, err
 	}
 	if len(task.Logons) != 1 || task.Logons[0].User != sid || (task.Logons[0].Enabled != nil && !*task.Logons[0].Enabled) {
-		return nil, nil
+		return nil, ErrTaskMismatch
 	}
 	p := task.Principals[0]
 	if p.User != sid || p.Logon != "InteractiveToken" || (p.Level != "" && p.Level != "LeastPrivilege") {
-		return nil, nil
+		return nil, ErrTaskMismatch
 	}
 	a := task.Actions.Items[0]
 	if a.XMLName.Local != "Exec" {
-		return nil, nil
+		return nil, ErrTaskMismatch
 	}
 	exe, err := m.resolveExecPath()
 	if err != nil {
 		return nil, err
 	}
 	if !strings.EqualFold(filepath.Base(exe), "rdp-broker.exe") {
-		return nil, nil
+		return nil, ErrTaskMismatch
 	}
 	launcher := filepath.Join(filepath.Dir(exe), "rdp-broker-background.exe")
 	if !strings.EqualFold(a.Command, launcher) && !strings.EqualFold(a.Command, exe) {
-		return nil, nil
+		return nil, ErrTaskMismatch
 	}
 	if err := securefile.ValidateSafeTargetFile(a.Command); err != nil {
 		return nil, err
@@ -123,7 +138,7 @@ func (m *Manager) LoginTask(ctx context.Context) (*LoginTask, error) {
 	}
 	args, err := windows.DecomposeCommandLine("client " + a.Arguments)
 	if err != nil || len(args) < 2 || args[1] != "-daemon" {
-		return nil, nil
+		return nil, ErrTaskMismatch
 	}
 	t := &LoginTask{Application: exe, owner: m}
 	flags := flag.NewFlagSet("login", flag.ContinueOnError)
@@ -133,10 +148,10 @@ func (m *Manager) LoginTask(ctx context.Context) (*LoginTask, error) {
 	flags.IntVar(&t.PoolSize, "pool", transport.DefaultPoolSize, "")
 	flags.Var(&t.StreamIdle, "stream-idle", "")
 	if err := flags.Parse(args[2:]); err != nil || flags.NArg() != 0 || !filepath.IsAbs(t.LinkFile) || t.PoolSize < 1 || t.PoolSize > transport.MaxPoolSize {
-		return nil, nil
+		return nil, ErrTaskMismatch
 	}
 	if _, err = normalizeSOCKSAddr(t.Address, false); err != nil {
-		return nil, nil
+		return nil, ErrTaskMismatch
 	}
 	if _, _, err = m.readAndValidateLinkFile(t.LinkFile); err != nil {
 		return nil, err
@@ -162,28 +177,51 @@ func (t *LoginTask) Start(ctx context.Context) error {
 	return t.owner.backend.start(ctx, Status{Enabled: true})
 }
 
+type taskStatus string
+
+const (
+	taskMissing  taskStatus = "missing"
+	taskDisabled taskStatus = "1"
+	taskReady    taskStatus = "3"
+	taskRunning  taskStatus = "4"
+)
+
 // Running checks Task Scheduler's numeric state. The XML's Enabled flag
 // is not evidence that this registration currently owns a process.
 func (t *LoginTask) Running(ctx context.Context) (bool, error) {
-	system, err := windows.GetSystemDirectory()
+	state, err := t.owner.backend.(*schtasksBackend).taskState(ctx)
 	if err != nil {
 		return false, err
+	}
+	if state == taskMissing {
+		return false, ErrTaskMismatch
+	}
+	return state == taskRunning, nil
+}
+
+func (b *schtasksBackend) taskState(ctx context.Context) (taskStatus, error) {
+	system, err := windows.GetSystemDirectory()
+	if err != nil {
+		return "", err
 	}
 	shell := filepath.Join(system, "WindowsPowerShell", "v1.0", "powershell.exe")
 	const query = `$ErrorActionPreference = 'Stop'
 $scheduler = New-Object -ComObject Schedule.Service
 $scheduler.Connect()
-$scheduler.GetFolder('\').GetTask('` + WindowsTaskName + `').State`
-	res := t.owner.backend.(*schtasksBackend).cfg.runner.Run(ctx, shell, "-NoProfile", "-NonInteractive", "-Command", query)
+try {
+    $scheduler.GetFolder('\').GetTask('` + WindowsTaskName + `').State
+} catch {
+    if ($_.Exception.GetBaseException().HResult -eq -2147024894) { 'missing' } else { throw }
+}`
+	res := b.cfg.runner.Run(ctx, shell, "-NoProfile", "-NonInteractive", "-Command", query)
 	if res.ExitCode != 0 || res.Err != nil {
-		return false, errors.New("could not read the login task state")
+		return "", errors.New("could not read the Windows login task state, check Task Scheduler")
 	}
-	switch strings.TrimSpace(decodeSchtasksOutput(res.Output)) {
-	case "4":
-		return true, nil
-	case "1", "3":
-		return false, nil
+	state := taskStatus(strings.TrimSpace(decodeSchtasksOutput(res.Output)))
+	switch state {
+	case taskMissing, taskDisabled, taskReady, taskRunning:
+		return state, nil
 	default:
-		return false, errors.New("login task state is changing, reopen the dashboard")
+		return "", errors.New("login task state is changing, reopen the dashboard")
 	}
 }

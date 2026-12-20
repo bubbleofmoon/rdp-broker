@@ -68,8 +68,8 @@ func TestLoginTaskResumePreservesRegistration(t *testing.T) {
 	l.Close()
 	for _, change := range [][2]string{{testTaskSID, "S-1-5-18"}, {"LeastPrivilege", "HighestAvailable"}, {"true", "false"}, {"rdp-broker-background.exe", "different.exe"}, {"-pool", "-unknown"}, {"</Actions>", "<Exec/></Actions>"}, {"-daemon", "-update"}, {"127.0.0.1", "192.0.2.3"}} {
 		current = strings.Replace(valid, change[0], change[1], 1)
-		if t2, _ := mgr.LoginTask(ctx); t2 != nil {
-			t.Fatalf("accepted foreign registration %q", change[0])
+		if t2, err := mgr.LoginTask(ctx); t2 != nil || err == nil {
+			t.Fatalf("treated a foreign or disabled registration as runnable or absent: %q", change[0])
 		}
 		if err := task.Start(ctx); err == nil || runs != 0 {
 			t.Fatal("ran changed registration")
@@ -91,5 +91,21 @@ func TestLoginTaskResumePreservesRegistration(t *testing.T) {
 	}
 	if err := task.Start(ctx); err == nil || !errors.Is(err, autostart.ErrLinkRequired) || runs != 1 {
 		t.Fatal("ran with a missing link")
+	}
+}
+
+func TestLoginTaskDistinguishesAbsenceFromFailedLookup(t *testing.T) {
+	for _, s := range []string{"missing", "4", "1", "access denied", ""} {
+		runner := &fakeRunner{handler: func(name string, args []string) autostart.CommandResult {
+			if name == "schtasks.exe" {
+				return autostart.CommandResult{ExitCode: 1, Err: errors.New("localized OS error")}
+			}
+			return autostart.CommandResult{Output: []byte(s)}
+		}}
+		mgr := autostart.New(autostart.Options{Runner: runner})
+		task, err := mgr.LoginTask(t.Context())
+		if task != nil || (err == nil) != (s == "missing") {
+			t.Errorf("ambiguous task state %q: %v", s, err)
+		}
 	}
 }

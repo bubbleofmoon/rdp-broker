@@ -85,7 +85,14 @@ try {
     if ((Test-Path -LiteralPath $lease) -or (Get-ScheduledTask -TaskName $taskName -TaskPath "\").State -eq "Running") {
         throw "Explicitly stopped task was restarted during repair"
     }
-    Write-Host "Running task restored and inactive task preserved on the same custom port"
+    $env:RDP_BROKER_TEST_LOGIN_OPEN = "1"
+    try {
+        go test -count=1 -run "^TestHostedOpenStoppedLoginTask$" ./internal/winclient
+        if ($LASTEXITCODE) { throw "Automatic activation did not reuse the login task" }
+    } finally {
+        Remove-Item Env:RDP_BROKER_TEST_LOGIN_OPEN -ErrorAction SilentlyContinue
+    }
+    Write-Host "Running task restored, stopped task preserved, two dashboard opens reused one process"
 } finally {
     Remove-Item Env:RDP_BROKER_LINK -ErrorAction SilentlyContinue
     if (Test-Path -LiteralPath $target -PathType Leaf) {

@@ -33,7 +33,7 @@ rdp-broker
 
 On Windows, saving a link requests permission to install a background service. Decline the prompt to run at sign-in instead. Keep the link private. Anyone with it can use your connection.
 
-Check the dashboard header before closing the window. **ATTACH** means the background client stays running. **FOREGROUND** stops when you quit. If a Windows login task is stopped, choose whether to start it or connect once.
+Check the dashboard header before closing the window. **ATTACH** means the background client stays running. **FOREGROUND** stops when you quit. Opening `rdp-broker` starts your existing Windows login task if needed and attaches to it.
 
 Press an arrow key or click **Actions**. Type to filter, then press **Enter** to open or **Esc** to go back.
 
