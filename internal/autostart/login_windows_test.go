@@ -1,0 +1,92 @@
+package autostart_test
+
+import (
+	"context"
+	"encoding/xml"
+	"errors"
+	"net"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/bubbleofmoon/rdp-broker/internal/autostart"
+	"github.com/bubbleofmoon/rdp-broker/internal/e2e/testutil"
+	"github.com/bubbleofmoon/rdp-broker/internal/securefile"
+	"golang.org/x/sys/windows"
+)
+
+func TestLoginTaskResumePreservesRegistration(t *testing.T) {
+	root := testutil.ExecutableDir(t)
+	dir := filepath.Join(root, "Client App")
+	exe := writeTestExecutable(t, filepath.Join(dir, "rdp-broker.exe"))
+	launcher := writeTestExecutable(t, filepath.Join(dir, "rdp-broker-background.exe"))
+	link := filepath.Join(dir, "saved link.txt")
+	if err := securefile.WriteOwnerOnlyFile(link, []byte(testSampleLink)); err != nil {
+		t.Fatal(err)
+	}
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Close()
+	var cmd strings.Builder
+	if err := xml.EscapeText(&cmd, []byte(launcher)); err != nil {
+		t.Fatal(err)
+	}
+	args := windows.ComposeCommandLine([]string{"-daemon", "-link-file", link, "-socks", l.Addr().String(), "-pool", "13", "-stream-idle", "2h"})
+	var escaped strings.Builder
+	if err := xml.EscapeText(&escaped, []byte(args)); err != nil {
+		t.Fatal(err)
+	}
+	valid := "<?xml version=\"1.0\" encoding=\"UTF-16\"?><Task><Principals><Principal><UserId>" + testTaskSID + "</UserId><LogonType>InteractiveToken</LogonType><RunLevel>LeastPrivilege</RunLevel></Principal></Principals><Settings><Enabled>true</Enabled></Settings><Actions><Exec><Command>" + cmd.String() + "</Command><Arguments>" + escaped.String() + "</Arguments></Exec></Actions></Task>"
+	current := valid
+	runs := 0
+	runner := &fakeRunner{handler: func(name string, args []string) autostart.CommandResult {
+		if name != "schtasks.exe" || len(args) < 3 || args[2] != autostart.WindowsTaskName {
+			t.Fatal("unexpected scheduler target")
+		}
+		switch args[0] {
+		case "/Query":
+			return autostart.CommandResult{Output: []byte(current)}
+		case "/Run":
+			runs++
+		default:
+			t.Fatal("resume must not edit or delete the registration")
+		}
+		return autostart.CommandResult{}
+	}}
+	mgr := autostart.New(autostart.Options{Runner: runner, ExecPath: exe, UID: testTaskSID})
+	ctx := context.Background()
+	task, err := mgr.LoginTask(ctx)
+	if err != nil || task == nil || task.PoolSize != 13 || task.StreamIdle != "2h" || task.Address != l.Addr().String() || task.LinkFile != link {
+		t.Fatalf("did not recognize saved task: %v", err)
+	}
+	if err := task.Start(ctx); err == nil || runs != 0 {
+		t.Fatal("ran a task on a busy port")
+	}
+	l.Close()
+	for _, change := range [][2]string{{testTaskSID, "S-1-5-18"}, {"LeastPrivilege", "HighestAvailable"}, {"true", "false"}, {"rdp-broker-background.exe", "different.exe"}, {"-pool", "-unknown"}, {"</Actions>", "<Exec/></Actions>"}, {"-daemon", "-update"}, {"127.0.0.1", "192.0.2.3"}} {
+		current = strings.Replace(valid, change[0], change[1], 1)
+		if t2, _ := mgr.LoginTask(ctx); t2 != nil {
+			t.Fatalf("accepted foreign registration %q", change[0])
+		}
+		if err := task.Start(ctx); err == nil || runs != 0 {
+			t.Fatal("ran changed registration")
+		}
+	}
+	current = strings.Replace(valid, "-pool 13", "-pool 9", 1)
+	if err := task.Start(ctx); err == nil || runs != 0 {
+		t.Fatal("ran updated registration without rechecking")
+	}
+	current = valid
+	if err := task.Start(ctx); err != nil || runs != 1 {
+		t.Fatalf("wanted one run, got %d %v", runs, err)
+	}
+	if err := os.Remove(link); err != nil {
+		t.Fatal(err)
+	}
+	if err := task.Start(ctx); err == nil || !errors.Is(err, autostart.ErrLinkRequired) || runs != 1 {
+		t.Fatal("ran with a missing link")
+	}
+}

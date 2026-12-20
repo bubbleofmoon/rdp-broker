@@ -1,0 +1,235 @@
+// Package winclient coordinates an existing Windows login task with the
+// dashboard and installer. It never creates or rewrites a registration.
+package winclient
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"github.com/bubbleofmoon/rdp-broker/internal/adminapi"
+	"github.com/bubbleofmoon/rdp-broker/internal/autostart"
+	"github.com/bubbleofmoon/rdp-broker/internal/securefile"
+	"github.com/bubbleofmoon/rdp-broker/internal/winservice"
+)
+
+// RunningTask holds the exact instance approved for a short reconnect.
+// It cannot stop a replacement that published fresh management credentials.
+type RunningTask struct {
+	manager *autostart.Manager
+	task    *autostart.LoginTask
+	state   adminapi.RuntimeState
+}
+
+func live() (adminapi.RuntimeState, error) {
+	path, err := adminapi.DefaultStatePath(adminapi.ClientStateFile)
+	if err != nil {
+		return adminapi.RuntimeState{}, err
+	}
+	state, err := adminapi.LookupLiveRuntimeState(path)
+	if errors.Is(err, adminapi.ErrNoRuntimeState) || errors.Is(err, adminapi.ErrStaleRuntimeState) {
+		return adminapi.RuntimeState{}, nil
+	}
+	return state, err
+}
+
+func matches(task *autostart.LoginTask, st adminapi.RuntimeState) bool {
+	return task != nil && st.PID > 0 && st.Token != "" && st.AdminScheme == "https" && st.ClientIdentity != "" && st.CertPin != "" &&
+		adminapi.ValidateLoopbackAdminConfig(st.AdminAddr) == nil && st.ExecID == adminapi.ExecutableID(task.Application) &&
+		adminapi.NormalizeLoopbackAddr(st.SOCKSAddr) == adminapi.NormalizeLoopbackAddr(task.Address)
+}
+
+func management(st adminapi.RuntimeState) (*adminapi.Client, error) {
+	return adminapi.NewClient(adminapi.ClientConfig{AdminAddr: st.AdminAddr, RequireHTTPS: true, CertPin: st.CertPin, ClientIdentity: st.ClientIdentity, Token: st.Token, Timeout: 3 * time.Second})
+}
+
+func ready(ctx context.Context, st adminapi.RuntimeState) error {
+	api, err := management(st)
+	if err != nil {
+		return err
+	}
+	defer api.Close()
+	var status struct {
+		Address string `json:"socks_addr"`
+	}
+	if err := api.DoJSON(ctx, http.MethodGet, "/api/v1/status", nil, &status); err != nil {
+		return errors.New("the background client is not ready")
+	}
+	if status.Address != st.SOCKSAddr {
+		return errors.New("the background client changed its local address")
+	}
+	return nil
+}
+
+// Running requires the protected live lease, the exact installed image
+// and listener, and a successful authenticated status request.
+func Running(ctx context.Context, mgr *autostart.Manager) (*RunningTask, error) {
+	st, err := live()
+	if err != nil || st.PID == 0 {
+		return nil, err
+	}
+	task, err := mgr.LoginTask(ctx)
+	if err != nil || !matches(task, st) {
+		return nil, err
+	}
+	running, err := task.Running(ctx)
+	if err != nil || !running {
+		return nil, err
+	}
+	if err := ready(ctx, st); err != nil {
+		return nil, err
+	}
+	return &RunningTask{manager: mgr, task: task, state: st}, nil
+}
+
+// Start waits for authenticated local readiness. A successful scheduler
+// request alone says nothing about the new process's ability to bind.
+func Start(ctx context.Context, task *autostart.LoginTask) error {
+	st, err := live()
+	if err != nil {
+		return err
+	}
+	if st.PID != 0 {
+		if !matches(task, st) {
+			return errors.New("another background client already owns this profile")
+		}
+		return ready(ctx, st)
+	}
+	if err := task.Start(ctx); err != nil {
+		return err
+	}
+	ticker := time.NewTicker(150 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return errors.New("login task did not become ready. Check Task Scheduler and the local port, then reopen rdp-broker")
+		case <-ticker.C:
+			st, err := live()
+			if err != nil {
+				return err
+			}
+			if st.PID == 0 {
+				continue
+			}
+			if !matches(task, st) {
+				return errors.New("a different background client started")
+			}
+			if err := ready(ctx, st); err == nil {
+				return nil
+			}
+		}
+	}
+}
+
+func (r *RunningTask) pause(ctx context.Context) error {
+	st, err := live()
+	if err != nil {
+		return err
+	}
+	if st != r.state {
+		return errors.New("background client changed, reopen the dashboard")
+	}
+	api, err := management(st)
+	if err != nil {
+		return err
+	}
+	defer api.Close()
+	if err := api.DoJSON(ctx, http.MethodPost, "/api/v1/shutdown", struct{}{}, nil); err != nil {
+		return errors.New("could not stop the previous client, check its dashboard")
+	}
+	tick := time.NewTicker(100 * time.Millisecond)
+	defer tick.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return errors.New("timed out waiting for the previous client to exit")
+		case <-tick.C:
+			state, err := live()
+			if err != nil {
+				return err
+			}
+			if state.PID == 0 {
+				running, err := r.task.Running(ctx)
+				if err != nil {
+					return err
+				}
+				if !running {
+					return nil
+				}
+				continue
+			}
+			if state.PID != st.PID {
+				return errors.New("a different background client started")
+			}
+		}
+	}
+}
+
+// Restart is called only after a confirmed, successful in-app binary swap.
+func (r *RunningTask) Restart() error {
+	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
+	defer cancel()
+	current, err := Running(ctx, r.manager)
+	if err != nil {
+		return err
+	}
+	if current == nil || current.state != r.state || current.task.Fingerprint != r.task.Fingerprint {
+		return errors.New("the login task changed during the update, check the dashboard")
+	}
+	if err := r.pause(ctx); err != nil {
+		return err
+	}
+	return Start(ctx, r.task)
+}
+
+// InstallerTask is called by the already verified, version-checked installer
+// image. Only a previously running matching registration can return a ticket.
+// No task contents, link or management credentials leave this process.
+func InstallerTask(ctx context.Context, exe, action string) (string, error) {
+	if !filepath.IsAbs(exe) || !strings.EqualFold(filepath.Base(exe), "rdp-broker.exe") {
+		return "", errors.New("unexpected installation path")
+	}
+	marker := filepath.Join(filepath.Dir(exe), ".rdp-broker.install")
+	data, err := securefile.ReadRegularFileNoFollow(marker, 64)
+	if err != nil || string(data) != "rdp-broker-v1" {
+		return "", errors.New("missing installation marker")
+	}
+	mgr := autostart.New(autostart.Options{ExecPath: exe})
+	if action == "prepare" {
+		if winservice.Installed() {
+			local, err := os.UserCacheDir()
+			if err != nil {
+				return "", err
+			}
+			if strings.EqualFold(filepath.Join(local, "rdp-broker", "rdp-broker.exe"), filepath.Clean(exe)) {
+				return "service", nil
+			}
+			return "inactive", nil
+		}
+		running, err := Running(ctx, mgr)
+		if err != nil {
+			return "", err
+		}
+		if running == nil {
+			return "inactive", nil
+		}
+		return running.task.Fingerprint, running.pause(ctx)
+	}
+	task, err := mgr.LoginTask(ctx)
+	if err != nil {
+		return "", err
+	}
+	if task == nil || task.Fingerprint != action {
+		return "", errors.New("the original login task is no longer available")
+	}
+	if err := Start(ctx, task); err != nil {
+		return "", fmt.Errorf("restore login task: %w", err)
+	}
+	return "ready", nil
+}

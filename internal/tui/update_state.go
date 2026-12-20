@@ -49,6 +49,7 @@ type updateState struct {
 	attachMode       bool
 	canRestartFn     func() bool
 	noUpdateCheck    bool
+	loginTaskUpdate  bool
 	serviceUpdate    bool
 	unified          bool
 	service          UpdateService
@@ -83,6 +84,7 @@ func newUpdateState(role updater.BinaryRole, attachMode bool, canRestartFn func(
 		attachMode:       attachMode,
 		canRestartFn:     canRestartFn,
 		noUpdateCheck:    opts.NoUpdateCheck,
+		loginTaskUpdate:  opts.LoginTaskUpdate && attachMode && opts.Updater != nil,
 		serviceUpdate:    opts.ServiceUpdate && attachMode && opts.Updater != nil,
 		unified:          opts.Unified,
 		service:          svc,
@@ -157,9 +159,14 @@ func (u updateState) headerBadge() string {
 	return badgeUpdateStyle.Render(fmt.Sprintf("update %s [u]", obs.SanitizeTerminal(u.latestVersion)))
 }
 
+func (u updateState) managedRestart() bool { return u.serviceUpdate || u.loginTaskUpdate }
+
 func (u updateState) confirmPrompt() string {
 	if u.phase != updateConfirming || u.latestVersion == "" {
 		return ""
+	}
+	if u.loginTaskUpdate {
+		return fmt.Sprintf("Install %s and restart your login task? Connections will briefly drop. [y/N]", u.latestVersion)
 	}
 	if u.serviceUpdate {
 		if u.role == updater.RoleClient {
@@ -184,6 +191,9 @@ func (u updateState) postUpdateMessage() string {
 		return fmt.Sprintf("Updated to %s — restart service: sudo systemctl restart rdp-broker-server", u.latestVersion)
 	}
 	if u.attachMode {
+		if u.loginTaskUpdate {
+			return fmt.Sprintf("Login task updated to %s. Reconnecting…", u.latestVersion)
+		}
 		if u.serviceUpdate {
 			return fmt.Sprintf("Windows service updated to %s. Reconnecting…", u.latestVersion)
 		}

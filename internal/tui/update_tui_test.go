@@ -707,3 +707,30 @@ func TestClientUpdateRefusesRouteLossDuringConfirmation(t *testing.T) {
 		}
 	}
 }
+
+func TestLoginTaskUpdateRequiresConsentAndAvoidsDoubleRestart(t *testing.T) {
+	service := &fakeUpdateService{
+		checkRes:  updater.CheckResult{CurrentVersion: "v0.6.3", LatestVersion: "v0.6.4", UpdateAvailable: true},
+		updateRes: updater.UpdateResult{LatestVersion: "v0.6.4", Updated: true},
+	}
+	c := newFakeAttachClient(client.ClientStatusSnapshot{State: client.StateConnected, SOCKSAddr: "127.0.0.1:1080"})
+	m := NewModel(c, Options{Version: "v0.6.3", Unified: true, LoginTaskUpdate: true, Updater: service})
+	m = runInitCmd(t, m, m.Init()).(Model)
+	m = applyKey(t, m, setupKey("u"))
+	if !strings.Contains(m.View(), "restart your login task") {
+		t.Fatal("missing task restart confirmation")
+	}
+	m = applyKey(t, m, tea.KeyMsg{Type: tea.KeyEnter})
+	if service.updateCount() != 0 {
+		t.Fatal("default answer started update")
+	}
+	m = applyKey(t, m, setupKey("u"))
+	m = applyKey(t, m, setupKey("y"))
+	if service.updateCount() != 1 || !strings.Contains(m.View(), "Login task updated") {
+		t.Fatal("update result did not report a managed restart")
+	}
+	_, cmd := m.Update(setupKey("R"))
+	if cmd != nil || c.shutdownCalls != 0 {
+		t.Fatal("unexpected duplicate task restart")
+	}
+}

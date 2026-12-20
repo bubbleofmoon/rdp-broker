@@ -39,7 +39,7 @@ func (m Model) commands() []control {
 		control{"S", "Compare uploads (+5 MB)"},
 		control{"r", "Reconnect"}, control{"e", "Export diagnostics"}, control{"b", "Start on boot"})
 	if attached {
-		if m.update.phase == updateSucceeded && m.client.CanRestartDaemon() {
+		if m.update.phase == updateSucceeded && !m.update.managedRestart() && m.client.CanRestartDaemon() {
 			items = append(items, control{"R", "Restart updated daemon"})
 		}
 		items = append(items, control{"Q", "Stop background daemon"})

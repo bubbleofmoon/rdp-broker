@@ -13,6 +13,7 @@ import (
 	"github.com/bubbleofmoon/rdp-broker/internal/adminapi"
 	"github.com/bubbleofmoon/rdp-broker/internal/autostart"
 	"github.com/bubbleofmoon/rdp-broker/internal/cli"
+	"github.com/bubbleofmoon/rdp-broker/internal/client"
 	"github.com/bubbleofmoon/rdp-broker/internal/clientcmd"
 	"github.com/bubbleofmoon/rdp-broker/internal/profile"
 	"github.com/bubbleofmoon/rdp-broker/internal/server"
@@ -186,6 +187,14 @@ func (d *desktop) open(session *tui.SetupSession) (int, error) {
 			return 1, err
 		} else if live {
 			return clientcmd.Run([]string{"-attach"}, "", d.signals, session), nil
+		}
+		if d.onceLink == "" && runtime.GOOS == "windows" {
+			if code, handled, err := d.offerLoginTask(session); handled {
+				return code, err
+			}
+		}
+		if err := client.CheckLocalPort(d.current.Address()); err != nil {
+			return 1, err
 		}
 		args := []string{"-socks", d.current.Address(), "-stream-idle", d.current.StreamIdle.String()}
 		if d.current.PoolSize > 0 {

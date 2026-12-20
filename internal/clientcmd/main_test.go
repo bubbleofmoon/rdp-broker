@@ -2286,3 +2286,27 @@ func TestSpeedTestManualUploadComparison(t *testing.T) {
 		}
 	}
 }
+
+func TestOccupiedLocalPortKeepsOriginalListener(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	for _, daemon := range []bool{false, true} {
+		args := []string{"-socks", ln.Addr().String(), "-server", "127.0.0.1:1", "-psk", "test-conflict-only", "-insecure"}
+		if daemon {
+			args = append(args, "-daemon", "-state-file", filepath.Join(t.TempDir(), "disabled.json"))
+		}
+		var stderr bytes.Buffer
+		code := runClientWithDeps(args, io.Discard, &stderr, nil, clientRunnerDeps{unified: true})
+		if code == 0 || !strings.Contains(stderr.String(), "local port") || !strings.Contains(stderr.String(), "foreground client") {
+			t.Fatalf("unhelpful conflict: %d %s", code, stderr.String())
+		}
+	}
+	c, err := net.DialTimeout("tcp", ln.Addr().String(), time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.Close()
+}

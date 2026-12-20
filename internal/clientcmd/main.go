@@ -598,6 +598,32 @@ func runClientUpdate(opts clientCLIOptions, stdout, stderr io.Writer, sigCh <-ch
 		if addr != "" {
 			fmt.Fprintln(stdout, "Using the local client connection for this update.")
 		}
+		if deps.unified && deps.runUpdater == nil {
+			managed, err := loginUpdater(ctx)
+			if err != nil {
+				return err
+			}
+			if managed != nil {
+				check, err := managed.Check(ctx, addr, true)
+				if err != nil {
+					return err
+				}
+				if !check.UpdateAvailable {
+					fmt.Fprintln(stdout, "Already up to date.")
+					return nil
+				}
+				fmt.Fprintf(stdout, "Install %s and restart your login task? Connections will briefly drop. [y/N] ", check.LatestVersion)
+				var reply string
+				if _, err := fmt.Scanln(&reply); err != nil || !strings.EqualFold(reply, "y") {
+					return nil
+				}
+				result, err := managed.Update(ctx, addr, check.LatestVersion)
+				if err == nil && result.Updated {
+					fmt.Fprintf(stdout, "Updated to %s. Login task is ready.\n", result.LatestVersion)
+				}
+				return err
+			}
+		}
 		return deps.updaterRunner()(ctx, updater.Options{
 			Role:           role,
 			CurrentVersion: version.Version,
@@ -804,8 +830,18 @@ func runAttach(opts clientCLIOptions, stdout, stderr io.Writer, sigCh <-chan os.
 	ctx, cancel := cli.SignalContext(sigCh)
 	defer cancel()
 
+	var taskUpdate tui.UpdateService
+	defaultState, _ := adminapi.DefaultStatePath(adminapi.ClientStateFile)
+	if deps.unified && opts.Config.AdminAddr == "" && opts.Config.StateFile == defaultState && rc.CanRestartDaemon() {
+		taskUpdate, err = loginUpdater(ctx)
+		if err != nil {
+			// A scheduler problem must not prevent inspecting a healthy daemon.
+			rc.LogStore().Logger("client").Warn("Cannot verify login task. Check Task Scheduler before restarting.")
+		}
+	}
 	exitCode := 0
 	if err := deps.tuiRunner()(ctx, rc, tui.Options{
+		Updater: taskUpdate, LoginTaskUpdate: taskUpdate != nil,
 		Unified:       deps.unified,
 		Settings:      deps.settings,
 		Output:        stdout,

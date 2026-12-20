@@ -3,11 +3,15 @@
 package clientcmd
 
 import (
+	"context"
 	"errors"
 
-	"github.com/bubbleofmoon/rdp-broker/internal/adminapi"
-	"github.com/bubbleofmoon/rdp-broker/internal/winservice"
 	"golang.org/x/sys/windows"
+
+	"github.com/bubbleofmoon/rdp-broker/internal/adminapi"
+	"github.com/bubbleofmoon/rdp-broker/internal/tui"
+	"github.com/bubbleofmoon/rdp-broker/internal/winclient"
+	"github.com/bubbleofmoon/rdp-broker/internal/winservice"
 )
 
 func serviceStateForUpdate() (adminapi.RuntimeState, error) {
@@ -35,4 +39,12 @@ func isProcessAlive(pid int) bool {
 		return false
 	}
 	return exitCode == windowsStillActive
+}
+
+func loginUpdater(ctx context.Context) (tui.UpdateService, error) {
+	u, err := winclient.ActiveUpdater(ctx)
+	if u == nil {
+		return nil, err
+	}
+	return u, nil
 }

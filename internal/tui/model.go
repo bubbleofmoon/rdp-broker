@@ -55,17 +55,18 @@ func (*localClient) Shutdown(context.Context, bool) error {
 
 // Options configures TUI initialization and runtime program execution.
 type Options struct {
-	TickInterval  time.Duration
-	Version       string
-	Input         io.Reader
-	Output        io.Writer
-	NoAltScreen   bool
-	NoUpdateCheck bool
-	Updater       UpdateService
-	Unified       bool
-	Settings      *SetupSession
-	ServiceUpdate bool // The installed launcher also activates confirmed server updates.
-	Autostart     AutostartOptions
+	TickInterval    time.Duration
+	Version         string
+	Input           io.Reader
+	Output          io.Writer
+	NoAltScreen     bool
+	NoUpdateCheck   bool
+	Updater         UpdateService
+	Unified         bool
+	Settings        *SetupSession
+	LoginTaskUpdate bool // A matching existing login task will reconnect after confirmation.
+	ServiceUpdate   bool // The installed launcher also activates confirmed server updates.
+	Autostart       AutostartOptions
 }
 
 type logEventMsg struct{}
@@ -710,7 +711,7 @@ func (m Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		})
 
 	case "R":
-		if m.update.phase == updateSucceeded && m.client.AttachMode() && m.client.CanRestartDaemon() {
+		if m.update.phase == updateSucceeded && m.client.AttachMode() && !m.update.managedRestart() && m.client.CanRestartDaemon() {
 			ctx := m.ctx
 			if ctx == nil {
 				ctx = context.Background()

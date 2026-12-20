@@ -60,6 +60,12 @@ func CurrentExecID() string {
 	if err != nil || strings.TrimSpace(exe) == "" {
 		return ""
 	}
+	return ExecutableID(exe)
+}
+
+// ExecutableID is the same path identity used by CurrentExecID, including
+// when a verified installer inspects a different installed image.
+func ExecutableID(exe string) string {
 	if resolved, err := filepath.EvalSymlinks(exe); err == nil && resolved != "" {
 		exe = resolved
 	}

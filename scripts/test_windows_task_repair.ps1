@@ -1,0 +1,77 @@
+# Real scheduler coverage only on a disposable Windows runner with an empty
+# application profile. All client connections use an unused loopback port.
+$ErrorActionPreference = "Stop"
+if ($env:GITHUB_ACTIONS -ne "true" -or $env:RUNNER_ENVIRONMENT -ne "github-hosted") {
+    throw "Use a clean hosted Windows runner for the login task fixture"
+}
+$install = Join-Path $env:LOCALAPPDATA "rdp-broker"
+$config = Join-Path $env:APPDATA "rdp-broker"
+$taskName = "rdp-broker-client"
+if ((Test-Path -LiteralPath $install) -or (Test-Path -LiteralPath $config) -or
+    (Test-Path -LiteralPath "HKLM:\SOFTWARE\rdp-broker") -or
+    (Get-ScheduledTask -TaskName $taskName -TaskPath "\" -ErrorAction SilentlyContinue)) {
+    throw "A pre-existing installation cannot be a test fixture"
+}
+$dir = Join-Path $env:LOCALAPPDATA ("task-upgrade-" + [guid]::NewGuid().ToString("N"))
+$null = New-Item -ItemType Directory -Path $dir
+$installer = Join-Path $PSScriptRoot "..\contrib\install\install-client.ps1"
+$source = Join-Path $dir "rdp-broker.exe"
+$target = Join-Path $install "rdp-broker.exe"
+$lease = Join-Path $config "client-daemon.json"
+$next = Join-Path $dir "next"
+$null = New-Item -ItemType Directory -Path $next
+$nextExe = Join-Path $next "rdp-broker.exe"
+Copy-Item -LiteralPath (Join-Path $PSScriptRoot "..\bin\rdp-broker.exe"), (Join-Path $PSScriptRoot "..\bin\rdp-broker-background.exe") -Destination $next
+$ld = "-s -w -X github.com/bubbleofmoon/rdp-broker/internal/version.Version=v0.6.3"
+go build -ldflags $ld -o $source ./cmd/rdp-broker
+if ($LASTEXITCODE) { throw "Cannot build the previous version fixture" }
+go build -ldflags "$ld -H=windowsgui" -o (Join-Path $dir "rdp-broker-background.exe") ./cmd/rdp-broker-background
+if ($LASTEXITCODE) { throw "Cannot build the previous launcher fixture" }
+
+function Wait-TestLoginClient {
+    param([int]$PreviousProcess)
+    for ($i = 0; $i -lt 150; $i++) {
+        if (Test-Path -LiteralPath $lease -PathType Leaf) {
+            $state = [IO.File]::ReadAllText($lease) | ConvertFrom-Json
+            if ($state.pid -ne $PreviousProcess -and $state.socks_addr -eq $listen -and
+                (Get-Process -Id $state.pid -ErrorAction SilentlyContinue)) { return $state.pid }
+        }
+        Start-Sleep -Milliseconds 200
+    }
+    throw "Login task did not publish a new local endpoint"
+}
+
+$listener = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback, 0)
+$listener.Start()
+$listen = "127.0.0.1:$($listener.LocalEndpoint.Port)"
+$listener.Stop()
+try {
+    & $installer -Binary $source -InstallDir $install
+    $env:RDP_BROKER_LINK = "rdpbroker://task-upgrade-fixture@127.0.0.1:1?pin=" + ("a" * 64)
+    & $target -autostart=start -socks $listen -pool 13 -stream-idle 2h
+    if ($LASTEXITCODE) { throw "Could not start isolated login task" }
+    Remove-Item Env:RDP_BROKER_LINK
+    $before = Wait-TestLoginClient 0
+    $original = (Get-ScheduledTask -TaskName $taskName -TaskPath "\").Actions.Arguments
+    if ($original -notmatch '-pool 13' -or $original -notmatch '-stream-idle 2h') { throw "Missing non-default fixture settings" }
+    & $installer -Binary $nextExe -InstallDir $install
+    $after = Wait-TestLoginClient $before
+    if ((Get-FileHash -LiteralPath $target).Hash -ne (Get-FileHash -LiteralPath $nextExe).Hash -or
+        (Get-ScheduledTask -TaskName $taskName -TaskPath "\").Actions.Arguments -cne $original) {
+        throw "Repair did not preserve the exact task settings and new binary"
+    }
+    & $target -stop
+    if ($LASTEXITCODE) { throw "Could not stop upgraded login task" }
+    & $installer -Binary $source -InstallDir $install
+    & $installer -Binary $nextExe -InstallDir $install
+    if ((Test-Path -LiteralPath $lease) -or (Get-ScheduledTask -TaskName $taskName -TaskPath "\").State -eq "Running") {
+        throw "Explicitly stopped task was restarted during repair"
+    }
+    Write-Host "Running task restored and inactive task preserved on the same custom port"
+} finally {
+    Remove-Item Env:RDP_BROKER_LINK -ErrorAction SilentlyContinue
+    if (Test-Path -LiteralPath $target -PathType Leaf) {
+        & $installer -Uninstall -InstallDir $install
+        if ($LASTEXITCODE) { throw "Failed to remove hosted login task fixture" }
+    }
+}

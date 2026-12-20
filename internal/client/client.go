@@ -306,6 +306,24 @@ func (cc *countingConn) Close() error {
 	return err
 }
 
+// CheckLocalPort checks only the configured loopback listener. The
+// definitive bind in Start reports the same guidance if a race occurs.
+func CheckLocalPort(addr string) error {
+	if _, err := ValidateSOCKSAddr(addr, false); err != nil {
+		return err
+	}
+	ln, err := net.Listen("tcp", addr)
+	if err != nil {
+		return listenerError(addr, err)
+	}
+	return ln.Close()
+}
+
+func listenerError(addr string, err error) error {
+	_, port, _ := net.SplitHostPort(addr)
+	return fmt.Errorf("local port %s is unavailable. Check for a running foreground client or another listener before starting a second instance: %w", port, err)
+}
+
 func (c *Client) Start() error {
 	c.lifecycleMu.Lock()
 	defer c.lifecycleMu.Unlock()
@@ -331,7 +349,7 @@ func (c *Client) Start() error {
 	}
 	ln, err := listen("tcp", trimmedSOCKS)
 	if err != nil {
-		return err
+		return listenerError(trimmedSOCKS, err)
 	}
 	if !cfg.AllowNonLoopbackSOCKS {
 		if lerr := adminapi.VerifyLoopbackListenerAddr(ln.Addr()); lerr != nil {

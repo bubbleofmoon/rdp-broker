@@ -1777,6 +1777,8 @@ $tmpExe = Join-Path $tmpDir "rdp-broker.exe"
 $tmpLauncher = Join-Path $tmpDir "rdp-broker-background.exe"
 $appGuard = $null
 $launcherGuard = $null
+$priorClient = "inactive"
+$installedPair = $false
 
 try {
     $tag = $Version
@@ -1849,7 +1851,24 @@ try {
 
     if ([System.IO.File]::Exists($winTargetExe)) {
         Assert-SafeWindowsExecutable -ExePath $targetExe -CurrentUserSid $currentSid -Purpose "existing installed executable"
-        Stop-ClientDaemonBestEffort -ClientExe $targetExe
+        $sameApp = (Get-WinFileDigest -Path $targetExe) -ieq $digests.App
+        $sameLauncher = [IO.File]::Exists((ConvertTo-WinLongPath -Path $launcherExe)) -and
+            -not (Test-IsReparsePoint -Path $launcherExe) -and (Get-WinFileDigest -Path $launcherExe) -ieq $digests.Launcher
+        # A repair of identical files leaves the existing client online.
+        # Only a verified image can authorize an application-owned reconnect.
+        $serviceImage = Join-Path $env:ProgramFiles "rdp-broker\rdp-broker.exe"
+        $serviceOwner = Get-ItemPropertyValue -LiteralPath 'HKLM:\SOFTWARE\rdp-broker' -Name 'OwnerSID' -ErrorAction SilentlyContinue
+        $refreshService = $serviceOwner -eq $currentSid -and $InstallDir -ieq (Join-Path $baseTemp 'rdp-broker') -and
+            (Test-Path -LiteralPath $serviceImage -PathType Leaf) -and -not (Test-IsReparsePoint -Path $serviceImage) -and
+            (Get-WinFileDigest -Path $serviceImage) -ine $digests.App
+        if ((-not $sameApp -or -not $sameLauncher -or $refreshService) -and (Test-Path -LiteralPath $installMarker -PathType Leaf) -and
+            $launcherVersion -cnotmatch '^v0\.(?:[0-5]\.|6\.[0-3]$)') {
+            Write-Host "[rdp-broker] Checking the existing background client. A running client may briefly reconnect."
+            $priorClient = & $tmpExe -windows-installer-task $targetExe prepare
+            if ($LASTEXITCODE -ne 0 -or $priorClient -isnot [string] -or $priorClient -cnotmatch '^(inactive|service|[a-f0-9]{64})\z') {
+                throw "Could not verify the current background client. Check its dashboard before retrying."
+            }
+        }
     }
 
     foreach ($winMissing in $missingInstallDirs) {
@@ -1866,15 +1885,33 @@ try {
     }
 
     Install-VerifiedImage -Source $tmpLauncher -Destination $launcherExe -ExpectedHash $digests.Launcher -CurrentUserSid $currentSid -StageDir $tmpDir -KeepIdentical
-    Install-VerifiedImage -Source $tmpExe -Destination $targetExe -ExpectedHash $digests.App -CurrentUserSid $currentSid -StageDir $tmpDir
+    Install-VerifiedImage -Source $tmpExe -Destination $targetExe -ExpectedHash $digests.App -CurrentUserSid $currentSid -StageDir $tmpDir -KeepIdentical
     Write-InstallRecord -Path $installMarker
+    $installedPair = $true
+    if ($priorClient -ceq "service") {
+        Write-Host "[rdp-broker] Windows service update requires administrator approval."
+        & $targetExe -windows-refresh-service
+        if ($LASTEXITCODE -ne 0) { throw "The app was updated. Rerun the installer to update the Windows service." }
+    }
     Write-Host "[rdp-broker] Installed $targetExe ($verOut)"
 }
 finally {
-    if ($launcherGuard) { $launcherGuard.Dispose() }
-    if ($appGuard) { $appGuard.Dispose() }
-    if (Test-Path -LiteralPath $tmpDir) {
-        Remove-Item -Recurse -Force -ErrorAction SilentlyContinue -LiteralPath $tmpDir
+    try {
+        # Restore the exact prior task even if a staged copy failed. An
+        # explicit -Start after a successful install handles its own launch.
+        if ($priorClient -is [string] -and $priorClient -cmatch '^[a-f0-9]{64}\z' -and (-not $Start -or -not $installedPair)) {
+            $restored = & $tmpExe -windows-installer-task $targetExe $priorClient
+            if ($LASTEXITCODE -ne 0 -or $restored -cne "ready") {
+                throw "Could not restore the login task. Check the local port and reopen rdp-broker."
+            }
+            Write-Host "[rdp-broker] Previous login task restored and ready."
+        }
+    } finally {
+        if ($launcherGuard) { $launcherGuard.Dispose() }
+        if ($appGuard) { $appGuard.Dispose() }
+        if (Test-Path -LiteralPath $tmpDir) {
+            Remove-Item -Recurse -Force -ErrorAction SilentlyContinue -LiteralPath $tmpDir
+        }
     }
 }
 

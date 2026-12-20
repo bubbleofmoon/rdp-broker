@@ -5,18 +5,21 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"strconv"
 	"strings"
 	"time"
 
 	"github.com/bubbleofmoon/rdp-broker/internal/adminapi"
 	"github.com/bubbleofmoon/rdp-broker/internal/autostart"
 	"github.com/bubbleofmoon/rdp-broker/internal/cli"
+	"github.com/bubbleofmoon/rdp-broker/internal/client"
 	"github.com/bubbleofmoon/rdp-broker/internal/clientcmd"
 	"github.com/bubbleofmoon/rdp-broker/internal/profile"
 	"github.com/bubbleofmoon/rdp-broker/internal/releaseverify"
 	"github.com/bubbleofmoon/rdp-broker/internal/tui"
 	"github.com/bubbleofmoon/rdp-broker/internal/updater"
 	"github.com/bubbleofmoon/rdp-broker/internal/version"
+	"github.com/bubbleofmoon/rdp-broker/internal/winclient"
 	"github.com/bubbleofmoon/rdp-broker/internal/winservice"
 )
 
@@ -30,11 +33,29 @@ func platformCommand(args []string, signals <-chan os.Signal) (int, bool, error)
 		}
 		return 0, true, releaseverify.VerifyFiles(args[1], args[2])
 	}
+	if len(args) == 3 && args[0] == "-windows-installer-task" {
+		ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
+		defer cancel()
+		result, err := winclient.InstallerTask(ctx, args[1], args[2])
+		if result != "" {
+			fmt.Println(result)
+		}
+		return 0, true, err
+	}
+	if len(args) == 1 && args[0] == "-windows-refresh-service" {
+		if !winservice.Installed() || !isInstalled() {
+			return 1, true, errors.New("no matching Windows service")
+		}
+		return 0, true, winservice.Request("update")
+	}
 	if len(args) == 3 && args[0] == "-windows-admin" {
 		return 0, true, winservice.Admin(args[1], args[2])
 	}
 	if len(args) == 1 && args[0] == "-windows-service" {
 		return 0, true, winservice.Run()
+	}
+	if len(args) == 2 && args[0] == "client" && (args[1] == "-update" || args[1] == "--update") {
+		args = args[1:]
 	}
 	if len(args) != 1 || !winservice.Installed() {
 		return 0, false, nil
@@ -67,7 +88,7 @@ func platformCommand(args []string, signals <-chan os.Signal) (int, bool, error)
 				fmt.Println("Already up to date.")
 				return nil
 			}
-			fmt.Printf("Install %s and restart the Windows service? Connections will briefly drop. [y/N] ", check.LatestVersion)
+			fmt.Printf("Install %s and refresh the Windows service? Active connections will briefly drop. [y/N] ", check.LatestVersion)
 			var reply string
 			if _, err := fmt.Scanln(&reply); err != nil || !strings.EqualFold(reply, "y") {
 				return nil
@@ -100,8 +121,7 @@ func (u windowsUpdater) Update(ctx context.Context, socks, expected string) (upd
 	if err := winservice.Request("update"); err != nil {
 		return result, fmt.Errorf("app updated, Windows service update needs approval: %w", err)
 	}
-	_, err = winservice.Start()
-	return result, err
+	return result, nil
 }
 
 func (d *desktop) saveWindowsClient(link string) error {
@@ -155,4 +175,43 @@ func (d *desktop) openWindowsClient(session *tui.SetupSession) (int, error) {
 		return 1, errors.New(remote.LogStore().Redactor().SanitizeError(err))
 	}
 	return 0, tui.Run(ctx, remote, tui.Options{Unified: true, Settings: session, ServiceUpdate: true, Updater: newWindowsUpdater(), Version: version.Version})
+}
+
+func (d *desktop) offerLoginTask(session *tui.SetupSession) (int, bool, error) {
+	ctx, cancel := cli.SignalContext(d.signals)
+	defer cancel()
+	lookup, stop := context.WithTimeout(ctx, 5*time.Second)
+	task, err := autostart.New(autostart.Options{}).LoginTask(lookup)
+	stop()
+	if err != nil {
+		return 1, true, err
+	}
+	if task == nil {
+		return 0, false, nil
+	}
+	if err := client.CheckLocalPort(task.Address); err != nil {
+		if live, _ := liveState(d.clientState); live {
+			return clientcmd.Run([]string{"-attach"}, "", d.signals, session), true, nil
+		}
+		return 1, true, err
+	}
+	result, err := tui.RunSetup(ctx, tui.SetupOptions{LoginAddress: task.Address})
+	if err != nil {
+		return 1, true, err
+	}
+	switch result.Action {
+	case tui.ResumeLoginTask:
+		start, stop := context.WithTimeout(ctx, 20*time.Second)
+		err := winclient.Start(start, task)
+		stop()
+		if err != nil {
+			return 1, true, err
+		}
+		return clientcmd.Run([]string{"-attach"}, "", d.signals, session), true, nil
+	case tui.ForegroundOnce:
+		args := []string{"-link-file", task.LinkFile, "-socks", task.Address, "-pool", strconv.Itoa(task.PoolSize), "-stream-idle", task.StreamIdle.String()}
+		return clientcmd.Run(args, "", d.signals, session), true, nil
+	default:
+		return 0, true, nil
+	}
 }

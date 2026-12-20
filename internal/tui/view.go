@@ -87,11 +87,15 @@ func (m Model) renderHeader(snap client.ClientStatusSnapshot, innerW int) string
 	if m.opts.Unified {
 		top = titleStyle.Render(fmt.Sprintf("rdp-broker · Client (%s)", obs.SanitizeTerminal(ver)))
 	}
-	if m.opts.ServiceUpdate {
-		top += " " + badgeBootStyle.Render("WINDOWS SERVICE")
-	}
 	if attach {
 		top += " " + badgeAttachStyle.Render("ATTACH")
+		if m.opts.ServiceUpdate {
+			top += " " + badgeBootStyle.Render("WINDOWS SERVICE")
+		} else if m.opts.LoginTaskUpdate {
+			top += " " + badgeBootStyle.Render("LOGIN TASK")
+		}
+	} else {
+		top += " " + badgeBootStyle.Render("FOREGROUND")
 	}
 	if m.privacy {
 		top += " " + badgePrivacyStyle.Render("PRIVACY ON")
@@ -406,7 +410,7 @@ func (m Model) renderHelpOverlay(innerW int) string {
 			"  Q       Stop background client daemon (prompts y/N confirmation)",
 		)
 	} else {
-		lines = append(lines, "  q       Quit (Ctrl+C also quits cleanly)")
+		lines = append(lines, "  q       Quit and stop this foreground connection (Ctrl+C also quits)")
 	}
 	if m.settings != nil {
 		lines = append(lines, "  ,       Settings, change link or port, update, uninstall")

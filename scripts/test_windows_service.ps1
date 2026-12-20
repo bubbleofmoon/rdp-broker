@@ -23,6 +23,8 @@ foreach ($item in @(@{ Path=$exe; Subsystem=3 },@{ Path=$launcher; Subsystem=2 }
 $env:RDP_BROKER_TEST_SCHTASKS = "1"
 go test -count=1 -run "^TestWindowsTaskRegistration$" ./internal/autostart
 if ($LASTEXITCODE -ne 0) { throw "Windows task import failed" }
+& (Join-Path $PSScriptRoot "test_windows_task_repair.ps1")
+if ($LASTEXITCODE -ne 0) { throw "Windows login task repair failed" }
 & $exe -windows-admin install $identity.User.Value
 if ($LASTEXITCODE -ne 0) { throw "Windows service installation failed" }
 try {
@@ -36,6 +38,11 @@ try {
     if ($LASTEXITCODE -ne 0) { throw "Windows service lifecycle failed" }
     & $exe -windows-admin update $identity.User.Value
     if ($LASTEXITCODE -ne 0) { throw "Windows service update failed" }
+    if ((Get-Service -Name rdp-broker).Status -ne "Stopped") { throw "An update started a previously stopped service" }
+    Start-Service -Name rdp-broker
+    (Get-Service -Name rdp-broker).WaitForStatus("Running", [TimeSpan]::FromSeconds(20))
+    & $exe -windows-admin update $identity.User.Value
+    if ($LASTEXITCODE -ne 0) { throw "Running service update failed" }
     (Get-Service -Name rdp-broker).WaitForStatus("Running", [TimeSpan]::FromSeconds(20))
     $service = Get-CimInstance Win32_Service -Filter "Name='rdp-broker'"
     $process = Get-Process -Id $service.ProcessId

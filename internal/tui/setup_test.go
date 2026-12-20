@@ -7,6 +7,7 @@ import (
 
 	tea "github.com/charmbracelet/bubbletea"
 
+	"github.com/bubbleofmoon/rdp-broker/internal/client"
 	"github.com/bubbleofmoon/rdp-broker/internal/profile"
 	"github.com/bubbleofmoon/rdp-broker/internal/proto"
 	"github.com/bubbleofmoon/rdp-broker/internal/server"
@@ -218,5 +219,47 @@ func TestBBRShowsEffectiveStateAndActionableFallback(t *testing.T) {
 	next, _ := m.Update(enter)
 	if !strings.Contains(next.View(), "tcp_bbr") {
 		t.Fatal("missing BBR warning on review")
+	}
+}
+
+func TestStoppedLoginTaskChoice(t *testing.T) {
+	opts := SetupOptions{LoginAddress: "127.0.0.1:3180"}
+	m := newSetup(opts)
+	if !strings.Contains(m.View(), "login task is stopped") || !strings.Contains(m.View(), "3180") {
+		t.Fatal("missing stopped-task notice")
+	}
+	enter := tea.KeyMsg{Type: tea.KeyEnter}
+	for _, tc := range []struct {
+		keys   []tea.KeyMsg
+		action SetupAction
+	}{
+		{[]tea.KeyMsg{enter}, ResumeLoginTask},
+		{[]tea.KeyMsg{{Type: tea.KeyDown}, enter}, ForegroundOnce},
+		{[]tea.KeyMsg{{Type: tea.KeyEsc}}, OpenProfile},
+		{[]tea.KeyMsg{{Type: tea.KeyRunes, Runes: []rune("1"), Paste: true}}, OpenProfile},
+	} {
+		got := setupKeys(t, opts, tc.keys...)
+		if got.result.Action != tc.action || got.result.Save || got.result.Link != "" {
+			t.Fatal("choice changed settings or selected an unexpected action")
+		}
+	}
+}
+
+func TestClientRuntimeBadges(t *testing.T) {
+	snap := client.ClientStatusSnapshot{State: client.StateConnected}
+	for _, tc := range []struct {
+		app     Client
+		options Options
+		badge   string
+	}{
+		{newFakeClient(snap), Options{}, "FOREGROUND"},
+		{newFakeAttachClient(snap), Options{}, "ATTACH"},
+		{newFakeAttachClient(snap), Options{ServiceUpdate: true}, "WINDOWS SERVICE"},
+		{newFakeAttachClient(snap), Options{LoginTaskUpdate: true}, "LOGIN TASK"},
+	} {
+		view := NewModel(tc.app, tc.options).View()
+		if !strings.Contains(view, tc.badge) {
+			t.Fatalf("missing %s", tc.badge)
+		}
 	}
 }

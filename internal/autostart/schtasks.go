@@ -119,6 +119,21 @@ func (b *schtasksBackend) status(ctx context.Context) (Status, error) {
 	}, nil
 }
 
+func (b *schtasksBackend) currentSID() (string, error) {
+	sid := b.cfg.uid
+	if sid == "" {
+		u, err := user.Current()
+		if err != nil {
+			return "", err
+		}
+		sid = u.Uid
+	}
+	if !windowsSID.MatchString(sid) {
+		return "", ErrInvalidConfig
+	}
+	return sid, nil
+}
+
 func (b *schtasksBackend) enable(ctx context.Context, cfg resolvedEnableConfig) (Status, error) {
 	if strings.EqualFold(filepath.Base(cfg.execPath), "rdp-broker.exe") {
 		launcher := filepath.Join(filepath.Dir(cfg.execPath), "rdp-broker-background.exe")
@@ -130,16 +145,9 @@ func (b *schtasksBackend) enable(ctx context.Context, cfg resolvedEnableConfig) 
 		}
 		cfg.execPath = launcher
 	}
-	sid := b.cfg.uid
-	if sid == "" {
-		current, err := user.Current()
-		if err != nil {
-			return Status{}, fmt.Errorf("resolve Task Scheduler user: %w", err)
-		}
-		sid = current.Uid
-	}
-	if !windowsSID.MatchString(sid) {
-		return Status{}, fmt.Errorf("%w: missing or invalid Windows user SID", ErrInvalidConfig)
+	sid, err := b.currentSID()
+	if err != nil {
+		return Status{}, err
 	}
 	xmlText, err := renderWindowsTaskXML(cfg, sid)
 	if err != nil {

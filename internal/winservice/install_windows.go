@@ -11,9 +11,11 @@ import (
 	"syscall"
 	"unsafe"
 
-	"github.com/bubbleofmoon/rdp-broker/internal/securefile"
 	"golang.org/x/sys/windows"
+	"golang.org/x/sys/windows/svc"
 	"golang.org/x/sys/windows/svc/mgr"
+
+	"github.com/bubbleofmoon/rdp-broker/internal/securefile"
 )
 
 const (
@@ -172,19 +174,32 @@ func Admin(action, sid string) error {
 		return errors.New("refusing to modify an unrelated Windows service")
 	}
 	if action == "update" {
+		status, err := s.Query()
+		if err != nil {
+			return err
+		}
+		if status.State != svc.Running && status.State != svc.Stopped {
+			return errors.New("service is changing state, retry after it settles")
+		}
+		wasRunning := status.State == svc.Running
 		stage, err := stageImage(target)
 		if err != nil {
 			return err
 		}
 		defer os.Remove(stage)
-		if err := stop(s); err != nil {
-			return err
+		if wasRunning {
+			if err := stop(s); err != nil {
+				return err
+			}
 		}
-		if err := securefile.ReplaceFileDurable(stage, target); err != nil {
-			_ = s.Start()
-			return err
+		swapErr := securefile.ReplaceFileDurable(stage, target)
+		if !wasRunning {
+			return swapErr
 		}
-		return s.Start()
+		if err := s.Start(); err != nil {
+			return errors.Join(swapErr, err)
+		}
+		return errors.Join(swapErr, waitState(s, svc.Running))
 	}
 	if err := stop(s); err != nil {
 		return err

@@ -22,6 +22,7 @@ import (
 // SetupOptions describes local capabilities. The wizard never needs to
 // read an existing connection link or server key.
 type SetupOptions struct {
+	LoginAddress      string // A stopped, verified Windows login task.
 	BBRIssue          server.BBRIssue
 	LinkPath          string
 	CanInstallService bool
@@ -50,6 +51,8 @@ const (
 	OpenSettings
 	CheckUpdate
 	RemoveInstallation
+	ResumeLoginTask
+	ForegroundOnce
 )
 
 type SetupResult struct {
@@ -67,6 +70,7 @@ const (
 	review
 	confirmRemove
 	confirmUpdate
+	chooseLogin
 )
 
 type setupModel struct {
@@ -101,6 +105,10 @@ func RunSetup(ctx context.Context, options SetupOptions) (SetupResult, error) {
 
 func newSetup(opts SetupOptions) setupModel {
 	m := setupModel{options: opts, width: 80, height: 24}
+	if opts.LoginAddress != "" {
+		m.page = chooseLogin
+		return m
+	}
 	for i, mode := range m.choices() {
 		if mode == opts.Current.Mode {
 			m.selected = i
@@ -357,7 +365,7 @@ func (m setupModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if key.Type == tea.KeyEsc || (key.Type == tea.KeyLeft && m.page == chooseMode) {
 			m.confirm = confirmation{}
 			switch {
-			case m.page == chooseMode:
+			case m.page == chooseMode || m.page == chooseLogin:
 				return m, tea.Quit
 			case m.page == review:
 				m.page = configure
@@ -367,6 +375,19 @@ func (m setupModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 		switch m.page {
+		case chooseLogin:
+			switch key.String() {
+			case "q":
+				return m, tea.Quit
+			case "up", "down", "tab", "shift+tab":
+				m.selected = 1 - m.selected
+			case "1", "2", "enter", "right":
+				m.result.Action = ResumeLoginTask
+				if key.String() == "2" || (key.String() != "1" && m.selected == 1) {
+					m.result.Action = ForegroundOnce
+				}
+				return m, tea.Quit
+			}
 		case chooseMode:
 			modes := m.choices()
 			key = m.selectedAction(key)
@@ -481,6 +502,22 @@ func (m setupModel) layout() screen {
 	button := func(k, label string) control { return control{k, dim(label)} }
 	back := button("esc", "[Esc] back")
 	switch m.page {
+	case chooseLogin:
+		add("Your login task is stopped", dim("Local port   "+obs.SanitizeTerminal(m.options.LoginAddress)), "")
+		for i, item := range []struct{ name, detail string }{
+			{"Start the login task and attach", "Closing this window will leave the client running."},
+			{"Use the foreground once", "Closing this window stops the connection."},
+		} {
+			label := fmt.Sprintf("%d  %s", i+1, item.name)
+			if i == m.selected {
+				label = accent("› " + label)
+			} else {
+				label = "  " + label
+			}
+			row(strconv.Itoa(i+1), label)
+			add(dim("     "+item.detail), "")
+		}
+		l.buttons(w, true, button("enter", "[Enter] select"), button("esc", "[Esc] cancel"))
 	case chooseMode:
 		if m.options.Editing {
 			add("Settings", "")
