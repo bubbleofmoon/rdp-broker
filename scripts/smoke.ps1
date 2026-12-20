@@ -1330,22 +1330,14 @@ func runSchtasksShim() {
     $env:RDP_BROKER_LINK = $printedLink
     try {
         if (-not (Test-Path -LiteralPath 'HKLM:\SYSTEM\CurrentControlSet\Services\rdp-broker')) {
-            # An unusable same-name registration must never block first run.
-            # Only the per-test scheduler shim reads or runs this fixture.
+            # Explicit setup skips discovery. The hosted task repair suite
+            # checks normal startup against a real, unrelated registration.
             if ((Get-Command schtasks.exe | Select-Object -First 1).Source -ine (Join-Path $shimDir 'schtasks.exe')) {
                 throw "Unexpected Task Scheduler test path"
             }
-            [IO.File]::WriteAllText($schState, '<Task><Settings><Enabled>false</Enabled></Settings></Task>')
-            try {
-                & $testConsole $smokeSafeBin "Import a connection link"
-                if ($LASTEXITCODE) { throw "A foreign task blocked first use" }
-                [IO.File]::WriteAllText($schState, '<incomplete')
-                & $testConsole $smokeSafeBin "Import a connection link" setup
-                if ($LASTEXITCODE) { throw "An unreadable task blocked explicit setup" }
-                if (Select-String -LiteralPath $schLog -SimpleMatch 'argv:/Run') { throw "Unexpected login task start" }
-            } finally {
-                [IO.File]::Delete($schState)
-            }
+            & $testConsole $smokeSafeBin "Import a connection link" setup
+            if ($LASTEXITCODE) { throw "Explicit setup did not open" }
+            if (Test-Path -LiteralPath $schLog) { throw "Setup changed or started a login task" }
         }
         & (Join-Path $PSScriptRoot "test_release_verification.ps1") -Installer $installScript -StageRoot $instRoot
         # Exercise the real Program Files ACL without installing or removing anything there.

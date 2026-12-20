@@ -8,7 +8,6 @@ import (
 	"errors"
 	"flag"
 	"io"
-	"os/exec"
 	"os/user"
 	"path/filepath"
 	"strings"
@@ -41,10 +40,13 @@ type scheduledTask struct {
 	XMLName  xml.Name `xml:"Task"`
 	Enabled  *bool    `xml:"Settings>Enabled"`
 	OnDemand *bool    `xml:"Settings>AllowStartOnDemand"`
-	Logons   []struct {
-		User    string `xml:"UserId"`
-		Enabled *bool  `xml:"Enabled"`
-	} `xml:"Triggers>LogonTrigger"`
+	Triggers struct {
+		Items []struct {
+			XMLName xml.Name
+			User    string `xml:"UserId"`
+			Enabled *bool  `xml:"Enabled"`
+		} `xml:",any"`
+	}
 	Principals []struct {
 		User  string `xml:"UserId"`
 		Logon string `xml:"LogonType"`
@@ -81,33 +83,16 @@ func (m *Manager) LoginTask(ctx context.Context) (*LoginTask, error) {
 	if !ok {
 		return nil, ErrUnsupported
 	}
-	result := b.cfg.runner.Run(ctx, "schtasks.exe", "/Query", "/TN", WindowsTaskName, "/XML")
-	if ctx.Err() != nil {
-		return nil, ctx.Err()
+	raw, err := b.queryTask(ctx, taskXML)
+	if err != nil {
+		return nil, err
 	}
-	if errors.Is(result.Err, exec.ErrNotFound) {
-		return nil, errors.New("Task Scheduler unavailable")
+	if raw == string(taskMissing) {
+		return nil, nil
 	}
-	if result.Err != nil || result.ExitCode != 0 {
-		// schtasks uses the same localized, nonzero result for a missing
-		// task and for access or service failures. Never assume a free
-		// foreground profile on a failed lookup.
-		state, err := b.taskState(ctx)
-		if err != nil {
-			return nil, err
-		}
-		if state == taskMissing {
-			return nil, nil
-		}
-		return nil, errors.New("cannot verify the login task, check Task Scheduler and retry")
-	}
-	if len(result.Output) > 256<<10 {
-		return nil, errors.New("oversized login task")
-	}
-	raw := strings.TrimSpace(strings.TrimPrefix(decodeSchtasksOutput(result.Output), "\ufeff"))
 	decoder := xml.NewDecoder(strings.NewReader(raw))
 	decoder.CharsetReader = func(name string, r io.Reader) (io.Reader, error) {
-		// The scheduler may have already converted the UTF-16 document.
+		// COM returns a Unicode string with the original XML declaration.
 		if strings.EqualFold(name, "UTF-16") {
 			return r, nil
 		}
@@ -124,7 +109,8 @@ func (m *Manager) LoginTask(ctx context.Context) (*LoginTask, error) {
 	if err != nil {
 		return nil, err
 	}
-	if len(task.Logons) != 1 || !matchesLogonUser(task.Logons[0].User, sid) {
+	if len(task.Triggers.Items) != 1 || task.Triggers.Items[0].XMLName.Local != "LogonTrigger" ||
+		!matchesLogonUser(task.Triggers.Items[0].User, sid) {
 		return nil, ErrTaskMismatch
 	}
 	p := task.Principals[0]
@@ -154,7 +140,7 @@ func (m *Manager) LoginTask(ctx context.Context) (*LoginTask, error) {
 		return nil, ErrTaskMismatch
 	}
 	// Establish registration ownership before reporting the enabled state.
-	if (task.Enabled != nil && !*task.Enabled) || (task.OnDemand != nil && !*task.OnDemand) || (task.Logons[0].Enabled != nil && !*task.Logons[0].Enabled) {
+	if (task.Enabled != nil && !*task.Enabled) || (task.OnDemand != nil && !*task.OnDemand) || (task.Triggers.Items[0].Enabled != nil && !*task.Triggers.Items[0].Enabled) {
 		return nil, ErrTaskDisabled
 	}
 	args, err := windows.DecomposeCommandLine("client " + a.Arguments)
@@ -220,25 +206,57 @@ func (t *LoginTask) Running(ctx context.Context) (bool, error) {
 	return state == taskRunning, nil
 }
 
-func (b *schtasksBackend) taskState(ctx context.Context) (taskStatus, error) {
+type taskProperty int
+
+const (
+	taskXML taskProperty = iota
+	taskState
+)
+
+// Query the fixed task through the system scheduler. Piped schtasks XML
+// can lose characters in names and directories under a legacy code page.
+// Write the COM string as UTF-8, independent of the console encoding.
+func (b *schtasksBackend) queryTask(ctx context.Context, property taskProperty) (string, error) {
 	system, err := windows.GetSystemDirectory()
 	if err != nil {
 		return "", err
 	}
 	shell := filepath.Join(system, "WindowsPowerShell", "v1.0", "powershell.exe")
 	const query = `$ErrorActionPreference = 'Stop'
+[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
 $scheduler = New-Object -ComObject Schedule.Service
 $scheduler.Connect()
+$folder = $scheduler.GetFolder('\')
 try {
-    $scheduler.GetFolder('\').GetTask('` + WindowsTaskName + `').State
+    $task = $folder.GetTask('` + WindowsTaskName + `')
 } catch {
-    if ($_.Exception.GetBaseException().HResult -eq -2147024894) { 'missing' } else { throw }
-}`
-	res := b.cfg.runner.Run(ctx, shell, "-NoProfile", "-NonInteractive", "-Command", query)
-	if res.ExitCode != 0 || res.Err != nil {
-		return "", errors.New("could not read the Windows login task state, check Task Scheduler")
+    if ($_.Exception.GetBaseException().HResult -eq -2147024894) { 'missing'; exit 0 }
+    throw
+}
+`
+	command := query + "$task.Xml"
+	if property == taskState {
+		command = query + "$task.State"
 	}
-	state := taskStatus(strings.TrimSpace(decodeSchtasksOutput(res.Output)))
+	res := b.cfg.runner.Run(ctx, shell, "-NoProfile", "-NonInteractive", "-Command", command)
+	if ctx.Err() != nil {
+		return "", ctx.Err()
+	}
+	if res.ExitCode != 0 || res.Err != nil {
+		return "", errors.New("could not read the Windows login task, check Task Scheduler")
+	}
+	if len(res.Output) > 256<<10 {
+		return "", errors.New("oversized login task")
+	}
+	return strings.TrimSpace(strings.TrimPrefix(string(res.Output), "\ufeff")), nil
+}
+
+func (b *schtasksBackend) taskState(ctx context.Context) (taskStatus, error) {
+	value, err := b.queryTask(ctx, taskState)
+	if err != nil {
+		return "", err
+	}
+	state := taskStatus(value)
 	switch state {
 	case taskMissing, taskDisabled, taskReady, taskRunning:
 		return state, nil

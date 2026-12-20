@@ -32,6 +32,9 @@ type scheduler struct {
 
 func (s *scheduler) Run(ctx context.Context, name string, args ...string) autostart.CommandResult {
 	if strings.EqualFold(filepath.Base(name), "powershell.exe") {
+		if strings.HasSuffix(args[len(args)-1], "$task.Xml") {
+			return autostart.CommandResult{Output: s.xml}
+		}
 		state := "3"
 		if s.running.Load() {
 			state = "4"
@@ -42,8 +45,6 @@ func (s *scheduler) Run(ctx context.Context, name string, args ...string) autost
 		s.t.Fatal("unexpected OS command")
 	}
 	switch args[0] {
-	case "/Query":
-		return autostart.CommandResult{Output: s.xml}
 	case "/Create":
 		if len(s.xml) != 0 {
 			s.t.Fatal("registration was rewritten")
@@ -52,7 +53,11 @@ func (s *scheduler) Run(ctx context.Context, name string, args ...string) autost
 		if err != nil {
 			s.t.Fatal(err)
 		}
-		s.xml = b
+		var decoded []uint16
+		for i := 2; i < len(b); i += 2 {
+			decoded = append(decoded, binary.LittleEndian.Uint16(b[i:]))
+		}
+		s.xml = []byte(string(utf16.Decode(decoded)))
 	case "/Run":
 		s.runs++
 		if s.onRun != nil {
@@ -169,11 +174,7 @@ func TestRecoverLoginClient(t *testing.T) {
 				return
 			}
 			if strings.HasPrefix(scenario, "disabled") {
-				var decoded []uint16
-				for i := 2; i < len(sch.xml); i += 2 {
-					decoded = append(decoded, binary.LittleEndian.Uint16(sch.xml[i:]))
-				}
-				doc := strings.ReplaceAll(string(utf16.Decode(decoded)), "<Enabled>true</Enabled>", "<Enabled>false</Enabled>")
+				doc := strings.ReplaceAll(string(sch.xml), "<Enabled>true</Enabled>", "<Enabled>false</Enabled>")
 				if scenario == "disabled-foreign" {
 					doc = strings.Replace(doc, "<UserId>", "<UserId>foreign-", 1)
 				}

@@ -20,10 +20,10 @@ import (
 
 func TestLoginTaskResumePreservesRegistration(t *testing.T) {
 	root := testutil.ExecutableDir(t)
-	dir := filepath.Join(root, "Client App")
+	dir := filepath.Join(root, "临时 Client App")
 	exe := writeTestExecutable(t, filepath.Join(dir, "rdp-broker.exe"))
 	launcher := writeTestExecutable(t, filepath.Join(dir, "rdp-broker-background.exe"))
-	link := filepath.Join(dir, "saved link.txt")
+	link := filepath.Join(dir, "测试 saved link.txt")
 	if err := securefile.WriteOwnerOnlyFile(link, []byte(testSampleLink)); err != nil {
 		t.Fatal(err)
 	}
@@ -46,17 +46,18 @@ func TestLoginTaskResumePreservesRegistration(t *testing.T) {
 	current := valid
 	runs := 0
 	runner := &fakeRunner{handler: func(name string, args []string) autostart.CommandResult {
-		if name != "schtasks.exe" || len(args) < 3 || args[2] != autostart.WindowsTaskName {
-			t.Fatal("unexpected scheduler target")
-		}
-		switch args[0] {
-		case "/Query":
+		if strings.EqualFold(filepath.Base(name), "powershell.exe") {
+			command := args[len(args)-1]
+			if !strings.Contains(command, "GetTask('"+autostart.WindowsTaskName+"')") ||
+				!strings.Contains(command, "[Text.UTF8Encoding]") || !strings.HasSuffix(command, "$task.Xml") {
+				t.Fatal("expected Unicode query for the registered task")
+			}
 			return autostart.CommandResult{Output: []byte(current)}
-		case "/Run":
-			runs++
-		default:
+		}
+		if name != "schtasks.exe" || len(args) != 3 || args[0] != "/Run" || args[1] != "/TN" || args[2] != autostart.WindowsTaskName {
 			t.Fatal("resume must not edit or delete the registration")
 		}
+		runs++
 		return autostart.CommandResult{}
 	}}
 	mgr := autostart.New(autostart.Options{Runner: runner, ExecPath: exe, UID: testTaskSID})
@@ -95,6 +96,7 @@ func TestLoginTaskResumePreservesRegistration(t *testing.T) {
 			match                     bool
 		}{
 			{"qualified", u.Username, u.Uid, true},
+			{"case variant", strings.ToUpper(u.Username), u.Uid, true},
 			{"bare name", account, u.Uid, false},
 			{"other domain", "other-" + u.Username, u.Uid, false},
 			{"other name", u.Username + "-other", u.Uid, false},
@@ -111,6 +113,15 @@ func TestLoginTaskResumePreservesRegistration(t *testing.T) {
 				}
 			} else if got != nil || !errors.Is(err, autostart.ErrTaskMismatch) {
 				t.Errorf("accepted %s", tc.label)
+			}
+		}
+	})
+	t.Run("mixed triggers", func(t *testing.T) {
+		defer func() { current = valid }()
+		for _, extra := range []string{"<TimeTrigger/>", "<BootTrigger/>", "<LogonTrigger/>"} {
+			current = strings.Replace(valid, "</Triggers>", extra+"</Triggers>", 1)
+			if got, err := mgr.LoginTask(ctx); got != nil || !errors.Is(err, autostart.ErrTaskMismatch) {
+				t.Errorf("accepted extra trigger %s", extra)
 			}
 		}
 	})
@@ -142,7 +153,7 @@ func TestLoginTaskResumePreservesRegistration(t *testing.T) {
 		reject(t, dir)
 	})
 	t.Run("junction to installation", func(t *testing.T) {
-		makeJunction := exec.Command("cmd.exe", "/d", "/c", "mklink", "/J", "linked", "Client App")
+		makeJunction := exec.Command("cmd.exe", "/d", "/c", "mklink", "/J", "linked", filepath.Base(dir))
 		makeJunction.Dir = root
 		if err := makeJunction.Run(); err != nil {
 			t.Fatalf("create test junction: %v", err)
@@ -200,10 +211,13 @@ func TestLoginTaskResumePreservesRegistration(t *testing.T) {
 }
 
 func TestLoginTaskDistinguishesAbsenceFromFailedLookup(t *testing.T) {
-	for _, s := range []string{"missing", "4", "1", "access denied", ""} {
+	for _, s := range []string{"missing", "4", "1", "access denied", "", "<incomplete"} {
 		runner := &fakeRunner{handler: func(name string, args []string) autostart.CommandResult {
-			if name == "schtasks.exe" {
-				return autostart.CommandResult{ExitCode: 1, Err: errors.New("localized OS error")}
+			if !strings.EqualFold(filepath.Base(name), "powershell.exe") {
+				t.Fatal("unexpected lookup command")
+			}
+			if s == "access denied" {
+				return autostart.CommandResult{ExitCode: 1, Output: []byte("missing"), Err: errors.New("localized OS error")}
 			}
 			return autostart.CommandResult{Output: []byte(s)}
 		}}

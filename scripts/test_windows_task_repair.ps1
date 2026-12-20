@@ -106,6 +106,23 @@ try {
     $console = Join-Path $dir "console-test.exe"
     go build -o $console (Join-Path $PSScriptRoot "test_windows_console.go")
     if ($LASTEXITCODE) { throw "Cannot build Windows console test" }
+    # A different installation and a fresh profile must get the setup
+    # screen, without running or modifying the other client's task.
+    $oldAppData = $env:APPDATA
+    $lastRun = (Get-ScheduledTaskInfo -TaskName $taskName -TaskPath "\").LastRunTime
+    try {
+        $env:APPDATA = Join-Path $dir "fresh-profile"
+        $null = New-Item -ItemType Directory -Path $env:APPDATA
+        & $console $nextExe "Import a connection link"
+        if ($LASTEXITCODE) { throw "A foreign task blocked first use" }
+    } finally {
+        $env:APPDATA = $oldAppData
+    }
+    if ((Test-Path -LiteralPath $lease) -or
+        (Get-ScheduledTaskInfo -TaskName $taskName -TaskPath "\").LastRunTime -ne $lastRun -or
+        (Get-ScheduledTask -TaskName $taskName -TaskPath "\").Actions.Arguments -cne $original) {
+        throw "The other installation touched the registered client"
+    }
     & $console $target "ATTACH"
     if ($LASTEXITCODE) { throw "Opening the dashboard failed to start the task" }
     $running = Wait-TestLoginClient $after

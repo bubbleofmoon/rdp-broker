@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -34,6 +35,16 @@ func TestWindowsTaskRegistration(t *testing.T) {
 		return exec.CommandContext(ctx, exe, args...).CombinedOutput()
 	}
 	runner := &fakeRunner{handler: func(name string, args []string) autostart.CommandResult {
+		if strings.EqualFold(name, filepath.Join(system, "WindowsPowerShell", "v1.0", "powershell.exe")) {
+			last := len(args) - 1
+			const lookup = "GetTask('" + autostart.WindowsTaskName + "')"
+			if strings.Count(args[last], lookup) != 1 || !strings.HasSuffix(args[last], "$task.Xml") {
+				t.Fatal("expected a single task definition lookup")
+			}
+			args[last] = strings.Replace(args[last], lookup, "GetTask('"+task+"')", 1)
+			output, err := exec.CommandContext(t.Context(), name, args...).CombinedOutput()
+			return autostart.CommandResult{Output: output, Err: err}
+		}
 		if name != "schtasks.exe" || len(args) < 3 || args[1] != "/TN" || args[2] != autostart.WindowsTaskName {
 			t.Fatalf("unexpected task command %s %v", name, args)
 		}
