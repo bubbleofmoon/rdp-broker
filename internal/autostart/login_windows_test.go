@@ -39,7 +39,7 @@ func TestLoginTaskResumePreservesRegistration(t *testing.T) {
 	if err := xml.EscapeText(&escaped, []byte(args)); err != nil {
 		t.Fatal(err)
 	}
-	valid := "<?xml version=\"1.0\" encoding=\"UTF-16\"?><Task><Principals><Principal><UserId>" + testTaskSID + "</UserId><LogonType>InteractiveToken</LogonType><RunLevel>LeastPrivilege</RunLevel></Principal></Principals><Settings><Enabled>true</Enabled></Settings><Actions><Exec><Command>" + cmd.String() + "</Command><Arguments>" + escaped.String() + "</Arguments></Exec></Actions></Task>"
+	valid := "<?xml version=\"1.0\" encoding=\"UTF-16\"?><Task><Triggers><LogonTrigger><UserId>" + testTaskSID + "</UserId></LogonTrigger></Triggers><Principals><Principal><UserId>" + testTaskSID + "</UserId><LogonType>InteractiveToken</LogonType><RunLevel>LeastPrivilege</RunLevel></Principal></Principals><Settings><Enabled>true</Enabled></Settings><Actions><Exec><Command>" + cmd.String() + "</Command><Arguments>" + escaped.String() + "</Arguments></Exec></Actions></Task>"
 	current := valid
 	runs := 0
 	runner := &fakeRunner{handler: func(name string, args []string) autostart.CommandResult {

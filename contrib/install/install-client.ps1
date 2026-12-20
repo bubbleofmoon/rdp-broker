@@ -1469,7 +1469,7 @@ function Install-VerifiedImage {
         }
         if (Test-IsReparsePoint -Path $target) { throw "Unsafe executable destination: $Destination" }
         if ($KeepIdentical -and [IO.File]::Exists($target)) {
-            Assert-SafeWindowsExecutable -ExePath $target -CurrentUserSid $CurrentUserSid -Purpose "existing background launcher"
+            Assert-SafeWindowsExecutable -ExePath $target -CurrentUserSid $CurrentUserSid -Purpose "existing installed image"
             if ((Get-WinFileDigest -Path $target) -ieq $ExpectedHash) { return }
         }
         Invoke-WinMoveFileDurable -SourcePath $staged -DestinationPath $target -SafeTempDir $StageDir
@@ -1884,8 +1884,28 @@ try {
         throw "Refusing to install into symlink or reparse-point directory: $InstallDir"
     }
 
+    # Stage the prior launcher for rollback so an interrupted two-image
+    # replacement cannot strand an active task on a mixed-version pair.
+    $previousLauncher = Join-Path $tmpDir "prior-launcher.exe"
+    $rollbackHash = ""
+    if ([IO.File]::Exists((ConvertTo-WinLongPath -Path $launcherExe))) {
+        Assert-SafeWindowsExecutable -ExePath $launcherExe -CurrentUserSid $currentSid -Purpose "previous launcher"
+        $originalHash = Get-WinFileDigest -Path $launcherExe
+        if ($originalHash -ine $digests.Launcher) {
+            [IO.File]::Copy((ConvertTo-WinLongPath -Path $launcherExe), $previousLauncher, $false)
+            if ((Get-WinFileDigest -Path $previousLauncher) -ine $originalHash) { throw "Previous launcher changed while copying" }
+            $rollbackHash = $originalHash
+        }
+    }
     Install-VerifiedImage -Source $tmpLauncher -Destination $launcherExe -ExpectedHash $digests.Launcher -CurrentUserSid $currentSid -StageDir $tmpDir -KeepIdentical
-    Install-VerifiedImage -Source $tmpExe -Destination $targetExe -ExpectedHash $digests.App -CurrentUserSid $currentSid -StageDir $tmpDir -KeepIdentical
+    try {
+        Install-VerifiedImage -Source $tmpExe -Destination $targetExe -ExpectedHash $digests.App -CurrentUserSid $currentSid -StageDir $tmpDir -KeepIdentical
+    } catch {
+        if ($rollbackHash) {
+            Install-VerifiedImage -Source $previousLauncher -Destination $launcherExe -ExpectedHash $rollbackHash -CurrentUserSid $currentSid -StageDir $tmpDir
+        }
+        throw
+    }
     Write-InstallRecord -Path $installMarker
     $installedPair = $true
     if ($priorClient -ceq "service") {

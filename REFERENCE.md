@@ -18,6 +18,22 @@ Run `rdp-broker` on either device. Press **,** for settings, **u** for a verifie
 - **Edit a saved connection** from settings. Leave the link field blank to reuse the saved link, or paste a new one. Tab selects the port. Confirm changes only when ready for the connection to restart.
 - **Detach** with **q** from an attached service. A foreground session stops with **q**. Use **Shift+Q** and confirm to stop an attached client. A running service and a successfully connected remote endpoint are separate states. Check the dashboard or press **d** for diagnostics.
 
+### Windows client lifecycle
+
+Look for **FOREGROUND** or **ATTACH** before closing the terminal. **BOOT ON** only confirms that a startup entry is enabled. **LOGIN TASK** and **WINDOWS SERVICE** distinguish managed background clients.
+
+With a stopped login task, run `rdp-broker` and choose **Start the login task and attach** or **Use the foreground once**. Esc cancels. The original task keeps its link path, port, pool limit and idle setting. If the local port is busy, first check for another foreground client. Export its diagnostics with **e** before closing it. The dashboard never terminates a process just because it owns that port.
+
+For a v0.6.3 Windows client, rerun the [published PowerShell installer](README.md#install) for the first upgrade to v0.6.4. The old updater cannot apply the new restart logic to itself. A regular repair keeps identical images running. When replacing an active, matching login task it waits for a new authenticated local status response. A stopped registration stays stopped. The Windows service has a separate executable and can require administrator approval. A restart interrupts existing connections. If activation fails, check the reported service or task and reopen the dashboard. Avoid registering a second client on the same port.
+
+### Diagnostic history
+
+Use **Actions → Diagnostic history** or **h** on the client. History starts off. Press **t** and confirm to enable recording. Use **↑** and **↓** or the mouse wheel to browse, **r** to refresh, and **Esc** to return. **Shift+D** clears the history without changing the setting. Disabling recording also clears saved events. These actions require confirmation. The foreground and attached dashboards control the client they display. Upgrade an older daemon before using this feature.
+
+The history keeps at most 128 events within 48 KiB. Records older than seven days are pruned when loaded or written. Writes are batched for up to a second and flushed on clean shutdown. Events include UTC times, run mode, operation categories and selected slow, retried or failed setup measurements. They exclude endpoints, link contents, secrets and free-form log messages. Personal clients use the owner-only `diagnostic-history.json` in the settings directory. The Windows service uses its own protected registry storage. Uninstallation removes the corresponding data.
+
+**e** writes a separate diagnostic bundle to the current working directory. It includes the available history, recent in-memory logs and the live snapshot. Use **x** and check for **PRIVACY ON** before exporting a copy to share. Clearing history leaves manually exported files and live logs alone.
+
 ### Storage and removal
 
 Personal settings are under `$XDG_CONFIG_HOME/rdp-broker` or `~/.config/rdp-broker` on Linux and `%APPDATA%\rdp-broker` on Windows. The settings file stores the selected mode, address, port and network options. A saved `client.link` and the foreground server's credentials are separate owner-only files. The server reuses its private key and certificate when reopening the same profile. Protect the configuration directory and its backups.
@@ -174,9 +190,10 @@ When attached to an interactive terminal (or forced with `-tui=on`, or attached 
 | `d` | Run the isolated 5-stage **preflight check** and open the results drawer (`Esc` closes drawer) |
 | `s` | Run the normal four-phase speed test. Esc cancels or closes the results. |
 | `Shift+S` | Run **Compare uploads**. Adds a fifth phase with the same upload budget split four ways. |
+| `h` | View or manage [diagnostic history](#diagnostic-history) |
 | `e` | Export a redacted **diagnostic bundle** JSON to `./rdp-broker-diag-<UTC>.json` (`0600`, respecting privacy mode) |
 | `b` | Toggle start on boot (registers/removes macOS `launchd`, Linux `systemd --user`, or Windows Task Scheduler login service; prompts `y/N` to save `0600` `client.link` if needed) |
-| `u` | Check GitHub Releases for a newer version (`y/N` confirmation; routes through the active local SOCKS5 **tunnel** when connected). Post-update: in `-attach` mode press `R` to stop the daemon for supervisor restart; in foreground mode quit & restart `rdp-broker client`. |
+| `u` | Check for a verified update over the active client route. A managed Windows update asks before reconnecting. Follow the restart prompt for other daemons. Reopen a foreground client to use the new version. |
 | `/` | Filter live logs (`Enter` applies filter, `Esc` clears) |
 | `p` | Pause / resume log scroll (`Up` / `Down` / `PgUp` / `PgDn` scroll while paused) |
 | `x` | Toggle privacy screenshot redaction (masks server host, **cert pin**, and stream target hosts on screen and in subsequent `e` exports) |
@@ -190,6 +207,7 @@ Running `rdp-broker server` in an interactive terminal opens the server dashboar
 
 | Key | Action |
 |---|---|
+| `g` | Expand or group repeated non-tunnel and malformed input from the same source within a UTC minute. Filtering or pausing shows individual events. The raw journal and authentication warnings remain intact. |
 | `c` | Copy the single-line `rdpbroker://` **connection link** to clipboard via OSC 52 (`go-osc52/v2`, works over SSH without `xclip`/`pbcopy`) |
 | `v` | Toggle the masked-by-default **connection link** reveal drawer (`m` unmasks/masks, `c` copies via OSC 52, `h` sets public `host[:port]` inline) |
 | `l` | Toggle log level (`info` → `debug`) |
@@ -350,11 +368,15 @@ rdp-broker client \
 
 In **Settings → Edit connection**, set **Pool limit** to 1–16. The client starts with one TCP session and opens more as streams overlap, up to eight by default. The dashboard shows healthy sessions and the limit, including connections on standby. New streams favor empty or less busy sessions. A single established transfer stays on one session. Extra sessions with no streams for five continuous minutes close automatically, leaving one healthy connection. A server accepting 64 sessions can accommodate eight fully expanded default clients or four at the maximum.
 
+Stream rows pair the local stream number with the underlying session ID (`s=`, hexadecimal). An optional `×2/queue` means two attempts with a pre-submission queue retry. The `setup` field in status and diagnostic JSON contains the current or last session ID, the previous session on retry, attempt count, final stage and cumulative times in nanoseconds for pool acquisition, opening the stream, sending the request and waiting for the server response. The response interval includes both transit and server work. All attempts share a 15-second deadline or a shorter caller limit. A queued open can switch before submitting its destination. A lost session during establishment can be retried within the same budget. Target refusals, completed streams and expired operations are never replayed.
+
 **Idle timeout** closes an application stream after 30 minutes without data in either direction. For intentionally silent SSH sessions, raise the timeout or select **Off** on both ends. The shorter enabled timeout wins. Session keepalives do not reset it. Once one side finishes writing, the other may keep sending. A separate two-minute stall guard resets with reverse traffic, even when the ordinary idle timeout is disabled.
 
 On a Linux server, open **Actions**, type **BBR** and choose **Settings → Edit the systemd service**. Use ← or → on **TCP control (BBR)** to switch between **System** and **BBR**. Leave **Public host** empty to keep an existing host or automatic detection. Review the port and press **y** to apply. This restarts the managed server and disconnects current sessions. Creating a new link still needs a host. For a foreground server choose **Create a link in this terminal**.
 
 The Linux installer accepts `--bbr`, `--no-bbr` and `--stream-idle 30m`. BBR applies to new authenticated connections. If the kernel or account cannot use BBR, the dashboard warns and keeps the system default. The program leaves kernel modules, privileges, queueing and host TCP policy unchanged. See [Linux TCP socket options](https://man7.org/linux/man-pages/man7/tcp.7.html).
+
+**System default** leaves socket policy to the host. **Requested** means the dashboard has no verified live BBR sessions yet, including on older servers. **Active** counts open sessions where the kernel confirmed BBR. **Unavailable** explains the fallback. If the module is missing, ask the host administrator about `tcp_bbr`. If access is denied, check the service account's permitted algorithms. A settings check runs as the dashboard user. The server checks again at startup under its own identity. Existing sessions keep their previous algorithm.
 
 Press **s** for normal testing. Press **Shift+S** or select **Actions → Compare uploads** to opt in to a parallel upload. Older background clients must be upgraded first. No extra upload runs automatically.
 

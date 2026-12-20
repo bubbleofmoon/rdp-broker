@@ -160,8 +160,18 @@ func (d *desktop) discover() error {
 		d.onceLink = env
 	} else if autostart.New(autostart.Options{}).FindExistingLinkFile() != "" {
 		d.current = profile.Settings{Mode: profile.Client, Port: 1080}
+	} else {
+		return d.discoverLoginTask()
 	}
 	return nil
+}
+
+func (d *desktop) adoptClientAddress(addr string) {
+	if host, port, err := net.SplitHostPort(addr); err == nil && host == "127.0.0.1" {
+		if n, err := strconv.Atoi(port); err == nil && n > 0 && n <= 65535 {
+			d.current.Port = n
+		}
+	}
 }
 
 func (d *desktop) open(session *tui.SetupSession) (int, error) {
@@ -183,10 +193,11 @@ func (d *desktop) open(session *tui.SetupSession) (int, error) {
 		if d.onceLink == "" && windowsClientInstalled() {
 			return d.openWindowsClient(session)
 		}
-		if live, err := liveState(d.clientState); err != nil {
-			return 1, err
-		} else if live {
+		if st, err := adminapi.LookupLiveRuntimeState(d.clientState); err == nil {
+			d.adoptClientAddress(st.SOCKSAddr)
 			return clientcmd.Run([]string{"-attach"}, "", d.signals, session), nil
+		} else if !errors.Is(err, adminapi.ErrNoRuntimeState) && !errors.Is(err, adminapi.ErrStaleRuntimeState) {
+			return 1, err
 		}
 		if d.onceLink == "" && runtime.GOOS == "windows" {
 			if code, handled, err := d.offerLoginTask(session); handled {

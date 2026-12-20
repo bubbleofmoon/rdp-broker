@@ -32,9 +32,13 @@ type LoginTask struct {
 }
 
 type scheduledTask struct {
-	XMLName    xml.Name `xml:"Task"`
-	Enabled    *bool    `xml:"Settings>Enabled"`
-	OnDemand   *bool    `xml:"Settings>AllowStartOnDemand"`
+	XMLName  xml.Name `xml:"Task"`
+	Enabled  *bool    `xml:"Settings>Enabled"`
+	OnDemand *bool    `xml:"Settings>AllowStartOnDemand"`
+	Logons   []struct {
+		User    string `xml:"UserId"`
+		Enabled *bool  `xml:"Enabled"`
+	} `xml:"Triggers>LogonTrigger"`
 	Principals []struct {
 		User  string `xml:"UserId"`
 		Logon string `xml:"LogonType"`
@@ -88,6 +92,9 @@ func (m *Manager) LoginTask(ctx context.Context) (*LoginTask, error) {
 	sid, err := b.currentSID()
 	if err != nil {
 		return nil, err
+	}
+	if len(task.Logons) != 1 || task.Logons[0].User != sid || (task.Logons[0].Enabled != nil && !*task.Logons[0].Enabled) {
+		return nil, nil
 	}
 	p := task.Principals[0]
 	if p.User != sid || p.Logon != "InteractiveToken" || (p.Level != "" && p.Level != "LeastPrivilege") {

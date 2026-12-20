@@ -263,3 +263,11 @@ func TestClientRuntimeBadges(t *testing.T) {
 		}
 	}
 }
+
+func TestLoginTaskChoiceFromMouse(t *testing.T) {
+	m := newSetup(SetupOptions{LoginAddress: "127.0.0.1:3456"})
+	next, cmd := m.Update(pointAt(t, m, "Use the foreground once", tea.MouseButtonLeft))
+	if cmd == nil || next.(setupModel).result.Action != ForegroundOnce {
+		t.Fatal("wrong login choice")
+	}
+}

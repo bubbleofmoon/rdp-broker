@@ -189,7 +189,7 @@ func (r *RunningTask) Restart() error {
 }
 
 // InstallerTask is called by the already verified, version-checked installer
-// image. Only a previously running matching registration can return a ticket.
+// image. Only the matching running task can return a registration digest.
 // No task contents, link or management credentials leave this process.
 func InstallerTask(ctx context.Context, exe, action string) (string, error) {
 	if !filepath.IsAbs(exe) || !strings.EqualFold(filepath.Base(exe), "rdp-broker.exe") {

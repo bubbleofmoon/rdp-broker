@@ -179,6 +179,9 @@ func (m Model) renderBanner(snap client.ClientStatusSnapshot, redactor *obs.Reda
 	line1 := fmt.Sprintf("%s   %s", badge, mutedStyle.Render(meta))
 	var lines []string
 	lines = append(lines, line1)
+	if !m.client.AttachMode() && m.autostart.loaded && m.autostart.status.Enabled {
+		lines = append(lines, truncateRunes("This window owns the port. Quit before starting the background client.", innerW))
+	}
 	if reason != "" {
 		lines = append(lines, wrapLines("Reason: ", obs.SanitizeTerminal(reason), innerW, maxWrapLines)...)
 	}
@@ -239,9 +242,8 @@ func (m Model) renderStreams(snap client.ClientStatusSnapshot, innerW int) strin
 				lines = append(lines, mutedStyle.Render(fmt.Sprintf("  ... +%d more active stream(s)", len(snap.Streams)-maxRows)))
 				break
 			}
-			row := fmt.Sprintf("  %s  %-30s  age=%-6s  tx=%-9s  rx=%s",
-				streamLabel(st.ID, st.Setup), truncateRunes(obs.SanitizeTerminal(st.Target), 30), formatAge(st.Duration),
-				formatBytes(st.BytesTX), formatBytes(st.BytesRX))
+			row := fmt.Sprintf("  %s  %s  rx=%s tx=%s age=%s", streamLabel(st.ID, st.Setup),
+				truncateRunes(obs.SanitizeTerminal(st.Target), min(30, innerW/3)), formatBytes(st.BytesRX), formatBytes(st.BytesTX), formatAge(st.Duration))
 			lines = append(lines, truncateRunes(row, innerW))
 		}
 	}
@@ -253,12 +255,13 @@ func (m Model) renderStreams(snap client.ClientStatusSnapshot, innerW int) strin
 				break
 			}
 			outcome := obs.SanitizeTerminal(emptyDash(st.Outcome))
+			row := fmt.Sprintf("  %s  %s  %s", streamLabel(st.ID, st.Setup), outcome,
+				truncateRunes(obs.SanitizeTerminal(st.Target), min(30, innerW/3)))
 			if st.Error != "" {
-				outcome = fmt.Sprintf("%s (%s)", outcome, obs.SanitizeTerminal(st.Error))
+				row += "  " + obs.SanitizeTerminal(st.Error)
+			} else {
+				row += fmt.Sprintf("  rx=%s tx=%s dur=%s", formatBytes(st.BytesRX), formatBytes(st.BytesTX), formatRTT(st.Duration))
 			}
-			row := fmt.Sprintf("  %s  %-28s  dur=%-6s  tx=%-8s  rx=%-8s  %s",
-				streamLabel(st.ID, st.Setup), truncateRunes(obs.SanitizeTerminal(st.Target), 28), formatRTT(st.Duration),
-				formatBytes(st.BytesTX), formatBytes(st.BytesRX), outcome)
 			lines = append(lines, truncateRunes(row, innerW))
 		}
 	}

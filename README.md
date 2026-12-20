@@ -33,12 +33,15 @@ rdp-broker
 
 On Windows, saving a link requests permission to install a background service. Decline the prompt to run at sign-in instead. Keep the link private. Anyone with it can use your connection.
 
+Check the dashboard header before closing the window. **ATTACH** means the background client stays running. **FOREGROUND** stops when you quit. If a Windows login task is stopped, choose whether to start it or connect once.
+
 Press an arrow key or click **Actions**. Type to filter, then press **Enter** to open or **Esc** to go back.
 
 | Key | Action |
 | --- | --- |
 | `,` | Edit the link, host, port or [network settings](REFERENCE.md#connection-performance) |
 | `s` / `Shift+S` | Test speed / compare uploads (+5 MB) |
+| `h` / `e` | Manage [private client history](REFERENCE.md#diagnostic-history) / export diagnostics |
 | `u` | Check for an update and confirm installation |
 | `q` | Detach from a background service or stop a foreground session |
 | `?` | Show shortcuts |

@@ -600,7 +600,7 @@ func runClientUpdate(opts clientCLIOptions, stdout, stderr io.Writer, sigCh <-ch
 		if addr != "" {
 			fmt.Fprintln(stdout, "Using the local client connection for this update.")
 		}
-		if deps.unified && deps.runUpdater == nil {
+		if deps.unified {
 			managed, err := loginUpdater(ctx)
 			if err != nil {
 				return err

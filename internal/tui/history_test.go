@@ -61,8 +61,16 @@ func TestHistoryViaForegroundAndAttachedClient(t *testing.T) {
 			if _, err := os.Stat(path); !os.IsNotExist(err) {
 				t.Fatal("default/paste saved history")
 			}
-			m = applyKey(t, m, setupKey("t"))
-			m = applyKey(t, m, setupKey("y"))
+			next, cmd := m.Update(pointAt(t, m, "[t] Enable", tea.MouseButtonLeft))
+			if cmd != nil {
+				t.Fatal("clicking enable should first require confirmation")
+			}
+			next, cmd = next.Update(pointAt(t, next, "[y] Confirm", tea.MouseButtonLeft))
+			if cmd == nil {
+				t.Fatal("missing history command")
+			}
+			next, _ = next.Update(cmd())
+			m = next.(Model)
 			c.LogStore().Logger("client").Warn("sensitive.example detail", "key", secret)
 			if err := c.Reconnect(); err != nil {
 				t.Fatal(err)

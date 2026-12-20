@@ -46,7 +46,7 @@ func platformCommand(args []string, signals <-chan os.Signal) (int, bool, error)
 		if !winservice.Installed() || !isInstalled() {
 			return 1, true, errors.New("no matching Windows service")
 		}
-		return 0, true, winservice.Request("update")
+		return 0, true, winclient.RefreshService()
 	}
 	if len(args) == 3 && args[0] == "-windows-admin" {
 		return 0, true, winservice.Admin(args[1], args[2])
@@ -118,8 +118,8 @@ func (u windowsUpdater) Update(ctx context.Context, socks, expected string) (upd
 	if err != nil || !result.Updated {
 		return result, err
 	}
-	if err := winservice.Request("update"); err != nil {
-		return result, fmt.Errorf("app updated, Windows service update needs approval: %w", err)
+	if err := winclient.RefreshService(); err != nil {
+		return result, fmt.Errorf("app updated, Windows service did not finish updating: %w", err)
 	}
 	return result, nil
 }
@@ -174,6 +174,7 @@ func (d *desktop) openWindowsClient(session *tui.SetupSession) (int, error) {
 	if err := remote.Sync(ctx); err != nil {
 		return 1, errors.New(remote.LogStore().Redactor().SanitizeError(err))
 	}
+	d.adoptClientAddress(remote.Snapshot().SOCKSAddr)
 	return 0, tui.Run(ctx, remote, tui.Options{Unified: true, Settings: session, ServiceUpdate: true, Updater: newWindowsUpdater(), Version: version.Version})
 }
 
@@ -195,6 +196,7 @@ func (d *desktop) offerLoginTask(session *tui.SetupSession) (int, bool, error) {
 		}
 		return 1, true, err
 	}
+	d.adoptClientAddress(task.Address)
 	result, err := tui.RunSetup(ctx, tui.SetupOptions{LoginAddress: task.Address})
 	if err != nil {
 		return 1, true, err
@@ -214,4 +216,20 @@ func (d *desktop) offerLoginTask(session *tui.SetupSession) (int, bool, error) {
 	default:
 		return 0, true, nil
 	}
+}
+
+// Registrations created by older installers may use a custom link path
+// without any settings.json or default client.link.
+func (d *desktop) discoverLoginTask() error {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	task, err := autostart.New(autostart.Options{}).LoginTask(ctx)
+	if err != nil {
+		return err
+	}
+	if task != nil {
+		d.current = profile.Settings{Mode: profile.Client, Port: 1080, PoolSize: task.PoolSize, StreamIdle: task.StreamIdle}
+		d.adoptClientAddress(task.Address)
+	}
+	return nil
 }

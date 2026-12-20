@@ -695,12 +695,14 @@ func (c *Client) handleSOCKS5(conn net.Conn) {
 
 	stream, setup, err := c.tunnel.OpenMeasuredStream(context.Background(), rawAddr)
 	if err != nil {
+		logger := c.slog.With("stage", setup.Stage, "attempts", setup.Attempts, "sessionID", fmt.Sprintf("%08x", setup.SessionID),
+			"pool_wait", setup.PoolWait, "open", setup.Open, "request", setup.Request, "status", setup.Status, "retry", setup.Retry)
 		if errors.Is(err, transport.ErrTunnelUnavailable) {
 			if !c.isClosed() && !errors.Is(err, net.ErrClosed) {
 				c.socksTransportErrs.Add(1)
 				c.recordCompletedStream(target, streamStart, "error", err.Error(), setup)
 			}
-			c.slog.Warn(fmt.Sprintf("[client] tunnel unavailable: %v", err))
+			logger.Warn(fmt.Sprintf("[client] tunnel unavailable: %v", err))
 			_ = proto.SendSOCKS5Reply(peer, 0x01)
 			return
 		}
@@ -708,12 +710,12 @@ func (c *Client) handleSOCKS5(conn net.Conn) {
 			c.socksTargetErrs.Add(1)
 			c.tunnel.RecordError(proto.ErrCatTargetUnreachable, err.Error())
 			c.recordCompletedStream(target, streamStart, "unreachable", err.Error(), setup)
-			c.slog.Warn("SOCKS5 target unreachable", "target", target, "err", err)
+			logger.Warn("SOCKS5 target unreachable", "target", target, "err", err)
 		} else {
 			c.socksTransportErrs.Add(1)
 			c.tunnel.RecordError(proto.ErrCatTransport, err.Error())
 			c.recordCompletedStream(target, streamStart, "error", err.Error(), setup)
-			c.slog.Warn("SOCKS5 stream open failed", "target", target, "err", err)
+			logger.Warn("SOCKS5 stream open failed", "target", target, "err", err)
 		}
 		_ = proto.SendSOCKS5Reply(peer, 0x05)
 		return

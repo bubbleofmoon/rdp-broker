@@ -54,8 +54,26 @@ try {
     $before = Wait-TestLoginClient 0
     $original = (Get-ScheduledTask -TaskName $taskName -TaskPath "\").Actions.Arguments
     if ($original -notmatch '-pool 13' -or $original -notmatch '-stream-idle 2h') { throw "Missing non-default fixture settings" }
+    # Block replacement of the main image after the launcher has changed.
+    # The old pair and the original running task must be restored.
+    $blocked = $false
+    $held = [IO.File]::OpenRead($target)
+    try {
+        & $installer -Binary $nextExe -InstallDir $install
+    } catch {
+        $blocked = $true
+    } finally {
+        $held.Dispose()
+    }
+    if (-not $blocked) { throw "Expected a sharing violation during upgrade" }
+    $restored = Wait-TestLoginClient $before
+    foreach ($name in @("rdp-broker.exe", "rdp-broker-background.exe")) {
+        if ((Get-FileHash -LiteralPath (Join-Path $dir $name)).Hash -ne (Get-FileHash -LiteralPath (Join-Path $install $name)).Hash) {
+            throw "Failed repair left a mixed-version pair"
+        }
+    }
     & $installer -Binary $nextExe -InstallDir $install
-    $after = Wait-TestLoginClient $before
+    $after = Wait-TestLoginClient $restored
     if ((Get-FileHash -LiteralPath $target).Hash -ne (Get-FileHash -LiteralPath $nextExe).Hash -or
         (Get-ScheduledTask -TaskName $taskName -TaskPath "\").Actions.Arguments -cne $original) {
         throw "Repair did not preserve the exact task settings and new binary"

@@ -1477,3 +1477,12 @@ func TestSetupTraceInDashboard(t *testing.T) {
 		t.Fatal("unvalidated remote timing data")
 	}
 }
+
+func TestNarrowClientViewShowsFailureBeforeDestination(t *testing.T) {
+	fc := newFakeClient(client.ClientStatusSnapshot{State: client.StateConnected, RecentStreams: []client.RecentStreamSnapshot{{ID: 41, Target: strings.Repeat("a", 120), Outcome: "error", Error: "deadline exceeded", Setup: transport.StreamSetup{SessionID: 23, Attempts: 1, Stage: "status", Status: 15 * time.Second}}}})
+	m := NewModel(fc, Options{})
+	small, _ := m.Update(tea.WindowSizeMsg{Width: 64, Height: 24})
+	if !strings.Contains(small.View(), "s=00000017 status 15s  error") {
+		t.Fatal("failure not visible at narrow width")
+	}
+}

@@ -18,3 +18,5 @@ func (d *desktop) openWindowsClient(*tui.SetupSession) (int, error) {
 }
 
 func (d *desktop) offerLoginTask(*tui.SetupSession) (int, bool, error) { return 0, false, nil }
+
+func (d *desktop) discoverLoginTask() error { return nil }
