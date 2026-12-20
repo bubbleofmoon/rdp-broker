@@ -13,6 +13,7 @@ import (
 
 	"github.com/bubbleofmoon/rdp-broker/internal/adminapi"
 	"github.com/bubbleofmoon/rdp-broker/internal/client"
+	"github.com/bubbleofmoon/rdp-broker/internal/history"
 	"github.com/bubbleofmoon/rdp-broker/internal/obs"
 )
 
@@ -350,4 +351,12 @@ func preflightErrorReport(serverAddr, target, detail, remediation string) client
 			},
 		},
 	}
+}
+
+func (r *RemoteClient) ManageHistory(action string) (history.Report, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), defaultRemoteHTTPTimeout)
+	defer cancel()
+	var rep history.Report
+	err := r.api.DoJSON(ctx, http.MethodPost, "/api/v1/diagnostic-history", map[string]string{"action": action}, &rep)
+	return rep.Validated(), err
 }

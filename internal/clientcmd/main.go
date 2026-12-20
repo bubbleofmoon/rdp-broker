@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strings"
 	"syscall"
 	"time"
@@ -19,6 +20,7 @@ import (
 	"github.com/bubbleofmoon/rdp-broker/internal/autostart"
 	"github.com/bubbleofmoon/rdp-broker/internal/cli"
 	"github.com/bubbleofmoon/rdp-broker/internal/client"
+	"github.com/bubbleofmoon/rdp-broker/internal/history"
 	"github.com/bubbleofmoon/rdp-broker/internal/obs"
 	"github.com/bubbleofmoon/rdp-broker/internal/profile"
 	"github.com/bubbleofmoon/rdp-broker/internal/proto"
@@ -706,6 +708,15 @@ func runClientWithDeps(args []string, stdout, stderr io.Writer, sigCh <-chan os.
 		store.Logger("client").Warn(linkCLIWarning)
 	}
 
+	if deps.unified {
+		if home, err := profile.DefaultStore(); err == nil {
+			mode := history.Foreground
+			if opts.Daemon {
+				mode = history.Daemon
+			}
+			opts.Config.History = history.New(history.File(filepath.Join(home.Dir, history.FileName)), mode)
+		}
+	}
 	c := client.New(opts.Config)
 	if err := c.Start(); err != nil {
 		if opts.DiagOut != "" {

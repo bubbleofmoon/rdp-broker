@@ -46,6 +46,9 @@ func (c *Client) newAdminHost(socksAddr string) (*adminapi.Host, error) {
 			mux.HandleFunc("/api/v1/preflight", c.handleAdminPreflight)
 			mux.HandleFunc("/api/v1/speedtest", c.handleAdminSpeedTest)
 			mux.HandleFunc("/api/v1/diag-export", c.handleAdminDiagExport)
+			if c.history != nil {
+				mux.HandleFunc("/api/v1/diagnostic-history", c.handleHistory)
+			}
 			mux.HandleFunc("/api/v1/shutdown", c.handleAdminShutdown)
 		},
 	})
@@ -289,4 +292,23 @@ func (c *Client) handleAdminShutdown(w http.ResponseWriter, r *http.Request) {
 			"restart": c.restartRequested.Load(),
 		})
 	}
+}
+
+func (c *Client) handleHistory(w http.ResponseWriter, r *http.Request) {
+	if !adminapi.RequirePostMethod(w, r) {
+		return
+	}
+	var req struct {
+		Action string `json:"action"`
+	}
+	if err := adminapi.DecodeJSONBody(w, r, 256, &req); err != nil {
+		adminapi.WriteError(w, http.StatusBadRequest, "invalid history request")
+		return
+	}
+	report, err := c.ManageHistory(req.Action)
+	if err != nil {
+		adminapi.WriteError(w, http.StatusBadRequest, "history request failed, check storage and permissions")
+		return
+	}
+	adminapi.WriteJSON(w, http.StatusOK, report)
 }

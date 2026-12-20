@@ -4,6 +4,7 @@
 package winservice
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -158,14 +159,15 @@ func protect(input []byte, encrypt bool) ([]byte, error) {
 	return append([]byte(nil), data...), nil
 }
 
-func writeRecord(path string, value any) error {
+func writeRecord(path string, value any) error { return writeValue(path, "Data", value) }
+func writeValue(path, name string, value any) error {
 	key, err := registry.OpenKey(registry.LOCAL_MACHINE, path, registry.SET_VALUE)
 	if err != nil {
 		return err
 	}
 	defer key.Close()
 	if value == nil {
-		return key.DeleteValue("Data")
+		return key.DeleteValue(name)
 	}
 	raw, err := json.Marshal(value)
 	if err != nil {
@@ -176,17 +178,18 @@ func writeRecord(path string, value any) error {
 	if err != nil {
 		return err
 	}
-	return key.SetBinaryValue("Data", data)
+	return key.SetBinaryValue(name, data)
 }
 
-func readRecord(path string, value any) error {
+func readRecord(path string, value any) error { return readValue(path, "Data", value) }
+func readValue(path, name string, value any) error {
 	key, err := registry.OpenKey(registry.LOCAL_MACHINE, path, registry.QUERY_VALUE)
 	if err != nil {
 		return err
 	}
 	defer key.Close()
 	buf := make([]byte, 64<<10)
-	n, kind, err := key.GetValue("Data", buf)
+	n, kind, err := key.GetValue(name, buf)
 	if err != nil {
 		return err
 	}
@@ -202,4 +205,27 @@ func readRecord(path string, value any) error {
 		return errors.New("invalid Windows service configuration")
 	}
 	return nil
+}
+
+// A LocalService profile is shared by multiple services. Keep the
+// diagnostic record inside this installation's protected service ACL.
+type historyStore struct{}
+
+func (historyStore) Load() ([]byte, error) {
+	var raw json.RawMessage
+	err := readValue(stateKey, "History", &raw)
+	if errors.Is(err, registry.ErrNotExist) {
+		return nil, nil
+	}
+	return raw, err
+}
+func (s historyStore) Save(previous, data []byte) error {
+	current, err := s.Load()
+	if err != nil {
+		return err
+	}
+	if !bytes.Equal(current, previous) {
+		return errors.New("the service history changed")
+	}
+	return writeValue(stateKey, "History", json.RawMessage(data))
 }

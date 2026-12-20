@@ -8,12 +8,14 @@ import (
 	"sync/atomic"
 	"time"
 
+	"golang.org/x/sys/cpu"
+
 	"github.com/bubbleofmoon/rdp-broker/internal/adminapi"
+	"github.com/bubbleofmoon/rdp-broker/internal/history"
 	"github.com/bubbleofmoon/rdp-broker/internal/obs"
 	"github.com/bubbleofmoon/rdp-broker/internal/proto"
 	"github.com/bubbleofmoon/rdp-broker/internal/transport"
 	"github.com/bubbleofmoon/rdp-broker/internal/version"
-	"golang.org/x/sys/cpu"
 )
 
 // ConnectionState represents the client's high-level tunnel connection state.
@@ -62,6 +64,9 @@ type SOCKS5ErrorCounters struct {
 // ClientStatusSnapshot is a thread-safe, point-in-time telemetry snapshot of
 // an rdp-broker client.
 type ClientStatusSnapshot struct {
+	SupportsHistory          bool                 `json:"supports_history,omitempty"`
+	HistoryEnabled           bool                 `json:"history_enabled,omitempty"`
+	HistoryError             bool                 `json:"history_error,omitempty"`
 	SupportsUploadComparison bool                 `json:"supports_upload_comparison,omitempty"`
 	PoolActive               int                  `json:"pool_active"`
 	PoolSize                 int                  `json:"pool_size"`
@@ -220,7 +225,9 @@ func (c *Client) Snapshot() ClientStatusSnapshot {
 		logLevel = "info"
 	}
 
+	enabled, failed := c.history.Status()
 	snap := ClientStatusSnapshot{
+		SupportsHistory: c.history != nil, HistoryEnabled: enabled, HistoryError: failed,
 		SupportsUploadComparison: true,
 		PoolActive:               st.PoolActive,
 		PoolSize:                 st.PoolSize,
@@ -289,6 +296,7 @@ func (c *Client) Snapshot() ClientStatusSnapshot {
 // Reconnect cleanly closes any active tunnel session and initiates a fresh
 // session connection.
 func (c *Client) Reconnect() error {
+	c.history.Record(history.Reconnect, transport.StreamSetup{})
 	return c.tunnel.Reconnect()
 }
 

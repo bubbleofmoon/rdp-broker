@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -136,6 +138,7 @@ type Model struct {
 	syncInFlight       bool
 
 	autostart autostartState
+	history   historyPanel
 }
 
 // NewModel constructs an initialized TUI state machine bound to c.
@@ -304,6 +307,20 @@ func (m *Model) recordSample(snap client.ClientStatusSnapshot) {
 
 func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	switch msg := msg.(type) {
+	case historyResult:
+		if msg.request != m.history.request {
+			return m, nil
+		}
+		m.history.busy = false
+		m.history.failed = msg.err != nil
+		if m.history.open {
+			m.history.report = msg.report
+			m.history.back = 0
+		}
+		if msg.err == nil {
+			m.snap.HistoryEnabled = msg.report.Enabled
+		}
+		return m, nil
 	case tea.WindowSizeMsg:
 		m.handleWindowSize(msg)
 		return m, nil
@@ -363,7 +380,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, tea.Quit
 
 	case updateCheckResultMsg, updateInstallResultMsg:
-		otherConfirm := m.confirmStopDaemon || m.autostart.isConfirming()
+		otherConfirm := m.history.open || m.confirmStopDaemon || m.autostart.isConfirming()
 		prevPhase := m.update.phase
 		m.handleUpdateMsg(msg)
 		if otherConfirm && prevPhase == updateChecking && m.update.phase == updateConfirming {
@@ -372,7 +389,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, nil
 
 	case autostartStatusMsg, autostartActionMsg:
-		allowConfirm := !m.confirmStopDaemon && m.update.phase != updateConfirming
+		allowConfirm := !m.history.open && !m.confirmStopDaemon && m.update.phase != updateConfirming
 		wasConfirming := m.autostart.isConfirming()
 		_, upd, cmd := m.autostart.handleMsg(m.ctx, msg, allowConfirm)
 		if !wasConfirming && m.autostart.isConfirming() {
@@ -449,6 +466,18 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, nil
 
 	case tea.MouseMsg:
+		if m.history.open {
+			if msg.Button == tea.MouseButtonWheelUp {
+				return m.historyKey(keyFor("up"))
+			}
+			if msg.Button == tea.MouseButtonWheelDown {
+				return m.historyKey(keyFor("down"))
+			}
+			if key := m.layout().at(msg); key != "" && msg.Button == tea.MouseButtonLeft {
+				return m.historyKey(keyFor(key))
+			}
+			return m, nil
+		}
 		if key, ok := m.mouse(msg, m.layout(), m.commands()); ok {
 			return m.handleKey(key)
 		}
@@ -529,6 +558,9 @@ func (m *Model) closeOverlayOnEsc() bool {
 }
 
 func (m Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
+	if m.history.open && msg.Type != tea.KeyCtrlC {
+		return m.historyKey(msg)
+	}
 	var dispatch bool
 	msg, dispatch = m.navigate(msg, m.commands(), false, m.confirmStopDaemon || m.autostart.isConfirming() || m.update.phase == updateConfirming)
 	if !dispatch {
@@ -541,6 +573,11 @@ func (m Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			// An attached daemon may have been started with command-line
 			// overrides. Keep them when the user edits an unrelated field.
 			if o.Current.Mode == profile.Client && m.snap.PoolSize > 0 {
+				if host, port, err := net.SplitHostPort(m.snap.SOCKSAddr); err == nil && host == "127.0.0.1" {
+					if n, err := strconv.Atoi(port); err == nil && n > 0 && n <= 65535 {
+						o.Current.Port = n
+					}
+				}
 				o.Current.PoolSize = m.snap.PoolSize
 				o.Current.StreamIdle = m.snap.StreamIdle
 			}
@@ -683,6 +720,9 @@ func (m Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			return waitSpeedEventCmd(eventCh)()
 		}
 
+	case "h":
+		cmd := m.requestHistory("show")
+		return m, cmd
 	case "e":
 		c := m.client
 		privacy := m.privacy

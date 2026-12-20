@@ -37,7 +37,7 @@ func (m Model) commands() []control {
 	attached := m.client.AttachMode()
 	items := m.actions(attached, control{"d", "Run preflight checks"}, control{"s", "Run speed test"},
 		control{"S", "Compare uploads (+5 MB)"},
-		control{"r", "Reconnect"}, control{"e", "Export diagnostics"}, control{"b", "Start on boot"})
+		control{"r", "Reconnect"}, control{"e", "Export diagnostics"}, control{"h", "Diagnostic history"}, control{"b", "Start on boot"})
 	if attached {
 		if m.update.phase == updateSucceeded && !m.update.managedRestart() && m.client.CanRestartDaemon() {
 			items = append(items, control{"R", "Restart updated daemon"})

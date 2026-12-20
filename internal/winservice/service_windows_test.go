@@ -12,8 +12,10 @@ import (
 	"testing"
 	"time"
 
-	"github.com/bubbleofmoon/rdp-broker/internal/adminapi"
 	"golang.org/x/sys/windows/registry"
+
+	"github.com/bubbleofmoon/rdp-broker/internal/adminapi"
+	"github.com/bubbleofmoon/rdp-broker/internal/history"
 )
 
 func TestProtectedRecords(t *testing.T) {
@@ -101,7 +103,32 @@ func TestInstalledServiceLifecycle(t *testing.T) {
 			t.Fatal("Windows service lost the selected network settings")
 		}
 	}
+	checkHistory := func(action string) history.Report {
+		t.Helper()
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancel()
+		var result history.Report
+		if err := c.DoJSON(ctx, http.MethodPost, "/api/v1/diagnostic-history", map[string]string{"action": action}, &result); err != nil {
+			t.Fatal(err)
+		}
+		if !result.Service {
+			t.Fatal("wrong storage scope")
+		}
+		return result
+	}
 	check()
+	if checkHistory("show").Enabled || !checkHistory("enable").Enabled {
+		t.Fatal("history state did not change")
+	}
+	stored, err := registry.OpenKey(registry.LOCAL_MACHINE, stateKey, registry.QUERY_VALUE)
+	if err != nil {
+		t.Fatal(err)
+	}
+	data, _, err := stored.GetBinaryValue("History")
+	stored.Close()
+	if err != nil || len(data) == 0 || bytes.Contains(data, []byte("windows-service")) || bytes.Contains(data, []byte(secret)) {
+		t.Fatal("expected a protected history record")
+	}
 	conn, err := net.DialTimeout("tcp", state.SOCKSAddr, time.Second)
 	if err != nil {
 		t.Fatal(err)
@@ -121,4 +148,11 @@ func TestInstalledServiceLifecycle(t *testing.T) {
 		t.Fatal("service reused its local management credentials")
 	}
 	check()
+	rep := checkHistory("show")
+	if !rep.Enabled || len(rep.Events) < 2 {
+		t.Fatal("service history lost across restart")
+	}
+	if checkHistory("disable").Enabled || len(checkHistory("show").Events) != 0 {
+		t.Fatal("service history was not cleared")
+	}
 }

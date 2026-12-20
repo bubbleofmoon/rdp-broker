@@ -15,11 +15,13 @@ import (
 	"sync/atomic"
 	"time"
 
+	"golang.org/x/sys/cpu"
+
 	"github.com/bubbleofmoon/rdp-broker/internal/adminapi"
+	"github.com/bubbleofmoon/rdp-broker/internal/history"
 	"github.com/bubbleofmoon/rdp-broker/internal/obs"
 	"github.com/bubbleofmoon/rdp-broker/internal/proto"
 	"github.com/bubbleofmoon/rdp-broker/internal/transport"
-	"golang.org/x/sys/cpu"
 )
 
 const (
@@ -29,6 +31,7 @@ const (
 )
 
 type Config struct {
+	History *history.Recorder // Optional protected client history, owned until Close.
 	// ServerAddr is the TCP control-channel address (host:port).
 	ServerAddr string
 	// SOCKSAddr is the local SOCKS5 listen address.
@@ -137,6 +140,7 @@ func (c Config) Validate() error {
 
 // Client is the SOCKS5 front end.
 type Client struct {
+	history     *history.Recorder
 	cfgMu       sync.Mutex
 	cfg         Config
 	logStore    *obs.LogStore
@@ -210,6 +214,7 @@ func New(cfg Config) *Client {
 		poolSize = transport.DefaultPoolSize
 	}
 	return &Client{
+		history:   cfg.History,
 		cfg:       cfg,
 		logStore:  store,
 		slog:      slogger,
@@ -225,6 +230,13 @@ func New(cfg Config) *Client {
 			Logger:         slogger,
 			Redactor:       store.Redactor(),
 			ValidateConfig: cfg.Validate,
+			OnSession: func(connected bool) {
+				event := history.ConnectFailed
+				if connected {
+					event = history.Connected
+				}
+				cfg.History.Record(event, transport.StreamSetup{})
+			},
 		}),
 		socksSem:      make(chan struct{}, maxSOCKS),
 		conns:         make(map[net.Conn]struct{}),
@@ -349,6 +361,7 @@ func (c *Client) Start() error {
 	}
 	ln, err := listen("tcp", trimmedSOCKS)
 	if err != nil {
+		c.history.Record(history.Busy, transport.StreamSetup{})
 		return listenerError(trimmedSOCKS, err)
 	}
 	if !cfg.AllowNonLoopbackSOCKS {
@@ -375,6 +388,7 @@ func (c *Client) Start() error {
 	c.adminHost = adminHost
 	c.running = true
 	c.started.Store(true)
+	c.history.Record(history.Started, transport.StreamSetup{})
 	if adminHost != nil {
 		c.slog.Info("[client] admin HTTP endpoint listening",
 			"admin_addr", adminHost.Addr().String(),
@@ -472,6 +486,10 @@ func (c *Client) Close() error {
 		if ah != nil {
 			_ = ah.Close()
 		}
+		if c.started.Load() {
+			c.history.Record(history.Stopped, transport.StreamSetup{})
+		}
+		c.history.Close()
 	})
 	c.wg.Wait()
 	return err
@@ -568,6 +586,12 @@ func (c *Client) isClosed() bool {
 const maxRecentStreams = 16
 
 func (c *Client) trackStream(target string, setup transport.StreamSetup) *activeStream {
+	switch {
+	case setup.Retry != "":
+		c.history.Record(history.Retried, setup)
+	case setup.Elapsed() >= time.Second:
+		c.history.Record(history.Slow, setup)
+	}
 	c.streamMu.Lock()
 	c.nextStreamID++
 	st := &activeStream{
@@ -619,6 +643,11 @@ func (c *Client) finishStream(id uint64, outcome, errMsg string) {
 }
 
 func (c *Client) recordCompletedStream(target string, startedAt time.Time, outcome, errMsg string, setup transport.StreamSetup) {
+	kind := history.Failed
+	if outcome == "unreachable" {
+		kind = history.Refused
+	}
+	c.history.Record(kind, setup)
 	now := time.Now()
 	dur := now.Sub(startedAt)
 	if dur < 0 {
@@ -651,6 +680,7 @@ func (c *Client) handleSOCKS5(conn net.Conn) {
 	if err != nil {
 		if !c.isClosed() {
 			c.socksHandshakeErrs.Add(1)
+			c.history.Record(history.Handshake, transport.StreamSetup{})
 			c.tunnel.RecordError(proto.ErrCatSOCKS5Handshake, err.Error())
 			c.slog.Warn("SOCKS5 handshake failed", "remote", conn.RemoteAddr().String(), "err", err)
 		}

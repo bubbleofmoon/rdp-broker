@@ -5,12 +5,14 @@ import (
 	"fmt"
 	"time"
 
-	"github.com/bubbleofmoon/rdp-broker/internal/adminapi"
-	"github.com/bubbleofmoon/rdp-broker/internal/client"
-	"github.com/bubbleofmoon/rdp-broker/internal/transport"
 	"golang.org/x/sys/windows"
 	"golang.org/x/sys/windows/svc"
 	"golang.org/x/sys/windows/svc/mgr"
+
+	"github.com/bubbleofmoon/rdp-broker/internal/adminapi"
+	"github.com/bubbleofmoon/rdp-broker/internal/client"
+	"github.com/bubbleofmoon/rdp-broker/internal/history"
+	"github.com/bubbleofmoon/rdp-broker/internal/transport"
 )
 
 type handler struct{}
@@ -27,6 +29,7 @@ func (handler) Execute(_ []string, requests <-chan svc.ChangeRequest, status cha
 	if err != nil {
 		return true, 2
 	}
+	cfg.History = history.New(historyStore{}, history.Service)
 	cfg.PublishState = func(st adminapi.RuntimeState) error { return writeRecord(stateKey, st) }
 	c := client.New(cfg)
 	defer c.Close()

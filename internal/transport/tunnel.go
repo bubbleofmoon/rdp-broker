@@ -167,6 +167,7 @@ type TunnelOptions struct {
 	Redactor       *obs.Redactor
 	ValidateConfig func() error
 	DialSession    func(ctx context.Context) (*ClientSession, proto.ErrorCategory, error)
+	OnSession      func(connected bool) // Invoked outside pool locks, carries no endpoint information.
 }
 
 // TunnelStatus summarizes the current lifecycle and error state of a Tunnel.
@@ -567,6 +568,9 @@ func (t *Tunnel) runDialAttempt(attempt *dialAttempt, attemptCtx context.Context
 			_ = s.Close()
 		}
 		attempt.err = err
+		if current && !attempt.ctxCanceled && t.opts.OnSession != nil {
+			t.opts.OnSession(false)
+		}
 		if !closed && !errors.Is(err, net.ErrClosed) && !errors.Is(err, context.Canceled) {
 			switch attempt.origin {
 			case dialOriginInitial:
@@ -587,6 +591,9 @@ func (t *Tunnel) runDialAttempt(attempt *dialAttempt, attemptCtx context.Context
 	t.lastErrorAt = time.Time{}
 	t.notifyPoolLocked(nil, false)
 	t.mu.Unlock()
+	if t.opts.OnSession != nil {
+		t.opts.OnSession(true)
+	}
 }
 
 func (t *Tunnel) dialDefault(ctx context.Context) (*ClientSession, proto.ErrorCategory, error) {

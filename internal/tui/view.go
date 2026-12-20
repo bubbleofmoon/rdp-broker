@@ -18,6 +18,9 @@ import (
 func (m Model) View() string { return m.layout().text() }
 
 func (m Model) layout() screen {
+	if m.history.open {
+		return m.history.layout(m.width, m.height)
+	}
 	if m.menu != nil {
 		return m.menu.layout()
 	}
@@ -96,6 +99,11 @@ func (m Model) renderHeader(snap client.ClientStatusSnapshot, innerW int) string
 		}
 	} else {
 		top += " " + badgeBootStyle.Render("FOREGROUND")
+	}
+	if snap.HistoryError {
+		top += " " + badgeBootStyle.Render("HISTORY ERROR")
+	} else if snap.HistoryEnabled {
+		top += " " + badgeBootStyle.Render("HISTORY ON")
 	}
 	if m.privacy {
 		top += " " + badgePrivacyStyle.Render("PRIVACY ON")
@@ -397,6 +405,7 @@ func (m Model) renderHelpOverlay(innerW int) string {
 		"  s       Run built-in latency & download/upload speed test",
 		"  S       Compare uploads (adds 5 MB across four requests)",
 		"  e       Export redacted diagnostic bundle JSON (0600)",
+		"  h       View or manage private diagnostic history",
 		"  b       Toggle start on boot (OS login service)",
 		"  u       Check for updates / install newer GitHub release",
 		"  /       Filter live logs (Enter apply, Esc clear)",

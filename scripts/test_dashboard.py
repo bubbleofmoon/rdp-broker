@@ -153,6 +153,19 @@ def exercise():
         ui.send(b"\x1b")
         ui.wait(b"[,] settings")
         roundtrip(port)
+        ui.send(b"h")
+        ui.wait(b"[t] Enable")
+        ui.send(b"t")
+        ui.wait(b"Save private diagnostic history")
+        ui.send(b"y")
+        ui.wait(b"[t] Disable")
+        ui.send(b"h")
+        ui.wait(b"[,] settings")
+    history = config / "diagnostic-history.json"
+    saved = history.read_text()
+    assert secret not in saved and "127.0.0.1" not in saved
+    assert history.stat().st_mode & 0o777 == 0o600
+    assert any(e["event"] == "stopped" for e in json.loads(saved)["events"])
     assert (config / "client.link").read_text().strip() == link
     assert (config / "client.link").stat().st_mode & 0o777 == 0o600
     assert secret not in (config / "settings.json").read_text()
@@ -170,6 +183,14 @@ def exercise():
     with Dashboard() as ui:
         ui.wait(b"[,] settings")
         roundtrip(port)
+        ui.send(b"h")
+        ui.wait(b"stopped")
+        ui.send(b"D")
+        ui.wait(b"Delete all saved events")
+        ui.send(b"y")
+        ui.wait(b"No saved events")
+        ui.send(b"h")
+        ui.wait(b"[,] settings")
         ui.send(b",")
         ui.wait(b"Edit connection")
         ui.send(b"1")

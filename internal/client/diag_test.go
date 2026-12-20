@@ -412,11 +412,11 @@ func TestClientDiagnosticBundleRealSOCKS5StreamAndRecentStreams(t *testing.T) {
 	}
 	activePriv := cl.BuildDiagnosticBundle(DiagnosticBundleOptions{Privacy: true})
 	checkSetup(activeStd.Snapshot.Streams[0])
-	checkSetup(activePriv.Snapshot.Streams[0])
 	if len(activePriv.Snapshot.Streams) != 1 || activePriv.Snapshot.Streams[0].Target != "<redacted-host>:443" {
 		_ = sock.Close()
 		t.Fatalf("active priv Streams = %+v", activePriv.Snapshot.Streams)
 	}
+	checkSetup(activePriv.Snapshot.Streams[0])
 
 	_ = sock.Close()
 	deadline = time.Now().Add(2 * time.Second)

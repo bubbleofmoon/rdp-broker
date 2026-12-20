@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/bubbleofmoon/rdp-broker/internal/adminapi"
+	"github.com/bubbleofmoon/rdp-broker/internal/history"
 	"github.com/bubbleofmoon/rdp-broker/internal/obs"
 	"github.com/bubbleofmoon/rdp-broker/internal/proto"
 	"github.com/bubbleofmoon/rdp-broker/internal/securefile"
@@ -52,6 +53,7 @@ type DiagnosticRuntimeStats struct {
 // DiagnosticBundle is the redacted JSON payload exported by rdp-broker-client for
 // self-service bug reporting.
 type DiagnosticBundle struct {
+	History  history.Report         `json:"history,omitzero"`
 	Build    DiagnosticBuildInfo    `json:"build"`
 	Config   RedactedClientConfig   `json:"config"`
 	Snapshot ClientStatusSnapshot   `json:"snapshot"`
@@ -137,7 +139,9 @@ func (c *Client) BuildDiagnosticBundle(opts DiagnosticBundleOptions) DiagnosticB
 	var mem runtime.MemStats
 	runtime.ReadMemStats(&mem)
 
+	saved := c.history.Snapshot()
 	return DiagnosticBundle{
+		History: saved,
 		Build: DiagnosticBuildInfo{
 			Version:     resolveVersion(opts.Version),
 			GoVersion:   runtime.Version(),
@@ -176,6 +180,7 @@ func (b DiagnosticBundle) Redacted(r *obs.Redactor, privacy bool) DiagnosticBund
 		r = &obs.Redactor{}
 	}
 	out := b
+	out.History = b.History.Validated()
 	out.Build.Version = r.StripSecrets(out.Build.Version)
 	out.Build.GoVersion = r.StripSecrets(out.Build.GoVersion)
 	out.Build.GOOS = r.StripSecrets(out.Build.GOOS)
@@ -234,4 +239,9 @@ func WriteDiagnosticBundleFile(path string, bundle DiagnosticBundle) (string, er
 		return "", fmt.Errorf("write diagnostic bundle %s: %w", outPath, err)
 	}
 	return outPath, nil
+}
+
+// ManageHistory accepts only the four local history actions.
+func (c *Client) ManageHistory(action string) (history.Report, error) {
+	return c.history.Manage(action)
 }
