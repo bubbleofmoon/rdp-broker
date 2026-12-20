@@ -127,18 +127,26 @@ func (m *Manager) LoginTask(ctx context.Context) (*LoginTask, error) {
 		return nil, ErrTaskMismatch
 	}
 	launcher := filepath.Join(filepath.Dir(exe), "rdp-broker-background.exe")
-	if !strings.EqualFold(a.Command, launcher) && !strings.EqualFold(a.Command, exe) {
+	if !filepath.IsAbs(a.Command) || filepath.Clean(a.Command) != a.Command ||
+		!strings.EqualFold(filepath.VolumeName(a.Command), filepath.VolumeName(exe)) {
+		return nil, ErrTaskMismatch
+	}
+	// The scheduler can return an 8.3 alias even when the installed
+	// application resolves to its long path. Validate the original chain
+	// and reject leaf reparse points before comparing resolved images.
+	if _, err := securefile.ValidateRegistrationDir(filepath.Dir(a.Command)); err != nil {
+		return nil, ErrTaskMismatch
+	}
+	if err := securefile.ValidateSafeTargetFile(a.Command); err != nil {
+		return nil, err
+	}
+	command, err := securefile.ValidateExecutablePath(a.Command)
+	if err != nil || (!strings.EqualFold(command, launcher) && !strings.EqualFold(command, exe)) {
 		return nil, ErrTaskMismatch
 	}
 	// Establish registration ownership before reporting the enabled state.
 	if (task.Enabled != nil && !*task.Enabled) || (task.OnDemand != nil && !*task.OnDemand) || (task.Logons[0].Enabled != nil && !*task.Logons[0].Enabled) {
 		return nil, ErrTaskDisabled
-	}
-	if err := securefile.ValidateSafeTargetFile(a.Command); err != nil {
-		return nil, err
-	}
-	if _, err := securefile.ValidateExecutablePath(a.Command); err != nil {
-		return nil, err
 	}
 	args, err := windows.DecomposeCommandLine("client " + a.Arguments)
 	if err != nil || len(args) < 2 || args[1] != "-daemon" {

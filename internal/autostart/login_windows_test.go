@@ -62,6 +62,40 @@ func TestLoginTaskResumePreservesRegistration(t *testing.T) {
 	if err != nil || task == nil || task.PoolSize != 13 || task.StreamIdle != "2h" || task.Address != l.Addr().String() || task.LinkFile != link {
 		t.Fatalf("did not recognize saved task: %v", err)
 	}
+	// Task Scheduler can store an 8.3 spelling of the same checked
+	// directory. Exercise that boundary even when TEMP is already long.
+	ptr, err := windows.UTF16PtrFromString(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	buf := make([]uint16, 32768)
+	n, err := windows.GetShortPathName(ptr, &buf[0], uint32(len(buf)))
+	if err != nil || n == 0 || int(n) >= len(buf) {
+		t.Fatalf("short path: %v", err)
+	}
+	shortDir := windows.UTF16ToString(buf[:n])
+	if !strings.EqualFold(shortDir, dir) {
+		var alt strings.Builder
+		if err := xml.EscapeText(&alt, []byte(filepath.Join(shortDir, filepath.Base(launcher)))); err != nil {
+			t.Fatal(err)
+		}
+		current = strings.Replace(valid, cmd.String(), alt.String(), 1)
+		same, err := mgr.LoginTask(ctx)
+		if err != nil || same == nil || same.Application != task.Application {
+			t.Fatalf("8.3 registration did not match: %v", err)
+		}
+		current = valid
+	}
+	other := writeTestExecutable(t, filepath.Join(root, "Other App", filepath.Base(launcher)))
+	var foreign strings.Builder
+	if err := xml.EscapeText(&foreign, []byte(other)); err != nil {
+		t.Fatal(err)
+	}
+	current = strings.Replace(valid, cmd.String(), foreign.String(), 1)
+	if found, err := mgr.LoginTask(ctx); found != nil || !errors.Is(err, autostart.ErrTaskMismatch) {
+		t.Fatal("accepted a same-name launcher in a different directory")
+	}
+	current = valid
 	if err := task.Start(ctx); err == nil || runs != 0 {
 		t.Fatal("ran a task on a busy port")
 	}
