@@ -582,7 +582,13 @@ func (c *Client) reloadState() (bool, error) {
 
 	c.mu.RLock()
 	curCertPin := c.certPin
+	unchanged := c.lastState.ClientIdentity != "" && !runtimeStateChanged(c.lastState, st)
 	c.mu.RUnlock()
+	// Avoid reparsing the protected certificate and private key on every
+	// dashboard tick when the entire published generation is unchanged.
+	if unchanged {
+		return false, nil
+	}
 
 	rawPin := strings.TrimSpace(st.CertPin)
 	if c.explicitCertPin {

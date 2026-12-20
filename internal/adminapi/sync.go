@@ -59,8 +59,19 @@ func (c *Client) reloadStateForUnauthorized(used authSnapshot) bool {
 	return cur != used
 }
 
+// An owner-backed mTLS identity lasts one boot. The same address can
+// already belong to a successor before a transport failure is observed.
+func (c *Client) hasManagedIdentity() bool {
+	if c == nil || c.loadState == nil {
+		return false
+	}
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.clientIdentity != ""
+}
+
 func (c *Client) ensureTargetLoaded() error {
-	if c == nil || c.hasTarget() || c.loadState == nil {
+	if c == nil || c.loadState == nil || (c.hasTarget() && !c.hasManagedIdentity()) {
 		return nil
 	}
 	_, err := c.reloadState()
@@ -135,8 +146,9 @@ func SyncStatusAndLogs[T any](ctx context.Context, client *Client, opts SyncOpti
 		mapErr = func(err error) error { return err }
 	}
 
-	if client.canReloadOnTransportLoss() && (!client.hasTarget() || client.Disconnected()) {
-		if _, err := client.reloadState(); err != nil && opts.FailOnReloadErr {
+	managed := client.hasManagedIdentity()
+	if managed || (client.canReloadOnTransportLoss() && (!client.hasTarget() || client.Disconnected())) {
+		if _, err := client.reloadState(); err != nil && (managed || opts.FailOnReloadErr) {
 			mapped := mapErr(err)
 			client.markDisconnected(mapped)
 			return zero, mapped
