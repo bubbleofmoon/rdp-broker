@@ -43,9 +43,11 @@ type KnockStats struct {
 // ServerStatusSnapshot is a point-in-time read-only telemetry view of Server.
 // It never includes PSK, AdminToken, or connection links.
 type ServerStatusSnapshot struct {
-	BBRRequested   bool   `json:"bbr_requested,omitempty"`
-	BBRUnavailable bool   `json:"bbr_unavailable,omitempty"`
-	StreamIdle     string `json:"stream_idle,omitempty"`
+	BBRRequested   bool     `json:"bbr_requested,omitempty"`
+	BBRUnavailable bool     `json:"bbr_unavailable,omitempty"`
+	BBRActive      int64    `json:"bbr_active"`
+	BBRReason      BBRIssue `json:"bbr_reason,omitempty"`
+	StreamIdle     string   `json:"stream_idle,omitempty"`
 
 	Version        string           `json:"version"`
 	ListenAddr     string           `json:"listen_addr"`
@@ -221,6 +223,10 @@ func (s *Server) status() ServerStatusSnapshot {
 		}
 	}
 
+	var issue BBRIssue
+	if failure := s.bbrFailure.Load(); failure != nil {
+		issue = *failure
+	}
 	return ServerStatusSnapshot{
 		Version:        version.Version,
 		ListenAddr:     listenAddr,
@@ -233,7 +239,9 @@ func (s *Server) status() ServerStatusSnapshot {
 		StartedAt:      startedAt,
 		ActiveSessions: s.activeSessions.Load(),
 		BBRRequested:   s.cfg.BBR,
-		BBRUnavailable: s.bbrFailed.Load(),
+		BBRUnavailable: issue != "",
+		BBRReason:      issue,
+		BBRActive:      s.bbrActive.Load(),
 		StreamIdle:     s.cfg.StreamIdle.String(),
 		PendingConns:   s.gate.pendingUsage(),
 		FallbackConns:  s.gate.fallbackUsage(),

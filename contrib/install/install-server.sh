@@ -1302,6 +1302,18 @@ reconfigure_service() {
   die "could not apply settings, restored the previous service"
 }
 
+# The service still tests a socket under its own account at startup.
+report_bbr_availability() {
+  [ "$BBR" = 1 ] || return 0
+  if [ ! -r "$1" ]; then
+    log "Cannot check BBR here. See the running server dashboard for the result."
+  elif ! grep -qw bbr "$1"; then
+    log "BBR requested but unavailable. Check the tcp_bbr module with your host administrator. Keeping system TCP settings."
+  elif [ -r "$2" ] && ! grep -qw bbr "$2"; then
+    log "BBR is registered but restricted. Check service permissions and the dashboard after startup."
+  fi
+}
+
 # Begin installer entry point. Parse the entire body before making changes,
 # including when the script is piped from curl.
 main() {
@@ -1375,6 +1387,7 @@ if [ "$UNINSTALL" -eq 1 ]; then
 fi
 
 has_cmd systemctl || die "systemd (systemctl) is required by install-server.sh"
+report_bbr_availability /proc/sys/net/ipv4/tcp_available_congestion_control /proc/sys/net/ipv4/tcp_allowed_congestion_control
 if [ "$MIGRATE" -eq 1 ]; then
   check_safe_root_dir /etc/systemd/system
   check_safe_root_dir "$CONF_DIR"

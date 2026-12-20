@@ -8,6 +8,17 @@ trap 'rm -rf "$work"' EXIT
 sed '/^# Begin installer entry point/,$d' "$installer" |
   sed "s@/etc/xrdp@$work/xrdp@g;s@/etc/systemd/system@$work/units@g" > "$work/helpers"
 . "$work/helpers"
+(
+  printf '%s\n' 'reno cubic' > "$work/plain"
+  printf '%s\n' 'reno bbr cubic' > "$work/with-bbr"
+  BBR=1
+  report_bbr_availability "$work/plain" "$work/plain" 2>&1 | grep -q tcp_bbr
+  report_bbr_availability "$work/with-bbr" "$work/plain" 2>&1 | grep -q restricted
+  report_bbr_availability "$work/no-proc" "$work/plain" 2>&1 | grep -q 'Cannot check'
+  [ -z "$(report_bbr_availability "$work/with-bbr" "$work/with-bbr" 2>&1)" ]
+  BBR=0
+  [ -z "$(report_bbr_availability "$work/plain" "$work/plain" 2>&1)" ]
+)
 # Exercise the packaged defaults and the installer's per-host bind policy.
 unit="$(dirname "$installer")/../services/rdp-broker-server.service"
 for key in AmbientCapabilities CapabilityBoundingSet; do

@@ -159,6 +159,7 @@ func NewServerModel(backend ServerBackend, opts Options) ServerModel {
 	upd := newUpdateState(updater.RoleServer, backend.AttachMode(), nil, opts)
 	shell := newDashboardShell(opts.TickInterval, upd)
 	shell.settings = opts.Settings
+	shell.groupProbes = true
 	shell.refreshLogs(backend.LogStore())
 	disconnected, disconnectErr := backend.Disconnected()
 	m := ServerModel{
@@ -473,6 +474,14 @@ func (m ServerModel) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	}
 
 	switch msg.String() {
+	case "g":
+		m.groupProbes = !m.groupProbes
+		if m.groupProbes {
+			m.setToast(toastInfo, "Repeated input grouped in live logs")
+		} else {
+			m.setToast(toastInfo, "Showing individual log entries")
+		}
+		return m, nil
 	case "x":
 		if m.togglePrivacy("Privacy redaction ON (hosts, cert pin masked)", "Privacy redaction OFF") {
 			m.linkRevealed = false

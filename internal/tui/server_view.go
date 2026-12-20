@@ -149,13 +149,34 @@ func (m ServerModel) renderTelemetry(snap server.ServerStatusSnapshot, innerW in
 		msg := "BBR   System default"
 		switch {
 		case snap.BBRUnavailable:
-			msg = "BBR unavailable • using system TCP settings"
+			msg = "BBR unavailable · " + bbrHint(snap.BBRReason)
+			if snap.BBRActive > 0 {
+				msg = fmt.Sprintf("BBR   Active on %d · unavailable for new sessions · %s", snap.BBRActive, bbrHint(snap.BBRReason))
+			}
+		case snap.BBRRequested && snap.BBRActive > 0:
+			msg = fmt.Sprintf("BBR   Active on %d session(s) · verified by kernel", snap.BBRActive)
 		case snap.BBRRequested:
-			msg = "BBR   Enabled for new connections"
+			msg = "BBR   Requested · no confirmed active sessions"
 		}
 		content += "\n" + truncateRunes(msg, innerW)
 	}
 	return boxStyle.BorderForeground(borderColor).Width(innerW + 2).Render(content)
+}
+
+// Never render arbitrary reason strings from a remote status response.
+func bbrHint(reason server.BBRIssue) string {
+	switch reason {
+	case server.BBRMissing:
+		return "system TCP · check tcp_bbr module"
+	case server.BBRDenied:
+		return "system TCP · check service permissions"
+	case server.BBRUnsupported:
+		return "system TCP · requires Linux"
+	case server.BBRSocketError:
+		return "system TCP · socket check failed"
+	default:
+		return "using system TCP settings"
+	}
 }
 
 func (m ServerModel) renderLinkDrawer(redactor *obs.Redactor, innerW int) string {
@@ -244,6 +265,7 @@ func (m ServerModel) renderHelpOverlay(innerW int) string {
 		"  v       Toggle masked-by-default connection link drawer (m reveal, h host)",
 		"  l       Toggle log level (info <-> debug)",
 		"  u       Check for updates / install newer GitHub release",
+		"  g       Group/expand repeated warnings. Pause or filter for details.",
 		"  /       Filter live logs (Enter apply, Esc clear)",
 		"  p       Pause / resume log scroll (Up/Down/PgUp/PgDn while paused)",
 		"  x       Toggle privacy redaction (masks listen/public host, cert pin, logs)",

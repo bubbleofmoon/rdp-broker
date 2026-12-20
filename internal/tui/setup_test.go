@@ -9,6 +9,7 @@ import (
 
 	"github.com/bubbleofmoon/rdp-broker/internal/profile"
 	"github.com/bubbleofmoon/rdp-broker/internal/proto"
+	"github.com/bubbleofmoon/rdp-broker/internal/server"
 )
 
 func setupKey(text string) tea.KeyMsg { return tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune(text)} }
@@ -170,7 +171,7 @@ func TestServerDashboardShowsBBRPolicyAtRest(t *testing.T) {
 		want                 string
 	}{
 		{false, false, "BBR   System default"},
-		{true, false, "BBR   Enabled"},
+		{true, false, "BBR   Requested"},
 		{true, true, "BBR unavailable"},
 	} {
 		snapshot := testServerSnapshot()
@@ -179,5 +180,43 @@ func TestServerDashboardShowsBBRPolicyAtRest(t *testing.T) {
 		if !strings.Contains(model.View(), tc.want) {
 			t.Errorf("missing %q before opening Actions", tc.want)
 		}
+	}
+}
+
+func TestBBRShowsEffectiveStateAndActionableFallback(t *testing.T) {
+	for _, tc := range []struct {
+		reason server.BBRIssue
+		active int64
+		want   string
+	}{
+		{server.BBRMissing, 0, "tcp_bbr"},
+		{server.BBRDenied, 0, "permissions"},
+		{server.BBRSocketError, 0, "socket check failed"},
+		{"untrusted-remote-value", 0, "system TCP"},
+		{"", 3, "Active on 3"},
+		{server.BBRDenied, 2, "unavailable for new sessions"},
+	} {
+		snap := testServerSnapshot()
+		snap.BBRRequested = true
+		snap.BBRUnavailable = tc.reason != ""
+		snap.BBRReason = tc.reason
+		snap.BBRActive = tc.active
+		view := NewServerModel(newFakeServerBackend(snap, "demo"), Options{NoUpdateCheck: true}).View()
+		if !strings.Contains(view, tc.want) || strings.Contains(view, "untrusted-remote-value") {
+			t.Errorf("BBR status missing %q in %q", tc.want, view)
+		}
+	}
+	if runtime.GOOS != "linux" {
+		return
+	}
+	opts := SetupOptions{ExistingService: true, Editing: true, Current: profile.Settings{Mode: profile.Service, Port: 4443, ManagedService: true}, BBRIssue: server.BBRMissing}
+	enter, down := tea.KeyMsg{Type: tea.KeyEnter}, tea.KeyMsg{Type: tea.KeyDown}
+	m := setupKeys(t, opts, enter, down, down, tea.KeyMsg{Type: tea.KeyRight})
+	if !strings.Contains(m.View(), "tcp_bbr") {
+		t.Fatal("missing preflight warning in settings")
+	}
+	next, _ := m.Update(enter)
+	if !strings.Contains(next.View(), "tcp_bbr") {
+		t.Fatal("missing BBR warning on review")
 	}
 }

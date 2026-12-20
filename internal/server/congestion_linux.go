@@ -18,14 +18,28 @@ func checkBBR() error {
 		return err
 	}
 	if !slices.Contains(strings.Fields(string(available)), "bbr") {
-		return errors.New("BBR is not available in this network namespace")
+		return errBBRMissing
 	}
 	fd, err := unix.Socket(unix.AF_INET, unix.SOCK_STREAM|unix.SOCK_CLOEXEC, unix.IPPROTO_TCP)
 	if err != nil {
 		return err
 	}
 	defer unix.Close(fd)
-	return unix.SetsockoptString(fd, unix.IPPROTO_TCP, unix.TCP_CONGESTION, "bbr")
+	return selectCongestion(fd, "bbr")
+}
+
+func selectCongestion(fd int, name string) error {
+	if err := unix.SetsockoptString(fd, unix.IPPROTO_TCP, unix.TCP_CONGESTION, name); err != nil {
+		return err
+	}
+	active, err := unix.GetsockoptString(fd, unix.IPPROTO_TCP, unix.TCP_CONGESTION)
+	if err != nil {
+		return err
+	}
+	if active != name {
+		return errors.New("kernel did not select the requested congestion control")
+	}
+	return nil
 }
 
 func setCongestion(conn net.Conn, name string) error {
@@ -39,7 +53,7 @@ func setCongestion(conn net.Conn, name string) error {
 	}
 	var sockErr error
 	if err := raw.Control(func(fd uintptr) {
-		sockErr = unix.SetsockoptString(int(fd), unix.IPPROTO_TCP, unix.TCP_CONGESTION, name)
+		sockErr = selectCongestion(int(fd), name)
 	}); err != nil {
 		return err
 	}

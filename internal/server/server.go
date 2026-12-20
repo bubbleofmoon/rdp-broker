@@ -111,7 +111,8 @@ type Server struct {
 	adminHost          *adminapi.Host
 	startedAt          atomic.Pointer[time.Time]
 	activeSessions     atomic.Int64
-	bbrFailed          atomic.Bool
+	bbrFailure         atomic.Pointer[BBRIssue]
+	bbrActive          atomic.Int64
 	egress             *egressDialer
 	ifaceAddrs         func() ([]net.Addr, error)
 	now                func() time.Time
@@ -557,12 +558,6 @@ func (s *Server) acceptLoop(tcpLn net.Listener) {
 	}
 }
 
-func (s *Server) checkCongestion(err error) {
-	if err != nil && s.bbrFailed.CompareAndSwap(false, true) {
-		s.slog.Warn("BBR unavailable, keeping system TCP settings", "err", err)
-	}
-}
-
 func (s *Server) handleTCP(raw net.Conn) {
 	defer raw.Close()
 
@@ -581,8 +576,11 @@ func (s *Server) handleTCP(raw net.Conn) {
 	}
 	defer func() { <-s.sessionSem }()
 
-	if s.cfg.BBR && !s.bbrFailed.Load() {
-		s.checkCongestion(setCongestion(raw, "bbr"))
+	usingBBR := false
+	if s.cfg.BBR && s.bbrFailure.Load() == nil {
+		err := setCongestion(raw, "bbr")
+		s.checkCongestion(err)
+		usingBBR = err == nil
 	}
 	grant, err := s.newGrant()
 	if err != nil {
@@ -593,6 +591,10 @@ func (s *Server) handleTCP(raw net.Conn) {
 		return
 	}
 	s.activeSessions.Add(1)
+	if usingBBR {
+		s.bbrActive.Add(1)
+		defer s.bbrActive.Add(-1)
+	}
 	defer s.activeSessions.Add(-1)
 	defer sess.Close()
 

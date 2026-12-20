@@ -64,6 +64,7 @@ type dashboardShell struct {
 	pausedLogs    []obs.LogEntry
 	logsPaused    bool
 	logScrollBack int
+	groupProbes   bool
 	filterEditing bool
 	filterQuery   string
 
@@ -488,8 +489,12 @@ func (s dashboardShell) renderLogPanel(redactor *obs.Redactor, innerW, boxLines 
 	if s.logsPaused {
 		src = s.pausedLogs
 	}
-	filtered := make([]obs.LogEntry, 0, len(src))
 	needle := strings.ToLower(strings.TrimSpace(s.filterQuery))
+	total := len(src)
+	if s.groupProbes && !s.logsPaused && needle == "" && !s.filterEditing {
+		src = groupProbeWarnings(src)
+	}
+	filtered := make([]obs.LogEntry, 0, len(src))
 	for _, entry := range src {
 		red := redactor.RedactEntry(entry, s.privacy)
 		if needle != "" && !matchesLogFilter(red, needle) {
@@ -506,6 +511,8 @@ func (s dashboardShell) renderLogPanel(redactor *obs.Redactor, innerW, boxLines 
 		header += "  filter: /" + s.filterCaret.show(obs.SanitizeTerminal(s.filterQuery), "_")
 	} else if s.filterQuery != "" {
 		header += fmt.Sprintf("  filter=%q (%d/%d)", obs.SanitizeTerminal(s.filterQuery), len(filtered), len(src))
+	} else if total != len(src) {
+		header += mutedStyle.Render(fmt.Sprintf("  (%d events, %d rows) [g] expand", total, len(src)))
 	} else {
 		header += mutedStyle.Render(fmt.Sprintf("  (%d entries)", len(filtered)))
 	}

@@ -67,6 +67,13 @@ func TestServerBBRUnavailableKeepsListening(t *testing.T) {
 	if st := s.Status(); !st.BBRRequested || st.BBRUnavailable != (checkBBR() != nil) {
 		t.Fatal("unexpected BBR status")
 	}
+	initial := s.Status()
+	if initial.BBRActive != 0 || (initial.BBRReason != "") != initial.BBRUnavailable {
+		t.Fatal("startup predicted an active BBR connection or omitted a failure")
+	}
+	if bbrIssue(unix.EPERM) != BBRDenied || bbrIssue(unix.EACCES) != BBRDenied || bbrIssue(errBBRMissing) != BBRMissing || bbrIssue(unix.EINVAL) != BBRSocketError {
+		t.Fatal("incorrect kernel error classification")
+	}
 	s.checkCongestion(unix.EPERM)
 	if err := s.Start(); err != nil {
 		t.Fatal(err)

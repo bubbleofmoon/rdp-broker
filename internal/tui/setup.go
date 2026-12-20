@@ -14,6 +14,7 @@ import (
 	"github.com/bubbleofmoon/rdp-broker/internal/obs"
 	"github.com/bubbleofmoon/rdp-broker/internal/profile"
 	"github.com/bubbleofmoon/rdp-broker/internal/proto"
+	"github.com/bubbleofmoon/rdp-broker/internal/server"
 	"github.com/bubbleofmoon/rdp-broker/internal/transport"
 	"github.com/bubbleofmoon/rdp-broker/internal/version"
 )
@@ -21,6 +22,7 @@ import (
 // SetupOptions describes local capabilities. The wizard never needs to
 // read an existing connection link or server key.
 type SetupOptions struct {
+	BBRIssue          server.BBRIssue
 	LinkPath          string
 	CanInstallService bool
 	ExistingService   bool
@@ -611,7 +613,10 @@ func (m setupModel) layout() screen {
 			}
 			field("bbr", "TCP control (BBR)", "‹ "+algo+" ›", "")
 			if m.field == "bbr" {
-				hint = "BBR applies only to new server connections. If unavailable, keep the system default."
+				hint = "BBR applies to new connections. The running server checks availability."
+				if m.bbr && m.options.BBRIssue != "" {
+					hint = "Local check: " + bbrHint(m.options.BBRIssue)
+				}
 			}
 		}
 		idle := m.idle.String()
@@ -670,6 +675,9 @@ func (m setupModel) layout() screen {
 				info += "   BBR when available"
 			}
 			add(info, "")
+			if m.bbr && m.options.BBRIssue != "" {
+				add(dim("Local check: "+bbrHint(m.options.BBRIssue)), dim("The server checks again at startup."), "")
+			}
 		}
 		l.buttons(w, true, append(m.confirm.controls(no, yes), button("esc", "[Esc] edit"))...)
 	}

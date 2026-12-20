@@ -15,6 +15,7 @@ import (
 	"github.com/bubbleofmoon/rdp-broker/internal/cli"
 	"github.com/bubbleofmoon/rdp-broker/internal/clientcmd"
 	"github.com/bubbleofmoon/rdp-broker/internal/profile"
+	"github.com/bubbleofmoon/rdp-broker/internal/server"
 	"github.com/bubbleofmoon/rdp-broker/internal/servercmd"
 	"github.com/bubbleofmoon/rdp-broker/internal/tui"
 )
@@ -72,6 +73,9 @@ func dashboard(setup bool, signals <-chan os.Signal) (int, error) {
 			HasSavedLink:    autostart.New(autostart.Options{}).FindExistingLinkFile() != "",
 			Installed:       isInstalled(), Current: d.current, Editing: d.current.Mode != "", Notice: notice,
 		}}
+		if runtime.GOOS == "linux" {
+			session.Options.BBRIssue = server.BBRPreflight()
+		}
 		notice = ""
 		if show {
 			ctx, cancel := cli.SignalContext(signals)

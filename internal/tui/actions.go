@@ -56,6 +56,11 @@ func (m ServerModel) commands() []control {
 			items = append(items, control{"m", "Reveal or mask link"})
 		}
 	}
+	label := "Group repeated input warnings"
+	if m.groupProbes {
+		label = "Expand individual log entries"
+	}
+	items = append(items, control{"g", label})
 	commands := m.actions(m.backend.AttachMode(), items...)
 	if runtime.GOOS == "linux" && len(commands) > 0 && commands[0].key == "," {
 		commands[0].label = "Settings · BBR, host and port"
