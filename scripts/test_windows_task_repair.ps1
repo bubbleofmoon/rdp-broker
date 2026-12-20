@@ -54,19 +54,37 @@ try {
     $before = Wait-TestLoginClient 0
     $original = (Get-ScheduledTask -TaskName $taskName -TaskPath "\").Actions.Arguments
     if ($original -notmatch '-pool 13' -or $original -notmatch '-stream-idle 2h') { throw "Missing non-default fixture settings" }
+    # Report how the native scheduler persisted the fixture, without
+    # publishing account names, command lines or management state.
+    [xml]$registered = Export-ScheduledTask -TaskName $taskName -TaskPath "\"
+    $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+    $owner = $registered.Task.Principals.Principal
+    $trigger = $registered.Task.Triggers.LogonTrigger
+    $action = $registered.Task.Actions.Exec
+    $expected = Join-Path $install "rdp-broker-background.exe"
+    Write-Host ("Task identity check: ownerSID={0}, ownerName={1}, triggerSID={2}, triggerName={3}, interactive={4}, leastPrivilege={5}, launcher={6}" -f
+        ($owner.UserId -eq $identity.User.Value), ($owner.UserId -eq $identity.Name),
+        ($trigger.UserId -eq $identity.User.Value), ($trigger.UserId -eq $identity.Name),
+        ($owner.LogonType -eq "InteractiveToken"), ($owner.RunLevel -eq "LeastPrivilege"), ($action.Command -eq $expected))
     # Block replacement of the main image after the launcher has changed.
     # The old pair and the original running task must be restored.
     $blocked = $false
     $held = [IO.File]::OpenRead($target)
     try {
         & $installer -Binary $nextExe -InstallDir $install
-    } catch {
+    } catch [System.ComponentModel.Win32Exception] {
+        # Never hide failures in preparation or restoration as a sharing violation.
+        if ($_.Exception.NativeErrorCode -notin 5,32 -or $_.ScriptStackTrace -notmatch "Invoke-WinMoveFileDurable") { throw }
         $blocked = $true
     } finally {
         $held.Dispose()
     }
     if (-not $blocked) { throw "Expected a sharing violation during upgrade" }
+    if (Get-Process -Id $before -ErrorAction SilentlyContinue) {
+        throw "The running fixture was not paused before replacing the application"
+    }
     $restored = Wait-TestLoginClient $before
+    Write-Host "Verified task recovery after a blocked replacement"
     foreach ($name in @("rdp-broker.exe", "rdp-broker-background.exe")) {
         if ((Get-FileHash -LiteralPath (Join-Path $dir $name)).Hash -ne (Get-FileHash -LiteralPath (Join-Path $install $name)).Hash) {
             throw "Failed repair left a mixed-version pair"

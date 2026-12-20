@@ -14,6 +14,7 @@ import (
 	"github.com/bubbleofmoon/rdp-broker/internal/client"
 	"github.com/bubbleofmoon/rdp-broker/internal/proto"
 	"github.com/bubbleofmoon/rdp-broker/internal/server"
+	"github.com/bubbleofmoon/rdp-broker/internal/transport"
 )
 
 func waitClientState(t *testing.T, cl *client.Client, want client.ConnectionState, timeout time.Duration) client.ClientStatusSnapshot {
@@ -109,6 +110,7 @@ func TestE2EClientSnapshotActiveStreamAndTargetUnreachable(t *testing.T) {
 	for {
 		snap = cl.Snapshot()
 		if snap.ActiveStreams == 1 && len(snap.Streams) == 1 &&
+			snap.BytesTX >= uint64(len(reply)) && snap.BytesRX >= uint64(len(reply)) &&
 			snap.Streams[0].BytesTX >= uint64(len(reply)) && snap.Streams[0].BytesRX >= uint64(len(reply)) {
 			break
 		}
@@ -122,9 +124,11 @@ func TestE2EClientSnapshotActiveStreamAndTargetUnreachable(t *testing.T) {
 		_ = sock.Close()
 		t.Fatalf("stream metadata = %+v, want target=%s", snap.Streams[0], echoAddr)
 	}
-	if snap.BytesTX < uint64(len(reply)) || snap.BytesRX < uint64(len(reply)) {
+	live := cl.BuildDiagnosticBundle(client.DiagnosticBundleOptions{Privacy: true}).Snapshot
+	if len(live.Streams) != 1 || live.Streams[0].Setup.Stage != transport.SetupReady ||
+		live.Streams[0].Setup.SessionID == 0 || live.Streams[0].Target == echoAddr {
 		_ = sock.Close()
-		t.Fatalf("byte counters too low: tx=%d rx=%d", snap.BytesTX, snap.BytesRX)
+		t.Fatal("private live diagnostics must retain setup metadata and hide the target")
 	}
 	_ = sock.Close()
 
@@ -232,6 +236,9 @@ func TestE2EDiagnosticBundleWithLiveTrafficAndPrivacy(t *testing.T) {
 		t.Fatalf("GET = %q", got)
 	}
 
+	// The HTTP response can reach us before the other relay goroutine
+	// records its write. Stream completion joins both byte callbacks.
+	waitForIdleStreams(t, cl)
 	dir := t.TempDir()
 	stdPath, err := cl.ExportDiagnosticBundle(filepath.Join(dir, "diag-std.json"), client.DiagnosticBundleOptions{Privacy: false})
 	if err != nil {
@@ -266,8 +273,19 @@ func TestE2EDiagnosticBundleWithLiveTrafficAndPrivacy(t *testing.T) {
 		t.Fatalf("Unmarshal priv bundle: %v", err)
 	}
 
-	if stdBundle.Snapshot.State != client.StateConnected || stdBundle.Snapshot.BytesTX == 0 || stdBundle.Snapshot.TotalStreams < 1 {
-		t.Fatalf("unexpected std snapshot in bundle: %+v", stdBundle.Snapshot)
+	for _, snap := range []client.ClientStatusSnapshot{stdBundle.Snapshot, privBundle.Snapshot} {
+		if snap.State != client.StateConnected || snap.TotalStreams != 1 || len(snap.RecentStreams) != 1 ||
+			snap.BytesTX == 0 || snap.BytesRX == 0 {
+			t.Fatalf("expected one completed transfer, got %d streams, tx=%d rx=%d", snap.TotalStreams, snap.BytesTX, snap.BytesRX)
+		}
+		recent := snap.RecentStreams[0]
+		if recent.BytesTX != snap.BytesTX || recent.BytesRX != snap.BytesRX ||
+			recent.Setup.Stage != transport.SetupReady || recent.Setup.SessionID == 0 {
+			t.Fatal("diagnostics lost final byte counts or setup metadata")
+		}
+	}
+	if privBundle.Snapshot.RecentStreams[0].Target == target.Listener.Addr().String() {
+		t.Fatal("private diagnostics exposed the completed stream target")
 	}
 	if len(stdBundle.Logs) == 0 || stdBundle.Runtime.NumGoroutine <= 0 {
 		t.Fatalf("missing logs/runtime in bundle: logs=%d goroutines=%d", len(stdBundle.Logs), stdBundle.Runtime.NumGoroutine)
