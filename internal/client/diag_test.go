@@ -386,11 +386,33 @@ func TestClientDiagnosticBundleRealSOCKS5StreamAndRecentStreams(t *testing.T) {
 	}
 
 	activeStd := cl.BuildDiagnosticBundle(DiagnosticBundleOptions{Privacy: false})
+	checkSetup := func(stream any) {
+		t.Helper()
+		data, err := json.Marshal(stream)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var record struct {
+			Setup struct {
+				Session  uint32 `json:"session_id"`
+				Stage    string `json:"stage"`
+				Attempts int    `json:"attempts"`
+			} `json:"setup"`
+		}
+		if err := json.Unmarshal(data, &record); err != nil {
+			t.Fatal(err)
+		}
+		if record.Setup.Session != 0x10203040 || record.Setup.Stage != "ready" || record.Setup.Attempts != 1 {
+			t.Fatal("stream missing session, stage or attempt count")
+		}
+	}
 	if len(activeStd.Snapshot.Streams) != 1 || activeStd.Snapshot.Streams[0].Target != "internal.corp.example:443" {
 		_ = sock.Close()
 		t.Fatalf("active std Streams = %+v", activeStd.Snapshot.Streams)
 	}
 	activePriv := cl.BuildDiagnosticBundle(DiagnosticBundleOptions{Privacy: true})
+	checkSetup(activeStd.Snapshot.Streams[0])
+	checkSetup(activePriv.Snapshot.Streams[0])
 	if len(activePriv.Snapshot.Streams) != 1 || activePriv.Snapshot.Streams[0].Target != "<redacted-host>:443" {
 		_ = sock.Close()
 		t.Fatalf("active priv Streams = %+v", activePriv.Snapshot.Streams)
@@ -411,6 +433,7 @@ func TestClientDiagnosticBundleRealSOCKS5StreamAndRecentStreams(t *testing.T) {
 
 	closedStd := cl.BuildDiagnosticBundle(DiagnosticBundleOptions{Privacy: false})
 	rs := closedStd.Snapshot.RecentStreams[0]
+	checkSetup(rs)
 	if rs.Target != "internal.corp.example:443" || rs.Outcome != "closed" ||
 		rs.BytesTX < uint64(len(payload)) || rs.BytesRX < uint64(len(payload)) || rs.ClosedAt.IsZero() {
 		t.Fatalf("unexpected RecentStreams[0]: %+v", rs)

@@ -28,26 +28,28 @@ const (
 
 // StreamSnapshot describes an active SOCKS5 proxy stream.
 type StreamSnapshot struct {
-	ID        uint64        `json:"id"`
-	Target    string        `json:"target"`
-	StartedAt time.Time     `json:"started_at"`
-	Duration  time.Duration `json:"duration"`
-	BytesTX   uint64        `json:"bytes_tx"`
-	BytesRX   uint64        `json:"bytes_rx"`
+	Setup     transport.StreamSetup `json:"setup,omitzero"`
+	ID        uint64                `json:"id"`
+	Target    string                `json:"target"`
+	StartedAt time.Time             `json:"started_at"`
+	Duration  time.Duration         `json:"duration"`
+	BytesTX   uint64                `json:"bytes_tx"`
+	BytesRX   uint64                `json:"bytes_rx"`
 }
 
 // RecentStreamSnapshot describes a recently completed or failed SOCKS5 proxy
 // stream (retained in most-recent-first order).
 type RecentStreamSnapshot struct {
-	ID        uint64        `json:"id"`
-	Target    string        `json:"target"`
-	StartedAt time.Time     `json:"started_at"`
-	ClosedAt  time.Time     `json:"closed_at"`
-	Duration  time.Duration `json:"duration"`
-	BytesTX   uint64        `json:"bytes_tx"`
-	BytesRX   uint64        `json:"bytes_rx"`
-	Outcome   string        `json:"outcome"`
-	Error     string        `json:"error,omitempty"`
+	Setup     transport.StreamSetup `json:"setup,omitzero"`
+	ID        uint64                `json:"id"`
+	Target    string                `json:"target"`
+	StartedAt time.Time             `json:"started_at"`
+	ClosedAt  time.Time             `json:"closed_at"`
+	Duration  time.Duration         `json:"duration"`
+	BytesTX   uint64                `json:"bytes_tx"`
+	BytesRX   uint64                `json:"bytes_rx"`
+	Outcome   string                `json:"outcome"`
+	Error     string                `json:"error,omitempty"`
 }
 
 // SOCKS5ErrorCounters tracks client-side SOCKS5 and proxy-stream failures.
@@ -130,6 +132,7 @@ func (s ClientStatusSnapshot) Redacted(r *obs.Redactor, privacy bool) ClientStat
 		out.Streams = make([]StreamSnapshot, len(s.Streams))
 		copy(out.Streams, s.Streams)
 		for i := range out.Streams {
+			out.Streams[i].Setup = out.Streams[i].Setup.Validated()
 			out.Streams[i].Target = r.MaskHostIf(out.Streams[i].Target, privacy)
 		}
 	}
@@ -139,6 +142,7 @@ func (s ClientStatusSnapshot) Redacted(r *obs.Redactor, privacy bool) ClientStat
 		for i := range out.RecentStreams {
 			out.RecentStreams[i].Outcome = r.StripSecrets(out.RecentStreams[i].Outcome)
 			out.RecentStreams[i].Error = r.RedactText(out.RecentStreams[i].Error, privacy)
+			out.RecentStreams[i].Setup = out.RecentStreams[i].Setup.Validated()
 			out.RecentStreams[i].Target = r.MaskHostIf(out.RecentStreams[i].Target, privacy)
 		}
 	}
@@ -146,6 +150,7 @@ func (s ClientStatusSnapshot) Redacted(r *obs.Redactor, privacy bool) ClientStat
 }
 
 type activeStream struct {
+	setup     transport.StreamSetup
 	id        uint64
 	target    string
 	startedAt time.Time
@@ -190,6 +195,7 @@ func (c *Client) Snapshot() ClientStatusSnapshot {
 		}
 		streams = append(streams, StreamSnapshot{
 			ID:        st.id,
+			Setup:     st.setup,
 			Target:    st.target,
 			StartedAt: st.startedAt,
 			Duration:  dur,

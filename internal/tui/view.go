@@ -10,6 +10,7 @@ import (
 	"github.com/bubbleofmoon/rdp-broker/internal/client"
 	"github.com/bubbleofmoon/rdp-broker/internal/obs"
 	"github.com/bubbleofmoon/rdp-broker/internal/proto"
+	"github.com/bubbleofmoon/rdp-broker/internal/transport"
 	"github.com/bubbleofmoon/rdp-broker/internal/version"
 )
 
@@ -200,6 +201,22 @@ func (m Model) renderTelemetry(snap client.ClientStatusSnapshot, innerW int) str
 	return boxStyle.Width(innerW + 2).Render(content)
 }
 
+func streamLabel(id uint64, setup transport.StreamSetup) string {
+	label := fmt.Sprintf("#%d", id)
+	if setup.Stage == "" {
+		return label
+	}
+	info := setup.Validated()
+	if info.Stage != "pool" && info.Attempts > 0 {
+		label += fmt.Sprintf(" s=%08x", info.SessionID)
+	}
+	label += fmt.Sprintf(" %s %s", info.Stage, formatRTT(info.Elapsed()))
+	if info.Retry != "" {
+		label += fmt.Sprintf(" ×%d/%s", info.Attempts, info.Retry)
+	}
+	return label
+}
+
 func (m Model) renderStreams(snap client.ClientStatusSnapshot, innerW int) string {
 	var lines []string
 	const maxRows = 4
@@ -210,8 +227,8 @@ func (m Model) renderStreams(snap client.ClientStatusSnapshot, innerW int) strin
 				lines = append(lines, mutedStyle.Render(fmt.Sprintf("  ... +%d more active stream(s)", len(snap.Streams)-maxRows)))
 				break
 			}
-			row := fmt.Sprintf("  #%d  %-30s  age=%-6s  tx=%-9s  rx=%s",
-				st.ID, truncateRunes(obs.SanitizeTerminal(st.Target), 30), formatAge(st.Duration),
+			row := fmt.Sprintf("  %s  %-30s  age=%-6s  tx=%-9s  rx=%s",
+				streamLabel(st.ID, st.Setup), truncateRunes(obs.SanitizeTerminal(st.Target), 30), formatAge(st.Duration),
 				formatBytes(st.BytesTX), formatBytes(st.BytesRX))
 			lines = append(lines, truncateRunes(row, innerW))
 		}
@@ -227,8 +244,8 @@ func (m Model) renderStreams(snap client.ClientStatusSnapshot, innerW int) strin
 			if st.Error != "" {
 				outcome = fmt.Sprintf("%s (%s)", outcome, obs.SanitizeTerminal(st.Error))
 			}
-			row := fmt.Sprintf("  #%d  %-28s  dur=%-6s  tx=%-8s  rx=%-8s  %s",
-				st.ID, truncateRunes(obs.SanitizeTerminal(st.Target), 28), formatRTT(st.Duration),
+			row := fmt.Sprintf("  %s  %-28s  dur=%-6s  tx=%-8s  rx=%-8s  %s",
+				streamLabel(st.ID, st.Setup), truncateRunes(obs.SanitizeTerminal(st.Target), 28), formatRTT(st.Duration),
 				formatBytes(st.BytesTX), formatBytes(st.BytesRX), outcome)
 			lines = append(lines, truncateRunes(row, innerW))
 		}

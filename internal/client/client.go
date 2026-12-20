@@ -260,14 +260,13 @@ func (c *Client) DialContext(ctx context.Context, network, address string) (net.
 		return nil, err
 	}
 
-	dialCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
-	defer cancel()
-
-	stream, err := c.tunnel.OpenProxyStream(dialCtx, rawAddr)
+	start := time.Now()
+	stream, setup, err := c.tunnel.OpenMeasuredStream(ctx, rawAddr)
 	if err != nil {
+		c.recordCompletedStream(address, start, "error", err.Error(), setup)
 		return nil, err
 	}
-	st := c.trackStream(address)
+	st := c.trackStream(address, setup)
 	return &countingConn{Conn: stream, client: c, stream: st}, nil
 }
 
@@ -550,10 +549,11 @@ func (c *Client) isClosed() bool {
 
 const maxRecentStreams = 16
 
-func (c *Client) trackStream(target string) *activeStream {
+func (c *Client) trackStream(target string, setup transport.StreamSetup) *activeStream {
 	c.streamMu.Lock()
 	c.nextStreamID++
 	st := &activeStream{
+		setup:     setup,
 		id:        c.nextStreamID,
 		target:    target,
 		startedAt: time.Now(),
@@ -586,6 +586,7 @@ func (c *Client) finishStream(id uint64, outcome, errMsg string) {
 		}
 		c.appendRecentStreamLocked(RecentStreamSnapshot{
 			ID:        st.id,
+			Setup:     st.setup,
 			Target:    st.target,
 			StartedAt: st.startedAt,
 			ClosedAt:  now,
@@ -599,7 +600,7 @@ func (c *Client) finishStream(id uint64, outcome, errMsg string) {
 	c.streamMu.Unlock()
 }
 
-func (c *Client) recordCompletedStream(target string, startedAt time.Time, outcome, errMsg string) {
+func (c *Client) recordCompletedStream(target string, startedAt time.Time, outcome, errMsg string, setup transport.StreamSetup) {
 	now := time.Now()
 	dur := now.Sub(startedAt)
 	if dur < 0 {
@@ -610,6 +611,7 @@ func (c *Client) recordCompletedStream(target string, startedAt time.Time, outco
 	id := c.nextStreamID
 	c.appendRecentStreamLocked(RecentStreamSnapshot{
 		ID:        id,
+		Setup:     setup,
 		Target:    target,
 		StartedAt: startedAt,
 		ClosedAt:  now,
@@ -643,14 +645,12 @@ func (c *Client) handleSOCKS5(conn net.Conn) {
 	}
 	streamStart := time.Now()
 
-	dialCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-	stream, err := c.tunnel.OpenProxyStream(dialCtx, rawAddr)
-	cancel()
+	stream, setup, err := c.tunnel.OpenMeasuredStream(context.Background(), rawAddr)
 	if err != nil {
 		if errors.Is(err, transport.ErrTunnelUnavailable) {
 			if !c.isClosed() && !errors.Is(err, net.ErrClosed) {
 				c.socksTransportErrs.Add(1)
-				c.recordCompletedStream(target, streamStart, "error", err.Error())
+				c.recordCompletedStream(target, streamStart, "error", err.Error(), setup)
 			}
 			c.slog.Warn(fmt.Sprintf("[client] tunnel unavailable: %v", err))
 			_ = proto.SendSOCKS5Reply(peer, 0x01)
@@ -659,12 +659,12 @@ func (c *Client) handleSOCKS5(conn net.Conn) {
 		if errors.Is(err, proto.ErrTargetUnreachable) {
 			c.socksTargetErrs.Add(1)
 			c.tunnel.RecordError(proto.ErrCatTargetUnreachable, err.Error())
-			c.recordCompletedStream(target, streamStart, "unreachable", err.Error())
+			c.recordCompletedStream(target, streamStart, "unreachable", err.Error(), setup)
 			c.slog.Warn("SOCKS5 target unreachable", "target", target, "err", err)
 		} else {
 			c.socksTransportErrs.Add(1)
 			c.tunnel.RecordError(proto.ErrCatTransport, err.Error())
-			c.recordCompletedStream(target, streamStart, "error", err.Error())
+			c.recordCompletedStream(target, streamStart, "error", err.Error(), setup)
 			c.slog.Warn("SOCKS5 stream open failed", "target", target, "err", err)
 		}
 		_ = proto.SendSOCKS5Reply(peer, 0x05)
@@ -676,13 +676,13 @@ func (c *Client) handleSOCKS5(conn net.Conn) {
 		if !c.isClosed() {
 			c.socksTransportErrs.Add(1)
 			c.tunnel.RecordError(proto.ErrCatTransport, err.Error())
-			c.recordCompletedStream(target, streamStart, "error", err.Error())
+			c.recordCompletedStream(target, streamStart, "error", err.Error(), setup)
 			c.slog.Warn("SOCKS5 reply write failed", "target", target, "err", err)
 		}
 		return
 	}
 
-	st := c.trackStream(target)
+	st := c.trackStream(target, setup)
 	defer c.finishStream(st.id, "closed", "")
 
 	idle, _ := c.cfg.StreamIdle.Duration()

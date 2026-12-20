@@ -244,11 +244,14 @@ func TestBusyOpenQueueRetriesBeforeTargetSubmission(t *testing.T) {
 	defer close(unblock)
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	c, err := tun.OpenProxyStream(ctx, poolTestAddr)
+	c, setup, err := tun.OpenMeasuredStream(ctx, poolTestAddr)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer c.Close()
+	if setup.Stage != "ready" || setup.SessionID != 2 || setup.PreviousSessionID != 1 || setup.Attempts != 2 || setup.Retry != "queue" || setup.Open < time.Second {
+		t.Fatalf("bad retry attribution: %+v", setup)
+	}
 	if attempts.Load() != 2 || submissions.Load() != 1 {
 		t.Fatal("expected exactly one target submission on a fresh session")
 	}
@@ -265,8 +268,12 @@ func TestPoolNeverRetriesTargetRefusal(t *testing.T) {
 		return ps.cs, "", nil
 	}})
 	defer tun.Close()
-	if _, err := tun.OpenProxyStream(context.Background(), poolTestAddr); !errors.Is(err, proto.ErrTargetUnreachable) {
+	_, setup, err := tun.OpenMeasuredStream(context.Background(), poolTestAddr)
+	if !errors.Is(err, proto.ErrTargetUnreachable) {
 		t.Fatalf("refusal: %v", err)
+	}
+	if setup.Stage != "status" || setup.SessionID != 1 || setup.Attempts != 1 || setup.Retry != "" {
+		t.Fatalf("wrong refusal trace: %+v", setup)
 	}
 	if attempts.Load() != 1 || submissions.Load() != 1 {
 		t.Fatal("refused target was retried")
@@ -435,6 +442,74 @@ func TestPoolRecoversWhileMultipleDialsArePending(t *testing.T) {
 				}
 				if scenario != "reconnect" && dials.Load() != 3 {
 					t.Fatal("launched another dial after terminal result")
+				}
+			})
+		})
+	}
+}
+
+func TestMeasuredSetupBoundaries(t *testing.T) {
+	for _, tc := range []string{"wait-status", "queue", "pool", "cancel"} {
+		t.Run(tc, func(t *testing.T) {
+			withPoolClock(t, func(t *testing.T) {
+				var submissions, dials atomic.Int32
+				release := make(chan struct{})
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				tun := NewTunnel(TunnelOptions{PoolSize: 2, DialSession: func(dctx context.Context) (*ClientSession, proto.ErrorCategory, error) {
+					id := dials.Add(1)
+					if tc == "pool" {
+						<-dctx.Done()
+						return nil, "", dctx.Err()
+					}
+					c, s := net.Pipe()
+					if tc == "queue" && id == 1 {
+						slow := &stallWriteConn{Conn: c, unblock: release}
+						slow.stall.Store(true)
+						c = slow
+					}
+					sess := newTestSessionOnPipe(t, uint32(id), func(conn net.Conn, _ string) {
+						defer conn.Close()
+						submissions.Add(1)
+						if tc == "cancel" {
+							cancel()
+						}
+						if tc == "queue" {
+							_ = proto.WriteProxyDialStatus(conn, true)
+							return
+						}
+						<-release
+					}, c, s)
+					return sess.cs, "", nil
+				}})
+				defer tun.Close()
+				defer close(release)
+				if tc == "queue" {
+					var done context.CancelFunc
+					ctx, done = context.WithTimeout(ctx, 600*time.Millisecond)
+					defer done()
+				}
+				conn, trace, err := tun.OpenMeasuredStream(ctx, poolTestAddr)
+				if conn != nil {
+					defer conn.Close()
+				}
+				switch tc {
+				case "queue":
+					if err != nil || trace.Retry != "queue" || trace.Attempts != 2 || trace.SessionID != 2 || trace.Open != 300*time.Millisecond || submissions.Load() != 1 {
+						t.Fatalf("short deadline did not reserve retry time: %+v %v", trace, err)
+					}
+				case "cancel":
+					if err == nil || trace.Stage != "status" || trace.Retry != "" || submissions.Load() != 1 {
+						t.Fatalf("cancelled setup: %+v %v", trace, err)
+					}
+				case "wait-status":
+					if err == nil || trace.Stage != "status" || trace.Status != 15*time.Second || trace.Elapsed() != 15*time.Second || submissions.Load() != 1 {
+						t.Fatalf("wrong stage or replayed request: %+v %v", trace, err)
+					}
+				case "pool":
+					if err == nil || trace.Stage != "pool" || trace.PoolWait != 15*time.Second || trace.Attempts != 0 || trace.SessionID != 0 {
+						t.Fatalf("wrong pool attribution: %+v %v", trace, err)
+					}
 				}
 			})
 		})

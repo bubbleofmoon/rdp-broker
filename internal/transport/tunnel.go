@@ -274,6 +274,21 @@ func (t *Tunnel) StartInitialDial() {
 // multiplexed proxy stream to rawAddr, failing over across remaining healthy
 // pool sockets and re-dialing if all sockets died before stream setup.
 func (t *Tunnel) OpenProxyStream(ctx context.Context, rawAddr []byte) (net.Conn, error) {
+	conn, _, err := t.OpenMeasuredStream(ctx, rawAddr)
+	return conn, err
+}
+
+// OpenMeasuredStream keeps the establishment record even when no stream
+// is returned. Pool acquisition and every retry share a single deadline.
+func (t *Tunnel) OpenMeasuredStream(ctx context.Context, rawAddr []byte) (net.Conn, StreamSetup, error) {
+	var timing setupClock
+	conn, err := t.openStream(ctx, rawAddr, &timing)
+	timing.enter(timing.Stage)
+	return conn, timing.StreamSetup, err
+}
+
+func (t *Tunnel) openStream(ctx context.Context, rawAddr []byte, timing *setupClock) (net.Conn, error) {
+	timing.enter("pool")
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -289,20 +304,27 @@ func (t *Tunnel) OpenProxyStream(ctx context.Context, rawAddr []byte) (net.Conn,
 
 	var avoid *poolSlot
 	for attempt := 0; ; attempt++ {
+		timing.enter("pool")
+		timing.SessionID = 0
 		slot, err := t.acquireSession(opCtx, ctx, attempt == 0 || avoid != nil, avoid)
 		if err != nil {
 			return nil, fmt.Errorf("%w: %w", ErrTunnelUnavailable, err)
 		}
+		timing.Attempts++
+		timing.SessionID = slot.session.SessionID()
 		var queueLimit time.Duration
 		if attempt == 0 && t.poolSize > 1 {
-			queueLimit = 1500 * time.Millisecond
+			deadline, _ := opCtx.Deadline()
+			queueLimit = min(1500*time.Millisecond, time.Until(deadline)/2)
 		}
-		conn, err := slot.session.openProxyStream(opCtx, rawAddr, queueLimit)
+		conn, err := slot.session.openProxyStream(opCtx, rawAddr, queueLimit, timing)
 		if err == nil {
 			return &pooledStream{Conn: conn, owner: t, slot: slot}, nil
 		}
 		t.release(slot)
 		if errors.Is(err, errOpenQueued) && opCtx.Err() == nil {
+			timing.Retry = "queue"
+			timing.PreviousSessionID = timing.SessionID
 			avoid = slot
 			continue
 		}
@@ -312,6 +334,8 @@ func (t *Tunnel) OpenProxyStream(ctx context.Context, rawAddr []byte) (net.Conn,
 		if errors.Is(err, proto.ErrTargetUnreachable) || opCtx.Err() != nil || !slot.session.IsClosed() || attempt >= min(2, t.poolSize) {
 			return nil, err
 		}
+		timing.Retry = "closed"
+		timing.PreviousSessionID = timing.SessionID
 	}
 }
 

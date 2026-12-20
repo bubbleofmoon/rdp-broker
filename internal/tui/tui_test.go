@@ -15,6 +15,7 @@ import (
 	"github.com/bubbleofmoon/rdp-broker/internal/autostart"
 	"github.com/bubbleofmoon/rdp-broker/internal/client"
 	"github.com/bubbleofmoon/rdp-broker/internal/obs"
+	"github.com/bubbleofmoon/rdp-broker/internal/transport"
 	"github.com/bubbleofmoon/rdp-broker/internal/updater"
 	"github.com/bubbleofmoon/rdp-broker/internal/version"
 )
@@ -1458,5 +1459,21 @@ func TestClientTUISanitizesSpeedTestHeaderAndConfirmPrompt(t *testing.T) {
 		if strings.Contains(view, esc) {
 			t.Fatalf("client TUI View() contained unescaped control sequence %q:\n%s", esc, view)
 		}
+	}
+}
+
+func TestSetupTraceInDashboard(t *testing.T) {
+	f := newFakeClient(client.ClientStatusSnapshot{State: client.StateConnected,
+		Streams:       []client.StreamSnapshot{{ID: 1, Setup: transport.StreamSetup{Attempts: 2, SessionID: 0x10203040, Stage: "ready", Retry: "queue", Open: 2 * time.Second}}},
+		RecentStreams: []client.RecentStreamSnapshot{{ID: 2, Setup: transport.StreamSetup{Stage: "status", Attempts: 1, SessionID: 0xff, Status: 15 * time.Second}}, {ID: 3, Setup: transport.StreamSetup{Stage: "private-field", Retry: "private-field"}}},
+	})
+	m := NewModel(f, Options{})
+	for _, s := range []string{"s=10203040 ready 2s ×2/queue", "s=000000ff status 15s"} {
+		if !strings.Contains(m.View(), s) {
+			t.Fatalf("missing %q", s)
+		}
+	}
+	if strings.Contains(m.View(), "private-field") {
+		t.Fatal("unvalidated remote timing data")
 	}
 }
