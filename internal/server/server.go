@@ -101,6 +101,7 @@ type Server struct {
 	replay             *replayGuard
 	gate               *controlGate
 	sessionSem         chan struct{}
+	datagramSem        chan struct{}
 	adminLoopback      bool
 	adminToken         string
 	lifecycleMu        sync.RWMutex
@@ -264,6 +265,7 @@ func New(cfg Config) (*Server, error) {
 		ifaceAddrs:    net.InterfaceAddrs,
 		now:           nowFn,
 		sessionSem:    make(chan struct{}, vc.maxActiveSessions),
+		datagramSem:   make(chan struct{}, maxDatagramSockets),
 		adminLoopback: vc.adminLoopback,
 		adminToken:    adminToken,
 		conns:         make(map[net.Conn]struct{}),
@@ -614,8 +616,10 @@ func (s *Server) handleTCP(raw net.Conn) {
 		}
 	}()
 
-	sess.Serve(func(stream net.Conn, target string) {
+	sess.ServeStreams(func(stream net.Conn, target string) {
 		s.handleProxyStream(sessCtx, stream, target)
+	}, func(stream net.Conn, target string) {
+		s.handleDatagrams(sessCtx, stream, target)
 	})
 }
 
@@ -626,6 +630,7 @@ func (s *Server) newGrant() (proto.SessionGrant, error) {
 		return g, err
 	}
 	g.Version = proto.GrantVersion
+	g.Flags = proto.GrantUDP
 	g.SessionID = binary.BigEndian.Uint32(idBuf[:])
 	return g, nil
 }

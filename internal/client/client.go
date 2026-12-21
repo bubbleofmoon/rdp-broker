@@ -140,25 +140,27 @@ func (c Config) Validate() error {
 
 // Client is the SOCKS5 front end.
 type Client struct {
-	history     *history.Recorder
-	cfgMu       sync.Mutex
-	cfg         Config
-	logStore    *obs.LogStore
-	slog        *slog.Logger
-	logger      *log.Logger
-	startedAt   time.Time
-	tunnel      *transport.Tunnel
-	lifecycleMu sync.RWMutex
-	running     bool
-	ln          net.Listener
-	socksSem    chan struct{}
-	started     atomic.Bool
-	connMu      sync.Mutex
-	fatalErr    error // guarded by connMu
-	conns       map[net.Conn]struct{}
-	closed      chan struct{}
-	once        sync.Once
-	wg          sync.WaitGroup
+	history         *history.Recorder
+	cfgMu           sync.Mutex
+	cfg             Config
+	logStore        *obs.LogStore
+	slog            *slog.Logger
+	logger          *log.Logger
+	startedAt       time.Time
+	tunnel          *transport.Tunnel
+	lifecycleMu     sync.RWMutex
+	running         bool
+	ln              net.Listener
+	socksSem        chan struct{}
+	udpAssociations chan struct{}
+	udpFlows        chan struct{}
+	started         atomic.Bool
+	connMu          sync.Mutex
+	fatalErr        error // guarded by connMu
+	conns           map[net.Conn]struct{}
+	closed          chan struct{}
+	once            sync.Once
+	wg              sync.WaitGroup
 
 	streamMu      sync.Mutex
 	nextStreamID  uint64
@@ -238,13 +240,15 @@ func New(cfg Config) *Client {
 				cfg.History.Record(event, transport.StreamSetup{})
 			},
 		}),
-		socksSem:      make(chan struct{}, maxSOCKS),
-		conns:         make(map[net.Conn]struct{}),
-		activeStreams: make(map[uint64]*activeStream),
-		closed:        make(chan struct{}),
-		adminLoopback: adminLoopback,
-		adminToken:    adminToken,
-		adminTokenErr: adminTokenErr,
+		socksSem:        make(chan struct{}, maxSOCKS),
+		udpAssociations: make(chan struct{}, maxUDPAssociations),
+		udpFlows:        make(chan struct{}, maxUDPFlows),
+		conns:           make(map[net.Conn]struct{}),
+		activeStreams:   make(map[uint64]*activeStream),
+		closed:          make(chan struct{}),
+		adminLoopback:   adminLoopback,
+		adminToken:      adminToken,
+		adminTokenErr:   adminTokenErr,
 	}
 }
 
@@ -676,7 +680,7 @@ func (c *Client) handleSOCKS5(conn net.Conn) {
 	}
 	defer c.untrackConn(conn)
 
-	rawAddr, peer, err := proto.AcceptSOCKS5(conn)
+	req, err := proto.AcceptSOCKS5(conn)
 	if err != nil {
 		if !c.isClosed() {
 			c.socksHandshakeErrs.Add(1)
@@ -687,6 +691,11 @@ func (c *Client) handleSOCKS5(conn net.Conn) {
 		return
 	}
 
+	if req.Associate {
+		c.handleAssociate(req)
+		return
+	}
+	rawAddr, peer := req.Address, req.Peer
 	target, fmtErr := proto.FormatSOCKS5Addr(rawAddr)
 	if fmtErr != nil {
 		target = "<unknown>"

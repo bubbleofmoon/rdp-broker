@@ -190,8 +190,14 @@ func (d *egressDialer) BlockedCount() uint64 {
 
 // DialContext resolves, validates, and connects to target ("host:port").
 func (d *egressDialer) DialContext(ctx context.Context, target string) (net.Conn, error) {
+	return d.dialTarget(ctx, "tcp", target)
+}
+
+// A connected UDP socket pins the remote endpoint and accepts replies only
+// from that peer. Both socket types use the same complete DNS answer checks.
+func (d *egressDialer) dialTarget(ctx context.Context, network, target string) (net.Conn, error) {
 	if d.allowPrivate {
-		return d.dialAddress(ctx, target)
+		return d.dialAddress(ctx, network, target)
 	}
 
 	host, port, err := net.SplitHostPort(target)
@@ -208,7 +214,7 @@ func (d *egressDialer) DialContext(ctx context.Context, target string) (net.Conn
 			d.blocked.Add(1)
 			return nil, err
 		}
-		return d.dialAddress(ctx, net.JoinHostPort(ip.String(), port))
+		return d.dialAddress(ctx, network, net.JoinHostPort(ip.String(), port))
 	}
 
 	ips, err := d.resolvePublicIPs(ctx, host)
@@ -217,7 +223,12 @@ func (d *egressDialer) DialContext(ctx context.Context, target string) (net.Conn
 	}
 
 	if len(ips) == 1 {
-		return d.dialAddress(ctx, net.JoinHostPort(ips[0].String(), port))
+		return d.dialAddress(ctx, network, net.JoinHostPort(ips[0].String(), port))
+	}
+	if network == "udp" {
+		// No handshake to race. Try another validated address only if
+		// creating the socket failed, never retransmit user data.
+		return d.dialSequence(ctx, network, ips, port)
 	}
 	return d.dialCandidates(ctx, ips, port)
 }
@@ -251,7 +262,7 @@ func (d *egressDialer) dialCandidates(ctx context.Context, ips []netip.Addr, por
 	results := make(chan result)
 	start := func(group []netip.Addr) {
 		go func() {
-			conn, err := d.dialSequence(ctx, group, port)
+			conn, err := d.dialSequence(ctx, "tcp", group, port)
 			select {
 			case results <- result{conn, err}:
 			case <-ctx.Done():
@@ -295,7 +306,7 @@ func (d *egressDialer) dialCandidates(ctx context.Context, ips []netip.Addr, por
 	}
 }
 
-func (d *egressDialer) dialSequence(ctx context.Context, ips []netip.Addr, port string) (net.Conn, error) {
+func (d *egressDialer) dialSequence(ctx context.Context, network string, ips []netip.Addr, port string) (net.Conn, error) {
 	var lastErr error
 	deadline, hasDeadline := ctx.Deadline()
 	for i, ip := range ips {
@@ -331,7 +342,7 @@ func (d *egressDialer) dialSequence(ctx context.Context, ips []netip.Addr, port 
 				ipCtx, cancel = context.WithTimeout(ctx, d.dialer.Timeout)
 			}
 		}
-		conn, err := d.dialAddress(ipCtx, net.JoinHostPort(ip.String(), port))
+		conn, err := d.dialAddress(ipCtx, network, net.JoinHostPort(ip.String(), port))
 		if cancel != nil {
 			cancel()
 		}
@@ -346,11 +357,11 @@ func (d *egressDialer) dialSequence(ctx context.Context, ips []netip.Addr, port 
 	return nil, lastErr
 }
 
-func (d *egressDialer) dialAddress(ctx context.Context, address string) (net.Conn, error) {
+func (d *egressDialer) dialAddress(ctx context.Context, network, address string) (net.Conn, error) {
 	if d.dialHook != nil {
-		return d.dialHook(ctx, "tcp", address)
+		return d.dialHook(ctx, network, address)
 	}
-	return d.dialer.DialContext(ctx, "tcp", address)
+	return d.dialer.DialContext(ctx, network, address)
 }
 
 func normalizeEgressHost(host string) string {

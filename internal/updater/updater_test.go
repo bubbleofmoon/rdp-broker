@@ -430,8 +430,9 @@ func startLoopbackSOCKS5Proxy(t *testing.T, onConnect func(target string)) strin
 			go func(clientConn net.Conn) {
 				defer wg.Done()
 				defer clientConn.Close()
-				rawAddr, peer, err := proto.AcceptSOCKS5(clientConn)
-				if err != nil {
+				parsed, err := proto.AcceptSOCKS5(clientConn)
+				rawAddr, peer := parsed.Address, parsed.Peer
+				if err != nil || parsed.Associate {
 					return
 				}
 				target, err := proto.FormatSOCKS5Addr(rawAddr)

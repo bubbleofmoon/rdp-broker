@@ -264,7 +264,7 @@ func NewTunnel(opts TunnelOptions) *Tunnel {
 func (t *Tunnel) StartInitialDial() {
 	t.mu.Lock()
 	stale := t.evictClosedLocked()
-	if !t.closed && !t.hasHealthySlotLocked() && t.inspectPoolLocked(time.Now(), nil).dialing == 0 {
+	if !t.closed && !t.hasHealthySlotLocked() && t.inspectPoolLocked(time.Now(), nil, proto.StreamTypeProxy).dialing == 0 {
 		t.startDialLocked(0, dialOriginInitial)
 	}
 	t.mu.Unlock()
@@ -283,13 +283,37 @@ func (t *Tunnel) OpenProxyStream(ctx context.Context, rawAddr []byte) (net.Conn,
 // OpenMeasuredStream keeps the establishment record even when no stream
 // is returned. Pool acquisition and every retry share a single deadline.
 func (t *Tunnel) OpenMeasuredStream(ctx context.Context, rawAddr []byte) (net.Conn, StreamSetup, error) {
+	return t.openMeasured(ctx, proto.StreamTypeProxy, rawAddr)
+}
+
+// OpenDatagramStream creates a dedicated framed stream to one destination.
+// Never submit a datagram request on a TCP-only session, including during a rolling update.
+func (t *Tunnel) OpenDatagramStream(ctx context.Context, rawAddr []byte) (net.Conn, StreamSetup, error) {
+	return t.openMeasured(ctx, proto.StreamTypeDatagram, rawAddr)
+}
+
+// CheckDatagrams coalesces initial dials with TCP callers and refuses old
+// peers before allocating a local UDP socket or returning success.
+func (t *Tunnel) CheckDatagrams(ctx context.Context) error {
+	op, cancel := context.WithTimeout(ctx, defaultProxyStreamSetupTimeout)
+	stop := context.AfterFunc(t.ctx, cancel)
+	defer func() { stop(); cancel() }()
+	slot, err := t.acquireSession(op, ctx, false, nil, proto.StreamTypeDatagram)
+	if err != nil {
+		return err
+	}
+	t.release(slot)
+	return nil
+}
+
+func (t *Tunnel) openMeasured(ctx context.Context, kind byte, rawAddr []byte) (net.Conn, StreamSetup, error) {
 	var timing setupClock
-	conn, err := t.openStream(ctx, rawAddr, &timing)
+	conn, err := t.openStream(ctx, kind, rawAddr, &timing)
 	timing.enter(timing.Stage)
 	return conn, timing.StreamSetup, err
 }
 
-func (t *Tunnel) openStream(ctx context.Context, rawAddr []byte, timing *setupClock) (net.Conn, error) {
+func (t *Tunnel) openStream(ctx context.Context, kind byte, rawAddr []byte, timing *setupClock) (net.Conn, error) {
 	timing.enter(SetupPool)
 	if ctx == nil {
 		ctx = context.Background()
@@ -308,7 +332,7 @@ func (t *Tunnel) openStream(ctx context.Context, rawAddr []byte, timing *setupCl
 	for attempt := 0; ; attempt++ {
 		timing.enter(SetupPool)
 		timing.SessionID = 0
-		slot, err := t.acquireSession(opCtx, ctx, attempt == 0 || avoid != nil, avoid)
+		slot, err := t.acquireSession(opCtx, ctx, attempt == 0 || avoid != nil, avoid, kind)
 		if err != nil {
 			return nil, fmt.Errorf("%w: %w", ErrTunnelUnavailable, err)
 		}
@@ -319,7 +343,7 @@ func (t *Tunnel) openStream(ctx context.Context, rawAddr []byte, timing *setupCl
 			deadline, _ := opCtx.Deadline()
 			queueLimit = min(1500*time.Millisecond, time.Until(deadline)/2)
 		}
-		conn, err := slot.session.openProxyStream(opCtx, rawAddr, queueLimit, timing)
+		conn, err := slot.session.openStream(opCtx, kind, rawAddr, queueLimit, timing)
 		if err == nil {
 			return &pooledStream{Conn: conn, owner: t, slot: slot}, nil
 		}

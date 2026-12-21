@@ -144,7 +144,8 @@ func TestAcceptSOCKS5(t *testing.T) {
 		done := make(chan []byte, 1)
 		errCh := make(chan error, 1)
 		go func() {
-			raw, _, err := AcceptSOCKS5(s)
+			parsed, err := AcceptSOCKS5(s)
+			raw := parsed.Address
 			if err != nil {
 				errCh <- err
 				return
@@ -177,7 +178,8 @@ func TestAcceptSOCKS5(t *testing.T) {
 
 		done := make(chan []byte, 1)
 		go func() {
-			raw, _, err := AcceptSOCKS5(s)
+			parsed, err := AcceptSOCKS5(s)
+			raw := parsed.Address
 			if err == nil {
 				done <- raw
 			}
@@ -205,7 +207,8 @@ func TestAcceptSOCKS5(t *testing.T) {
 
 		done := make(chan []byte, 1)
 		go func() {
-			raw, _, err := AcceptSOCKS5(s)
+			parsed, err := AcceptSOCKS5(s)
+			raw := parsed.Address
 			if err == nil {
 				done <- raw
 			}
@@ -232,7 +235,7 @@ func TestAcceptSOCKS5(t *testing.T) {
 		defer c.Close()
 		defer s.Close()
 		go func() { _, _ = c.Write([]byte{0x04, 0x01}) }()
-		if _, _, err := AcceptSOCKS5(s); err == nil {
+		if _, err := AcceptSOCKS5(s); err == nil {
 			t.Fatal("accepted SOCKS4 version")
 		}
 	})
@@ -243,7 +246,7 @@ func TestAcceptSOCKS5(t *testing.T) {
 		defer s.Close()
 		errCh := make(chan error, 1)
 		go func() {
-			_, _, err := AcceptSOCKS5(s)
+			_, err := AcceptSOCKS5(s)
 			errCh <- err
 		}()
 		_, _ = c.Write([]byte{0x05, 0x01, 0x02}) // only username/password auth (0x02)
@@ -259,19 +262,19 @@ func TestAcceptSOCKS5(t *testing.T) {
 		}
 	})
 
-	t.Run("non_connect_sends_0x07", func(t *testing.T) {
+	t.Run("unsupported_bind_sends_0x07", func(t *testing.T) {
 		c, s := net.Pipe()
 		defer c.Close()
 		defer s.Close()
 		errCh := make(chan error, 1)
 		go func() {
-			_, _, err := AcceptSOCKS5(s)
+			_, err := AcceptSOCKS5(s)
 			errCh <- err
 		}()
 		_, _ = c.Write([]byte{0x05, 0x01, 0x00})
 		var method [2]byte
 		_, _ = io.ReadFull(c, method[:])
-		_, _ = c.Write([]byte{0x05, 0x03, 0x00, 0x01}) // UDP ASSOCIATE (0x03)
+		_, _ = c.Write([]byte{0x05, 0x02, 0x00, 0x01}) // BIND
 		var rep [10]byte
 		if _, err := io.ReadFull(c, rep[:]); err != nil {
 			t.Fatalf("read reply: %v", err)
@@ -280,7 +283,7 @@ func TestAcceptSOCKS5(t *testing.T) {
 			t.Fatalf("reply code = %#x, want 0x07", rep[1])
 		}
 		if <-errCh == nil {
-			t.Fatal("expected error for non-CONNECT command")
+			t.Fatal("expected error for BIND command")
 		}
 	})
 
@@ -290,7 +293,7 @@ func TestAcceptSOCKS5(t *testing.T) {
 		defer s.Close()
 		errCh := make(chan error, 1)
 		go func() {
-			_, _, err := AcceptSOCKS5(s)
+			_, err := AcceptSOCKS5(s)
 			errCh <- err
 		}()
 		_, _ = c.Write([]byte{0x05, 0x01, 0x00})
@@ -325,7 +328,7 @@ func TestAcceptSOCKS5(t *testing.T) {
 
 				errCh := make(chan error, 1)
 				go func() {
-					_, _, err := acceptSOCKS5(s, 30*time.Millisecond)
+					_, err := readRequest(s, 30*time.Millisecond)
 					errCh <- err
 				}()
 
@@ -364,7 +367,7 @@ func TestAcceptSOCKS5(t *testing.T) {
 		spy := &deadlineSpyConn{Conn: s}
 		done := make(chan error, 1)
 		go func() {
-			_, _, err := AcceptSOCKS5(spy)
+			_, err := AcceptSOCKS5(spy)
 			done <- err
 		}()
 
@@ -492,7 +495,8 @@ func TestDialSOCKS5Context(t *testing.T) {
 				return
 			}
 			defer s.Close()
-			raw, _, err := AcceptSOCKS5(s)
+			parsed, err := AcceptSOCKS5(s)
+			raw := parsed.Address
 			if err != nil {
 				srvErr <- err
 				return
@@ -552,7 +556,7 @@ func TestDialSOCKS5Context(t *testing.T) {
 				return
 			}
 			defer s.Close()
-			_, _, _ = AcceptSOCKS5(s)
+			_, _ = AcceptSOCKS5(s)
 			_ = SendSOCKS5Reply(s, 0x05)
 		}()
 		if _, err := DialSOCKS5Context(context.Background(), ln.Addr().String(), "tcp", "example.com:443"); err == nil {
@@ -622,7 +626,7 @@ func TestSOCKS5RejectsControlCharsAndWhitespaceDomains(t *testing.T) {
 		c, s := net.Pipe()
 		errCh := make(chan error, 1)
 		go func() {
-			_, _, aerr := AcceptSOCKS5(s)
+			_, aerr := AcceptSOCKS5(s)
 			errCh <- aerr
 			_ = s.Close()
 		}()
@@ -666,7 +670,8 @@ func TestAcceptSOCKS5BufferedReadsAndPipelinedBytes(t *testing.T) {
 		}
 		resCh := make(chan result, 1)
 		go func() {
-			raw, peer, err := AcceptSOCKS5(spy)
+			parsed, err := AcceptSOCKS5(spy)
+			raw, peer := parsed.Address, parsed.Peer
 			resCh <- result{raw: raw, peer: peer, err: err}
 		}()
 
@@ -715,7 +720,8 @@ func TestAcceptSOCKS5BufferedReadsAndPipelinedBytes(t *testing.T) {
 		}
 		resCh := make(chan result, 1)
 		go func() {
-			raw, peer, err := AcceptSOCKS5(spy)
+			parsed, err := AcceptSOCKS5(spy)
+			raw, peer := parsed.Address, parsed.Peer
 			resCh <- result{raw: raw, peer: peer, err: err}
 		}()
 

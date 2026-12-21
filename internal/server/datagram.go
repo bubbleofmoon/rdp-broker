@@ -1,0 +1,94 @@
+package server
+
+import (
+	"context"
+	"net"
+	"time"
+
+	"github.com/bubbleofmoon/rdp-broker/internal/proto"
+)
+
+const (
+	maxDatagramSockets   = 512
+	datagramWriteTimeout = 10 * time.Second
+)
+
+func (s *Server) handleDatagrams(ctx context.Context, stream net.Conn, target string) {
+	defer stream.Close()
+	_ = stream.SetWriteDeadline(time.Now().Add(datagramWriteTimeout))
+	select {
+	case s.datagramSem <- struct{}{}:
+		defer func() { <-s.datagramSem }()
+	default:
+		_ = proto.WriteProxyDialStatus(stream, false)
+		return
+	}
+	dial, cancel := context.WithTimeout(ctx, datagramWriteTimeout)
+	dst, err := s.egress.dialTarget(dial, "udp", target)
+	cancel()
+	if err != nil {
+		_ = proto.WriteProxyDialStatus(stream, false)
+		return
+	}
+	defer dst.Close()
+	if !s.trackConn(dst) {
+		return
+	}
+	defer s.untrackConn(dst)
+	if err = proto.WriteProxyDialStatus(stream, true); err != nil {
+		return
+	}
+	relayDatagrams(ctx, stream, dst, s.cfg.StreamIdle.DatagramIdle())
+}
+
+// Both directions may be active independently. Traffic in either direction
+// keeps the channel alive. A blocked write has its own finite deadline.
+func relayDatagrams(ctx context.Context, stream, dst net.Conn, idle time.Duration) {
+	abort := func() {
+		_ = dst.Close()
+		_ = stream.Close()
+	}
+	stop := context.AfterFunc(ctx, abort)
+	defer stop()
+	touch := func() {
+		until := time.Now().Add(idle)
+		_ = stream.SetReadDeadline(until)
+		_ = dst.SetReadDeadline(until)
+	}
+	touch()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		defer abort()
+		buf := make([]byte, proto.MaxDatagram+1)
+		for {
+			n, err := dst.Read(buf)
+			if err != nil {
+				return
+			}
+			if n > proto.MaxDatagram {
+				continue
+			}
+			touch()
+			_ = stream.SetWriteDeadline(time.Now().Add(datagramWriteTimeout))
+			if proto.WriteDatagram(stream, buf[:n]) != nil {
+				return
+			}
+		}
+	}()
+	buf := make([]byte, proto.MaxDatagram)
+	for {
+		n, err := proto.ReadDatagram(stream, buf)
+		if err != nil {
+			break
+		}
+		touch()
+		_ = dst.SetWriteDeadline(time.Now().Add(datagramWriteTimeout))
+		written, err := dst.Write(buf[:n])
+		if err != nil || written != n {
+			break
+		}
+	}
+	abort()
+	<-done
+}

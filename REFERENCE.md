@@ -6,7 +6,7 @@
 Application → local SOCKS5 port → rdp-broker client → rdp-broker server → destination
 ```
 
-The default listener is `127.0.0.1:1080` and supports SOCKS5 CONNECT. It has no separate application password. Other users on a shared machine can also use the loopback port. Keep the binding local and choose a dedicated device for a system-wide background client. Server egress to private destinations is denied by default.
+The default listener is `127.0.0.1:1080` and supports SOCKS5 CONNECT and, with a compatible server, UDP ASSOCIATE. It has no separate application password. Other users on a shared machine can also use the loopback port. Keep the binding local and choose a dedicated device for a system-wide background client. Server egress to private destinations is denied by default.
 
 ## Dashboard
 
@@ -461,7 +461,7 @@ go test -race -count=1 ./...  # race detector (requires CGO / gcc)
 - **`internal/transport`:** `smux` v2 sessions (`ServerSession` / `ClientSession`), `ErrTargetUnreachable` preservation, half-close propagation, and pooled bidirectional relay.
 - **`internal/server` & `internal/e2e`:** Drives real `server.Server` → `client.Client` pairs over loopback TCP via SOCKS5 against an in-process HTTP origin and a strict `xrdp`-like **decoy**, plus lifecycle goroutine-leak checks, `replayGuard` failure-reason attribution, `-admin`/`POST /api/v1/link`/`-pprof` HTTP enforcement, client `-daemon` reconnect/attach/stop, SOCKS5-routed self-updates, `RunPreflight`, redacted **diagnostic bundle** export, and replay `Fuzz*` targets.
 
-## Wire Contracts (v4 TCP-Only)
+## Wire contracts (v4 over TCP)
 
 1. **Win11 25H2 `X.224`, Decoy-Proxied `X.224`, SChannel `ClientHello`, and Bound `Knock`:**
    - **Client `X.224 CR`:** 19-byte template matching captured Windows 11 25H2 `mstsc.exe` (`10.0.26100.8875`): `TPKT (03 00 00 13)`, `X.224 CR (0e e0 00 00 00 00 00)`, `RDP_NEG_REQ (01 00 08 00 0b 00 00 00)` requesting `PROTOCOL_SSL | PROTOCOL_HYBRID | PROTOCOL_HYBRID_EX` (`0x0000000b`).
@@ -476,12 +476,20 @@ go test -race -count=1 ./...  # race detector (requires CGO / gcc)
    | Offset | Size | Field | Notes |
    |---|---|---|---|
    | `0` | `1B` | `Version` | Must equal `4` (`GrantVersion`); clients reject any other version |
-   | `1..3` | `3B` | `Flags` | Reserved 24-bit flags (`0`) |
+   | `1..3` | `3B` | `Flags` | Bit 0 permits application datagrams on this session. Older servers send zero. Ignore unknown bits. |
    | `4..7` | `4B` | `SessionID` | Ephemeral session identifier |
 
 3. **Stream Multiplexing & Padded Proxy Headers (`smux` v2):**
    - Authenticated connections transition directly from the **session grant** into `smux` v2 (`KeepAliveInterval = 10s`, `KeepAliveTimeout = 30s`, `MaxReceiveBuffer = 16 MiB`, `MaxStreamBuffer = 4 MiB`).
    - Each SOCKS5 `CONNECT` stream begins with `[1B StreamTypeProxy (0x01)][SOCKS5 rawAddr][1B padLen][32..223 random padding bytes]` to smear inner TLS record sizes, followed by a 1-byte server dial-status reply (`0x00` OK, `0x01` unreachable).
+
+4. **Application datagrams**
+   - With both peers upgraded, the local listener accepts [UDP ASSOCIATE](https://www.rfc-editor.org/rfc/rfc1928#section-6) on loopback. With a v0.6.4 peer, TCP remains usable and UDP returns command unsupported. The old link remains valid. The client status field `datagrams` reports `available`, `server_upgrade_required` or `loopback_required`. An absent field gives no capability information.
+   - The requested source must match the TCP peer or be unspecified. A zero port pins the first valid datagram's port. Closing the local control socket ends the association. Nonzero fragment numbers and malformed or oversized packets are rejected.
+   - A UDP stream starts with type `0x03` and a SOCKS address for one fixed destination. The server checks its usual egress policy, opens a connected UDP socket and replies with the same one-byte dial status as TCP. Each direction then uses a two-byte big-endian length and a payload of 0–65,507 bytes. The local address header and payload together must fit within 65,507 bytes.
+   - Per client, at most 64 associations and 128 active UDP flows can be open. Each association holds up to 32 destinations with a queue of up to 16 packets or 64 KiB per destination. Excess packets are dropped. The server limits UDP sockets to 512 across all sessions. UDP state expires after two idle minutes or a shorter configured idle timeout, even when TCP idle cleanup is off.
+   - No additional public UDP listener is needed. TCP retransmission can delay subsequent packets on lossy paths. DNS and traffic selection remain the caller's responsibility. The client never retries unsupported UDP on a direct route.
+   - Use `python3 -I scripts/test_application_udp.py /path/to/v0.6.4 /path/to/candidate` to exercise the four version combinations with isolated local fixtures.
 
 ## License
 

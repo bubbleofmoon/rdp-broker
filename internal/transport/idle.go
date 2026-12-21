@@ -36,3 +36,13 @@ func (v *StreamIdle) Set(raw string) error {
 	*v = StreamIdle(raw)
 	return nil
 }
+
+// DatagramIdle bounds state held for connectionless application traffic,
+// even when an operator has disabled idle cleanup for long-lived TCP.
+func (v StreamIdle) DatagramIdle() time.Duration {
+	const limit = 2 * time.Minute
+	if d, err := v.Duration(); err == nil && d > 0 && d < limit {
+		return d
+	}
+	return limit
+}

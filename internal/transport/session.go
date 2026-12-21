@@ -41,6 +41,7 @@ func newSmuxConfig() *smux.Config {
 // the TLS control channel.
 type ServerSession struct {
 	tcpMux    *smux.Session
+	datagrams bool
 	streamSem chan struct{}
 	done      chan struct{}
 	closeOnce sync.Once
@@ -70,6 +71,7 @@ func OpenServerSession(controlConn net.Conn, grant proto.SessionGrant, logger *s
 	}
 	return &ServerSession{
 		tcpMux:    tcpMux,
+		datagrams: grant.Flags&proto.GrantUDP != 0,
 		streamSem: make(chan struct{}, DefaultMaxConcurrentStreams),
 		done:      make(chan struct{}),
 	}, nil
@@ -78,6 +80,14 @@ func OpenServerSession(controlConn net.Conn, grant proto.SessionGrant, logger *s
 // Serve accepts mux streams on the TCP control channel until it closes,
 // dispatching proxy streams to handleProxy and joining active stream handlers.
 func (s *ServerSession) Serve(handleProxy func(stream net.Conn, target string)) {
+	s.ServeStreams(handleProxy, nil)
+}
+
+type StreamHandler func(stream net.Conn, target string)
+
+// ServeStreams dispatches only commands advertised in the session grant.
+// Both protocols share the session's existing admission and shutdown limits.
+func (s *ServerSession) ServeStreams(handleProxy, handleDatagram StreamHandler) {
 	streamSem := s.streamSem
 	if streamSem == nil {
 		streamSem = make(chan struct{}, DefaultMaxConcurrentStreams)
@@ -99,12 +109,21 @@ func (s *ServerSession) Serve(handleProxy func(stream net.Conn, target string)) 
 			defer wg.Done()
 			defer func() { <-streamSem }()
 			var target string
+			var handler StreamHandler
 			proxyConn, err := proto.ReadWithBufferedConn(stream, streamHeaderReadTimeout, func(br *bufio.Reader) error {
 				st, t, rerr := proto.ReadStreamHeader(br)
 				if rerr != nil {
 					return rerr
 				}
-				if st != proto.StreamTypeProxy {
+				switch st {
+				case proto.StreamTypeProxy:
+					handler = handleProxy
+				case proto.StreamTypeDatagram:
+					if s.datagrams {
+						handler = handleDatagram
+					}
+				}
+				if handler == nil {
 					return errUnexpectedStreamType
 				}
 				target = t
@@ -114,7 +133,7 @@ func (s *ServerSession) Serve(handleProxy func(stream net.Conn, target string)) 
 				_ = stream.Close()
 				return
 			}
-			handleProxy(proxyConn, target)
+			handler(proxyConn, target)
 		}()
 	}
 	_ = s.Close()
@@ -295,12 +314,12 @@ func (c *ClientSession) abandonOpenReq(req *openReq) {
 // OpenProxyStream opens a muxed proxy stream to the target encoded in rawAddr
 // and waits for the server's dial-status byte within ctx or a 15s setup bound.
 func (c *ClientSession) OpenProxyStream(ctx context.Context, rawAddr []byte) (net.Conn, error) {
-	return c.openProxyStream(ctx, rawAddr, 0, &setupClock{})
+	return c.openStream(ctx, proto.StreamTypeProxy, rawAddr, 0, &setupClock{})
 }
 
 // Only the queue before WriteProxyHeader is eligible for early failover.
 // Once a destination is submitted, wait for its status on the original stream.
-func (c *ClientSession) openProxyStream(ctx context.Context, rawAddr []byte, queueLimit time.Duration, timing *setupClock) (net.Conn, error) {
+func (c *ClientSession) openStream(ctx context.Context, kind byte, rawAddr []byte, queueLimit time.Duration, timing *setupClock) (net.Conn, error) {
 	timing.enter(SetupOpen)
 	if ctx == nil {
 		ctx = context.Background()
@@ -383,10 +402,16 @@ func (c *ClientSession) openProxyStream(ctx context.Context, rawAddr []byte, que
 	}
 
 	timing.enter(SetupRequest)
-	if err := proto.WriteProxyHeader(stream, rawAddr); err != nil {
+	var writeErr error
+	if kind == proto.StreamTypeDatagram {
+		_, writeErr = stream.Write(append([]byte{kind}, rawAddr...))
+	} else {
+		writeErr = proto.WriteProxyHeader(stream, rawAddr)
+	}
+	if writeErr != nil {
 		stop()
 		closeStreamBounded()
-		return nil, err
+		return nil, writeErr
 	}
 	timing.enter(SetupStatus)
 	if err := proto.ReadProxyDialStatus(stream); err != nil {

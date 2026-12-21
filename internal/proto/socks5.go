@@ -16,7 +16,8 @@ import (
 )
 
 const (
-	StreamTypeProxy byte = 0x01
+	StreamTypeProxy    byte = 0x01
+	StreamTypeDatagram byte = 0x03
 
 	// StreamDialOK and StreamDialErr are the 1-byte server replies to a
 	// StreamTypeProxy header indicating whether the target dial succeeded.
@@ -93,15 +94,21 @@ func ReadWithBufferedConn(conn net.Conn, timeout time.Duration, fn func(*bufio.R
 	return conn, nil
 }
 
-// AcceptSOCKS5 handles the local SOCKS5 handshake (CONNECT only) with a bounded
-// read deadline and clears the read deadline before returning for stream relay.
-// It returns the raw SOCKS target address bytes (ATYP || ADDR || PORT) and the
-// net.Conn to relay from (wrapping any buffered pipelined bytes in PrefixConn).
-func AcceptSOCKS5(conn net.Conn) (rawAddr []byte, peer net.Conn, err error) {
-	return acceptSOCKS5(conn, defaultSOCKS5HandshakeTimeout)
+// SOCKSRequest owns the socket, including bytes buffered past the handshake.
+// Address is the destination for CONNECT and a source hint for UDP ASSOCIATE.
+type SOCKSRequest struct {
+	Peer      net.Conn
+	Address   []byte
+	Associate bool
 }
 
-func acceptSOCKS5(conn net.Conn, timeout time.Duration) ([]byte, net.Conn, error) {
+// AcceptSOCKS5 handles CONNECT and UDP ASSOCIATE with a bounded handshake.
+func AcceptSOCKS5(conn net.Conn) (SOCKSRequest, error) {
+	return readRequest(conn, defaultSOCKS5HandshakeTimeout)
+}
+
+func readRequest(conn net.Conn, timeout time.Duration) (SOCKSRequest, error) {
+	var request SOCKSRequest
 	if timeout > 0 {
 		_ = conn.SetWriteDeadline(time.Now().Add(timeout))
 		defer func() {
@@ -135,9 +142,10 @@ func acceptSOCKS5(conn net.Conn, timeout time.Duration) ([]byte, net.Conn, error
 		if _, err := io.ReadFull(br, req[:]); err != nil {
 			return err
 		}
-		if req[0] != 0x05 || req[1] != 0x01 {
+		request.Associate = req[1] == 0x03
+		if req[0] != 0x05 || req[2] != 0 || (req[1] != 0x01 && !request.Associate) {
 			_ = SendSOCKS5Reply(conn, 0x07)
-			return errors.New("only CONNECT is supported")
+			return errors.New("unsupported SOCKS5 command")
 		}
 
 		switch req[3] {
@@ -176,16 +184,18 @@ func acceptSOCKS5(conn net.Conn, timeout time.Duration) ([]byte, net.Conn, error
 			_ = SendSOCKS5Reply(conn, 0x08)
 			return fmt.Errorf("unsupported atyp: %d", req[3])
 		}
-		if binary.BigEndian.Uint16(rawAddr[len(rawAddr)-2:]) == 0 {
+		if !request.Associate && binary.BigEndian.Uint16(rawAddr[len(rawAddr)-2:]) == 0 {
 			_ = SendSOCKS5Reply(conn, 0x01)
 			return errors.New("invalid zero port")
 		}
 		return nil
 	})
 	if err != nil {
-		return nil, nil, err
+		return SOCKSRequest{}, err
 	}
-	return rawAddr, peer, nil
+	request.Peer = peer
+	request.Address = rawAddr
+	return request, nil
 }
 
 func SendSOCKS5Reply(conn net.Conn, rep byte) error {
@@ -396,6 +406,10 @@ func ReadStreamHeader(r io.Reader) (streamType byte, target string, err error) {
 		return 0, "", err
 	}
 	streamType = t[0]
+	if streamType == StreamTypeDatagram {
+		target, err = readSOCKS5Addr(r)
+		return streamType, target, err
+	}
 	if streamType != StreamTypeProxy {
 		return 0, "", fmt.Errorf("unknown stream type: %d", streamType)
 	}

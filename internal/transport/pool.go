@@ -2,10 +2,15 @@ package transport
 
 import (
 	"context"
+	"errors"
 	"net"
 	"sync"
 	"time"
+
+	"github.com/bubbleofmoon/rdp-broker/internal/proto"
 )
+
+var ErrDatagramsUnsupported = errors.New("TCP only, upgrade the server for application UDP")
 
 const (
 	maxParallelScale = 4
@@ -120,7 +125,7 @@ type poolChoice struct {
 // Prefer an empty session, then the lowest recent load with round-robin
 // tie breaking. Reserving before unlocking prevents a burst piling onto
 // the same apparently empty session.
-func (t *Tunnel) inspectPoolLocked(now time.Time, avoid *poolSlot) poolChoice {
+func (t *Tunnel) inspectPoolLocked(now time.Time, avoid *poolSlot, kind byte) poolChoice {
 	choice := poolChoice{best: -1, free: -1}
 	bestScore := 0
 	skipped := -1
@@ -138,6 +143,9 @@ func (t *Tunnel) inspectPoolLocked(now time.Time, avoid *poolSlot) poolChoice {
 		idx := (i + t.rrCursor) % len(t.slots)
 		slot := t.slots[idx]
 		if slot == nil || slot.session == nil {
+			continue
+		}
+		if kind == proto.StreamTypeDatagram && !slot.session.supportsUDP {
 			continue
 		}
 		if slot == avoid {
@@ -172,7 +180,7 @@ func (t *Tunnel) reserveLocked(idx int) *poolSlot {
 // Share the first dial until we know the server is reachable. When a burst
 // arrives, waiters re-evaluate load after each dial, within a single short
 // scale-up budget. Slow speculative connections may finish in the background.
-func (t *Tunnel) acquireSession(ctx, caller context.Context, allowScale bool, avoid *poolSlot) (*poolSlot, error) {
+func (t *Tunnel) acquireSession(ctx, caller context.Context, allowScale bool, avoid *poolSlot, kind byte) (*poolSlot, error) {
 	var until time.Time
 	var failed error
 	for {
@@ -186,10 +194,15 @@ func (t *Tunnel) acquireSession(ctx, caller context.Context, allowScale bool, av
 		}
 		stale := t.evictClosedLocked()
 		now := time.Now()
-		choice := t.inspectPoolLocked(now, avoid)
+		choice := t.inspectPoolLocked(now, avoid, kind)
 		attempt := choice.wait
 		scaling := choice.best >= 0
 		if !scaling {
+			if kind == proto.StreamTypeDatagram && t.hasHealthySlotLocked() {
+				t.mu.Unlock()
+				t.retireSessions(stale)
+				return nil, ErrDatagramsUnsupported
+			}
 			if attempt == nil {
 				if failed != nil {
 					t.mu.Unlock()
