@@ -1,5 +1,5 @@
-// A small, supervised entry point for the router package. Only startup
-// reads the root-owned configuration. All networking runs as rdpbroker.
+// The router client reads its root-owned configuration at startup and
+// drops privileges before opening application or management sockets.
 package main
 
 import (

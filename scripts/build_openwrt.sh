@@ -24,7 +24,10 @@ touch "$target/.broker-staging"
 cp -R "$src/contrib/openwrt/rdp-broker/." "$target/"
 (
     cd "$src"
-    CGO_ENABLED=0 GOOS=linux GOARCH=amd64 GOAMD64=v1 go build -mod=readonly -trimpath -ldflags="-s -w" \
+    commit="$(git rev-parse --short=12 HEAD 2>/dev/null || printf unknown)"
+    case "$commit" in *[!a-f0-9]*) commit=unknown ;; esac
+    CGO_ENABLED=0 GOOS=linux GOARCH=amd64 GOAMD64=v1 go build -mod=readonly -trimpath \
+        -ldflags="-s -w -X github.com/bubbleofmoon/rdp-broker/internal/version.Commit=$commit" \
         -o "$target/files/rdp-broker-core" ./cmd/rdp-broker-openwrt
 )
 export BROKER_RELEASE="$release"
@@ -51,15 +54,16 @@ for name in rdp-broker-core luci-app-rdp-broker; do
     file="$(find "$sdk/bin" -type f -name "$pattern")"
     [ -n "$file" ] && [ -f "$file" ] || { echo "Missing unique result for $name" >&2; exit 1; }
     cp "$file" "$out/"
-    set -- "$@" "$out/${file##*/}"
+    set -- "$@" "${file##*/}"
     printf 'Built %s\n' "$out/${file##*/}"
 done
+cp "$src/contrib/openwrt/install.sh" "$out/install.sh"
+cd "$out"
 if [ "$ext" = apk ]; then
     # Sign the local index with the SDK's own identity. Keep the private
     # key inside the SDK. Only include files for this build revision.
     test -s "$sdk/private-key.pem" && test -s "$sdk/public-key.pem"
     cp "$sdk/public-key.pem" "$out/rdp-broker-dev.pem"
-    cd "$out"
     keys="$(mktemp -d)"
     trap 'rm -f "$keys/rdp-broker-dev.pem"; rmdir "$keys"' EXIT
     cp "$sdk/public-key.pem" "$keys/rdp-broker-dev.pem"
@@ -67,3 +71,5 @@ if [ "$ext" = apk ]; then
     "$host/apk" --keys-dir "$keys" mkndx --sign-key "$sdk/private-key.pem" -o packages.adb "$@"
     "$host/apk" --keys-dir "$keys" verify packages.adb
 fi
+if [ "$ext" = apk ]; then set -- "$@" packages.adb rdp-broker-dev.pem; fi
+sha256sum install.sh "$@" > SHA256SUMS

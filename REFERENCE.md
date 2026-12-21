@@ -8,6 +8,10 @@ Application → local SOCKS5 port → rdp-broker client → rdp-broker server �
 
 The default listener is `127.0.0.1:1080` and supports SOCKS5 CONNECT and, with a compatible server, UDP ASSOCIATE. It has no separate application password. Other users on a shared machine can also use the loopback port. Keep the binding local and choose a dedicated device for a system-wide background client. Server egress to private destinations is denied by default.
 
+## OpenWrt router client
+
+The [OpenWrt development packages](contrib/openwrt/README.md) are separate from desktop installers. Use the matching x86_64 package pair for 24.10 or 25.12. Select devices and routing policy in PassWall. Existing v0.6.4 servers still support TCP. Application UDP requires upgrading both the router and server.
+
 ## Dashboard
 
 Run `rdp-broker` on either device. Press **,** for settings, **u** for a verified update and **?** for the current shortcuts. Configuration is separate from a running process. Opening or canceling settings leaves the active connection alone.
