@@ -425,6 +425,19 @@ func (c *Client) Start() error {
 	return nil
 }
 
+// EnsureConnected reports whether the client has a live session and
+// schedules one coalesced dial if necessary. It never retires a live session.
+func (c *Client) EnsureConnected() bool {
+	if !c.started.Load() || c.isClosed() {
+		return false
+	}
+	if c.tunnel.Status().Connected {
+		return true
+	}
+	c.tunnel.StartInitialDial()
+	return false
+}
+
 func (c *Client) Addr() net.Addr {
 	c.lifecycleMu.RLock()
 	ln := c.ln
