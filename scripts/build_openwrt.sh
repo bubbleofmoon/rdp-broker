@@ -42,9 +42,8 @@ if grep -qx 'CONFIG_USE_APK=y' .config; then
 else
     ext=ipk
 fi
-set -- rdp-broker-core
-if [ -d "$target/files/luci" ]; then set -- "$@" luci-app-rdp-broker; fi
-for name in "$@"; do
+set --
+for name in rdp-broker-core luci-app-rdp-broker; do
     case "$ext" in
         apk) pattern="$name-0.1.0-r$release.apk" ;;
         ipk) pattern="${name}_0.1.0-r${release}_*.ipk" ;;
@@ -52,6 +51,7 @@ for name in "$@"; do
     file="$(find "$sdk/bin" -type f -name "$pattern")"
     [ -n "$file" ] && [ -f "$file" ] || { echo "Missing unique result for $name" >&2; exit 1; }
     cp "$file" "$out/"
+    set -- "$@" "$out/${file##*/}"
     printf 'Built %s\n' "$out/${file##*/}"
 done
 if [ "$ext" = apk ]; then
@@ -60,6 +60,10 @@ if [ "$ext" = apk ]; then
     test -s "$sdk/private-key.pem" && test -s "$sdk/public-key.pem"
     cp "$sdk/public-key.pem" "$out/rdp-broker-dev.pem"
     cd "$out"
-    "$host/apk" --keys-dir "$out" mkndx --sign-key "$sdk/private-key.pem" -o packages.adb ./*-0.1.0-r"$release".apk
-    "$host/apk" --keys-dir "$out" verify packages.adb
+    keys="$(mktemp -d)"
+    trap 'rm -f "$keys/rdp-broker-dev.pem"; rmdir "$keys"' EXIT
+    cp "$sdk/public-key.pem" "$keys/rdp-broker-dev.pem"
+    "$host/apk" --keys-dir "$keys" verify "$@"
+    "$host/apk" --keys-dir "$keys" mkndx --sign-key "$sdk/private-key.pem" -o packages.adb "$@"
+    "$host/apk" --keys-dir "$keys" verify packages.adb
 fi

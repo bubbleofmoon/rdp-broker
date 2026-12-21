@@ -23,12 +23,14 @@ type Supervisor interface {
 }
 
 type Controller struct {
+	Network NodeStore
 	Store   Store
 	Service Supervisor
 }
 
 // Request never goes to a system command or a log.
 type Request struct {
+	Node     bool   `json:"node"`
 	Link     string `json:"link"`
 	Port     int    `json:"port"`
 	Boot     bool   `json:"boot"`
@@ -37,6 +39,7 @@ type Request struct {
 }
 
 type Reply struct {
+	PassWall NodeStatus `json:"passwall"`
 	Status
 	OK             bool   `json:"ok"`
 	Error          string `json:"error,omitempty"`
@@ -88,10 +91,14 @@ func (c Controller) Call(ctx context.Context, action string, r Request) Reply {
 		if err != nil {
 			return failed("invalid_link")
 		}
-		if action == "preview" {
-			return Reply{OK: true, Endpoint: link.ServerAddr, ConfiguredPort: next.Port, Boot: next.Boot, Revision: old.Revision}
+		node, issue := c.planNode(ctx, old, &next, r.Node)
+		if issue != "" {
+			return failed(issue)
 		}
-		return c.apply(ctx, old, next)
+		if action == "preview" {
+			return Reply{OK: true, Endpoint: link.ServerAddr, ConfiguredPort: next.Port, Boot: next.Boot, Revision: old.Revision, PassWall: NodeStatus{Managed: next.NodeID != "", Engine: next.Engine}}
+		}
+		return c.apply(ctx, old, next, node)
 	}
 	if action == "status" {
 		return c.view(ctx, old)
@@ -100,11 +107,19 @@ func (c Controller) Call(ctx context.Context, action string, r Request) Reply {
 		return failed("not_configured")
 	}
 	if action == "forget" {
-		return c.apply(ctx, old, Profile{})
+		var empty Profile
+		node, issue := c.planNode(ctx, old, &empty, false)
+		if issue != "" {
+			return failed(issue)
+		}
+		return c.apply(ctx, old, empty, node)
 	}
 	live, err := c.Service.Status(ctx)
 	if err != nil {
 		return failed("status")
+	}
+	if live.PID != 0 && old.Port != live.Port {
+		return failed("changed")
 	}
 	if action == "stop" || action == "restart" {
 		if live.PID != 0 && c.Service.Stop(ctx) != nil {
@@ -124,7 +139,7 @@ func (c Controller) Call(ctx context.Context, action string, r Request) Reply {
 }
 
 func (c Controller) view(ctx context.Context, p Profile) Reply {
-	r := Reply{OK: true, Configured: p.Link != "", Boot: p.Boot, Revision: p.Revision, ConfiguredPort: p.Port}
+	r := Reply{OK: true, PassWall: c.nodeStatus(ctx, p), Configured: p.Link != "", Boot: p.Boot, Revision: p.Revision, ConfiguredPort: p.Port}
 	if !r.Configured {
 		r.ConfiguredPort = DefaultPort
 		r.State = "stopped"
@@ -156,7 +171,7 @@ func (s Store) replace(p Profile) error {
 	return nil
 }
 
-func (c Controller) apply(ctx context.Context, old, next Profile) Reply {
+func (c Controller) apply(ctx context.Context, old, next Profile, node NodeChange) Reply {
 	live, err := c.Service.Status(ctx)
 	if err != nil {
 		return failed("status")
@@ -207,6 +222,14 @@ func (c Controller) apply(ctx context.Context, old, next Profile) Reply {
 		attempted = true
 		if c.Service.Start(ctx) != nil {
 			return undo("start")
+		}
+	}
+	if node.ID != "" {
+		if err := c.Network.Change(ctx, node); err != nil {
+			if errors.Is(err, errNodeConflict) {
+				return undo("changed")
+			}
+			return undo("node_failed")
 		}
 	}
 	return c.view(ctx, next)

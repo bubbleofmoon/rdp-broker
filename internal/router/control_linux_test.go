@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net"
 	"os"
 	"strings"
@@ -12,7 +13,7 @@ import (
 	"github.com/bubbleofmoon/rdp-broker/internal/router"
 )
 
-// Stand in for procd only. Read the actual saved profile on each launch.
+// Stand in for procd only. Read the actual connection profile on each launch.
 type service struct {
 	store       router.Store
 	running     int
@@ -158,4 +159,131 @@ func TestRouterRPCRejectsMalformedOrUnconfirmedRequests(t *testing.T) {
 		t.Fatalf("RPC save failed %v %s", err, r.Error)
 	}
 	safeReply(t, r)
+}
+
+type policy struct {
+	nodes map[string]map[string]any
+	busy  bool
+	fail  bool
+	edits int
+}
+
+func (p *policy) Load(context.Context) (router.PassWallConfig, error) {
+	return router.PassWallConfig{Sections: p.nodes, Xray: true, Pending: p.busy}, nil
+}
+func (p *policy) Change(_ context.Context, change router.NodeChange) error {
+	if p.fail {
+		return errors.New("do not expose system failure details")
+	}
+	p.edits++
+	if change.Remove {
+		delete(p.nodes, change.ID)
+		return nil
+	}
+	p.nodes[change.ID] = map[string]any{
+		".type": "nodes", "type": "Xray", "protocol": "socks", "address": "127.0.0.1", "port": fmt.Sprint(change.Port),
+		"remarks": "RDP Broker", "rdp_broker_id": change.ID,
+	}
+	return nil
+}
+
+func TestPassWallSingleNodeAndRemoval(t *testing.T) {
+	api, svc, r := controller(t)
+	policy := &policy{nodes: map[string]map[string]any{"global": {".type": "global", "node": "existing"}, "existing": {".type": "nodes", "remarks": "personal", "address": "example.test"}}}
+	api.Network = policy
+	r.Node = true
+	ctx := t.Context()
+	if p := api.Call(ctx, "preview", r); !p.OK || policy.edits != 0 {
+		t.Fatal("preview must be read-only")
+	}
+	r.Confirm = true
+	before := api.Call(ctx, "apply", r)
+	if !before.OK || !before.PassWall.Managed || policy.edits != 1 || len(policy.nodes) != 3 {
+		t.Fatalf("one new node expected: %+v", before)
+	}
+	safeReply(t, before)
+	cfg, err := api.Store.Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	id := cfg.NodeID
+	if id == "" || policy.nodes["global"]["node"] != "existing" {
+		t.Fatal("unrelated policy touched")
+	}
+	r.Revision = before.Revision
+	r.Link = ""
+	after := api.Call(ctx, "apply", r)
+	if !after.OK || policy.edits != 1 {
+		t.Fatal("identical save rewrote node")
+	}
+	r.Revision = after.Revision
+	policy.nodes["device"] = map[string]any{".type": "acl_rule", "node": id}
+	if bad := api.Call(ctx, "forget", r); bad.Error != "node_in_use" || svc.running != cfg.Port {
+		t.Fatalf("expected reference warning: %+v", bad)
+	}
+	delete(policy.nodes, "device")
+	policy.busy = true
+	if bad := api.Call(ctx, "forget", r); bad.Error != "pending" {
+		t.Fatal("ignored pending edits")
+	}
+	policy.busy = false
+	policy.nodes[id]["username"] = "another operator"
+	if bad := api.Call(ctx, "forget", r); bad.Error != "foreign" {
+		t.Fatal("removed changed node")
+	}
+	delete(policy.nodes[id], "username")
+	policy.fail = true
+	if bad := api.Call(ctx, "forget", r); bad.OK || svc.running != cfg.Port || !svc.boots {
+		t.Fatal("lost previous service on node error")
+	}
+	policy.fail = false
+	if result := api.Call(ctx, "forget", r); !result.OK || len(policy.nodes) != 2 || policy.nodes["existing"]["remarks"] != "personal" {
+		t.Fatal("failed to remove only the owned node")
+	}
+}
+
+func TestPassWallMissingDependencyAndForeignNode(t *testing.T) {
+	api, svc, req := controller(t)
+	req.Confirm = true
+	req.Node = true
+	ctx := t.Context()
+	if got := api.Call(ctx, "apply", req); got.Error != "passwall" || svc.running != 0 {
+		t.Fatal("missing PassWall should not change state")
+	}
+	policy := &policy{nodes: map[string]map[string]any{"foreign": {".type": "nodes", "remarks": "RDP Broker", "address": "other.example"}}}
+	api.Network = policy
+	if got := api.Call(ctx, "apply", req); got.Error != "foreign" || policy.edits != 0 || svc.running != 0 {
+		t.Fatal("replaced a foreign node")
+	}
+	req.Node = false
+	got := api.Call(ctx, "apply", req)
+	if !got.OK || got.PassWall.Managed || policy.edits != 0 {
+		t.Fatal("independent client installation must remain possible")
+	}
+	req.Revision = got.Revision
+	req.Link = ""
+	req.Node = true
+	delete(policy.nodes, "foreign")
+	got = api.Call(ctx, "apply", req)
+	if !got.OK || !got.PassWall.Managed || policy.edits != 1 {
+		t.Fatal("did not add node after setup")
+	}
+	cfg, err := api.Store.Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Revision = got.Revision
+	req.Port = testPort(t)
+	for req.Port == cfg.Port {
+		req.Port = testPort(t)
+	}
+	got = api.Call(ctx, "apply", req)
+	if !got.OK || policy.edits != 2 || len(policy.nodes) != 1 || policy.nodes[cfg.NodeID]["port"] != fmt.Sprint(req.Port) {
+		t.Fatal("port edit changed the node identity or missed its port")
+	}
+	req.Revision = got.Revision
+	policy.nodes["group"] = map[string]any{".type": "nodes", "members": []string{"another", cfg.NodeID}}
+	if r := api.Call(ctx, "forget", req); r.Error != "node_in_use" {
+		t.Fatal("broke a group reference")
+	}
 }

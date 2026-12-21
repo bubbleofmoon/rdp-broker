@@ -12,7 +12,7 @@ const methods = {};
 for (const method of ['preview', 'apply', 'start', 'stop', 'restart', 'forget']) {
 	methods[method] = rpc.declare({
 		object: 'rdp-broker', method, reject: true,
-		params: ['link', 'port', 'boot', 'confirm', 'revision']
+		params: ['link', 'port', 'boot', 'confirm', 'revision', 'node']
 	});
 }
 
@@ -24,6 +24,13 @@ const actions = {
 	apply: tr('Save and connect', '保存并连接')
 };
 const errors = {
+	passwall: tr('PassWall is unavailable. Install PassWall to manage a local node.', '未检测到可用的 PassWall。安装后即可管理本机节点。'),
+	engine: tr('Install the PassWall sing-box or Xray backend to use device rules.', '请安装 PassWall 的 sing-box 或 Xray 后端以使用设备分流。'),
+	foreign: tr('A node was edited elsewhere or has the same name. Resolve the conflict in PassWall first.', '同名节点已存在，或节点已被其他人编辑。请先在 PassWall 中处理冲突。'),
+	deleted: tr('Node removed in PassWall. Remove the saved connection here before adding it again.', '节点已在 PassWall 中移除。重新添加前请先在此移除连接。'),
+	pending: tr('Apply or revert pending PassWall changes first.', '请先在 PassWall 中应用或撤销待保存的更改。'),
+	node_in_use: tr('Switch devices and policies away from this node in PassWall before changing its port or removing it.', '节点仍在使用。请先在 PassWall 切换引用它的设备和策略，再改端口或移除连接。'),
+	node_failed: tr('Could not save the PassWall node. Review the current connection and try again.', '未能保存 PassWall 节点，请检查当前连接后重试。'),
 	invalid_link: tr('Paste a valid connection link with its certificate pin.', '请粘贴包含证书指纹的有效链接。'),
 	invalid_port: tr('Choose a port from 1024 to 65535.', '端口范围为 1024 到 65535。'),
 	port_in_use: tr('Another service is using this port. Choose another.', '端口已被占用，请选择其他端口。'),
@@ -39,7 +46,7 @@ const errors = {
 const style = `
 #rb { max-width: 900px; --rb-accent: #087b68; --rb-border: rgba(127,139,152,.28); }
 #rb .rb-panel { border:1px solid var(--rb-border); border-radius:10px; padding:1.25rem; margin-bottom:1rem; background:rgba(128,145,164,.035); }
-#rb .rb-line, .rb-action { display:flex; flex-wrap:wrap; gap:.65rem; align-items:center; }
+#rb .rb-line, #rb .rb-action { display:flex; flex-wrap:wrap; gap:.65rem; align-items:center; }
 #rb .rb-line { justify-content:space-between; }
 #rb .rb-hint { opacity:.8; font-size:.94em; margin:.35rem 0 .65rem; }
 #rb .rb-meter { display:grid; grid-template-columns:repeat(4,1fr); border-top:1px solid var(--rb-border); margin-top:1rem; padding-top:1rem; gap:1rem; }
@@ -75,9 +82,13 @@ return view.extend({
 	render: function(first) {
 		let busy = false, saved = first, seq = 0;
 		const readOnly = !L.hasViewPermission();
+		const plain = location.protocol !== 'https:' && !['localhost', '127.0.0.1', '[::1]'].includes(location.hostname);
 		const link = E('input', { type:'password', autocomplete:'new-password', spellcheck:'false', maxlength:8192, id:'rb-link' });
 		const port = E('input', { type:'number', min:1024, max:65535, step:1, id:'rb-port' });
 		const boot = E('input', { type:'checkbox', id:'rb-boot' });
+		const node = E('input', { type:'checkbox', id:'rb-node' });
+		const owner = E('span');
+		const nodeHelp = E('div', { 'class':'rb-hint' });
 		const state = E('div', { 'class':'rb-state', 'role':'status' });
 		const sub = E('div', { 'class':'rb-hint' });
 		const warn = E('div', { 'class':'rb-warning', role:'alert', hidden:true });
@@ -100,12 +111,17 @@ return view.extend({
 			]),
 			E('section', { 'class':'rb-panel' }, [
 				E('h3', {}, [text(tr('Router connection', '路由器连接'))]),
+				E('div', { 'class':'rb-warning', hidden: !plain }, [
+					text(tr('You are using HTTP. Use a trusted HTTPS session before pasting a private link.', '当前使用 HTTP。请通过可信的 HTTPS 管理页面粘贴私密链接。'))
+				]),
 				E('div', { 'class':'rb-fields' }, [
 					E('label', { 'for':'rb-link' }, [text(tr('Private connection link', '私密连接链接')), link]),
 					E('label', { 'for':'rb-port' }, [text(tr('Local port', '本机端口')), port])
 				]),
 				E('div', { 'class':'rb-hint' }, [ text(tr('Only the router can reach this listener. The saved link stays hidden.', '仅路由器本机可以访问这个端口。保存后的链接不会回显。')) ]),
 				E('label', { 'class':'rb-check' }, [ boot, text(tr('Connect at startup', '开机时连接')) ]),
+				E('label', { 'class':'rb-check' }, [node, owner]),
+				nodeHelp,
 				E('div', { 'class':'rb-line rb-submit' }, [
 					E('div', { 'class':'rb-action' }, [review, cancel]), remove
 				])
@@ -119,12 +135,26 @@ return view.extend({
 			link.placeholder = s.configured ? tr('Leave blank to keep the saved link', '留空继续使用已保存的链接') : 'rdpbroker://…';
 			port.value = s.configured_port || 1080;
 			boot.checked = s.configured ? !!s.boot : true;
+			const pw = s.passwall || {};
+			node.checked = !!pw.managed || (!s.configured && !!pw.engine && !pw.issue);
+			owner.textContent = pw.managed ? tr('Local node in PassWall','PassWall 本机节点') :
+				tr('Add “RDP Broker” to PassWall','将“RDP Broker”节点添加到 PassWall');
 		}
 		function lock(value) {
 			busy = value;
 			root.querySelectorAll('input,button').forEach(el => { el.disabled = busy || readOnly; });
+			const pw = saved.passwall || {};
+			node.disabled = busy || readOnly || !!pw.managed || !!pw.issue || !pw.engine;
 		}
 		function renderStatus(s) {
+			const pw = s.passwall || {};
+			nodeHelp.replaceChildren();
+			if (pw.issue) nodeHelp.textContent = errors[pw.issue] || errors.passwall;
+			else if (pw.engine) nodeHelp.append(
+				text(pw.engine + ' · ' + (pw.in_use ? tr('In use','正在使用') + ' · ' : '')),
+				E('a', { href: L.url('admin','services','passwall','acl') }, [text(tr('Select devices in PassWall','在 PassWall 选择设备'))]),
+				text(tr('. Existing routing stays unchanged.', '。不改变已有分流设置。'))
+			);
 			const name = s.ok && !s.configured ? 'empty' : (s.state || 'unknown');
 			const names = {
 				connected:tr('Connected','已连接'), connecting:tr('Connecting…','正在连接…'),
@@ -137,7 +167,11 @@ return view.extend({
 				'127.0.0.1:' + s.configured_port + ' · ' + (s.boot ? tr('Boot enabled','开机启动已开') : tr('Manual start','手动启动'));
 			let msg = s.error ? (errors[s.error] || tr('Refresh to retry.','请刷新重试。')) : '';
 			if (s.udp === 'server_upgrade_required') msg = tr('TCP only. Upgrade the server for UDP.', '仅 TCP 可用，请升级服务端以使用 UDP。');
-			if (name === 'error') msg = tr('Check connectivity and the server identity. The client will retry.', '请检查网络及服务器身份，客户端会自动重试。');
+			if (name === 'error') {
+				if (s.failure === 'cert_pin') msg = tr('Certificate mismatch. Check the server identity before replacing the link.', '证书指纹不匹配。更换链接前请核实服务器身份。');
+				else if (s.failure === 'tcp_dial') msg = tr('Server unreachable. Check the network and server port. Reconnecting automatically.', '无法连接服务器，请检查网络和服务器端口。客户端会自动重试。');
+				else msg = tr('Check connectivity and the server identity. The client will retry.', '请检查网络及服务器身份，客户端会自动重试。');
+			}
 			if (s.revision !== saved.revision && s.ok) msg = tr('Changed in another session. Reload before saving.', '设置已在其他页面更改，保存前请刷新。');
 			warn.hidden = !msg;
 			warn.textContent = msg;
@@ -155,11 +189,11 @@ return view.extend({
 			stats.forEach(pair => meter.appendChild(E('div', {}, [E('span', { 'class':'rb-hint' }, [text(pair[0])]), E('strong', {}, [text(pair[1])])])));
 		}
 		function request(method, data, yes) {
-			return methods[method](data.link || '', data.port || 0, !!data.boot, yes, saved.revision || '');
+			return methods[method](data.link || '', data.port || 0, !!data.boot, yes, saved.revision || '', !!data.node);
 		}
 		async function preview() {
 			if (busy || readOnly) return;
-			const data = {link:link.value, port:Number(port.value), boot:boot.checked};
+			const data = {link:link.value, port:Number(port.value), boot:boot.checked, node:node.checked};
 			if (!Number.isInteger(data.port) || data.port < 1024 || data.port > 65535) return notice('invalid_port');
 			lock(true);
 			try {
@@ -192,6 +226,10 @@ return view.extend({
 				} catch (_) { notice(); }
 				finally { lock(false); }
 			}, method === 'forget' ? 'cbi-button-negative' : 'cbi-button-apply');
+			if (summary && summary.passwall && summary.passwall.managed)
+				detail.push(E('p', {}, [text(tr('Keep one local PassWall node. Select devices in PassWall.', '保存一个 PassWall 本机节点，设备由 PassWall 选择。'))]));
+			if (method === 'forget' && (saved.passwall || {}).managed)
+				detail.push(E('p', {}, [text(tr('The associated local node will also be removed if unused.', '同时移除未被引用的本机节点。'))]));
 			detail.push(E('div', { 'class':'rb-action' }, [back, yes]));
 			ui.showModal(actions[method], detail);
 			back.focus();

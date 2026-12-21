@@ -44,6 +44,27 @@ define Package/rdp-broker-core/install
 	$(INSTALL_BIN) ./files/rdp-broker.init $(1)/etc/init.d/rdp-broker
 endef
 
+# The two native package managers run different hooks during replacement.
+ifeq ($(CONFIG_USE_APK),y)
+define Package/rdp-broker-core/preinst
+#!/bin/sh
+if [ -z "$$IPKG_INSTROOT" ] && [ "$$PKG_UPGRADE" = "1" ] && [ -x /usr/bin/rdp-broker-core ]; then
+	/usr/bin/rdp-broker-core before-upgrade || exit 1
+fi
+endef
+endif
+
+define Package/rdp-broker-core/prerm
+#!/bin/sh
+if [ -z "$$IPKG_INSTROOT" ] && [ -x /usr/bin/rdp-broker-core ]; then
+	if [ "$$PKG_UPGRADE" = "1" ]; then
+		/usr/bin/rdp-broker-core before-upgrade || exit 1
+	else
+		/usr/bin/rdp-broker-core before-remove || exit 1
+	fi
+fi
+endef
+
 define Package/luci-app-rdp-broker/install
 	$(INSTALL_DIR) $(1)/www/luci-static/resources/view $(1)/usr/share/luci/menu.d
 	$(INSTALL_DIR) $(1)/usr/libexec/rpcd $(1)/usr/share/rpcd/acl.d

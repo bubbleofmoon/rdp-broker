@@ -37,6 +37,8 @@ var (
 
 // Profile never crosses the status or LuCI response boundary.
 type Profile struct {
+	NodeID   string `json:"node_id,omitempty"`
+	Engine   string `json:"engine,omitempty"`
 	Revision string `json:"revision,omitempty"`
 	Link     string `json:"link"`
 	Port     int    `json:"port"`

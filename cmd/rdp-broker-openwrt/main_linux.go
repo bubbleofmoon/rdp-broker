@@ -32,15 +32,27 @@ func run(args []string) error {
 	if len(args) == 2 && args[0] == "call" {
 		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 		defer cancel()
-		api := router.Controller{Store: router.Store{Dir: router.ConfigDir}, Service: router.Procd{}}
+		api := router.Controller{Store: router.Store{Dir: router.ConfigDir}, Service: router.Procd{}, Network: router.OpenWrtPolicy{}}
 		_, err := os.Stdout.Write(api.Handle(ctx, args[1], os.Stdin))
 		return err
 	}
+	if len(args) == 2 && args[0] == "uninstall" && args[1] == "--yes" {
+		return maintenance("uninstall")
+	}
 	if len(args) != 1 {
-		return errors.New("use run, status or version")
+		return errors.New("use run, status, version or uninstall")
 	}
 	store := router.Store{Dir: router.ConfigDir}
 	switch args[0] {
+	case "uninstall":
+		fmt.Print("Stop the router client and remove its saved connection, unused PassWall node and packages? [y/N] ")
+		var reply string
+		if _, err := fmt.Scanln(&reply); err != nil || (reply != "Y" && reply != "y") {
+			return nil
+		}
+		return maintenance("uninstall")
+	case "before-upgrade", "resume-upgrade", "before-remove":
+		return maintenance(args[0])
 	case "version":
 		fmt.Println(version.Format("rdp-broker-core"))
 		return nil
