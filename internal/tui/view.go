@@ -147,6 +147,12 @@ func (m Model) renderBanner(snap client.ClientStatusSnapshot, redactor *obs.Reda
 		case client.StateConnected:
 			icon = "●"
 			label = "CONNECTED (TCP)"
+			switch snap.Datagrams {
+			case client.DatagramUnsupported:
+				remediation = "TCP only, upgrade server for UDP."
+			case client.DatagramLocalOnly:
+				remediation = "UDP requires loopback."
+			}
 			reason = snap.StateReason
 			accent = colorSuccess
 		case client.StateConnecting:
@@ -173,6 +179,9 @@ func (m Model) renderBanner(snap client.ClientStatusSnapshot, redactor *obs.Reda
 
 	badge := lipgloss.NewStyle().Bold(true).Foreground(accent).Render(icon + " " + label)
 	meta := "transport=TCP"
+	if !m.daemonDisconnected && snap.State == client.StateConnected && snap.Datagrams == client.DatagramSupported {
+		meta = "apps=TCP + UDP"
+	}
 	if !m.daemonDisconnected && !snap.ConnectedAt.IsZero() && snap.State == client.StateConnected {
 		meta += fmt.Sprintf("  uptime=%s", formatAge(time.Since(snap.ConnectedAt)))
 	}

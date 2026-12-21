@@ -151,6 +151,7 @@ type ClientSessionOptions struct {
 type ClientSession struct {
 	tcpMux      *smux.Session
 	sessionID   uint32
+	supportsUDP bool
 	tcpRTT      time.Duration
 	connDead    *atomic.Bool
 	closeOnce   sync.Once
@@ -233,12 +234,13 @@ func DialClientSession(controlConn net.Conn, grant proto.SessionGrant, opts Clie
 		"transport", "TCP",
 	)
 	cs := &ClientSession{
-		tcpMux:    tcpMux,
-		sessionID: grant.SessionID,
-		tcpRTT:    opts.TCPRTT,
-		connDead:  connDead,
-		closed:    make(chan struct{}),
-		openCh:    make(chan *openReq),
+		tcpMux:      tcpMux,
+		sessionID:   grant.SessionID,
+		supportsUDP: grant.Flags&proto.GrantUDP != 0,
+		tcpRTT:      opts.TCPRTT,
+		connDead:    connDead,
+		closed:      make(chan struct{}),
+		openCh:      make(chan *openReq),
 	}
 	cs.openWG.Add(1)
 	go cs.openLoop()

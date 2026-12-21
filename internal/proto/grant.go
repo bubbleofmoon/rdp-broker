@@ -7,10 +7,14 @@ import (
 )
 
 const (
-	// GrantVersion is the wire version of the TCP-only SessionGrant.
+	// GrantVersion stays at v4 for compatibility with TCP-only clients.
 	GrantVersion uint8 = 4
 	// GrantLen is the fixed wire size of a v4 SessionGrant.
 	GrantLen = 8
+
+	// GrantUDP means this authenticated session accepts application datagrams.
+	// Older peers send zero or ignore the capability field.
+	GrantUDP uint32 = 1 << 0
 )
 
 // SessionGrant is sent server -> client immediately inside the authenticated TLS

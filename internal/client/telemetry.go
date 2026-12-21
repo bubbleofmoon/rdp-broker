@@ -28,6 +28,15 @@ const (
 	StateError        ConnectionState = "error"
 )
 
+// DatagramStatus is empty for a disconnected client or an older dashboard peer.
+type DatagramStatus string
+
+const (
+	DatagramSupported   DatagramStatus = "available"
+	DatagramUnsupported DatagramStatus = "server_upgrade_required"
+	DatagramLocalOnly   DatagramStatus = "loopback_required"
+)
+
 // StreamSnapshot describes an active SOCKS5 proxy stream.
 type StreamSnapshot struct {
 	Setup     transport.StreamSetup `json:"setup,omitzero"`
@@ -64,6 +73,7 @@ type SOCKS5ErrorCounters struct {
 // ClientStatusSnapshot is a thread-safe, point-in-time telemetry snapshot of
 // an rdp-broker client.
 type ClientStatusSnapshot struct {
+	Datagrams                DatagramStatus       `json:"datagrams,omitempty"`
 	SupportsHistory          bool                 `json:"supports_history,omitempty"`
 	HistoryEnabled           bool                 `json:"history_enabled,omitempty"`
 	HistoryError             bool                 `json:"history_error,omitempty"`
@@ -108,6 +118,11 @@ func (s ClientStatusSnapshot) Redacted(r *obs.Redactor, privacy bool) ClientStat
 		r = &obs.Redactor{}
 	}
 	out := s
+	switch out.Datagrams {
+	case DatagramSupported, DatagramUnsupported, DatagramLocalOnly:
+	default:
+		out.Datagrams = ""
+	}
 	switch out.State {
 	case "", StateDisconnected, StateConnecting, StateConnected, StateError:
 	default:
@@ -269,6 +284,14 @@ func (c *Client) Snapshot() ClientStatusSnapshot {
 		} else {
 			snap.State = StateConnected
 			snap.StateReason = "TCP control channel active"
+			switch {
+			case !st.SupportsUDP:
+				snap.Datagrams = DatagramUnsupported
+			case adminapi.ValidateLoopbackAdminConfig(socksAddr) != nil:
+				snap.Datagrams = DatagramLocalOnly
+			default:
+				snap.Datagrams = DatagramSupported
+			}
 		}
 		return snap
 	}

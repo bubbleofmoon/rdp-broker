@@ -10,6 +10,7 @@ import (
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"math/big"
@@ -1250,5 +1251,31 @@ func TestTunnelPoolCloseZeroGoroutineLeaks(t *testing.T) {
 		if got := runtime.NumGoroutine(); got > baseline {
 			t.Fatalf("iter %d goroutine leak after Tunnel.Close: got %d, baseline %d", i, got, baseline)
 		}
+	}
+}
+
+func TestDatagramCapabilityTracksLiveSession(t *testing.T) {
+	for _, flags := range []uint32{0, 1, 2, 0x800001} {
+		t.Run(fmt.Sprintf("flags-%x", flags), func(t *testing.T) {
+			key := []byte("fixture-capability")
+			addr, pin := startLoopbackControlServer(t, key, proto.SessionGrant{Version: 4, Flags: flags, SessionID: 17})
+			tun := NewTunnel(TunnelOptions{ServerAddr: addr, PSK: key, CertPins: []proto.CertPin{pin}, PoolSize: 1})
+			defer tun.Close()
+			if tun.Status().SupportsUDP {
+				t.Fatal("unconnected pool advertised UDP")
+			}
+			conn, err := tun.OpenProxyStream(t.Context(), []byte{1, 127, 0, 0, 1, 0, 80})
+			if err != nil {
+				t.Fatal(err)
+			}
+			conn.Close()
+			if st := tun.Status(); !st.Connected || st.SupportsUDP != (flags&1 != 0) {
+				t.Fatalf("live capabilities with flags %x: %+v", flags, st)
+			}
+			tun.Close()
+			if tun.Status().SupportsUDP {
+				t.Fatal("closed pool still advertises UDP")
+			}
+		})
 	}
 }

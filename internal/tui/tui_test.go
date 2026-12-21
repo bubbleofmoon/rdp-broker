@@ -1486,3 +1486,24 @@ func TestNarrowClientViewShowsFailureBeforeDestination(t *testing.T) {
 		t.Fatal("failure not visible at narrow width")
 	}
 }
+
+func TestDashboardShowsCurrentApplicationProtocols(t *testing.T) {
+	for _, tc := range []struct {
+		state client.ConnectionState
+		udp   client.DatagramStatus
+		want  string
+	}{
+		{client.StateConnected, client.DatagramSupported, "TCP + UDP"},
+		{client.StateConnected, client.DatagramUnsupported, "TCP only, upgrade server for UDP"},
+		{client.StateConnected, client.DatagramLocalOnly, "UDP requires loopback"},
+		{client.StateConnected, "", "transport=TCP"},
+		{client.StateDisconnected, client.DatagramSupported, "DISCONNECTED"},
+	} {
+		m := NewModel(newFakeClient(client.ClientStatusSnapshot{State: tc.state, Datagrams: tc.udp}), Options{})
+		next, _ := m.Update(tea.WindowSizeMsg{Width: 100, Height: 29})
+		view := next.(Model).View()
+		if !strings.Contains(view, tc.want) || (tc.state != client.StateConnected && strings.Contains(view, "TCP + UDP")) {
+			t.Fatalf("wanted %q for %v: %s", tc.want, tc.state, view)
+		}
+	}
+}

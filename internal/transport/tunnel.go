@@ -173,6 +173,7 @@ type TunnelOptions struct {
 // TunnelStatus summarizes the current lifecycle and error state of a Tunnel.
 type TunnelStatus struct {
 	PoolActive, PoolSize int
+	SupportsUDP          bool
 	Closed               bool
 	Connecting           bool
 	Connected            bool
@@ -382,9 +383,11 @@ func (t *Tunnel) Status() TunnelStatus {
 	var sess *ClientSession
 	var connectedAt time.Time
 	active := 0
+	supportsUDP := false
 	for _, slot := range t.slots {
 		if slot != nil && slot.session != nil && !slot.session.IsClosed() {
 			active++
+			supportsUDP = supportsUDP || slot.session.supportsUDP
 			if sess == nil {
 				sess = slot.session
 				connectedAt = slot.connectedAt
@@ -409,6 +412,7 @@ func (t *Tunnel) Status() TunnelStatus {
 	}
 	if sess != nil && !sess.IsClosed() {
 		st.Connected = true
+		st.SupportsUDP = supportsUDP
 		st.SessionID = sess.SessionID()
 		st.TCPRTT = sess.TCPRTT()
 		st.ConnectedAt = connectedAt
