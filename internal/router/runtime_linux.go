@@ -37,9 +37,10 @@ var (
 
 // Profile never crosses the status or LuCI response boundary.
 type Profile struct {
-	Link string `json:"link"`
-	Port int    `json:"port"`
-	Boot bool   `json:"boot"`
+	Revision string `json:"revision,omitempty"`
+	Link     string `json:"link"`
+	Port     int    `json:"port"`
+	Boot     bool   `json:"boot"`
 }
 
 func (p Profile) Address() string { return fmt.Sprintf("127.0.0.1:%d", p.Port) }

@@ -1,0 +1,11 @@
+{
+	"luci-app-rdp-broker": {
+		"description": "View and manage the RDP Broker router client",
+		"read": {
+			"ubus": { "rdp-broker": [ "status" ] }
+		},
+		"write": {
+			"ubus": { "rdp-broker": [ "preview", "apply", "start", "stop", "restart", "forget" ] }
+		}
+	}
+}

@@ -1,0 +1,8 @@
+{
+	"admin/services/rdp-broker": {
+		"title": "RDP Broker",
+		"order": 65,
+		"action": { "type": "view", "path": "rdp-broker" },
+		"depends": { "acl": [ "luci-app-rdp-broker" ] }
+	}
+}

@@ -26,6 +26,16 @@ func main() {
 }
 
 func run(args []string) error {
+	if len(args) == 1 && args[0] == "list" {
+		return json.NewEncoder(os.Stdout).Encode(router.Methods())
+	}
+	if len(args) == 2 && args[0] == "call" {
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		api := router.Controller{Store: router.Store{Dir: router.ConfigDir}, Service: router.Procd{}}
+		_, err := os.Stdout.Write(api.Handle(ctx, args[1], os.Stdin))
+		return err
+	}
 	if len(args) != 1 {
 		return errors.New("use run, status or version")
 	}

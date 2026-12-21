@@ -21,6 +21,15 @@ define Package/rdp-broker-core
   USERID:=rdpbroker:rdpbroker
 endef
 
+define Package/luci-app-rdp-broker
+  SECTION:=luci
+  CATEGORY:=LuCI
+  SUBMENU:=3. Applications
+  TITLE:=RDP Broker client settings
+  PKGARCH:=all
+  DEPENDS:=+rdp-broker-core +luci-base +rpcd
+endef
+
 define Build/Prepare
 	$(INSTALL_DIR) $(PKG_BUILD_DIR)
 	$(INSTALL_BIN) ./files/rdp-broker-core $(PKG_BUILD_DIR)/rdp-broker-core
@@ -35,10 +44,31 @@ define Package/rdp-broker-core/install
 	$(INSTALL_BIN) ./files/rdp-broker.init $(1)/etc/init.d/rdp-broker
 endef
 
+define Package/luci-app-rdp-broker/install
+	$(INSTALL_DIR) $(1)/www/luci-static/resources/view $(1)/usr/share/luci/menu.d
+	$(INSTALL_DIR) $(1)/usr/libexec/rpcd $(1)/usr/share/rpcd/acl.d
+	$(INSTALL_DATA) ./files/luci/rdp-broker.js $(1)/www/luci-static/resources/view/
+	$(INSTALL_DATA) ./files/luci/menu.json $(1)/usr/share/luci/menu.d/luci-app-rdp-broker.json
+	$(INSTALL_DATA) ./files/luci/acl.json $(1)/usr/share/rpcd/acl.d/luci-app-rdp-broker.json
+	$(INSTALL_BIN) ./files/luci/rpcd $(1)/usr/libexec/rpcd/rdp-broker
+endef
+
+define Package/luci-app-rdp-broker/postinst
+#!/bin/sh
+[ -n "$$IPKG_INSTROOT" ] || /etc/init.d/rpcd reload
+endef
+
+define Package/luci-app-rdp-broker/postrm
+#!/bin/sh
+[ -n "$$IPKG_INSTROOT" ] || /etc/init.d/rpcd reload
+endef
+
 $(eval $(call BuildPackage,rdp-broker-core))
+$(eval $(call BuildPackage,luci-app-rdp-broker))
 
 # Sign each standalone APK during mkpkg as well as the repository index.
 # The private build identity always stays in the SDK.
 ifeq ($(CONFIG_USE_APK)$(CONFIG_SIGNED_PACKAGES),yy)
   APK_SCRIPTS_rdp-broker-core += --sign-key $(BUILD_KEY_APK_SEC)
+  APK_SCRIPTS_luci-app-rdp-broker += --sign-key $(BUILD_KEY_APK_SEC)
 endif

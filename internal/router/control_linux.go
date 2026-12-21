@@ -1,0 +1,213 @@
+package router
+
+import (
+	"context"
+	"crypto/rand"
+	"errors"
+	"os"
+	"path/filepath"
+	"time"
+
+	"github.com/bubbleofmoon/rdp-broker/internal/client"
+	"github.com/bubbleofmoon/rdp-broker/internal/proto"
+	"github.com/bubbleofmoon/rdp-broker/internal/securefile"
+)
+
+// Supervisor is the router OS boundary. Start returns only after an
+// authenticated connection and Stop waits for that instance to leave.
+type Supervisor interface {
+	Status(context.Context) (Status, error)
+	Stop(context.Context) error
+	Start(context.Context) error
+	Boot(context.Context, bool) error
+}
+
+type Controller struct {
+	Store   Store
+	Service Supervisor
+}
+
+// Request never goes to a system command or a log.
+type Request struct {
+	Link     string `json:"link"`
+	Port     int    `json:"port"`
+	Boot     bool   `json:"boot"`
+	Confirm  bool   `json:"confirm"`
+	Revision string `json:"revision"`
+}
+
+type Reply struct {
+	Status
+	OK             bool   `json:"ok"`
+	Error          string `json:"error,omitempty"`
+	Revision       string `json:"revision,omitempty"`
+	Configured     bool   `json:"configured"`
+	ConfiguredPort int    `json:"configured_port"`
+	Boot           bool   `json:"boot"`
+	Endpoint       string `json:"endpoint,omitempty"`
+}
+
+func failed(reason string) Reply { return Reply{Error: reason} }
+
+// Read-only requests never create a profile directory. Mutations serialize
+// across rpcd instances and check the revision the operator actually saw.
+func (c Controller) Call(ctx context.Context, action string, r Request) Reply {
+	switch action {
+	case "status", "preview":
+	case "apply", "start", "stop", "restart", "forget":
+		if !r.Confirm {
+			return failed("confirmation_required")
+		}
+		if _, err := securefile.EnsurePrivateDir(c.Store.Dir); err != nil {
+			return failed("storage")
+		}
+		lock, err := securefile.AcquireFileLock(filepath.Join(c.Store.Dir, "change.lock"))
+		if err != nil {
+			return failed("busy")
+		}
+		defer lock.Release()
+	default:
+		return failed("unknown_action")
+	}
+	old, err := c.Store.Load()
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return failed("storage")
+	}
+	if action != "status" && r.Revision != old.Revision {
+		return failed("changed")
+	}
+	if action == "apply" || action == "preview" {
+		next := Profile{Link: proto.TrimConnectionLink(r.Link), Port: r.Port, Boot: r.Boot}
+		if r.Link == "" {
+			next.Link = old.Link
+		}
+		link, err := next.connection()
+		if errors.Is(err, ErrPort) {
+			return failed("invalid_port")
+		}
+		if err != nil {
+			return failed("invalid_link")
+		}
+		if action == "preview" {
+			return Reply{OK: true, Endpoint: link.ServerAddr, ConfiguredPort: next.Port, Boot: next.Boot, Revision: old.Revision}
+		}
+		return c.apply(ctx, old, next)
+	}
+	if action == "status" {
+		return c.view(ctx, old)
+	}
+	if old.Link == "" {
+		return failed("not_configured")
+	}
+	if action == "forget" {
+		return c.apply(ctx, old, Profile{})
+	}
+	live, err := c.Service.Status(ctx)
+	if err != nil {
+		return failed("status")
+	}
+	if action == "stop" || action == "restart" {
+		if live.PID != 0 && c.Service.Stop(ctx) != nil {
+			return failed("stop")
+		}
+		live = Status{}
+	}
+	if action != "stop" && live.PID == 0 {
+		if client.CheckLocalPort(old.Address()) != nil {
+			return failed("port_in_use")
+		}
+		if c.Service.Start(ctx) != nil {
+			return failed("start")
+		}
+	}
+	return c.view(ctx, old)
+}
+
+func (c Controller) view(ctx context.Context, p Profile) Reply {
+	r := Reply{OK: true, Configured: p.Link != "", Boot: p.Boot, Revision: p.Revision, ConfiguredPort: p.Port}
+	if !r.Configured {
+		r.ConfiguredPort = DefaultPort
+		r.State = "stopped"
+		return r
+	}
+	state, err := c.Service.Status(ctx)
+	if err != nil {
+		r.State = "unknown"
+		r.Error = "status"
+		r.OK = false
+		return r
+	}
+	r.Status = state
+	return r
+}
+
+func (s Store) replace(p Profile) error {
+	if p.Link != "" {
+		return s.Save(p)
+	}
+	if _, err := s.Load(); errors.Is(err, os.ErrNotExist) {
+		return nil
+	} else if err != nil {
+		return err
+	}
+	if os.Remove(s.path()) != nil {
+		return ErrStorage
+	}
+	return nil
+}
+
+func (c Controller) apply(ctx context.Context, old, next Profile) Reply {
+	live, err := c.Service.Status(ctx)
+	if err != nil {
+		return failed("status")
+	}
+	active := live.PID != 0
+	if active && (old.Link == "" || old.Port != live.Port) {
+		return failed("changed")
+	}
+	remove := next.Link == ""
+	restart := !remove && (!active || old.Port != next.Port || old.Link != next.Link)
+	if restart && (!active || live.Port != next.Port) && client.CheckLocalPort(next.Address()) != nil {
+		return failed("port_in_use")
+	}
+	stopped := active && (remove || restart)
+	if stopped && c.Service.Stop(ctx) != nil {
+		return failed("stop")
+	}
+	var written, attempted bool
+	undo := func(reason string) Reply {
+		// Finish recovery even when the submitting browser went away.
+		rollback, cancel := context.WithTimeout(context.Background(), 12*time.Second)
+		defer cancel()
+		if attempted && c.Service.Stop(rollback) != nil {
+			return failed("rollback")
+		}
+		if written && c.Store.replace(old) != nil {
+			return failed("rollback")
+		}
+		if c.Service.Boot(rollback, old.Boot) != nil {
+			return failed("rollback")
+		}
+		if stopped && c.Service.Start(rollback) != nil {
+			return failed("rollback")
+		}
+		return failed(reason)
+	}
+	if !remove {
+		next.Revision = rand.Text()
+	}
+	if c.Store.replace(next) != nil {
+		return undo("storage")
+	}
+	written = true
+	if c.Service.Boot(ctx, next.Boot) != nil {
+		return undo("boot")
+	}
+	if restart {
+		attempted = true
+		if c.Service.Start(ctx) != nil {
+			return undo("start")
+		}
+	}
+	return c.view(ctx, next)
+}

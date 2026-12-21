@@ -1,0 +1,6 @@
+#!/bin/sh
+case "$1" in
+	list) exec /usr/bin/rdp-broker-core list ;;
+	call) exec /usr/bin/rdp-broker-core call "$2" ;;
+	*) exit 1 ;;
+esac
