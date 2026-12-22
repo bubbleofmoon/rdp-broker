@@ -53,5 +53,16 @@ adb install -t android/app/build/outputs/apk/androidTest/debug/app-debug-android
 test -s "$work/emulator.link"
 adb shell -T run-as "$app" sh -c "'mkdir -p files && cat > files/emulator.link'" <"$work/emulator.link"
 adb shell run-as "$app" test -s files/emulator.link
-timeout 150 adb shell am instrument -w -r "$app.test/androidx.test.runner.AndroidJUnitRunner" |tee "$work/result"
-grep -Eq 'OK \(1 test\)' "$work/result"
+adb logcat -c
+if ! timeout 150 adb shell am instrument -w -r "$app.test/androidx.test.runner.AndroidJUnitRunner" >"$work/result" ||
+   ! grep -Eq 'OK \(1 test\)' "$work/result"; then
+    # Only failure classes and source locations from this synthetic emulator
+    # belong in public CI. Never dump the link, prefs or an entire device log.
+    grep -E 'shortMsg=|AssertionError|\.java:[0-9]+\)|Exception:|^FAILURES' "$work/result" |
+        grep -viE 'rdpbroker:|pin=|@10\.' | head -35 || :
+    adb logcat -d -v brief AndroidRuntime:E Go:E GoLog:E libc:F DEBUG:F '*:S' |
+        grep -E 'Exception|Error|FATAL|fatal|panic:|signal [0-9]|Abort message|\.java:[0-9]+\)|\.go:[0-9]+' |
+        grep -viE 'rdpbroker:|pin=|@10\.' | head -55 || :
+    exit 1
+fi
+echo 'PASS Android VPN permission, DNS settings, TCP/UDP over IPv4/IPv6, manual pause and resume.'

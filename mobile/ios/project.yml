@@ -1,0 +1,77 @@
+name: Broker
+options:
+  bundleIdPrefix: io.github.bubbleofmoon
+  deploymentTarget:
+    iOS: "17.0"
+settings:
+  base:
+    SWIFT_VERSION: "5.0"
+    CODE_SIGN_STYLE: Automatic
+    CURRENT_PROJECT_VERSION: 1
+    MARKETING_VERSION: 0.1.0
+    BROKER_BASE: io.github.bubbleofmoon.rdpbroker
+    BROKER_GROUP: group.$(BROKER_BASE)
+    TARGETED_DEVICE_FAMILY: "1,2"
+    ENABLE_USER_SCRIPT_SANDBOXING: YES
+targets:
+  Broker:
+    type: application
+    platform: iOS
+    sources: [App, Native, Shared, Actions]
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: $(BROKER_BASE)
+        SWIFT_OBJC_BRIDGING_HEADER: Native/BrokerNative.h
+        INFOPLIST_FILE: Plists/App.plist
+        CODE_SIGN_ENTITLEMENTS: Plists/Connection.entitlements
+        OTHER_LDFLAGS: "$(inherited) -lresolv"
+    dependencies:
+      - framework: ../build/Bridge.xcframework
+        embed: false
+      - sdk: NetworkExtension.framework
+      - sdk: Security.framework
+      - target: BrokerTunnel
+        embed: true
+      - target: BrokerControl
+        embed: true
+  BrokerTunnel:
+    type: app-extension
+    platform: iOS
+    sources: [Tunnel, Native, Shared]
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: $(BROKER_BASE).tunnel
+        SWIFT_OBJC_BRIDGING_HEADER: Native/BrokerNative.h
+        INFOPLIST_FILE: Plists/Tunnel.plist
+        CODE_SIGN_ENTITLEMENTS: Plists/Connection.entitlements
+        OTHER_LDFLAGS: "$(inherited) -lresolv"
+        SKIP_INSTALL: YES
+        APPLICATION_EXTENSION_API_ONLY: YES
+    dependencies:
+      - framework: ../build/Bridge.xcframework
+        embed: false
+      - sdk: NetworkExtension.framework
+      - sdk: Security.framework
+  BrokerControl:
+    type: app-extension
+    platform: iOS
+    deploymentTarget: "18.0"
+    sources: [Control, Actions, Shared/Identity.swift]
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: $(BROKER_BASE).controls
+        INFOPLIST_FILE: Plists/Controls.plist
+        CODE_SIGN_ENTITLEMENTS: Plists/Control.entitlements
+        SKIP_INSTALL: YES
+        APPLICATION_EXTENSION_API_ONLY: YES
+    dependencies:
+      - sdk: NetworkExtension.framework
+      - sdk: WidgetKit.framework
+      - sdk: SwiftUI.framework
+schemes:
+  Broker:
+    build:
+      targets:
+        Broker: all
+        BrokerTunnel: all
+        BrokerControl: all

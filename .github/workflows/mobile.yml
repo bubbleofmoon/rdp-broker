@@ -73,3 +73,19 @@ jobs:
           cache-dependency-path: mobile/go.sum
       - name: Build device and simulator framework
         run: sh mobile/scripts/bind.sh ios
+      - name: Build the iOS app, Packet Tunnel and Control Center extension
+        run: bash mobile/scripts/ios.sh
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ios-simulator
+          path: mobile/build/rdp-broker-ios-simulator.zip
+          if-no-files-found: error
+      - name: Launch on a fresh iPhone simulator
+        env:
+          RUNNER_ENVIRONMENT: ${{ runner.environment }}
+        run: bash mobile/scripts/ios-smoke.sh
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ios-first-use
+          path: mobile/build/ios-first-use.png
+          if-no-files-found: error
