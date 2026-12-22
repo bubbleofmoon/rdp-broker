@@ -11,7 +11,7 @@ mkdir -p "$2"
 out="$(CDPATH='' cd "$2" && pwd -P)"
 release="${BROKER_RELEASE:-1}"
 case "$release" in ''|*[!0-9]*) echo "Invalid package revision" >&2; exit 2 ;; esac
-version="${BROKER_VERSION:-0.7.0}"
+version="${BROKER_VERSION:-0.7.1}"
 case "$version" in ''|*[!0-9.]*) echo "Invalid package version" >&2; exit 2 ;; esac
 printf '%s\n' "$version" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$' || exit 2
 if [ -n "$(ls -A "$out")" ]; then

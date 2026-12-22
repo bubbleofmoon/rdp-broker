@@ -20,7 +20,7 @@ On a trusted computer, verify the [release](https://github.com/bubbleofmoon/rdp-
 
 ```sh
 repo=bubbleofmoon/rdp-broker
-tag=v0.7.0
+tag=v0.7.1
 bundle=rdp-broker-openwrt-24.10-x86_64-ipk.tar.gz
 gh release download "$tag" -R "$repo" -p "$bundle" -p SHA256SUMS.txt -p SHA256SUMS.txt.sigstore.json
 gh attestation verify SHA256SUMS.txt --bundle SHA256SUMS.txt.sigstore.json --repo "$repo" \
@@ -52,7 +52,7 @@ The listener is bound to IPv4 loopback on the router. It has no separate local a
 - Leave the link blank while editing to keep the saved link. A change can interrupt connections. On apply failure, the page attempts to restore the last working connection. If recovery fails, the page explicitly reports it.
 - PassWall stores the local endpoint and an ownership marker. A repeated save reuses the same node. Apply or discard your pending PassWall edits before changing this integration. Switch references away from the node before changing its port or removing it. If a node has been edited externally, review it there first. An unrelated node named **RDP Broker** is never overwritten.
 - **Stop** leaves the boot preference intact. **Remove connection** removes the unused managed node, disables startup and deletes the private connection. Keep the page installed if you intend to add a link later.
-- To upgrade, use a newer matching package pair and rerun the installer. A running client restarts and may briefly disconnect. An explicitly stopped client stays stopped until started manually or a configured boot.
+- To upgrade, use a newer matching package pair and rerun the installer. A running client restarts and may briefly disconnect. An explicitly stopped client stays stopped until started manually or a configured boot. On Kwrt 25.12-SNAPSHOT with opkg, v0.7.1 also restores a manually running client when automatic startup is off. If an earlier upgrade left your client stopped, choose **Start** once in LuCI.
 - To uninstall both packages, run the installed command below and confirm. Use this guarded command before any package-manager removal so it can report outstanding node references. Do not force a removal. Native package managers differ in how they handle failed removal hooks.
 
    ```sh
@@ -66,10 +66,10 @@ The listener is bound to IPv4 loopback on the router. It has no separate local a
 Use a **dedicated** official OpenWrt SDK for each x86/64 firmware line. The build writes its own staging recipe, changes the SDK package selections and uses its signing identity. Use a clean output directory. The host needs the Go version in the module, the normal SDK prerequisites and a private build location. Keep the SDK's private signing material off the router.
 
 ```sh
-BROKER_VERSION=0.7.0 BROKER_RELEASE=1 sh scripts/build_openwrt.sh "$SDK" "$OUTPUT"
+BROKER_VERSION=0.7.1 BROKER_RELEASE=1 sh scripts/build_openwrt.sh "$SDK" "$OUTPUT"
 ```
 
-The package version follows the release tag. Increment the numeric package revision when rebuilding the same version for upgrades. The package manager owns updates for the router client. Run `sh scripts/check_openwrt.sh` on Linux for offline checks. The release workflow runs `sh scripts/release_openwrt.sh v0.7.0 dist` with the selected tag. This downloads the two pinned SDKs, checks each digest, builds and checks both package sets and confirms the core binary is identical across them. Locally built APKs use a new build key and differ from the attested release archives.
+The package version follows the release tag. Increment the numeric package revision when rebuilding the same version for upgrades. The package manager owns updates for the router client. Run `sh scripts/check_openwrt.sh` on Linux for offline checks. The release workflow runs `sh scripts/release_openwrt.sh v0.7.1 dist` with the selected tag. This downloads the two pinned SDKs, checks each digest, builds and checks both package sets and confirms the core binary is identical across them. Locally built APKs use a new build key and differ from the attested release archives.
 
 ## Offline validation
 
