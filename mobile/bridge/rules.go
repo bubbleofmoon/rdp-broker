@@ -17,6 +17,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/bubbleofmoon/rdp-broker/internal/netpolicy"
 	"github.com/bubbleofmoon/rdp-broker/mobile/policy"
 	"golang.org/x/sys/unix"
 )
@@ -338,11 +339,6 @@ func (r *Rules) refresh(force bool, now func() time.Time, fetch func(string) (st
 	return failure
 }
 
-func public(addr netip.Addr) bool {
-	ip := addr.Unmap()
-	return ip.IsGlobalUnicast() && !ip.IsPrivate() && !netip.MustParsePrefix("100.64.0.0/10").Contains(ip)
-}
-
 func sourceURL(raw string) (*url.URL, error) {
 	if len(raw) == 0 || len(raw) > 4096 {
 		return nil, errSource
@@ -355,7 +351,7 @@ func sourceURL(raw string) (*url.URL, error) {
 	if h == "localhost" || strings.HasSuffix(h, ".localhost") || strings.HasSuffix(h, ".local") {
 		return nil, errSource
 	}
-	if ip, e := netip.ParseAddr(h); e == nil && !public(ip) {
+	if ip, e := netip.ParseAddr(h); e == nil && !netpolicy.Public(ip) {
 		return nil, errSource
 	}
 	return u, nil
@@ -375,7 +371,7 @@ func download(raw string) (string, error) {
 		return "", errFetch
 	}
 	for _, addr := range addrs {
-		if !public(addr) {
+		if !netpolicy.Public(addr) {
 			return "", errSource
 		}
 	}

@@ -53,6 +53,55 @@ func TestOrderedAndTypedRules(t *testing.T) {
 	}
 }
 
+func TestHostOrderAndLabelBoundariesAgainstLinearScan(t *testing.T) {
+	type row struct {
+		name  string
+		exact bool
+		via   policy.Action
+	}
+	rules := []row{
+		{"image.cdn.test", true, policy.Direct},
+		{"cdn.test", false, policy.VPN},
+		{"other.cdn.test", true, policy.Direct},
+		{"test", false, policy.Direct},
+		{"one.example", false, policy.VPN},
+	}
+	var text strings.Builder
+	for _, r := range rules {
+		mode := "DOMAIN-SUFFIX"
+		if r.exact {
+			mode = "DOMAIN"
+		}
+		fmt.Fprintf(&text, "%s,%s,%s\n", mode, r.name, r.via)
+	}
+	list, err := policy.Parse([]byte(text.String() + "FINAL,DIRECT"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, child := range []string{"", "i.", "a.b.", "another", "xyz."} {
+		for _, r := range rules {
+			q := child + r.name
+			want := policy.Match{Line: len(rules) + 1, Action: policy.Direct}
+			for i, candidate := range rules {
+				if candidate.name == q || !candidate.exact && strings.HasSuffix(q, "."+candidate.name) {
+					want = policy.Match{Line: i + 1, Action: candidate.via}
+					break
+				}
+			}
+			for _, key := range []string{q, strings.ToUpper(q) + "."} {
+				if got, err := list.Lookup(key); err != nil || got != want {
+					t.Fatalf("%q: got %+v, want %+v (%v)", key, got, want, err)
+				}
+			}
+		}
+	}
+	for _, bad := range []string{"-test.net", "bad-.test", "bad..test", "bad.test..", "_bad.test", "a.---x", strings.Repeat("a", 64) + ".test", "test\x00.net"} {
+		if _, e := list.Lookup(bad); e == nil {
+			t.Errorf("expected invalid hostname %q", bad)
+		}
+	}
+}
+
 func TestUnsupportedOrConflictingInputCannotPartiallyActivate(t *testing.T) {
 	for _, bad := range []string{
 		"! comments only", "IP-CIDR,10.0.0.1/8,DIRECT", "IP-CIDR6,10.0.0.0/8,PROXY", "IP-CIDR,0.0.0.0/0,DIRECT\nIP-CIDR6,::/0,DIRECT",

@@ -9,6 +9,14 @@ import (
 	"time"
 )
 
+func TestSubscriptionRejectsReservedAddressesBeforeDownload(t *testing.T) {
+	for _, host := range []string{"[::ffff:127.0.0.1]", "[64:ff9b::c0a8:1]", "198.18.0.1", "100.64.1.1", "192.0.2.1", "[2001:db8::1]", "[fc00::1]", "0.0.0.1", "127.0.0.1"} {
+		if _, err := sourceURL("https://" + host + "/private"); !errors.Is(err, errSource) {
+			t.Errorf("accepted reserved host %q", host)
+		}
+	}
+}
+
 // Use the persisted app format and a controlled transport so the update test
 // never downloads a list or relies on a public network.
 func TestSubscriptionKeepsPriorRulesOnFailure(t *testing.T) {

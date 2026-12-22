@@ -5,10 +5,11 @@ package policy
 import (
 	"encoding/base64"
 	"errors"
-	"golang.org/x/net/idna"
 	"net/netip"
 	"strings"
 	"unicode/utf8"
+
+	"golang.org/x/net/idna"
 )
 
 const (
@@ -16,7 +17,7 @@ const (
 	MaxEntries = 65536
 	MaxRoutes  = 512
 	DNS        = "1.1.1.1"
-	maxNodes   = 500000
+	maxNodes   = 125000
 )
 
 type Action string
@@ -65,7 +66,34 @@ type domainNode struct {
 	exact, suffix Match
 }
 
+// Most lookups are already lower-case DNS names. Avoid IDNA processing and
+// a failed IP parse on this path. Non-ASCII and ACE labels still use IDNA.
+func canonicalASCII(name string) bool {
+	if len(name) == 0 || len(name) > 253 {
+		return false
+	}
+	letter := false
+	for label := range strings.SplitSeq(name, ".") {
+		if len(label) == 0 || len(label) > 63 || label[0] == '-' || label[len(label)-1] == '-' ||
+			len(label) >= 4 && label[2:4] == "--" {
+			return false
+		}
+		for i := range len(label) {
+			c := label[i]
+			if c >= 'a' && c <= 'z' {
+				letter = true
+			} else if c != '-' && (c < '0' || c > '9') {
+				return false
+			}
+		}
+	}
+	return letter
+}
+
 func normalize(name string) (string, error) {
+	if host := strings.TrimSuffix(name, "."); canonicalASCII(host) {
+		return host, nil
+	}
 	if name == "" || len(name) > 1024 || strings.HasSuffix(name, "..") {
 		return "", ErrQuery
 	}
@@ -285,29 +313,34 @@ func (x *List) Lookup(name string) (Match, error) {
 	}
 	name = strings.TrimSpace(name)
 	var hit Match
-	if ip, err := netip.ParseAddr(name); err == nil {
-		if ip.Zone() != "" {
-			return Match{}, ErrQuery
-		}
-		ip = ip.Unmap()
-		hit = x.tree(ip).match(ip)
-	} else {
-		host, err := normalize(name)
-		if err != nil {
-			return Match{}, err
-		}
-		n := &x.domains
-		for host != "" {
-			var key string
-			host, key = splitLast(host)
-			n = n.children[key]
-			if n == nil {
-				break
+	if strings.Contains(name, ":") || len(name) > 0 && name[0] >= '0' && name[0] <= '9' {
+		if ip, err := netip.ParseAddr(name); err == nil {
+			if ip.Zone() != "" {
+				return Match{}, ErrQuery
 			}
-			hit = first(hit, n.suffix)
-			if host == "" {
-				hit = first(hit, n.exact)
+			ip = ip.Unmap()
+			hit = x.tree(ip).match(ip)
+			if hit.Line == 0 {
+				return x.fallback, nil
 			}
+			return hit, nil
+		}
+	}
+	host, err := normalize(name)
+	if err != nil {
+		return Match{}, err
+	}
+	n := &x.domains
+	for host != "" {
+		var key string
+		host, key = splitLast(host)
+		n = n.children[key]
+		if n == nil {
+			break
+		}
+		hit = first(hit, n.suffix)
+		if host == "" {
+			hit = first(hit, n.exact)
 		}
 	}
 	if hit.Line == 0 {

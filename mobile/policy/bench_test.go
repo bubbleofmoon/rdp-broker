@@ -2,9 +2,10 @@ package policy_test
 
 import (
 	"fmt"
-	"github.com/bubbleofmoon/rdp-broker/mobile/policy"
 	"strings"
 	"testing"
+
+	"github.com/bubbleofmoon/rdp-broker/mobile/policy"
 )
 
 func BenchmarkIndex(b *testing.B) {

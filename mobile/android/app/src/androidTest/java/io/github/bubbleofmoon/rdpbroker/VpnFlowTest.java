@@ -75,7 +75,7 @@ public class VpnFlowTest {
         assertTrue(fixture.delete());
         assertTrue(value.contains("@10.0.2.2:"));
         account.save(value);
-        assertEquals(value, account.read());
+        assertTrue("device protected round trip", value.equals(account.read()));
         assertFalse(account.automatic());
         UiDevice device = UiDevice.getInstance(runner);
         try {
@@ -91,7 +91,8 @@ public class VpnFlowTest {
                         "expected Android system VPN confirmation",
                         device.wait(Until.hasObject(By.pkg("com.android.vpndialogs")), 12000));
                 UiObject2 ok = device.wait(Until.findObject(By.res("android", "button1")), 6000);
-                assertNotNull(ok);
+                if (ok == null) ok = device.wait(Until.findObject(By.text("OK")), 2000);
+                assertNotNull("expected system approval button", ok);
                 ok.click();
             }
             UiObject2 notification =
@@ -105,6 +106,13 @@ public class VpnFlowTest {
             waitFor(BrokerVpn.State.ONLINE);
             ConnectivityManager cm = context.getSystemService(ConnectivityManager.class);
             Network n = cm.getActiveNetwork();
+            long deadline = SystemClock.elapsedRealtime() + 8000;
+            while (SystemClock.elapsedRealtime() < deadline) {
+                n = cm.getActiveNetwork();
+                NetworkCapabilities caps = n == null ? null : cm.getNetworkCapabilities(n);
+                if (caps != null && caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) break;
+                SystemClock.sleep(80);
+            }
             assertNotNull(n);
             assertTrue(
                     cm.getNetworkCapabilities(n).hasTransport(NetworkCapabilities.TRANSPORT_VPN));
@@ -112,11 +120,21 @@ public class VpnFlowTest {
             assertTrue(props.getDnsServers().contains(InetAddress.getByName("1.1.1.1")));
             transfer("198.18.0.88");
             transfer("2001:db8:5::88");
+            device.pressHome();
+            runner.waitForIdleSync();
+            transfer("198.18.0.88");
+            context.startActivity(
+                    new Intent(context, MainActivity.class)
+                            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
+            assertTrue(
+                    "return to active dashboard",
+                    device.wait(Until.hasObject(By.desc("断开 VPN")), 10000));
             account.automatic(true);
             BrokerVpn.request(context, BrokerVpn.STOP);
             waitFor(BrokerVpn.State.PAUSED);
             assertTrue(account.paused());
             assertFalse(account.mayRecover());
+            runner.waitForIdleSync();
             BrokerVpn.request(context, BrokerVpn.START);
             waitFor(BrokerVpn.State.ONLINE);
             assertTrue(account.mayRecover());

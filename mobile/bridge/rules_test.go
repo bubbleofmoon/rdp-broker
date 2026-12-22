@@ -88,7 +88,7 @@ func TestRuleCommitPreservesWorkingSettings(t *testing.T) {
 
 func TestUnsafeRuleSources(t *testing.T) {
 	a := bridge.OpenRules(t.TempDir())
-	for _, url := range []string{"http://example.com/x", "file:///etc/hosts", "https://user:private@example.com/test", "https://127.0.0.1/x", "https://[::1]/a", "https://localhost/x", "rdpbroker://private"} {
+	for _, url := range []string{"http://example.com/x", "file:///etc/hosts", "https://user:private@example.com/test", "https://127.0.0.1/x", "https://[::1]/a", "https://localhost/x", "rdpbroker://private", "https://[::ffff:127.0.0.1]/a"} {
 		data, err := a.Preview("", url, 24)
 		if err == nil || data != "" || strings.Contains(err.Error(), "private") {
 			t.Fatal("accepted unsafe source or included secret in error")
