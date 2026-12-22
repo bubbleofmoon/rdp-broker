@@ -56,7 +56,7 @@ targets:
     type: app-extension
     platform: iOS
     deploymentTarget: "18.0"
-    sources: [Control, Actions, Shared/Identity.swift]
+    sources: [Control, Actions, Shared/Identity.swift, Shared/ConnectionState.swift]
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: $(BROKER_BASE).controls

@@ -25,6 +25,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             self.generation &+= 1
             let id = self.generation
             self.startCompletion = completionHandler
+            Identity.refreshControls()
             self.work.async {
                 do {
                     let storage = try RuleStore()
@@ -45,12 +46,18 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                             let ok = RBDial(next, false)
                             self.control.async {
                                 guard self.generation == id else { return }
-                                guard ok, !Identity.paused else {
-                                    Identity.shared.set(next.state() == "tcp_only" ? "old" : "unreachable", forKey: "failure")
+                                let result = ConnectionState.result(paused: Identity.paused, authenticated: ok,
+                                                                    tcpOnly: next.state() == "tcp_only")
+                                switch result {
+                                case .paused:
+                                    Identity.shared.removeObject(forKey: "failure")
+                                    self.fail(.busy)
+                                case .unreachable, .updateServer:
+                                    Identity.shared.set(result == .updateServer ? "old" : "unreachable", forKey: "failure")
                                     self.fail(.unavailable)
-                                    return
+                                case .ready:
+                                    self.configure(id, endpoint: endpoint, policy: policy, session: next)
                                 }
-                                self.configure(id, endpoint: endpoint, policy: policy, session: next)
                             }
                         }
                     }
@@ -105,6 +112,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                 let done = self.startCompletion
                 self.startCompletion = nil
                 done?(nil)
+                Identity.refreshControls()
             }
         }
     }
@@ -170,12 +178,14 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         guard Identity.automatic, !Identity.paused else { fail(.unavailable); return }
         recovering = true
         reasserting = true
+        Identity.refreshControls()
         work.async {
             let ok = RBDial(session, networkChanged)
             self.control.async {
                 guard self.generation == id else { return }
                 if ok && !Identity.paused {
                     self.reasserting = false
+                    Identity.refreshControls()
                     self.recovering = false
                     self.retryDelay = 1
                 } else if session.state() == "tcp_only" || !Identity.automatic || Identity.paused {
@@ -212,18 +222,21 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         startCompletion = nil
         releaseSession()
         if let done { done(error) } else { cancelTunnelWithError(error) }
+        Identity.refreshControls()
     }
 
     override func stopTunnel(with reason: NEProviderStopReason, completionHandler: @escaping () -> Void) {
         control.async {
             if reason == .userInitiated || reason == .configurationRemoved {
                 Identity.shared.set(true, forKey: "paused")
+                Identity.shared.removeObject(forKey: "failure")
             }
             let done = self.startCompletion
             self.startCompletion = nil
             self.releaseSession()
             done?(ProfileIssue.busy)
             completionHandler()
+            Identity.refreshControls()
         }
     }
 

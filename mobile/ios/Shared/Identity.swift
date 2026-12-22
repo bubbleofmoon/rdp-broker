@@ -1,5 +1,6 @@
 import Foundation
 import Security
+import WidgetKit
 
 enum ProfileIssue: LocalizedError {
     case access, missing, busy, unavailable, permissions
@@ -23,4 +24,11 @@ enum Identity {
     static var saved: Bool { shared.bool(forKey: "saved") }
     static var provider: String { base + ".tunnel" }
     static var refreshID: String { base + ".rules" }
+    static var controlID: String { base + ".connection" }
+
+    static func refreshControls() {
+        if #available(iOS 18.0, *) {
+            Task { @MainActor in ControlCenter.shared.reloadControls(ofKind: controlID) }
+        }
+    }
 }

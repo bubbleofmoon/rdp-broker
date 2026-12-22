@@ -78,7 +78,7 @@ final class Dashboard: ObservableObject {
     func statusChanged(_ connection: NEVPNConnection) {
         if let manager, connection === manager.connection {
             status = connection.status
-            if #available(iOS 18.0, *) { ControlCenter.shared.reloadControls(ofKind: Identity.base + ".connection") }
+            Identity.refreshControls()
         } else { Task { await reload() } }
     }
 
@@ -97,7 +97,7 @@ final class Dashboard: ObservableObject {
             routing = state
             if let state { RefreshSchedule.plan(state) }
         }
-        if #available(iOS 18.0, *) { ControlCenter.shared.reloadControls(ofKind: Identity.base + ".connection") }
+        Identity.refreshControls()
     }
 
     func perform(_ job: @escaping @MainActor () async throws -> Void) {

@@ -16,7 +16,7 @@ enum VPNControl {
     }
 
     static func active(_ status: NEVPNStatus) -> Bool {
-        status == .connected || status == .connecting || status == .reasserting
+        ConnectionState.active(status)
     }
 
     private static func update(_ manager: NETunnelProviderManager, auto: Bool) async throws {
@@ -35,7 +35,7 @@ enum VPNControl {
     static func setAutomatic(_ enabled: Bool) async throws {
         guard !changing else { throw ProfileIssue.busy }
         changing = true
-        defer { changing = false }
+        defer { changing = false; Identity.refreshControls() }
         if let manager = try await profile() {
             try await update(manager, auto: enabled && !Identity.paused)
         }
@@ -45,7 +45,7 @@ enum VPNControl {
     static func perform(_ action: Action) async throws {
         guard !changing else { throw ProfileIssue.busy }
         changing = true
-        defer { changing = false }
+        defer { changing = false; Identity.refreshControls() }
         let existing = try await profile()
         let status = existing?.connection.status ?? .invalid
         guard status != .disconnecting else { throw ProfileIssue.busy }
@@ -53,6 +53,7 @@ enum VPNControl {
         if stop {
             // Record intent before the asynchronous operating-system change.
             Identity.shared.set(true, forKey: "paused")
+            Identity.shared.removeObject(forKey: "failure")
             guard let manager = existing else { return }
             defer { manager.connection.stopVPNTunnel() }
             if manager.isOnDemandEnabled { try await update(manager, auto: false) }
@@ -81,7 +82,7 @@ enum VPNControl {
     static func remove() async throws {
         guard !changing else { throw ProfileIssue.busy }
         changing = true
-        defer { changing = false }
+        defer { changing = false; Identity.refreshControls() }
         if let manager = try await profile() {
             guard !active(manager.connection.status), manager.connection.status != .disconnecting else {
                 throw ProfileIssue.busy

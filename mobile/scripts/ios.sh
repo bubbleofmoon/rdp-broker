@@ -14,6 +14,14 @@ build/xcodegen/bin/xcodegen generate --spec ios/project.yml
 if [[ ${1:-} == project ]]; then exit 0; fi
 for plist in ios/Plists/*; do plutil -lint "$plist"; done
 xcodebuild -version
+xcrun --sdk macosx swiftc ios/Shared/ConnectionState.swift ios/Tests/ControlState.swift -o build/control-check
+build/control-check
+# Validate device-only code, including shared Keychain and App Group paths,
+# without accessing a development identity or exporting an installable IPA.
+xcodebuild -quiet -project ios/Broker.xcodeproj -scheme Broker -configuration Release \
+    -sdk iphoneos -destination 'generic/platform=iOS' -derivedDataPath "$PWD/build/Device" \
+    CODE_SIGNING_ALLOWED=NO ONLY_ACTIVE_ARCH=NO build
+test -x build/Device/Build/Products/Release-iphoneos/Broker.app/PlugIns/BrokerTunnel.appex/BrokerTunnel
 xcodebuild -quiet -project ios/Broker.xcodeproj -scheme Broker -configuration Debug \
     -sdk iphonesimulator -destination 'generic/platform=iOS Simulator' \
     -derivedDataPath "$PWD/build/Derived" CODE_SIGNING_ALLOWED=NO ONLY_ACTIVE_ARCH=NO build

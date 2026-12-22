@@ -9,13 +9,13 @@ struct BrokerControl: ControlWidget {
         var previewValue: Bool { false }
         @MainActor func currentValue() async throws -> Bool {
             let manager = try await VPNControl.profile()
-            return manager?.connection.status == .connected
+            return ConnectionState.active(manager?.connection.status ?? .invalid)
         }
     }
     var body: some ControlWidgetConfiguration {
-        StaticControlConfiguration(kind: Identity.base + ".connection", provider: Provider()) { isOn in
+        StaticControlConfiguration(kind: Identity.controlID, provider: Provider()) { isOn in
             ControlWidgetToggle("RDP Broker", isOn: isOn, action: SetBrokerConnection()) { value in
-                Label(value ? "已连接" : "未连接", systemImage: "network")
+                Label(value ? "已开启" : "已关闭", systemImage: "network")
             }.tint(.mint)
         }
         .displayName("RDP Broker")
