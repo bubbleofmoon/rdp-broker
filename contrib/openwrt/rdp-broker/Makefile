@@ -53,6 +53,19 @@ if [ -z "$$IPKG_INSTROOT" ] && [ "$$PKG_UPGRADE" = "1" ] && [ -x /usr/bin/rdp-br
 	/usr/bin/rdp-broker-core before-upgrade || exit 1
 fi
 endef
+else
+# Kwrt skips the normal start hook for disabled units on upgrade. Consume
+# the outgoing client's protected handoff without changing boot preference.
+# Stock OpenWrt and enabled Kwrt units already receive this call.
+define Package/rdp-broker-core/postinst
+#!/bin/sh
+if [ -z "$$IPKG_INSTROOT" ] && [ "$$PKG_UPGRADE" = "1" ] && [ -s /etc/openwrt_release ]; then
+	. /etc/openwrt_release
+	if [ "$$DISTRIB_ID:$$DISTRIB_RELEASE" = "Kwrt:25.12-SNAPSHOT" ] && ! /etc/init.d/rdp-broker enabled; then
+		PKG_UPGRADE=1 /etc/init.d/rdp-broker start || exit 1
+	fi
+fi
+endef
 endif
 
 define Package/rdp-broker-core/prerm

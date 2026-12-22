@@ -150,5 +150,66 @@ class RouterInstall(unittest.TestCase):
         self.assertEqual(self.record.read_text().splitlines(), ["resume-upgrade"])
 
 
+class NativeUpgrade(unittest.TestCase):
+    def fixture(self, distro, release, *, enabled=False, upgrade=True, intent="running", image=False):
+        # Use the actual package hook, including make's dollar escaping, and
+        # the native start_service function. Only the OS tools are fixtures.
+        recipe = (INSTALLER.parent / "rdp-broker/Makefile").read_text()
+        marker = "define Package/rdp-broker-core/postinst\n"
+        hook = recipe.split(marker, 1)[1].split("\nendef", 1)[0].replace("$$", "$") if marker in recipe else ":"
+        init = (INSTALLER.parent / "rdp-broker/files/rdp-broker.init").read_text()
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            for name, body in {
+                "release": f"DISTRIB_ID='{distro}'\nDISTRIB_RELEASE='{release}'\n",
+                "connection.json": "profile" if intent else "",
+                "resume": intent or "stopped",
+            }.items():
+                (directory / name).write_text(body)
+            tool = """#!/bin/sh
+test "$1" = resume-upgrade || exit 2
+state=$(cat resume) || exit 2
+echo consume >> steps
+rm resume
+test "$state" = running
+"""
+            shell = """#!/bin/sh
+if [ "$1" = enabled ]; then exit "$DISABLED"; fi
+test "$1" = start || exit 2
+procd_open_instance() { echo launch >> steps; }
+procd_set_param() { :; }
+procd_close_instance() { :; }
+""" + init.replace("/usr/bin/rdp-broker-core", "./core").replace(
+                "/etc/rdp-broker/connection.json", "connection.json"
+            ) + "\nstart_service\n"
+            for filename, data in {"core": tool, "init": shell}.items():
+                (directory / filename).write_text(data)
+                (directory / filename).chmod(0o700)
+            hook = hook.replace("/etc/openwrt_release", "./release").replace("/etc/init.d/rdp-broker", "./init")
+            hook = hook.replace("/tmp/rdp-broker-maintenance/resume", "./resume")
+            env = {"PKG_UPGRADE": str(int(upgrade)), "IPKG_INSTROOT": "/image" if image else "",
+                   "DISABLED": str(int(not enabled)), "PATH": "/bin:/usr/bin"}
+            subprocess.run(["/bin/sh"], input=hook, cwd=tmp, text=True, env=env, timeout=5, check=True)
+            # Stock firmware starts unconditionally. Kwrt skips disabled units.
+            if upgrade and not image and (distro == "OpenWrt" or enabled):
+                subprocess.run(["./init", "start"], cwd=tmp, env=env, timeout=5, check=True)
+            path = directory / "steps"
+            return path.read_text().splitlines() if path.exists() else []
+
+    def test_kwrt_with_autostart_disabled(self):
+        for state in ("running", "stopped", None):
+            with self.subTest(state=state):
+                want = ["consume", "launch"] if state == "running" else ["consume"]
+                self.assertEqual(self.fixture("Kwrt", "25.12-SNAPSHOT", intent=state), want)
+
+    def test_no_duplicate_resume_on_stock_or_enabled_service(self):
+        for distro, version, enabled in (("OpenWrt", "24.10.8", False), ("Kwrt", "25.12-SNAPSHOT", True)):
+            self.assertEqual(self.fixture(distro, version, enabled=enabled), ["consume", "launch"])
+
+    def test_no_resume_for_fresh_install_or_image_creation(self):
+        self.assertEqual(self.fixture("Kwrt", "25.12-SNAPSHOT", upgrade=False), [])
+        self.assertEqual(self.fixture("Kwrt", "25.12-SNAPSHOT", image=True), [])
+
+
 if __name__ == "__main__":
     unittest.main()
