@@ -15,19 +15,24 @@ const (
 
 func (s *Server) handleDatagrams(ctx context.Context, stream net.Conn, target string) {
 	defer stream.Close()
-	_ = stream.SetWriteDeadline(time.Now().Add(datagramWriteTimeout))
+	reply := func(ok bool) error {
+		// Resolution can use the entire dial budget. Bound the status write
+		// separately so a resolver timeout remains a destination refusal.
+		_ = stream.SetWriteDeadline(time.Now().Add(5 * time.Second))
+		return proto.WriteProxyDialStatus(stream, ok)
+	}
 	select {
 	case s.datagramSem <- struct{}{}:
 		defer func() { <-s.datagramSem }()
 	default:
-		_ = proto.WriteProxyDialStatus(stream, false)
+		_ = reply(false)
 		return
 	}
 	dial, cancel := context.WithTimeout(ctx, datagramWriteTimeout)
 	dst, err := s.egress.dialTarget(dial, "udp", target)
 	cancel()
 	if err != nil {
-		_ = proto.WriteProxyDialStatus(stream, false)
+		_ = reply(false)
 		return
 	}
 	defer dst.Close()
@@ -35,7 +40,7 @@ func (s *Server) handleDatagrams(ctx context.Context, stream net.Conn, target st
 		return
 	}
 	defer s.untrackConn(dst)
-	if err = proto.WriteProxyDialStatus(stream, true); err != nil {
+	if err = reply(true); err != nil {
 		return
 	}
 	relayDatagrams(ctx, stream, dst, s.cfg.StreamIdle.DatagramIdle())

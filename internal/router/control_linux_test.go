@@ -219,14 +219,15 @@ func TestRouterExplicitStartCleansUpAfterReadinessFailure(t *testing.T) {
 }
 
 type policy struct {
-	nodes map[string]map[string]any
-	busy  bool
-	fail  bool
-	edits int
+	nodes       map[string]map[string]any
+	busy        bool
+	fail        bool
+	edits       int
+	unavailable bool
 }
 
 func (p *policy) Load(context.Context) (router.PassWallConfig, error) {
-	return router.PassWallConfig{Sections: p.nodes, Xray: true, Pending: p.busy}, nil
+	return router.PassWallConfig{Sections: p.nodes, Xray: true, Pending: p.busy, Unavailable: p.unavailable}, nil
 }
 func (p *policy) Change(_ context.Context, change router.NodeChange) error {
 	if p.fail {
@@ -342,5 +343,57 @@ func TestPassWallMissingDependencyAndForeignNode(t *testing.T) {
 	policy.nodes["group"] = map[string]any{".type": "nodes", "members": []string{"another", cfg.NodeID}}
 	if r := api.Call(ctx, "forget", req); r.Error != "node_in_use" {
 		t.Fatal("broke a group reference")
+	}
+}
+
+func TestRemoveAfterPassWallIsUninstalled(t *testing.T) {
+	for _, withFile := range []bool{true, false} {
+		t.Run(fmt.Sprintf("retained_config_%t", withFile), func(t *testing.T) {
+			api, svc, r := controller(t)
+			p := &policy{nodes: map[string]map[string]any{"other": {".type": "nodes", "remarks": "untouched"}}}
+			api.Network = p
+			r.Node, r.Confirm = true, true
+			ctx := t.Context()
+			s := api.Call(ctx, "apply", r)
+			if !s.OK || !s.PassWall.Managed {
+				t.Fatal("expected a managed node")
+			}
+			cfg, err := api.Store.Load()
+			if err != nil {
+				t.Fatal(err)
+			}
+			r.Revision = s.Revision
+			p.unavailable = true
+			if withFile {
+				p.nodes["device"] = map[string]any{".type": "acl_rule", "node": cfg.NodeID}
+				if got := api.Call(ctx, "forget", r); got.Error != "node_in_use" || svc.running != r.Port {
+					t.Fatal("a missing package must not bypass reference checks")
+				}
+				delete(p.nodes, "device")
+				p.nodes[cfg.NodeID]["remarks"] = "manually edited"
+				if got := api.Call(ctx, "forget", r); got.Error != "foreign" {
+					t.Fatal("a missing package must not bypass ownership checks")
+				}
+				p.nodes[cfg.NodeID]["remarks"] = "RDP Broker"
+				if got := api.Call(ctx, "apply", r); got.Error != "passwall_removed" {
+					t.Fatal("allowed updating a node without PassWall")
+				}
+			} else {
+				p.nodes = nil
+			}
+			if got := api.Call(ctx, "forget", r); !got.OK || got.Configured || svc.running != 0 || svc.boots {
+				t.Fatal("could not clear a private connection after removing PassWall")
+			}
+			if withFile && (len(p.nodes) != 1 || p.nodes["other"]["remarks"] != "untouched") {
+				t.Fatal("unexpected change to residual settings")
+			}
+			if !withFile && p.edits != 1 {
+				t.Fatal("tried to recreate a removed configuration")
+			}
+			r.Revision = ""
+			if got := api.Call(ctx, "apply", r); got.Error != "passwall" {
+				t.Fatal("allowed creating a node after removal")
+			}
+		})
 	}
 }

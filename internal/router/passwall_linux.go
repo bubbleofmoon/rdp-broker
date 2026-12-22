@@ -19,6 +19,7 @@ type NodeStore interface {
 type PassWallConfig struct {
 	Sections               map[string]map[string]any
 	Xray, SingBox, Pending bool
+	Unavailable            bool
 }
 type NodeChange struct {
 	ID, Engine         string
@@ -49,6 +50,9 @@ func (cfg PassWallConfig) inspect(p Profile) NodeStatus {
 	}
 	if !s.Managed {
 		switch {
+		case cfg.Unavailable:
+			s.Issue = "passwall"
+			return s
 		case cfg.SingBox:
 			s.Engine = "sing-box"
 		case cfg.Xray:
@@ -102,10 +106,18 @@ func (cfg PassWallConfig) inspect(p Profile) NodeStatus {
 			return s
 		}
 	}
-	if (p.Engine == "Xray" && !cfg.Xray) || (p.Engine == "sing-box" && !cfg.SingBox) {
+	if cfg.Unavailable {
+		s.Issue = "passwall_removed"
+	} else if (p.Engine == "Xray" && !cfg.Xray) || (p.Engine == "sing-box" && !cfg.SingBox) {
 		s.Issue = "engine"
 	}
 	return s
+}
+
+// A missing program does not prevent removal of a verified, unused
+// registration. A failed read, pending edits and unknown ownership do.
+func (s NodeStatus) removable() bool {
+	return !s.InUse && (s.Issue == "" || s.Issue == "engine" || s.Issue == "passwall_removed")
 }
 
 func (c Controller) nodeStatus(ctx context.Context, p Profile) NodeStatus {
@@ -132,7 +144,7 @@ func (c Controller) planNode(ctx context.Context, old Profile, next *Profile, ad
 		if remove && state.Issue == "deleted" {
 			return NodeChange{}, ""
 		}
-		if !remove || state.Issue != "engine" {
+		if !remove || !state.removable() {
 			return NodeChange{}, state.Issue
 		}
 	}
@@ -172,7 +184,7 @@ func (ch NodeChange) check(cfg PassWallConfig) error {
 		return nil
 	}
 	info := cfg.inspect(Profile{NodeID: ch.ID, Engine: ch.Engine, Port: ch.PreviousPort})
-	if info.InUse || (info.Issue != "" && !(ch.Remove && info.Issue == "engine")) {
+	if info.InUse || (info.Issue != "" && !(ch.Remove && info.removable())) {
 		return errNodeConflict
 	}
 	return nil

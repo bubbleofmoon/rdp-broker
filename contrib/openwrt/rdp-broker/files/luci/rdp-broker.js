@@ -25,6 +25,7 @@ const actions = {
 };
 const errors = {
 	passwall: tr('PassWall is unavailable. Install PassWall to manage a local node.', '未检测到可用的 PassWall。安装后即可管理本机节点。'),
+	passwall_removed: tr('PassWall is unavailable. Remove the connection to clear its unused node or reinstall PassWall.', 'PassWall 已不可用。可移除连接并清理未被引用的节点，或重新安装 PassWall。'),
 	engine: tr('Install the PassWall sing-box or Xray backend to use device rules.', '请安装 PassWall 的 sing-box 或 Xray 后端以使用设备分流。'),
 	foreign: tr('A node was edited elsewhere or has the same name. Resolve the conflict in PassWall first.', '同名节点已存在，或节点已被其他人编辑。请先在 PassWall 中处理冲突。'),
 	deleted: tr('Node removed in PassWall. Remove the saved connection here before adding it again.', '节点已在 PassWall 中移除。重新添加前请先在此移除连接。'),

@@ -47,8 +47,10 @@ build() (
         sha256sum install.sh "$@" | cmp - SHA256SUMS
         sha256sum -c SHA256SUMS
         cp "$src/contrib/openwrt/README.md" README.md
+        cp "$src/LICENSE" LICENSE
+        chmod 0644 README.md LICENSE SHA256SUMS install.sh "$@"
         tar --mtime="@$epoch" --owner=0 --group=0 --numeric-owner \
-            -czf "$dist/$name.tar.gz" README.md SHA256SUMS install.sh "$@"
+            -czf "$dist/$name.tar.gz" README.md LICENSE SHA256SUMS install.sh "$@"
     )
     sha256sum "$core" | cut -d' ' -f1 > "core-$line"
 )

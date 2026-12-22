@@ -391,6 +391,7 @@ def prepare(work, args):
     require(link.startswith("rdpbroker://"), "link creation failed")
     cfg = dict(link=link, port=13987, boot=True, confirm=True, node=True)
     (client / "request").write_text(json.dumps(cfg))
+    (client / "manual").write_text(json.dumps(dict(cfg, link="", boot=False)))
     (client / "offline").write_text(
         json.dumps(dict(cfg, link=link.replace("10.88.1.1:23001", "10.88.1.1:23002")))
     )
@@ -539,12 +540,20 @@ def lifecycle(router, peer, args):
     require(saved["revision"] == snap["revision"], "old settings were not restored")
     print("PASS idempotence, port conflict and failed replacement rollback", flush=True)
     if args.prior:
+        manual = replace(router, snap, "manual")
+        require(manual["ok"] and not manual["boot"] and manual["pid"] == snap["pid"],
+                "could not disable automatic startup without a restart")
+        router.cmd("! /etc/init.d/rdp-broker enabled")
         install(router, 1)
         active = wait_client(router, "connected", "available")
         require(
-            active["pid"] != snap["pid"] and active["revision"] == saved["revision"],
+            active["pid"] != snap["pid"] and active["revision"] == manual["revision"] and not active["boot"],
             "live upgrade failed",
         )
+        router.cmd("! /etc/init.d/rdp-broker enabled && test ! -e /tmp/rdp-broker-maintenance/resume")
+        print("PASS running client resumed with autostart disabled", flush=True)
+        saved = replace(router, active, "request")
+        require(saved["ok"] and saved["boot"], "could not restore boot preference")
         act(router, "stop", saved["revision"])
         wait_client(router, "stopped")
         install(router, 2)
@@ -678,7 +687,11 @@ def scenario(work, args):
             "/etc/init.d/passwall stop >/tmp/lab-stop 2>&1;uci delete passwall.lab && uci commit passwall",
             timeout=120,
         )
+        # A removed network manager may leave its UCI configuration behind.
+        # Keep that file in place to exercise the real owned-node cleanup.
+        router.cmd("mv /etc/init.d/passwall /tmp/passwall-init")
         router.cmd("rdp-broker-core uninstall --yes >/tmp/removal 2>&1", timeout=135)
+        router.cmd("mv /tmp/passwall-init /etc/init.d/passwall")
         router.cmd(
             "test ! -e /usr/bin/rdp-broker-core && test ! -e /usr/libexec/rpcd/rdp-broker && test ! -e /etc/rdp-broker/connection.json && test -f /etc/config/passwall && ! uci show passwall|grep -q '^passwall.rdpb'"
         )

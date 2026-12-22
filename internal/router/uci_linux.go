@@ -68,7 +68,7 @@ func stagedChanges() bool {
 }
 
 func (OpenWrtPolicy) Load(ctx context.Context) (PassWallConfig, error) {
-	if !hasBinary("/etc/init.d/passwall") || !hasBinary(localUCI) {
+	if !hasBinary(localUCI) {
 		return PassWallConfig{}, errPolicy
 	}
 	if _, err := securefile.ValidateExistingSafeDir(filepath.Dir(policyPath)); err != nil {
@@ -80,6 +80,13 @@ func (OpenWrtPolicy) Load(ctx context.Context) (PassWallConfig, error) {
 	if stagedChanges() {
 		return PassWallConfig{Pending: true}, nil
 	}
+	// Removal of PassWall can leave its UCI file behind. Inspect that file
+	// for references and ownership even when its init script is gone.
+	if _, err := os.Lstat(policyPath); errors.Is(err, os.ErrNotExist) {
+		return PassWallConfig{Unavailable: true}, nil
+	} else if err != nil {
+		return PassWallConfig{}, errPolicy
+	}
 	b, err := commandOutput(ctx, "/bin/ubus", "call", "uci", "get", `{"config":"passwall"}`)
 	var config struct {
 		Values map[string]map[string]any `json:"values"`
@@ -87,7 +94,8 @@ func (OpenWrtPolicy) Load(ctx context.Context) (PassWallConfig, error) {
 	if err != nil || json.Unmarshal(b, &config) != nil || config.Values == nil {
 		return PassWallConfig{}, errPolicy
 	}
-	return PassWallConfig{Sections: config.Values, Xray: hasBinary("/usr/bin/xray"), SingBox: hasBinary("/usr/bin/sing-box")}, nil
+	return PassWallConfig{Sections: config.Values, Xray: hasBinary("/usr/bin/xray"), SingBox: hasBinary("/usr/bin/sing-box"),
+		Unavailable: !hasBinary("/etc/init.d/passwall")}, nil
 }
 
 func (p OpenWrtPolicy) Change(ctx context.Context, ch NodeChange) error {
