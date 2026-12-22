@@ -97,7 +97,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                 guard id == self.generation else { return }
                 guard error == nil, !Identity.paused else { self.fail(.permissions); return }
                 Identity.shared.removeObject(forKey: "failure")
-                Identity.shared.set(policy.revision, forKey: "activeRevision")
+                Identity.shared.set(policy.routeID, forKey: "activeRevision")
                 self.readPackets(id, session: session)
                 self.writePackets(id, session: session)
                 self.monitorPath(id)

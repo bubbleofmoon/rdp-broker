@@ -59,6 +59,9 @@ public final class MainActivity extends Activity {
     private Switch automatic;
     private PowerButton power;
     private String revision = "";
+    private String routeID = "";
+    private long refreshHours = 24;
+    private boolean subscribed;
     private boolean configuredRules;
     private boolean byRules;
 
@@ -240,7 +243,7 @@ public final class MainActivity extends Activity {
         else if (!has) message = "扫码或粘贴链接，导入后手动连接";
         else if (live == BrokerVpn.State.FAILED) message = "检查网络、服务端和链接后点按重试";
         else if (live == BrokerVpn.State.OLD) message = "手机 VPN 需要 v0.7.0 或更高的服务端";
-        else if (live == BrokerVpn.State.ONLINE && !revision.equals(BrokerVpn.activeRevision))
+        else if (live == BrokerVpn.State.ONLINE && !routeID.equals(BrokerVpn.activeRevision))
             message = "新规则将在下次连接时生效";
         else message = live.busy ? "点按断开并暂停自动恢复" : "点按连接";
         caption.setText(message);
@@ -283,6 +286,9 @@ public final class MainActivity extends Activity {
                                     endpoint.setText(display);
                                     byRules = data.optBoolean("rules");
                                     revision = data.optString("revision");
+                                    routeID = data.optString("routeID");
+                                    refreshHours = data.optLong("hours", 24);
+                                    subscribed = data.optLong("next") > 0;
                                     configuredRules = data.optBoolean("ready");
                                     styleButton(global, !byRules);
                                     styleButton(byRule, byRules);
@@ -313,7 +319,7 @@ public final class MainActivity extends Activity {
                                 () -> {
                                     if (!isDestroyed()) {
                                         endpoint.setText(display);
-                                        rulesInfo.setText("无法读取规则，连接已保护性停止");
+                                        rulesInfo.setText("无法读取已保存的规则，请检查本机存储");
                                     }
                                 });
                     }
@@ -477,11 +483,41 @@ public final class MainActivity extends Activity {
                 hours = field("刷新间隔（1–168 小时）", false);
         url.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI);
         hours.setInputType(InputType.TYPE_CLASS_NUMBER);
-        hours.setText("24");
+        hours.setText(Long.toString(refreshHours));
         content.addView(url);
         content.addView(body);
         content.addView(text("订阅刷新间隔（小时）", 14, MUTED, false));
         content.addView(hours);
+        if (subscribed) {
+            String seen = revision;
+            Button scheduleOnly =
+                    button(
+                            "仅调整现有订阅间隔",
+                            false,
+                            v -> {
+                                long interval;
+                                try {
+                                    interval = Long.parseLong(hours.getText().toString());
+                                } catch (NumberFormatException bad) {
+                                    interval = 0;
+                                }
+                                if (interval < 1 || interval > 168) {
+                                    hint("请输入 1 到 168 之间的小时数");
+                                    return;
+                                }
+                                long selected = interval;
+                                run(
+                                        () -> {
+                                            account.rules.changeInterval(selected, seen);
+                                            return "检查间隔已更新";
+                                        },
+                                        message -> {
+                                            v.setEnabled(false);
+                                            finished(message);
+                                        });
+                            });
+            content.addView(scheduleOnly);
+        }
         AlertDialog.Builder a =
                 new AlertDialog.Builder(this)
                         .setTitle("管理规则")

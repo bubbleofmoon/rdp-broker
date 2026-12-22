@@ -64,6 +64,16 @@ struct RuleEditor: View {
                             SecureField("https://…", text: $source)
                                 .keyboardType(.URL).textInputAutocapitalization(.never).autocorrectionDisabled()
                             Stepper("每 \(hours) 小时检查", value: $hours, in: 1...168)
+                            if let current, !current.source.isEmpty, source.isEmpty {
+                                Button("仅调整现有订阅间隔") {
+                                    do {
+                                        try store.changeInterval(hours, revision: current.revision)
+                                        dismiss()
+                                    } catch {
+                                        self.error = "订阅已变更，请重新打开规则管理。"
+                                    }
+                                }.disabled(hours == Int(current.hours))
+                            }
                         } else {
                             TextEditor(text: $input).font(.system(.body,design:.monospaced))
                                 .frame(minHeight:135).autocorrectionDisabled().textInputAutocapitalization(.never)

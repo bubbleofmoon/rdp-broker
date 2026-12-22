@@ -1,6 +1,7 @@
 package bridge
 
 import (
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
@@ -8,6 +9,52 @@ import (
 	"testing"
 	"time"
 )
+
+func TestIntervalChangeDoesNotRequireURLOrChangeRoutes(t *testing.T) {
+	dir := t.TempDir()
+	c := OpenRules(dir)
+	if c.ChangeInterval(12, "") == nil {
+		t.Fatal("no subscription")
+	}
+	saved := record{Revision: "previous", Text: "IP-CIDR,10.0.0.0/8,DIRECT\nFINAL,VPN", URL: "https://example.test/list?private-query", Hours: 24, Last: 100, Enabled: true}
+	if err := os.WriteFile(filepath.Join(dir, "routes.json"), []byte(encode(saved)), 0600); err != nil {
+		t.Fatal(err)
+	}
+	check := func() snapshot {
+		t.Helper()
+		raw, err := c.Snapshot()
+		var s snapshot
+		if err != nil || strings.Contains(raw, "private-query") || json.Unmarshal([]byte(raw), &s) != nil {
+			t.Fatal("unsafe or broken snapshot")
+		}
+		return s
+	}
+	prev := check()
+	for _, hours := range []int64{-1, 0, 169} {
+		if err := c.ChangeInterval(hours, prev.Revision); err == nil {
+			t.Fatal("invalid interval")
+		}
+	}
+	err := c.refresh(true, time.Now, func(string) (string, error) {
+		if err := OpenRules(dir).ChangeInterval(12, prev.Revision); err != nil {
+			t.Fatal(err)
+		}
+		return "IP-CIDR,192.168.0.0/16,DIRECT", nil
+	})
+	if !errors.Is(err, errStale) || !errors.Is(c.ChangeInterval(48, prev.Revision), errStale) {
+		t.Fatal("stale update committed")
+	}
+	next := check()
+	if next.RouteID == "" || prev.RouteID != next.RouteID || !next.Rules || next.Hours != 12 || next.Next != 100+12*3600 || next.Revision == prev.Revision {
+		t.Fatal("schedule update failed")
+	}
+	if err := c.SelectRules(false); err != nil {
+		t.Fatal(err)
+	}
+	if check().RouteID == next.RouteID {
+		t.Fatal("global and split routes must be distinct")
+	}
+}
 
 func TestSubscriptionRejectsReservedAddressesBeforeDownload(t *testing.T) {
 	for _, host := range []string{"[::ffff:127.0.0.1]", "[64:ff9b::c0a8:1]", "198.18.0.1", "100.64.1.1", "192.0.2.1", "[2001:db8::1]", "[fc00::1]", "0.0.0.1", "127.0.0.1"} {

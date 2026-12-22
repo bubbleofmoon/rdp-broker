@@ -18,6 +18,33 @@ import (
 	"github.com/bubbleofmoon/rdp-broker/internal/server"
 )
 
+// The emulator can reach only the authenticated broker endpoint on host
+// loopback. Both echo addresses exist exclusively in the private namespace.
+func join(listener net.Listener, network, address string) {
+	for {
+		src, err := listener.Accept()
+		if err != nil {
+			return
+		}
+		go func() {
+			defer src.Close()
+			dst, err := net.DialTimeout(network, address, 3*time.Second)
+			if err != nil {
+				return
+			}
+			defer dst.Close()
+			limit := time.Now().Add(5 * time.Minute)
+			_ = dst.SetDeadline(limit)
+			_ = src.SetDeadline(limit)
+			go func() {
+				_, _ = io.Copy(dst, src)
+				_ = dst.Close()
+			}()
+			_, _ = io.Copy(src, dst)
+		}()
+	}
+}
+
 func echo(addr string) {
 	tcp, err := net.Listen("tcp", addr)
 	if err != nil {
@@ -48,8 +75,25 @@ func echo(addr string) {
 	}()
 }
 func main() {
-	if os.Getenv("GITHUB_ACTIONS") != "true" || len(os.Args) != 2 {
+	if os.Getenv("GITHUB_ACTIONS") != "true" || len(os.Args) != 3 {
 		panic("for disposable CI only")
+	}
+	socket := filepath.Join(os.Args[1], "peer.sock")
+	if os.Args[2] == "host" {
+		listener, err := net.Listen("tcp4", "127.0.0.1:26899")
+		if err != nil {
+			panic(err)
+		}
+		defer listener.Close()
+		join(listener, "unix", socket)
+		return
+	}
+	if os.Args[2] != "isolated" {
+		panic("unexpected fixture role")
+	}
+	interfaces, err := net.Interfaces()
+	if err != nil || len(interfaces) != 1 || interfaces[0].Flags&net.FlagLoopback == 0 {
+		panic("an isolated network is required for the emulator fixture")
 	}
 	echo("198.18.0.88:18899")
 	echo("[2001:db8:5::88]:18899")
@@ -63,7 +107,13 @@ func main() {
 		panic(err)
 	}
 	defer s.Close()
-	link, err := s.BuildConnectionLink("10.0.2.2")
+	listener, err := net.Listen("unix", socket)
+	if err != nil {
+		panic(err)
+	}
+	defer listener.Close()
+	go join(listener, "tcp4", s.Addr().String())
+	link, err := s.BuildConnectionLink("10.0.2.2:26899")
 	if err != nil {
 		panic(err)
 	}

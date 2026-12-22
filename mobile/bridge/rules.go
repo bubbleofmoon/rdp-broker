@@ -3,7 +3,9 @@ package bridge
 import (
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"crypto/tls"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"io"
@@ -55,6 +57,7 @@ type record struct {
 }
 type snapshot struct {
 	Revision string        `json:"revision"`
+	RouteID  string        `json:"routeID"`
 	Rules    bool          `json:"rules"`
 	Ready    bool          `json:"ready"`
 	Hours    int64         `json:"hours"`
@@ -181,6 +184,10 @@ func (r *Rules) Snapshot() (string, error) {
 	} else if d.Enabled {
 		return "", errSettings
 	}
+	// Schedule edits and failed refreshes change Revision without changing
+	// any routes. Only a changed route set needs a reconnect prompt.
+	digest := sha256.Sum256([]byte(strings.Join(v.Routes, "\n")))
+	v.RouteID = hex.EncodeToString(digest[:])
 	return encode(v), nil
 }
 
@@ -287,6 +294,26 @@ func (r *Rules) SelectRules(enable bool) error {
 	})
 	return err
 }
+
+// ChangeInterval updates the displayed subscription without disclosing
+// its URL or allowing a stale dialog to edit a replacement subscription.
+func (r *Rules) ChangeInterval(hours int64, revision string) error {
+	if hours < 1 || hours > 168 || revision == "" {
+		return errSource
+	}
+	_, err := r.withRecord(func(d *record) error {
+		if d.Revision != revision {
+			return errStale
+		}
+		if d.URL == "" {
+			return errSource
+		}
+		d.Hours = hours
+		return nil
+	})
+	return err
+}
+
 func (r *Rules) Forget() error {
 	r.CancelPreview()
 	_, err := r.withRecord(func(d *record) error {

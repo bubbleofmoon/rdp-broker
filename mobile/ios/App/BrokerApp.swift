@@ -64,7 +64,7 @@ final class Dashboard: ObservableObject {
     var caption: String {
         if status == .connected {
             let applied = Identity.shared.string(forKey: "activeRevision") ?? ""
-            if applied != (routing?.revision ?? "") { return "规则已更新，下次连接生效" }
+            if applied != (routing?.routeID ?? "") { return "规则已更新，下次连接生效" }
             return "TCP + UDP  ·  点按断开"
         }
         if status == .connecting || status == .reasserting { return "点按取消并暂停自动恢复" }

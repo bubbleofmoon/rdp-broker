@@ -47,6 +47,10 @@ static inline BOOL RBSelect(BridgeRules *r, BOOL on) {
     NSError *e = nil;
     return [r selectRules:on error:&e] && e == nil;
 }
+static inline BOOL RBInterval(BridgeRules *r, int64_t hours, NSString *revision) {
+    NSError *e = nil;
+    return [r changeInterval:hours revision:revision error:&e] && e == nil;
+}
 static inline BOOL RBForget(BridgeRules *r) {
     NSError *e = nil;
     return [r forget:&e] && e == nil;

@@ -10,12 +10,9 @@ on:
 permissions:
   contents: read
 
-concurrency:
-  group: mobile-${{ github.ref }}
-  cancel-in-progress: false
-
 jobs:
   network:
+    concurrency: mobile-network-${{ github.ref }}
     runs-on: ubuntu-24.04
     timeout-minutes: 18
     steps:
@@ -37,6 +34,7 @@ jobs:
           go test -run '^$' -bench BenchmarkIndex -benchtime=150ms -benchmem ./policy
           git diff --exit-code -- go.mod go.sum
   android:
+    concurrency: mobile-android-${{ github.ref }}
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
@@ -61,6 +59,7 @@ jobs:
           RUNNER_ENVIRONMENT: ${{ runner.environment }}
         run: bash mobile/scripts/emulator.sh
   ios:
+    concurrency: mobile-ios-${{ github.ref }}
     runs-on: macos-15
     timeout-minutes: 40
     steps:

@@ -24,17 +24,20 @@ cleanup() {
     set +e
     if [ -n "${avdpid:-}" ]; then kill "$avdpid" 2>/dev/null; fi
     if [ -n "${peerpid:-}" ]; then kill "$peerpid" 2>/dev/null; fi
-    if [ -n "${have4:-}" ]; then sudo ip addr del 198.18.0.88/32 dev lo; fi
-    if [ -n "${have6:-}" ]; then sudo ip -6 addr del 2001:db8:5::88/128 dev lo; fi
-    rm -f "$work/emulator.link"
+    if [ -n "${hostpid:-}" ]; then kill "$hostpid" 2>/dev/null; fi
+    rm -f "$work/emulator.link" "$work/peer.sock"
 }
 trap cleanup EXIT
-sudo ip addr add 198.18.0.88/32 dev lo
-have4=1
-sudo ip -6 addr add 2001:db8:5::88/128 dev lo
-have6=1
-"$work/peer" "$work" &
+sudo -n unshare --net sh -ec '
+  ip link set lo up
+  ip addr add 198.18.0.88/32 dev lo
+  ip -6 addr add 2001:db8:5::88/128 dev lo
+  export GITHUB_ACTIONS=true
+  exec setpriv --reuid="$2" --regid="$3" --clear-groups "$1/peer" "$1" isolated
+' sh "$work" "$(id -u)" "$(id -g)" &
 peerpid=$!
+"$work/peer" "$work" host &
+hostpid=$!
 emulator -avd BrokerLab -port 5580 -no-window -gpu swiftshader_indirect -no-snapshot \
   -no-audio -no-boot-anim -camera-back none -camera-front none -cores 2 -memory 2560 \
   >"$work/emulator.log" 2>&1 &
@@ -51,6 +54,7 @@ adb shell wm dismiss-keyguard
 adb install -t build/rdp-broker-android-debug.apk
 adb install -t android/app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk
 test -s "$work/emulator.link"
+kill -0 "$peerpid" "$hostpid"
 adb shell -T run-as "$app" sh -c "'mkdir -p files && cat > files/emulator.link'" <"$work/emulator.link"
 adb shell run-as "$app" test -s files/emulator.link
 adb logcat -c

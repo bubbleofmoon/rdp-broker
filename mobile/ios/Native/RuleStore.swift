@@ -7,7 +7,7 @@ struct ListReport: Decodable {
 }
 
 struct RouteState: Decodable {
-    let revision, source, error: String
+    let revision, routeID, source, error: String
     let ready, rules: Bool
     let hours, last, next: Int64
     let routes: [String]?
@@ -56,6 +56,9 @@ final class RuleStore: @unchecked Sendable {
     func query(_ name: String) throws -> RuleHit { try decode(RBQuery(engine, name)) }
     func apply(_ token: String) throws { guard RBSave(engine, token) else { throw ProfileIssue.busy } }
     func select(_ enabled: Bool) throws { guard RBSelect(engine, enabled) else { throw ProfileIssue.access } }
+    func changeInterval(_ hours: Int, revision: String) throws {
+        guard RBInterval(engine, Int64(hours), revision) else { throw ProfileIssue.busy }
+    }
     func forget() throws { guard RBForget(engine) else { throw ProfileIssue.access } }
     func cancel() { engine.cancelPreview() }
     func refresh(force: Bool = false) -> Bool { RBRefresh(engine, force) }
