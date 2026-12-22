@@ -14,6 +14,8 @@ import android.os.SystemClock;
 
 import androidx.test.ext.junit.runners.AndroidJUnit4;
 import androidx.test.platform.app.InstrumentationRegistry;
+import androidx.test.runner.lifecycle.ActivityLifecycleMonitorRegistry;
+import androidx.test.runner.lifecycle.Stage;
 import androidx.test.uiautomator.By;
 import androidx.test.uiautomator.UiDevice;
 import androidx.test.uiautomator.UiObject2;
@@ -33,9 +35,28 @@ import java.net.Socket;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.util.Arrays;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 @RunWith(AndroidJUnit4.class)
 public class VpnFlowTest {
+    private void waitForDashboard(Instrumentation runner, Stage expected) {
+        AtomicBoolean observed = new AtomicBoolean();
+        long deadline = SystemClock.elapsedRealtime() + 10000;
+        while (SystemClock.elapsedRealtime() < deadline) {
+            runner.runOnMainSync(
+                    () -> {
+                        for (android.app.Activity view :
+                                ActivityLifecycleMonitorRegistry.getInstance()
+                                        .getActivitiesInStage(expected)) {
+                            if (view instanceof MainActivity) observed.set(true);
+                        }
+                    });
+            if (observed.get()) return;
+            SystemClock.sleep(100);
+        }
+        fail("dashboard never reached " + expected);
+    }
+
     private void waitFor(BrokerVpn.State state) {
         long until = SystemClock.elapsedRealtime() + 30000;
         while (BrokerVpn.status != state && SystemClock.elapsedRealtime() < until)
@@ -181,22 +202,21 @@ public class VpnFlowTest {
             assertTrue(props.getDnsServers().contains(InetAddress.getByName("1.1.1.1")));
             transfer("198.18.0.88");
             transfer("2001:db8:5::88");
-            assertTrue(device.pressHome());
-            assertTrue(
-                    "launcher did not reach foreground",
-                    device.wait(Until.hasObject(By.pkg(device.getLauncherPackageName())), 10000));
+            waitForDashboard(runner, Stage.RESUMED);
+            device.executeShellCommand(
+                    "am start -W -a android.intent.action.MAIN -c android.intent.category.HOME");
+            waitForDashboard(runner, Stage.STOPPED);
             transfer("198.18.0.88");
             assertEquals(
                     "VPN stopped while backgrounded", BrokerVpn.State.ONLINE, BrokerVpn.status);
             // Relaunch from the test driver, as a user tapping the icon would.
             // The background application itself may not open an activity.
-            String opened =
-                    device.executeShellCommand(
-                            "am start -W -a android.intent.action.MAIN "
-                                    + "-c android.intent.category.LAUNCHER -n "
-                                    + context.getPackageName()
-                                    + "/.MainActivity");
-            assertTrue("launcher could not reopen the app", opened.contains("Status: ok"));
+            device.executeShellCommand(
+                    "am start -W -a android.intent.action.MAIN "
+                            + "-c android.intent.category.LAUNCHER -n "
+                            + context.getPackageName()
+                            + "/.MainActivity");
+            waitForDashboard(runner, Stage.RESUMED);
             assertTrue(
                     "app did not become visible",
                     device.wait(Until.hasObject(By.pkg(context.getPackageName())), 10000));
