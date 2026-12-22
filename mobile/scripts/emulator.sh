@@ -13,7 +13,10 @@ export ANDROID_AVD_HOME="$work/avds"
 mkdir "$ANDROID_AVD_HOME"
 image="system-images;android-35;google_apis;x86_64"
 test -e /dev/kvm
-if [ ! -w /dev/kvm ]; then sudo setfacl -m "u:$(id -un):rw" /dev/kvm; fi
+if [ ! -w /dev/kvm ]; then
+    sudo chgrp "$(id -gn)" /dev/kvm
+    sudo chmod g+rw /dev/kvm
+fi
 sdkmanager --install emulator "$image" </dev/null
 echo no | avdmanager create avd --name BrokerLab --package "$image" --device pixel_6
 go build -trimpath -o "$work/peer" scripts/phone_peer.go
@@ -42,12 +45,13 @@ for i in {1..140};do
     sleep 2
 done
 adb shell getprop sys.boot_completed | grep -q 1
-adb shell getprop ro.kernel.qemu | grep -q 1
+adb shell getprop ro.boot.qemu | grep -q 1
 adb shell input keyevent KEYCODE_WAKEUP
 adb shell wm dismiss-keyguard
 adb install -t build/rdp-broker-android-debug.apk
 adb install -t android/app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk
 test -s "$work/emulator.link"
 adb shell -T run-as "$app" sh -c "'mkdir -p files && cat > files/emulator.link'" <"$work/emulator.link"
+adb shell run-as "$app" test -s files/emulator.link
 timeout 150 adb shell am instrument -w -r "$app.test/androidx.test.runner.AndroidJUnitRunner" |tee "$work/result"
 grep -Eq 'OK \(1 test\)' "$work/result"

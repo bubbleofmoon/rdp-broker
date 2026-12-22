@@ -9,7 +9,8 @@ go install tool
 case "${1:-}" in
  android)
   gomobile bind -target=android/arm64,android/amd64 -androidapi 29 -trimpath \
-    -ldflags="-s -w" -javapkg io.rdpbroker -o build/bridge.aar ./bridge
+    -ldflags="-s -w -extldflags=-Wl,-z,max-page-size=16384" \
+    -javapkg io.rdpbroker -o build/bridge.aar ./bridge
   test -s build/bridge.aar
   ;;
  ios)

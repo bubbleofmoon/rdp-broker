@@ -161,7 +161,6 @@ public final class BrokerVpn extends VpnService {
         if (!started.compareAndSet(false, true)) return keepAliveFlag();
         if (START.equals(action)) account.pause(false);
         try {
-            publish(State.CONNECTING);
             if (!account.hasLink() || prepare(this) != null) {
                 end(State.REVOKED, true);
                 return START_NOT_STICKY;
@@ -170,6 +169,7 @@ public final class BrokerVpn extends VpnService {
                 end(State.PAUSED, true);
                 return START_NOT_STICKY;
             }
+            publish(State.CONNECTING);
             NetworkRequest req =
                     new NetworkRequest.Builder()
                             .addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
