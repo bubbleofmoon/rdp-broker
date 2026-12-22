@@ -1254,6 +1254,27 @@ func TestTunnelPoolCloseZeroGoroutineLeaks(t *testing.T) {
 	}
 }
 
+func TestPlatformSocketRefusalDoesNotRedial(t *testing.T) {
+	refused := errors.New("platform socket policy declined")
+	var calls atomic.Int32
+	ctx, cancel := context.WithTimeout(t.Context(), 4*time.Second)
+	defer cancel()
+	tun := NewTunnel(TunnelOptions{
+		ServerAddr: "127.0.0.1:1", PSK: []byte("platform-socket-fixture"), Insecure: true,
+		DialTCP: func(ctx context.Context, address string) (net.Conn, error) {
+			calls.Add(1)
+			if _, ok := ctx.Deadline(); !ok || address != "127.0.0.1:1" {
+				t.Error("missing target or deadline")
+			}
+			return nil, refused
+		},
+	})
+	defer tun.Close()
+	if err := tun.CheckDatagrams(ctx); !errors.Is(err, refused) || calls.Load() != 1 {
+		t.Fatalf("platform dial was not authoritative, calls=%d err=%v", calls.Load(), err)
+	}
+}
+
 func TestDatagramCapabilityTracksLiveSession(t *testing.T) {
 	for _, flags := range []uint32{0, 1, 2, 0x800001} {
 		t.Run(fmt.Sprintf("flags-%x", flags), func(t *testing.T) {

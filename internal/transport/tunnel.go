@@ -57,6 +57,9 @@ func clampPositiveSubTick(d time.Duration) time.Duration {
 // DialControlOptions configures a control-channel TCP dial and RDP-shaped
 // handshake (X.224 -> uTLS + cert pin -> knock + SessionGrant).
 type DialControlOptions struct {
+	// DialTCP lets platform VPN services bind the outer socket before
+	// connecting. A rejected socket must never fall back to the default route.
+	DialTCP      func(context.Context, string) (net.Conn, error)
 	ServerAddr   string
 	PSK          []byte
 	SNI          string
@@ -102,7 +105,15 @@ func DialControl(ctx context.Context, opts DialControlOptions) (DialControlResul
 	}
 
 	dialStart := now()
-	rawTCP, err := (&net.Dialer{Timeout: dialTimeout}).DialContext(ctx, "tcp", opts.ServerAddr)
+	var rawTCP net.Conn
+	var err error
+	if opts.DialTCP != nil {
+		dialCtx, cancel := context.WithTimeout(ctx, dialTimeout)
+		rawTCP, err = opts.DialTCP(dialCtx, opts.ServerAddr)
+		cancel()
+	} else {
+		rawTCP, err = (&net.Dialer{Timeout: dialTimeout}).DialContext(ctx, "tcp", opts.ServerAddr)
+	}
 	dialDur := now().Sub(dialStart)
 	if err != nil {
 		if dialDur < 0 {
@@ -155,6 +166,7 @@ func DialControl(ctx context.Context, opts DialControlOptions) (DialControlResul
 
 // TunnelOptions configures a stateful control-channel Tunnel.
 type TunnelOptions struct {
+	DialTCP        func(context.Context, string) (net.Conn, error)
 	ServerAddr     string
 	PSK            []byte
 	SNI            string
@@ -632,6 +644,7 @@ func (t *Tunnel) dialDefault(ctx context.Context) (*ClientSession, proto.ErrorCa
 	}
 	t.slog.Debug("dialing control channel", "server_addr", t.opts.ServerAddr)
 	res, cat, err := DialControl(ctx, DialControlOptions{
+		DialTCP:      t.opts.DialTCP,
 		ServerAddr:   t.opts.ServerAddr,
 		PSK:          t.opts.PSK,
 		SNI:          t.opts.SNI,

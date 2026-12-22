@@ -1,0 +1,64 @@
+name: Mobile VPN
+on:
+  push:
+    branches: [codex/mobile-vpn]
+  pull_request:
+    paths:
+      - mobile/**
+      - .github/workflows/mobile.yml
+
+permissions:
+  contents: read
+
+concurrency:
+  group: mobile-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  network:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 18
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: mobile/go.mod
+          cache-dependency-path: mobile/go.sum
+      - name: Check the native dialer and dual-stack packet delivery
+        run: |
+          go test -race -count=1 ./internal/transport
+          cd mobile
+          go mod verify
+          go vet ./...
+          go test -race -count=1 ./...
+          sh scripts/packet-lab.sh
+          go test -run '^$' -bench BenchmarkIndex -benchtime=150ms -benchmem ./policy
+          git diff --exit-code -- go.mod go.sum
+  android:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: mobile/go.mod
+          cache-dependency-path: mobile/go.sum
+      - name: Build Android library for arm64 and x86_64
+        run: sh mobile/scripts/bind.sh android
+  ios:
+    runs-on: macos-15
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: mobile/go.mod
+          cache-dependency-path: mobile/go.sum
+      - name: Build device and simulator framework
+        run: sh mobile/scripts/bind.sh ios
