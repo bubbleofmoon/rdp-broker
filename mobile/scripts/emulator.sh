@@ -53,6 +53,10 @@ adb shell input keyevent KEYCODE_WAKEUP
 adb shell wm dismiss-keyguard
 adb install -t build/rdp-broker-android-debug.apk
 adb install -t android/app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk
+# A separate notification permission sheet may cover the dashboard after
+# VPN consent. Fix that one unrelated runtime permission on the disposable
+# API 35 test image. The test still denies and accepts the actual VPN prompt.
+adb shell pm grant "$app" android.permission.POST_NOTIFICATIONS
 test -s "$work/emulator.link"
 kill -0 "$peerpid" "$hostpid"
 adb shell -T run-as "$app" sh -c "'mkdir -p files && cat > files/emulator.link'" <"$work/emulator.link"

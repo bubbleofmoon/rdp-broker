@@ -54,7 +54,13 @@ public class VpnFlowTest {
             if (observed.get()) return;
             SystemClock.sleep(100);
         }
-        fail("dashboard never reached " + expected);
+        fail(
+                "dashboard never reached "
+                        + expected
+                        + "; foreground package "
+                        + UiDevice.getInstance(runner).getCurrentPackageName()
+                        + "; connection "
+                        + BrokerVpn.status);
     }
 
     private void waitFor(BrokerVpn.State state) {
@@ -177,14 +183,10 @@ public class VpnFlowTest {
                 assertNotNull("expected system approval button", ok);
                 ok.click();
             }
-            UiObject2 notification =
-                    device.wait(
-                            Until.findObject(
-                                    By.res(
-                                            "com.android.permissioncontroller",
-                                            "permission_allow_button")),
-                            3500);
-            if (notification != null) notification.click();
+            assertEquals(
+                    "notification permission fixture",
+                    android.content.pm.PackageManager.PERMISSION_GRANTED,
+                    context.checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS));
             waitFor(BrokerVpn.State.ONLINE);
             ConnectivityManager cm = context.getSystemService(ConnectivityManager.class);
             Network n = cm.getActiveNetwork();
