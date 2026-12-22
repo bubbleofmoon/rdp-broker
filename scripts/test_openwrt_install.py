@@ -134,6 +134,21 @@ class RouterInstall(unittest.TestCase):
         self.manifest(["install.sh", core.name, second.name])
         self.install(False)
 
+    def test_upgrade_before_first_setup_consumes_marker(self):
+        # A machine can be upgraded before the operator pastes a link.
+        # Record the native handoff on a copy without touching /etc.
+        init = (INSTALLER.parent / "rdp-broker/files/rdp-broker.init").read_text()
+        init = init.replace("/usr/bin/rdp-broker-core", "rdp-broker-core")
+        init = init.replace("/etc/rdp-broker/connection.json", "connection.json")
+        self.tool("rdp-broker-core", 'echo "$1" >> "$RECORD"; exit 1')
+        result = subprocess.run(
+            ["/bin/sh"], input=init + "\nstart_service\n", cwd=self.root, timeout=5, text=True,
+            env={"PKG_UPGRADE": "1", "PATH": str(self.tools), "RECORD": str(self.record)},
+        )
+        self.assertEqual(result.returncode, 0)
+        self.assertTrue(self.record.exists(), "upgrade marker left behind on an unconfigured router")
+        self.assertEqual(self.record.read_text().splitlines(), ["resume-upgrade"])
+
 
 if __name__ == "__main__":
     unittest.main()
