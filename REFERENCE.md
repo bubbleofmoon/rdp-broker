@@ -10,7 +10,7 @@ The default listener is `127.0.0.1:1080` and supports SOCKS5 CONNECT and, with a
 
 ## OpenWrt router client
 
-The [OpenWrt development packages](contrib/openwrt/README.md) are separate from desktop installers. Use the matching x86_64 package pair for 24.10 or 25.12. Select devices and routing policy in PassWall. Existing v0.6.4 servers still support TCP. Application UDP requires upgrading both the router and server.
+The [OpenWrt bundles](contrib/openwrt/README.md) include a router client and its LuCI page. Use the x86_64 IPK bundle for OpenWrt 24.10 or Kwrt 25.12-SNAPSHOT with opkg, and the APK bundle for OpenWrt 25.12 with apk. Select devices and routing policy in PassWall. Existing v0.6.4 servers still support TCP. Application UDP requires upgrading both the router and server.
 
 ## Dashboard
 

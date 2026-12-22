@@ -907,6 +907,7 @@ func TestClientCLIUpdateFlag(t *testing.T) {
 	t.Run("bare_update_uses_empty_socks_for_direct_fallback", func(t *testing.T) {
 		gotSOCKS := "sentinel"
 		deps := clientRunnerDeps{
+			updateService: noUpdateService,
 			runUpdater: func(ctx context.Context, opts updater.Options, stdout io.Writer, restartHint string) error {
 				gotSOCKS = opts.SOCKSAddr
 				return nil
@@ -948,6 +949,7 @@ func TestClientCLIUpdateFlag(t *testing.T) {
 
 	t.Run("returns_nonzero_on_update_error", func(t *testing.T) {
 		deps := clientRunnerDeps{
+			updateService: noUpdateService,
 			runUpdater: func(ctx context.Context, opts updater.Options, stdout io.Writer, restartHint string) error {
 				return errors.New("checksum mismatch")
 			},

@@ -19,7 +19,8 @@ import (
 // WithUpdateRoute chooses once for the entire manual update, including the
 // release check, confirmation and verifier. Never guess a listener from the
 // configured port, and never retry a failed client route on another network.
-func WithUpdateRoute(ctx context.Context, explicit string, update func(string) error) error {
+// A nil service lookup uses the platform registration.
+func WithUpdateRoute(ctx context.Context, explicit string, lookup func() (adminapi.RuntimeState, error), update func(string) error) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -39,7 +40,10 @@ func WithUpdateRoute(ctx context.Context, explicit string, update func(string) e
 		}
 		return viaClient(addr)
 	}
-	st, err := serviceStateForUpdate()
+	if lookup == nil {
+		lookup = serviceStateForUpdate
+	}
+	st, err := lookup()
 	if errors.Is(err, adminapi.ErrNoRuntimeState) {
 		path, pathErr := adminapi.DefaultStatePath(adminapi.ClientStateFile)
 		if pathErr != nil {

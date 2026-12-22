@@ -31,13 +31,14 @@ import (
 )
 
 type clientRunnerDeps struct {
-	settings     *tui.SetupSession
-	unified      bool
-	importedLink string
-	runTUI       func(context.Context, tui.Client, tui.Options) error
-	runUpdater   func(context.Context, updater.Options, io.Writer, string) error
-	newAutostart func() *autostart.Manager
-	listenTCP    func(network, address string) (net.Listener, error)
+	updateService func() (adminapi.RuntimeState, error)
+	settings      *tui.SetupSession
+	unified       bool
+	importedLink  string
+	runTUI        func(context.Context, tui.Client, tui.Options) error
+	runUpdater    func(context.Context, updater.Options, io.Writer, string) error
+	newAutostart  func() *autostart.Manager
+	listenTCP     func(network, address string) (net.Listener, error)
 }
 
 func (d clientRunnerDeps) tuiRunner() func(context.Context, tui.Client, tui.Options) error {
@@ -596,7 +597,7 @@ func runClientUpdate(opts clientCLIOptions, stdout, stderr io.Writer, sigCh <-ch
 	if deps.unified {
 		role = updater.RoleBroker
 	}
-	err := WithUpdateRoute(ctx, opts.UpdateSOCKSAddr, func(addr string) error {
+	err := WithUpdateRoute(ctx, opts.UpdateSOCKSAddr, deps.updateService, func(addr string) error {
 		if addr != "" {
 			fmt.Fprintln(stdout, "Using the local client connection for this update.")
 		}

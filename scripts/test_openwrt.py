@@ -341,15 +341,26 @@ def act(vm, action, revision):
     require('"ok":true' in status, action + " failed")
 
 
+def wait_listener(vm, port):
+    # TCG can spend several seconds loading a new guest binary. Waiting
+    # on the actual listening socket also catches an early process exit.
+    vm.cmd(
+        'for i in $(seq 1 20); do kill -0 "$(cat /tmp/fixture-pid)" 2>/dev/null || exit 1; '
+        f"netstat -lnt | grep -q ':{port} ' && exit 0; sleep 1; done; exit 1",
+        timeout=38,
+    )
+
+
 def launch_server(vm, executable):
     vm.cmd(
         "umask 077; mkdir -p /tmp/origin; cd /tmp/origin;cp /mnt/origin/* .;chmod 600 key *.pem;chmod 755 "
         + executable
         + "; ./"
         + executable
-        + " server -listen 10.88.1.1:23001 -psk-file key -tui=off -no-update-check -replay-file= -fallback= -allow-private >/tmp/server-log 2>&1 </dev/null & echo $! >/tmp/server-pid; sleep 1; netstat -lnt|grep -q 23001",
+        + " server -listen 10.88.1.1:23001 -psk-file key -tui=off -no-update-check -replay-file= -fallback= -allow-private >/tmp/server-log 2>&1 </dev/null & echo $! >/tmp/fixture-pid",
         sensitive=True,
     )
+    wait_listener(vm, 23001)
 
 
 def prepare(work, args):
@@ -489,7 +500,10 @@ def lifecycle(router, peer, args):
     require(snap["passwall"]["managed"], "missing managed node")
     print("PASS local node with", snap["passwall"]["engine"], flush=True)
     if args.legacy:
-        peer.cmd('kill -TERM "$(cat /tmp/server-pid)";sleep 2')
+        peer.cmd(
+            'pid="$(cat /tmp/fixture-pid)"; kill -TERM "$pid" || exit 1; '
+            'for i in $(seq 1 20); do kill -0 "$pid" 2>/dev/null || exit 0; sleep 1; done; exit 1'
+        )
         launch_server(peer, "server")
         snap = wait_client(router, "connected", "available")
         print("PASS v0.6.4 capability and connection recovery", flush=True)
@@ -508,8 +522,9 @@ def lifecycle(router, peer, args):
         "default was changed",
     )
     router.cmd(
-        "/mnt/check hold </dev/null >/dev/null 2>&1 & sleep 1; netstat -lnt | grep -q 13986"
+        "/mnt/check hold </dev/null >/dev/null 2>&1 & echo $! >/tmp/fixture-pid"
     )
+    wait_listener(router, 13986)
     result = replace(router, saved, "conflict")
     require(
         result.get("error") == "port_in_use" and status(router)["pid"] == saved["pid"],
@@ -621,8 +636,9 @@ def scenario(work, args):
                 timeout=65,
             )
         peer.cmd(
-            "ip addr add 198.19.0.80/32 dev lo; /mnt/check echo >/tmp/echo-log 2>&1 </dev/null & sleep 1;netstat -lnt|grep -q 8080"
+            "ip addr add 198.19.0.80/32 dev lo; /mnt/check echo >/tmp/echo-log 2>&1 </dev/null & echo $! >/tmp/fixture-pid"
         )
+        wait_listener(peer, 8080)
         launch_server(peer, "legacy" if args.legacy else "server")
         check_path(a, "A baseline", "10.88.1.2")
         check_path(b, "B baseline", "10.88.1.2")

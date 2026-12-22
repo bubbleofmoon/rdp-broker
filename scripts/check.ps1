@@ -284,6 +284,10 @@ $shFiles = @()
 if (Test-Path $installContribDir) {
     $shFiles += Get-ChildItem -Path $installContribDir -Filter "*.sh"
 }
+$shFiles += Get-ChildItem -LiteralPath (Join-Path $repoRoot "contrib\openwrt") -Filter "*.sh"
+$shFiles += Get-ChildItem -LiteralPath $PSScriptRoot -Filter "*openwrt.sh"
+$shFiles += Get-Item -LiteralPath (Join-Path $repoRoot "contrib\openwrt\rdp-broker\files\rdp-broker.init")
+$shFiles += Get-Item -LiteralPath (Join-Path $repoRoot "contrib\openwrt\rdp-broker\files\luci\rpcd")
 $preCommitHook = Join-Path $repoRoot ".githooks\pre-commit"
 if (Test-Path $preCommitHook) {
     $shFiles += Get-Item -Path $preCommitHook

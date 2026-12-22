@@ -1,0 +1,58 @@
+#!/bin/sh
+# Assemble the two reproducible-input package sets for the signed manifest.
+# SDK signing keys are per build and confined to this temporary directory.
+set -eu
+if [ "$#" != 2 ]; then
+    echo 'Usage: sh scripts/release_openwrt.sh vMAJOR.MINOR.PATCH DIST' >&2
+    exit 2
+fi
+tag="$1"
+case "$tag" in v[0-9]*) ;; *) exit 2 ;; esac
+version="${tag#v}"
+case "$version" in *[!0-9.]*) exit 2 ;; esac
+printf '%s\n' "$version" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$' || exit 2
+src="$(CDPATH='' cd "$(dirname "$0")/.." && pwd -P)"
+mkdir -p "$2"
+dist="$(CDPATH='' cd "$2" && pwd -P)"
+epoch="$(git -C "$src" log -1 --format=%ct)"
+commit="$(git -C "$src" rev-parse --short=12 HEAD)"
+umask 077
+work="$(mktemp -d "${TMPDIR:-/tmp}/broker-openwrt.XXXXXXXX")"
+trap 'rm -rf -- "$work"' EXIT
+cd "$work"
+# The SDK checks the process umask. Its enclosing directory stays private.
+umask 022
+
+build() (
+    line="$1" release="$2" toolchain="$3" format="$4" digest="$5"
+    file="openwrt-sdk-$release-x86-64_gcc-${toolchain}_musl.Linux-x86_64.tar.zst"
+    url="https://downloads.openwrt.org/releases/$release/targets/x86/64/$file"
+    curl -fsSL --proto '=https' --retry 4 --max-time 900 "$url" -o "$file"
+    printf '%s  %s\n' "$digest" "$file" | sha256sum -c -
+    sdk="$work/sdk-$line"
+    mkdir "$sdk"
+    tar --zstd --strip-components=1 -xf "$file" -C "$sdk"
+    name="rdp-broker-openwrt-$line-x86_64-$format"
+    BROKER_VERSION="$version" BROKER_RELEASE=1 sh "$src/scripts/build_openwrt.sh" "$sdk" "$work/$name"
+    core="$sdk/package/rdp-broker/files/rdp-broker-core"
+    "$core" version | grep -F "rdp-broker-core $tag (commit $commit, built "
+    # Package and archive only known filenames. Never copy anything from the
+    # SDK key directory or include extra files from another build.
+    (
+        cd "$name"
+        case "$format" in
+            ipk) set -- "rdp-broker-core_${version}-r1_x86_64.ipk" "luci-app-rdp-broker_${version}-r1_all.ipk" ;;
+            apk) set -- "rdp-broker-core-$version-r1.apk" "luci-app-rdp-broker-$version-r1.apk" packages.adb rdp-broker-dev.pem ;;
+        esac
+        sha256sum install.sh "$@" | cmp - SHA256SUMS
+        sha256sum -c SHA256SUMS
+        cp "$src/contrib/openwrt/README.md" README.md
+        tar --mtime="@$epoch" --owner=0 --group=0 --numeric-owner \
+            -czf "$dist/$name.tar.gz" README.md SHA256SUMS install.sh "$@"
+    )
+    sha256sum "$core" | cut -d' ' -f1 > "core-$line"
+)
+
+build 24.10 24.10.8 13.3.0 ipk ac4a0405d2eea821b06f93c14ba13ffa90ad0457648903df7dde02570027ab21
+build 25.12 25.12.7 14.3.0 apk 361302a2b1b006e4391155ad604f14f394f6e2d7ce6e196a959c786158e5dde7
+cmp core-24.10 core-25.12

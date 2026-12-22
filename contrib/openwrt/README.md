@@ -1,15 +1,34 @@
 # RDP Broker for OpenWrt
 
-This is a local development build for **x86_64**. The router runs a single client. Its LuCI page saves one private connection and can register one local node. PassWall chooses devices, DNS behavior and destinations. You do not need to install a client on each selected device.
+One **x86_64** router can serve multiple devices. The LuCI page saves one private connection and can register one local node. PassWall chooses devices, DNS behavior and destinations. You do not need to install a client on each selected device.
 
 ## Choose an archive
 
-| Firmware | Architecture | Expected files |
+| Firmware | Package manager | Release bundle |
 | --- | --- | --- |
-| OpenWrt 24.10 | x86/64 | Two IPKs, installer and checksums |
-| OpenWrt 25.12 | x86/64 | Two OpenWrt APKs, installer, development public key, package index and checksums |
+| OpenWrt 24.10 | opkg | [IPK for x86/64](https://github.com/bubbleofmoon/rdp-broker/releases/latest/download/rdp-broker-openwrt-24.10-x86_64-ipk.tar.gz) |
+| Kwrt 25.12-SNAPSHOT | opkg | [Same IPK bundle](https://github.com/bubbleofmoon/rdp-broker/releases/latest/download/rdp-broker-openwrt-24.10-x86_64-ipk.tar.gz) |
+| OpenWrt 25.12 | apk | [APK for x86/64](https://github.com/bubbleofmoon/rdp-broker/releases/latest/download/rdp-broker-openwrt-25.12-x86_64-apk.tar.gz) |
 
-The 25.12 packages are for the router package manager. They cannot be installed on a phone. Use a stock firmware image with LuCI and rpcd. For traffic selection, install PassWall and a compatible Xray or sing-box backend first. The page checks the standard binary locations. It can still operate the local client if you do not add a PassWall node. Do not mix files from different builds.
+Check the target and firmware in **Status → Overview**. Run `command -v opkg` and `command -v apk` when unsure. The APKs are OpenWrt packages. They cannot be installed on a phone. Other architectures and firmware combinations have not been verified.
+
+Use a router with LuCI and rpcd. For device selection, install PassWall and a compatible Xray or sing-box backend first. The page checks standard binary locations. You can also run the local client without adding a PassWall node. Do not mix files from different builds.
+
+## Verify the download
+
+On a trusted computer, verify the [release](https://github.com/bubbleofmoon/rdp-broker/releases/latest) manifest and the chosen bundle before running its installer. For example, with GitHub CLI in an empty directory, set the tag and archive name to match your download.
+
+```sh
+repo=bubbleofmoon/rdp-broker
+tag=v0.7.0
+bundle=rdp-broker-openwrt-24.10-x86_64-ipk.tar.gz
+gh release download "$tag" -R "$repo" -p "$bundle" -p SHA256SUMS.txt -p SHA256SUMS.txt.sigstore.json
+gh attestation verify SHA256SUMS.txt --bundle SHA256SUMS.txt.sigstore.json --repo "$repo" \
+  --signer-workflow "$repo/.github/workflows/release.yml" --source-ref "refs/tags/$tag" --deny-self-hosted-runners &&
+  sha256sum "$bundle" | grep -Fx -f - SHA256SUMS.txt
+```
+
+Continue only if both checks succeed and the matching SHA-256 line is printed. Transfer that archive to the router and compare its digest again. GitHub CLI is not required on the router.
 
 ## Install and connect
 
@@ -20,7 +39,7 @@ The 25.12 packages are for the router package manager. They cannot be installed 
    sh ./install.sh
    ```
 
-   The installer checks file hashes. On 25.12 it verifies the APKs using the package manager and a temporary directory containing the public build key. It does not change the router's permanent trust list. The enclosed checksums and key cannot establish the origin of the archive by themselves. These development packages have no GitHub release attestation.
+   The installer checks the full package set. For APKs, it uses the package manager and a temporary directory containing the public build key. It does not change the router's permanent trust list. The enclosed checksums and key cannot establish the origin of the archive by themselves.
 
 3. Open **Services → RDP Broker** in an authenticated, trusted HTTPS session. Refresh the menu if necessary. Paste a private connection link, choose an unused local port, and review **Connect at startup** and **Add “RDP Broker” to PassWall**. Confirm **Save and connect**. A check mark in the preview is a proposed change until you confirm.
 4. Check the live state. **Connected** means the client authenticated with its server. **TCP + UDP** means that the active client and server support application datagrams. A v0.6.4 server accepts TCP using the same link and requires an upgrade for UDP. Applications that require UDP receive an unsupported response on a TCP-only connection.
@@ -47,10 +66,10 @@ The listener is bound to IPv4 loopback on the router. It has no separate local a
 Use a **dedicated** official OpenWrt SDK for each x86/64 firmware line. The build writes its own staging recipe, changes the SDK package selections and uses its signing identity. Use a clean output directory. The host needs the Go version in the module, the normal SDK prerequisites and a private build location. Keep the SDK's private signing material off the router.
 
 ```sh
-BROKER_RELEASE=1 sh scripts/build_openwrt.sh "$SDK" "$OUTPUT"
+BROKER_VERSION=0.7.0 BROKER_RELEASE=1 sh scripts/build_openwrt.sh "$SDK" "$OUTPUT"
 ```
 
-The OpenWrt package version is independent of the desktop version. Increment the numeric package revision for upgrades. The package manager owns updates for the router client. Build the matching Linux server from this source using the project's normal build command and test in isolation before any deployment.
+The package version follows the release tag. Increment the numeric package revision when rebuilding the same version for upgrades. The package manager owns updates for the router client. Run `sh scripts/check_openwrt.sh` on Linux for offline checks. The release workflow runs `sh scripts/release_openwrt.sh v0.7.0 dist` with the selected tag. This downloads the two pinned SDKs, checks each digest, builds and checks both package sets and confirms the core binary is identical across them. Locally built APKs use a new build key and differ from the attested release archives.
 
 ## Offline validation
 

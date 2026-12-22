@@ -132,6 +132,13 @@ func (c Controller) Call(ctx context.Context, action string, r Request) Reply {
 			return failed("port_in_use")
 		}
 		if c.Service.Start(ctx) != nil {
+			// procd may have launched a process before the readiness check
+			// failed. Don't leave a manual start retrying after reporting failure.
+			cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+			defer cancel()
+			if c.Service.Stop(cleanup) != nil {
+				return failed("stop")
+			}
 			return failed("start")
 		}
 	}
@@ -200,10 +207,11 @@ func (c Controller) apply(ctx context.Context, old, next Profile, node NodeChang
 		if written && c.Store.replace(old) != nil {
 			return failed("rollback")
 		}
-		if c.Service.Boot(rollback, old.Boot) != nil {
+		bootErr := c.Service.Boot(rollback, old.Boot)
+		if stopped && c.Service.Start(rollback) != nil {
 			return failed("rollback")
 		}
-		if stopped && c.Service.Start(rollback) != nil {
+		if bootErr != nil {
 			return failed("rollback")
 		}
 		return failed(reason)

@@ -73,7 +73,7 @@ func platformCommand(args []string, signals <-chan os.Signal) (int, bool, error)
 	case "update", "-update", "--update":
 		ctx, cancel := cli.SignalContext(signals)
 		defer cancel()
-		return 0, true, clientcmd.WithUpdateRoute(ctx, "", func(addr string) error {
+		return 0, true, clientcmd.WithUpdateRoute(ctx, "", nil, func(addr string) error {
 			u := newWindowsUpdater()
 			if addr != "" {
 				fmt.Println("Using the local client connection for this update.")

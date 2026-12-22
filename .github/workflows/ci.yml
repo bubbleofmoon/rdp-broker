@@ -25,6 +25,8 @@ jobs:
         run: sh scripts/test_release_verification.sh
       - name: Test unified installer and command
         run: sh scripts/test_unified.sh
+      - name: Check OpenWrt package scripts, LuCI and installation matrix
+        run: sh scripts/check_openwrt.sh
       - name: Check formatting
         run: |
           unformatted=$(gofmt -l .)

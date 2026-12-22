@@ -31,6 +31,7 @@ const errors = {
 	pending: tr('Apply or revert pending PassWall changes first.', '请先在 PassWall 中应用或撤销待保存的更改。'),
 	node_in_use: tr('Switch devices and policies away from this node in PassWall before changing its port or removing it.', '节点仍在使用。请先在 PassWall 切换引用它的设备和策略，再改端口或移除连接。'),
 	node_failed: tr('Could not save the PassWall node. Review the current connection and try again.', '未能保存 PassWall 节点，请检查当前连接后重试。'),
+	invalid_request: tr('The settings are incomplete. Refresh this page and try again.', '设置不完整，请刷新页面后重试。'),
 	invalid_link: tr('Paste a valid connection link with its certificate pin.', '请粘贴包含证书指纹的有效链接。'),
 	invalid_port: tr('Choose a port from 1024 to 65535.', '端口范围为 1024 到 65535。'),
 	port_in_use: tr('Another service is using this port. Choose another.', '端口已被占用，请选择其他端口。'),
@@ -44,7 +45,7 @@ const errors = {
 	boot: tr('Could not change automatic startup.', '无法修改开机启动。')
 };
 const style = `
-#rb { max-width: 900px; --rb-accent: #087b68; --rb-border: rgba(127,139,152,.28); }
+#rb { max-width: 900px; --rb-border: rgba(127,139,152,.28); }
 #rb .rb-panel { border:1px solid var(--rb-border); border-radius:10px; padding:1.25rem; margin-bottom:1rem; background:rgba(128,145,164,.035); }
 #rb .rb-line, #rb .rb-action { display:flex; flex-wrap:wrap; gap:.65rem; align-items:center; }
 #rb .rb-line { justify-content:space-between; }
@@ -56,8 +57,9 @@ const style = `
 #rb [data-state="connected"]:before { background:#0da080; box-shadow:0 0 0 4px #0da08021; }
 #rb [data-state="connecting"]:before { background:#c48937; }
 #rb [data-state="error"]:before,#rb [data-state="unknown"]:before { background:#c55742; }
-#rb .rb-fields { display:grid; grid-template-columns:1fr 9rem; gap:.95rem; }
-#rb input[type=password],#rb input[type=number] { width:100%; min-width:0; box-sizing:border-box; font-family:inherit; margin-top:.4rem; }
+#rb .rb-fields { display:grid; grid-template-columns:minmax(0,1fr) 9rem; gap:.95rem; }
+#rb .rb-fields > label { display:flex; flex-direction:column; min-width:0; align-items:stretch; }
+#rb .rb-fields input { display:block; width:100%; max-width:none; min-width:0; box-sizing:border-box; font-family:inherit; margin-top:.4rem; }
 #rb .rb-check { display:flex; align-items:center; gap:.65rem; margin:1rem 0; }
 #rb .rb-check input { margin:0; }
 #rb .rb-submit { margin-top:1.25rem; border-top:1px solid var(--rb-border); padding-top:1rem; }
@@ -115,7 +117,7 @@ return view.extend({
 					text(tr('You are using HTTP. Use a trusted HTTPS session before pasting a private link.', '当前使用 HTTP。请通过可信的 HTTPS 管理页面粘贴私密链接。'))
 				]),
 				E('div', { 'class':'rb-fields' }, [
-					E('label', { 'for':'rb-link' }, [text(tr('Private connection link', '私密连接链接')), link]),
+					E('label', { 'for':'rb-link' }, [text(tr('Private connection link', '私密链接')), link]),
 					E('label', { 'for':'rb-port' }, [text(tr('Local port', '本机端口')), port])
 				]),
 				E('div', { 'class':'rb-hint' }, [ text(tr('Only the router can reach this listener. The saved link stays hidden.', '仅路由器本机可以访问这个端口。保存后的链接不会回显。')) ]),

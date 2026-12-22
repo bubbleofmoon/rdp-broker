@@ -17,6 +17,8 @@ env:
     rdp-broker-linux-amd64
     rdp-broker-linux-arm64
     rdp-broker-background-windows-amd64.exe
+    rdp-broker-openwrt-24.10-x86_64-ipk.tar.gz
+    rdp-broker-openwrt-25.12-x86_64-apk.tar.gz
     install.sh
     install.ps1
     install-server.sh
@@ -28,6 +30,8 @@ jobs:
       contents: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
@@ -42,6 +46,15 @@ jobs:
         run: sh scripts/test_unified.sh
       - name: Run full test suite
         run: go test -count=1 ./...
+      - name: Test router installer and release inventory
+        run: |
+          sh scripts/check_openwrt.sh
+          go run ./scripts/check_installers.go -self-test -install-dir contrib/install -release-workflow .github/workflows/release.yml
+      - name: Build OpenWrt IPK and APK archives with pinned SDKs
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends build-essential bison flex gawk gettext libncurses-dev python3 rsync unzip zstd
+          sh scripts/release_openwrt.sh "$GITHUB_REF_NAME" dist
       - name: Build multi-platform binaries
         run: |
           mkdir -p dist

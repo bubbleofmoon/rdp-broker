@@ -161,6 +161,63 @@ func TestRouterRPCRejectsMalformedOrUnconfirmedRequests(t *testing.T) {
 	safeReply(t, r)
 }
 
+func TestRouterRPCPartialChangeKeepsWorkingConnection(t *testing.T) {
+	api, svc, req := controller(t)
+	req.Confirm = true
+	saved := api.Call(t.Context(), "apply", req)
+	if !saved.OK {
+		t.Fatal("could not prepare saved configuration")
+	}
+	for _, field := range []string{"link", "boot", "node", "port"} {
+		for _, omit := range []bool{true, false} {
+			body := map[string]any{"link": "", "port": req.Port, "boot": false, "node": false, "revision": saved.Revision, "confirm": true}
+			if omit {
+				delete(body, field)
+			} else {
+				body[field] = nil
+			}
+			data, _ := json.Marshal(body)
+			for _, action := range []string{"preview", "apply"} {
+				var got router.Reply
+				err := json.Unmarshal(api.Handle(t.Context(), action, strings.NewReader(string(data))), &got)
+				if err != nil || got.OK || got.Error != "invalid_request" {
+					t.Fatalf("%s accepted partial field %s (omitted %t)", action, field, omit)
+				}
+			}
+		}
+	}
+	current, err := api.Store.Load()
+	if err != nil || current.Revision != saved.Revision || svc.running != req.Port || !svc.boots {
+		t.Fatal("partial save touched working connection")
+	}
+}
+
+type failingStart struct{ *service }
+
+func (s failingStart) Start(ctx context.Context) error {
+	if err := s.service.Start(ctx); err != nil {
+		return err
+	}
+	return errors.New("process exists but did not authenticate")
+}
+
+func TestRouterExplicitStartCleansUpAfterReadinessFailure(t *testing.T) {
+	api, svc, r := controller(t)
+	r.Confirm = true
+	result := api.Call(t.Context(), "apply", r)
+	r.Revision = result.Revision
+	if !result.OK || !api.Call(t.Context(), "stop", r).OK {
+		t.Fatal("prepare stopped client")
+	}
+	api.Service = failingStart{svc}
+	if got := api.Call(t.Context(), "start", r); got.Error != "start" || svc.running != 0 {
+		t.Fatal("a failed manual start left a new process running")
+	}
+	if got := api.Call(t.Context(), "status", router.Request{}); !got.OK || !got.Boot || got.State != "stopped" || got.Revision != r.Revision {
+		t.Fatal("failed start changed the profile or boot preference")
+	}
+}
+
 type policy struct {
 	nodes map[string]map[string]any
 	busy  bool

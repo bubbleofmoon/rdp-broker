@@ -43,11 +43,27 @@ func (c Controller) Handle(ctx context.Context, method string, stdin io.Reader) 
 	}
 	var req Request
 	reply := failed("invalid_request")
-	if err == nil && len(data) > 0 && data[0] == '{' && json.Unmarshal(data, &req) == nil {
+	if err == nil && len(data) > 0 && data[0] == '{' && json.Unmarshal(data, &req) == nil &&
+		(method != "preview" && method != "apply" || completeSettings(data)) {
 		reply = c.Call(ctx, method, req)
 	}
 	encoded, _ := json.Marshal(reply)
 	return encoded
+}
+
+// An explicit empty link means reuse, and explicit false means off. JSON
+// null and absent fields must not silently take either meaning.
+func completeSettings(data []byte) bool {
+	var fields map[string]json.RawMessage
+	if json.Unmarshal(data, &fields) != nil {
+		return false
+	}
+	for _, name := range []string{"link", "port", "boot", "node"} {
+		if value := fields[name]; len(value) == 0 || string(value) == "null" {
+			return false
+		}
+	}
+	return true
 }
 
 type Procd struct{}

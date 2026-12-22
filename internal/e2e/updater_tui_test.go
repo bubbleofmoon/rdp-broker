@@ -214,7 +214,12 @@ func TestE2ETUISelfUpdateOverSOCKS5AndConservativeRestart(t *testing.T) {
 		var proxy string
 		ctx, cancel := context.WithTimeout(t.Context(), 25*time.Second)
 		defer cancel()
-		err = clientcmd.WithUpdateRoute(ctx, "", func(addr string) error {
+		// This scenario models a saved link on a machine with no registration.
+		// A redirected home does not isolate the Windows service registry.
+		noService := func() (adminapi.RuntimeState, error) {
+			return adminapi.RuntimeState{}, adminapi.ErrNoRuntimeState
+		}
+		err = clientcmd.WithUpdateRoute(ctx, "", noService, func(addr string) error {
 			if addr == "" {
 				t.Fatal("saved client bypassed the built-in connection")
 			}

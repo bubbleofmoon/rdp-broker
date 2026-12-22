@@ -22,6 +22,10 @@ These commands trust the downloaded installer. It verifies the release and file 
 
 Open a new terminal on Linux if the installer updated PATH. [Upgrading from v0.5 or earlier?](REFERENCE.md#upgrade-from-the-split-executables)
 
+**OpenWrt** · x86/64
+
+Download the [IPK or APK bundle](contrib/openwrt/README.md) for your router. Verify and extract the archive, then run `sh ./install.sh` on the router. Open **LuCI → Services → RDP Broker** to import your link.
+
 ## Open
 
 ```

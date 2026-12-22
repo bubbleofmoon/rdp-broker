@@ -1304,7 +1304,38 @@ func runSchtasksShim() {
     Set-OwnerOnlyWinDirAcl -Path $instRoot
     New-Item -ItemType Directory -Force -Path $instAppData, $instLocalAppData, $shimDir, $smokeSrcDir | Out-Null
     Set-OwnerOnlyWinDirAcl -Path $smokeSrcDir
-    Copy-Item -LiteralPath $unifiedExe -Destination $smokeSafeBin
+    # APPDATA and the schtasks shim cannot isolate a machine-wide service.
+    # On a developer machine build a separate installer fixture with a unique
+    # SCM name and registry path. Never change the regular binary in bin/.
+    if ((Test-Path -LiteralPath 'HKLM:\SYSTEM\CurrentControlSet\Services\rdp-broker') -or
+        (Test-Path -LiteralPath 'HKLM:\SOFTWARE\rdp-broker')) {
+        $testService = 'rdp-broker-smoke-' + [guid]::NewGuid().ToString('N')
+        $source = Join-Path $modDir 'internal\winservice\storage_windows.go'
+        $fixture = Join-Path $instRoot 'storage_windows.go'
+        $overlay = Join-Path $instRoot 'overlay.json'
+        $code = [IO.File]::ReadAllText($source)
+        $code = $code.Replace('"rdp-broker"', ('"' + $testService + '"'))
+        $code = $code.Replace('`SOFTWARE\rdp-broker`', ('`SOFTWARE\' + $testService + '`'))
+        if ($code -notmatch "(?m)^\s*Name\s*=\s*`"$testService`"\s*$" -or
+            $code -notmatch "(?m)^\s*storeKey\s*=\s*``SOFTWARE\\$testService``\s*$") {
+            throw "Could not isolate the Windows service for the installer smoke fixture"
+        }
+        $utf8 = [Text.UTF8Encoding]::new($false)
+        [IO.File]::WriteAllText($fixture, $code, $utf8)
+        $replace = @{}
+        $replace[$source] = $fixture
+        [IO.File]::WriteAllText($overlay, (@{ Replace = $replace } | ConvertTo-Json), $utf8)
+        Push-Location $modDir
+        try {
+            & go build "-overlay=$overlay" -o $smokeSafeBin ./cmd/rdp-broker
+            if ($LASTEXITCODE) { throw "Isolated Windows smoke fixture build failed" }
+            Write-Host "[smoke] Installer fixture isolated from installed Windows service"
+        } finally {
+            Pop-Location
+        }
+    } else {
+        Copy-Item -LiteralPath $unifiedExe -Destination $smokeSafeBin
+    }
     Copy-Item -LiteralPath $backgroundExe -Destination $smokeSafeBackgroundBin
     Set-OwnerOnlyWinFileAcl -Path $smokeSafeBin
     Set-OwnerOnlyWinFileAcl -Path $smokeSafeBackgroundBin

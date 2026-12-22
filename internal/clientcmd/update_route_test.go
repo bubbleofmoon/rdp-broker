@@ -33,6 +33,35 @@ func isolateUpdateHome(t *testing.T) profile.Store {
 	return store
 }
 
+// Changing APPDATA cannot isolate the Windows service's machine-wide state.
+func noUpdateService() (adminapi.RuntimeState, error) {
+	return adminapi.RuntimeState{}, adminapi.ErrNoRuntimeState
+}
+
+func TestUpdateCommandServiceFailureDoesNotFallBack(t *testing.T) {
+	isolateUpdateHome(t)
+	lookups, updates := 0, 0
+	deps := clientRunnerDeps{
+		updateService: func() (adminapi.RuntimeState, error) {
+			lookups++
+			return adminapi.RuntimeState{}, errors.New("service unavailable")
+		},
+		runUpdater: func(_ context.Context, opts updater.Options, _ io.Writer, _ string) error {
+			updates++
+			if opts.SOCKSAddr != "127.0.0.1:43612" {
+				t.Fatal("unverified service fell back to a different update route")
+			}
+			return nil
+		},
+	}
+	if runClientWithDeps([]string{"-update"}, io.Discard, io.Discard, nil, deps) == 0 || lookups != 1 || updates != 0 {
+		t.Fatal("an unavailable service must block the update")
+	}
+	if runClientWithDeps([]string{"-update", "-socks", "127.0.0.1:43612"}, io.Discard, io.Discard, nil, deps) != 0 || lookups != 1 || updates != 1 {
+		t.Fatal("explicit route should not consult the service")
+	}
+}
+
 func TestUpdateCommandUsesLiveDaemon(t *testing.T) {
 	isolateUpdateHome(t)
 	path, err := adminapi.DefaultStatePath(adminapi.ClientStateFile)
@@ -53,7 +82,7 @@ func TestUpdateCommandUsesLiveDaemon(t *testing.T) {
 			want = override
 		}
 		calls := 0
-		deps := clientRunnerDeps{unified: true, runUpdater: func(ctx context.Context, opts updater.Options, _ io.Writer, _ string) error {
+		deps := clientRunnerDeps{updateService: noUpdateService, unified: true, runUpdater: func(ctx context.Context, opts updater.Options, _ io.Writer, _ string) error {
 			calls++
 			if opts.SOCKSAddr != want || opts.AllowDirectFallback || opts.Role != updater.RoleBroker {
 				t.Fatalf("unexpected updater route %q (want %q), fallback=%v role=%s", opts.SOCKSAddr, want, opts.AllowDirectFallback, opts.Role)
@@ -80,7 +109,7 @@ func TestUpdateCommandRejectsUntrustedLocalState(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer lease.Release()
-	deps := clientRunnerDeps{runUpdater: func(context.Context, updater.Options, io.Writer, string) error {
+	deps := clientRunnerDeps{updateService: noUpdateService, runUpdater: func(context.Context, updater.Options, io.Writer, string) error {
 		t.Fatal("unsafe metadata must not select a listener or fall back to direct")
 		return nil
 	}}
@@ -110,7 +139,7 @@ func TestUpdateCommandNoClientUsesSystemNetwork(t *testing.T) {
 		t.Fatal(err)
 	}
 	calls := 0
-	deps := clientRunnerDeps{runUpdater: func(_ context.Context, opt updater.Options, _ io.Writer, _ string) error {
+	deps := clientRunnerDeps{updateService: noUpdateService, runUpdater: func(_ context.Context, opt updater.Options, _ io.Writer, _ string) error {
 		if opt.SOCKSAddr != "" {
 			t.Fatalf("used stale or guessed address: %s", opt.SOCKSAddr)
 		}

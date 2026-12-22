@@ -1,5 +1,5 @@
 #!/bin/sh
-# Build a private development package in a dedicated, unpacked OpenWrt SDK.
+# Build both packages in a dedicated, unpacked OpenWrt SDK.
 set -eu
 if [ "$#" -ne 2 ]; then
     echo "Usage: sh scripts/build_openwrt.sh SDK_DIRECTORY OUTPUT_DIRECTORY" >&2
@@ -11,6 +11,13 @@ mkdir -p "$2"
 out="$(CDPATH='' cd "$2" && pwd -P)"
 release="${BROKER_RELEASE:-1}"
 case "$release" in ''|*[!0-9]*) echo "Invalid package revision" >&2; exit 2 ;; esac
+version="${BROKER_VERSION:-0.7.0}"
+case "$version" in ''|*[!0-9.]*) echo "Invalid package version" >&2; exit 2 ;; esac
+printf '%s\n' "$version" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$' || exit 2
+if [ -n "$(ls -A "$out")" ]; then
+    echo 'Use an empty output directory for each package set.' >&2
+    exit 2
+fi
 test -x "$sdk/staging_dir/host/bin/mkhash" || { echo "A matching OpenWrt SDK is required" >&2; exit 1; }
 cd "$sdk"
 # Refuse to overwrite a user's feed or its build scripts.
@@ -26,11 +33,14 @@ cp -R "$src/contrib/openwrt/rdp-broker/." "$target/"
     cd "$src"
     commit="$(git rev-parse --short=12 HEAD 2>/dev/null || printf unknown)"
     case "$commit" in *[!a-f0-9]*) commit=unknown ;; esac
-    CGO_ENABLED=0 GOOS=linux GOARCH=amd64 GOAMD64=v1 go build -mod=readonly -trimpath \
-        -ldflags="-s -w -X github.com/bubbleofmoon/rdp-broker/internal/version.Commit=$commit" \
+    built="$(git log -1 --format=%ct 2>/dev/null || true)"
+    case "$built" in ''|*[!0-9]*) built=unknown ;; *) built="$(date -u -d "@$built" '+%Y-%m-%dT%H:%M:%SZ')" ;; esac
+    pkg=github.com/bubbleofmoon/rdp-broker/internal/version
+    CGO_ENABLED=0 GOOS=linux GOARCH=amd64 GOAMD64=v1 go build -mod=readonly -trimpath -buildvcs=false \
+        -ldflags="-s -w -X $pkg.Version=v$version -X $pkg.Commit=$commit -X $pkg.BuildDate=$built" \
         -o "$target/files/rdp-broker-core" ./cmd/rdp-broker-openwrt
 )
-export BROKER_RELEASE="$release"
+export BROKER_RELEASE="$release" BROKER_VERSION="$version"
 touch .config
 sed -i '/^\(# \)\?CONFIG_PACKAGE_\(luci-app-rdp-broker\|rdp-broker-core\)\(=.*\| is not set\)$/d' .config
 echo 'CONFIG_PACKAGE_rdp-broker-core=m' >> .config
@@ -48,8 +58,8 @@ fi
 set --
 for name in rdp-broker-core luci-app-rdp-broker; do
     case "$ext" in
-        apk) pattern="$name-0.1.0-r$release.apk" ;;
-        ipk) pattern="${name}_0.1.0-r${release}_*.ipk" ;;
+        apk) pattern="$name-$version-r$release.apk" ;;
+        ipk) pattern="${name}_${version}-r${release}_*.ipk" ;;
     esac
     file="$(find "$sdk/bin" -type f -name "$pattern")"
     [ -n "$file" ] && [ -f "$file" ] || { echo "Missing unique result for $name" >&2; exit 1; }

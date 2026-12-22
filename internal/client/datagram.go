@@ -57,8 +57,24 @@ func (c *Client) handleAssociate(req proto.SOCKSRequest) {
 		return
 	}
 	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	// The control socket owns the whole association, including time spent
+	// waiting for the first session. Cancel only this waiter on disconnect.
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		var b [1]byte
+		_, _ = peer.Read(b[:])
+		cancel()
+	}()
+	defer func() {
+		cancel()
+		_ = peer.Close()
+		<-done
+	}()
 	if err := c.tunnel.CheckDatagrams(ctx); err != nil {
+		if ctx.Err() != nil {
+			return
+		}
 		if errors.Is(err, transport.ErrDatagramsUnsupported) {
 			fail(7)
 		} else {
@@ -71,6 +87,8 @@ func (c *Client) handleAssociate(req proto.SOCKSRequest) {
 		fail(1)
 		return
 	}
+	stop := context.AfterFunc(ctx, func() { _ = sock.Close() })
+	defer stop()
 	defer sock.Close()
 	address, err := proto.EncodeSOCKS5Addr(sock.LocalAddr().String())
 	if err != nil {
@@ -82,20 +100,8 @@ func (c *Client) handleAssociate(req proto.SOCKSRequest) {
 		return
 	}
 	a := udpAssociation{client: c, socket: sock, ctx: ctx, source: netip.AddrPortFrom(remote.AddrPort().Addr().Unmap(), hint.Port()), idle: c.cfg.StreamIdle.DatagramIdle(), queues: make(map[string]*datagramQueue)}
-	// RFC 1928 ties this association to the lifetime of the TCP connection.
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		var b [1]byte
-		_, _ = peer.Read(b[:])
-		cancel()
-		_ = sock.Close()
-	}()
 	a.serve()
 	cancel()
-	_ = sock.Close()
-	_ = peer.Close()
-	<-done
 	a.workers.Wait()
 }
 

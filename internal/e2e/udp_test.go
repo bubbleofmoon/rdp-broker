@@ -211,3 +211,90 @@ func TestUDPAssociationFollowsShorterIdleLimit(t *testing.T) {
 	}
 	again.Close()
 }
+
+func TestClosingUDPControlCancelsPendingCapabilityCheck(t *testing.T) {
+	t.Parallel()
+	stall, err := net.ListenTCP("tcp4", &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stall.Close()
+	log, _ := newLogger(t)
+	cl := client.New(client.Config{ServerAddr: stall.Addr().String(), SOCKSAddr: "127.0.0.1:0", PSK: testPSK, Insecure: true, Logger: log, PoolSize: 1})
+	if err := cl.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer cl.Close()
+	_ = stall.SetDeadline(time.Now().Add(5 * time.Second))
+	blocked, err := stall.Accept()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer blocked.Close()
+	c, err := net.DialTimeout("tcp4", cl.Addr().String(), 3*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	_ = c.SetDeadline(time.Now().Add(2 * time.Second))
+	if _, err := c.Write([]byte{5, 1, 0, 5, 3, 0, 1, 0, 0, 0, 0, 0, 0}); err != nil {
+		t.Fatal(err)
+	}
+	var reply [2]byte
+	if _, err := io.ReadFull(c, reply[:]); err != nil || reply != [2]byte{5, 0} {
+		t.Fatal("expected a local greeting")
+	}
+	if err := c.(*net.TCPConn).CloseWrite(); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := c.Read(reply[:]); err != io.EOF || n != 0 {
+		t.Fatalf("abandoned association waited for a remote session: n=%d err=%v", n, err)
+	}
+}
+
+func TestUDPAssociationCapacityAndRelease(t *testing.T) {
+	t.Parallel()
+	log, _ := newLogger(t)
+	srv := startServer(t, log, "")
+	cl := startClient(t, log, srv.Addr().String())
+	var first net.Conn
+	for i := 0; i < 64; i++ {
+		c, _ := associate(t, cl.Addr().String(), 0)
+		if i == 0 {
+			first = c
+		}
+	}
+	// Exhaustion should fail only associations. A regular request still works.
+	check := func() byte {
+		t.Helper()
+		c, err := net.DialTimeout("tcp4", cl.Addr().String(), 3*time.Second)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer c.Close()
+		_ = c.SetDeadline(time.Now().Add(3 * time.Second))
+		if _, err := c.Write([]byte{5, 1, 0, 5, 3, 0, 1, 0, 0, 0, 0, 0, 0}); err != nil {
+			t.Fatal(err)
+		}
+		var reply [12]byte
+		if _, err := io.ReadFull(c, reply[:]); err != nil || reply[0] != 5 || reply[1] != 0 || reply[2] != 5 {
+			t.Fatalf("missing association response: %v", err)
+		}
+		return reply[3]
+	}
+	if check() != 1 {
+		t.Fatal("client admitted more than 64 UDP associations")
+	}
+	target := startTarget(t)
+	if body := socksHTTPGet(t, cl.Addr().String(), target.Listener.Addr().String(), "/capacity"); body != "hello /capacity" {
+		t.Fatal("association cap prevented a TCP request")
+	}
+	first.Close()
+	until := time.Now().Add(3 * time.Second)
+	for check() != 0 {
+		if time.Now().After(until) {
+			t.Fatal("association capacity not returned after control close")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}

@@ -628,7 +628,9 @@ func parseReleaseAssets(yamlSrc string) (map[string]struct{}, error) {
 		return nil, err
 	}
 	expected := map[string]struct{}{
-		"rdp-broker-background-windows-amd64.exe": {},
+		"rdp-broker-background-windows-amd64.exe":    {},
+		"rdp-broker-openwrt-24.10-x86_64-ipk.tar.gz": {},
+		"rdp-broker-openwrt-25.12-x86_64-apk.tar.gz": {},
 		"install.sh":        {},
 		"install.ps1":       {},
 		"install-server.sh": {},
@@ -836,6 +838,8 @@ env:
     rdp-broker-windows-amd64.exe
     rdp-broker-linux-amd64
     rdp-broker-background-windows-amd64.exe
+    rdp-broker-openwrt-24.10-x86_64-ipk.tar.gz
+    rdp-broker-openwrt-25.12-x86_64-apk.tar.gz
     install.sh
     install.ps1
     install-server.sh
@@ -868,6 +872,8 @@ steps:
 		src  string
 	}{
 		{"missing_launcher", strings.Replace(wfYAML, "    rdp-broker-background-windows-amd64.exe\n", "", 1)},
+		{"missing_ipk", strings.Replace(wfYAML, "    rdp-broker-openwrt-24.10-x86_64-ipk.tar.gz\n", "", 1)},
+		{"wrong_apk", strings.Replace(wfYAML, "25.12-x86_64-apk", "25.12-x86_64-ipk", 1)},
 		{"extra_asset", strings.Replace(wfYAML, "    install.sh", "    rdp-broker-client-linux-amd64\n    install.sh", 1)},
 		{"duplicate_asset", strings.Replace(wfYAML, "    install.sh", "    install.sh\n    install.sh", 1)},
 		{"missing_installer", strings.Replace(wfYAML, "    install.ps1\n", "", 1)},
