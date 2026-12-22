@@ -221,8 +221,9 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         let done = startCompletion
         startCompletion = nil
         releaseSession()
-        if let done { done(error) } else { cancelTunnelWithError(error) }
-        Identity.refreshControls()
+        Identity.refreshControls {
+            if let done { done(error) } else { self.cancelTunnelWithError(error) }
+        }
     }
 
     override func stopTunnel(with reason: NEProviderStopReason, completionHandler: @escaping () -> Void) {
@@ -234,9 +235,10 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             let done = self.startCompletion
             self.startCompletion = nil
             self.releaseSession()
-            done?(ProfileIssue.busy)
-            completionHandler()
-            Identity.refreshControls()
+            Identity.refreshControls {
+                done?(ProfileIssue.busy)
+                completionHandler()
+            }
         }
     }
 

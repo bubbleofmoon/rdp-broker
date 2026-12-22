@@ -26,9 +26,16 @@ enum Identity {
     static var refreshID: String { base + ".rules" }
     static var controlID: String { base + ".connection" }
 
-    static func refreshControls() {
+    // Extension completion can end the process. Request the system refresh
+    // before handing control back to NetworkExtension.
+    static func refreshControls(then completion: @escaping () -> Void = {}) {
         if #available(iOS 18.0, *) {
-            Task { @MainActor in ControlCenter.shared.reloadControls(ofKind: controlID) }
+            Task { @MainActor in
+                ControlCenter.shared.reloadControls(ofKind: controlID)
+                completion()
+            }
+        } else {
+            completion()
         }
     }
 }

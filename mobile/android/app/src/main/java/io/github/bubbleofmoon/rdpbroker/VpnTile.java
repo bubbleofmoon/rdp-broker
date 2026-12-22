@@ -14,9 +14,10 @@ public final class VpnTile extends TileService {
         Tile tile = getQsTile();
         if (tile == null) return;
         tile.setLabel("RDP Broker");
-        tile.setSubtitle(BrokerVpn.status.label);
+        BrokerVpn.State state = BrokerVpn.status;
+        tile.setSubtitle(new Account(this).displayLabel(state));
         tile.setState(
-                BrokerVpn.status == BrokerVpn.State.ONLINE
+                state.busy && state != BrokerVpn.State.STOPPING
                         ? Tile.STATE_ACTIVE
                         : Tile.STATE_INACTIVE);
         tile.updateTile();
@@ -32,6 +33,7 @@ public final class VpnTile extends TileService {
     }
 
     private void toggle() {
+        if (BrokerVpn.status == BrokerVpn.State.STOPPING) return;
         if (BrokerVpn.managed) {
             open(new Intent(Settings.ACTION_VPN_SETTINGS));
             return;
@@ -47,6 +49,10 @@ public final class VpnTile extends TileService {
         }
     }
 
+    // The PendingIntent overload was added in API 34. Use the legacy
+    // collapse call only on versions that lack the new platform method.
+    @android.annotation.SuppressLint("StartActivityAndCollapseDeprecated")
+    @SuppressWarnings("deprecation")
     private void open(Intent intent) {
         intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
         if (Build.VERSION.SDK_INT >= 34) {
@@ -57,7 +63,7 @@ public final class VpnTile extends TileService {
                             intent,
                             PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT));
         } else {
-            startActivity(intent);
+            startActivityAndCollapse(intent);
         }
     }
 }

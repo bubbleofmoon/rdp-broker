@@ -19,6 +19,7 @@ import androidx.test.uiautomator.UiDevice;
 import androidx.test.uiautomator.UiObject2;
 import androidx.test.uiautomator.Until;
 
+import org.json.JSONObject;
 import org.junit.Test;
 import org.junit.runner.RunWith;
 
@@ -63,6 +64,49 @@ public class VpnFlowTest {
         }
     }
 
+    private UiObject2 findButton(UiDevice device, String text) {
+        UiObject2 button = device.wait(Until.findObject(By.text(text)), 8000);
+        assertNotNull("expected button " + text, button);
+        return button;
+    }
+
+    private void importFixture(UiDevice device, String value, boolean save) {
+        findButton(device, "粘贴链接").click();
+        UiObject2 field = device.wait(Until.findObject(By.clazz("android.widget.EditText")), 6000);
+        assertNotNull("expected private input", field);
+        field.setText(value);
+        findButton(device, "预览").click();
+        assertTrue(
+                "expected endpoint-only preview",
+                device.wait(Until.hasObject(By.textContains("10.0.2.2:26899")), 5000));
+        assertFalse(
+                "private link displayed in confirmation",
+                device.hasObject(By.textContains("rdpbroker://")));
+        findButton(device, save ? "保存" : "取消").click();
+    }
+
+    private void verifyRuleMode(ConnectivityManager cm) throws Exception {
+        long deadline = SystemClock.elapsedRealtime() + 10000;
+        while (SystemClock.elapsedRealtime() < deadline) {
+            for (Network network : cm.getAllNetworks()) {
+                NetworkCapabilities caps = cm.getNetworkCapabilities(network);
+                if (caps == null || !caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) continue;
+                LinkProperties props = cm.getLinkProperties(network);
+                if (props == null) continue;
+                boolean outbound = false, outbound6 = false, leaksIntoVpn = false;
+                for (android.net.RouteInfo route : props.getRoutes()) {
+                    if (route.getType() != android.net.RouteInfo.RTN_UNICAST) continue;
+                    outbound |= route.matches(InetAddress.getByName("198.18.0.88"));
+                    outbound6 |= route.matches(InetAddress.getByName("2001:db8:5::88"));
+                    leaksIntoVpn |= route.matches(InetAddress.getByName("203.0.113.19"));
+                }
+                if (outbound && outbound6 && !leaksIntoVpn) return;
+            }
+            SystemClock.sleep(100);
+        }
+        fail("expected two selected prefixes and an unmatched direct address");
+    }
+
     @Test
     public void emulatorOnlyConsentConnectStop() throws Exception {
         Instrumentation runner = InstrumentationRegistry.getInstrumentation();
@@ -74,14 +118,20 @@ public class VpnFlowTest {
         String value = new String(Files.readAllBytes(fixture.toPath()), StandardCharsets.UTF_8);
         assertTrue(fixture.delete());
         assertTrue(value.contains("@10.0.2.2:"));
-        account.save(value);
-        assertTrue("device protected round trip", value.equals(account.read()));
         assertFalse(account.automatic());
         UiDevice device = UiDevice.getInstance(runner);
         try {
             context.startActivity(
                     new Intent(context, MainActivity.class)
                             .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
+            importFixture(device, value, false);
+            assertFalse("cancel saved a credential", account.hasLink());
+            importFixture(device, value, true);
+            long saveLimit = SystemClock.elapsedRealtime() + 6000;
+            while (!account.hasLink() && SystemClock.elapsedRealtime() < saveLimit)
+                SystemClock.sleep(80);
+            assertTrue("device protected round trip", value.equals(account.read()));
+            assertFalse("import must not start the VPN", BrokerVpn.status.busy);
             UiObject2 button = device.wait(Until.findObject(By.desc("连接 VPN")), 15000);
             assertNotNull("connection control not found", button);
             boolean needsGrant = VpnService.prepare(context) != null;
@@ -90,6 +140,17 @@ public class VpnFlowTest {
                 assertTrue(
                         "expected Android system VPN confirmation",
                         device.wait(Until.hasObject(By.pkg("com.android.vpndialogs")), 12000));
+                UiObject2 reject =
+                        device.wait(Until.findObject(By.res("android", "button2")), 4000);
+                assertNotNull("expected system denial button", reject);
+                reject.click();
+                assertTrue(
+                        "return to disconnected app",
+                        device.wait(Until.hasObject(By.desc("连接 VPN")), 8000));
+                assertNotNull(
+                        "declined permission was treated as granted", VpnService.prepare(context));
+                assertFalse(BrokerVpn.status.busy);
+                device.findObject(By.desc("连接 VPN")).click();
                 UiObject2 ok = device.wait(Until.findObject(By.res("android", "button1")), 6000);
                 if (ok == null) ok = device.wait(Until.findObject(By.text("OK")), 2000);
                 assertNotNull("expected system approval button", ok);
@@ -134,14 +195,26 @@ public class VpnFlowTest {
             waitFor(BrokerVpn.State.PAUSED);
             assertTrue(account.paused());
             assertFalse(account.mayRecover());
+            assertEquals("已暂停", account.displayLabel(BrokerVpn.State.IDLE));
+            BrokerVpn.request(context, BrokerVpn.RESUME);
+            assertEquals(BrokerVpn.State.PAUSED, BrokerVpn.status);
+            String plan =
+                    "IP-CIDR,198.18.0.88/32,VPN\nIP-CIDR6,2001:db8:5::88/128,VPN\nFINAL,DIRECT";
+            JSONObject review = new JSONObject(account.rules.preview(plan, "", 24));
+            assertTrue(review.getBoolean("ready"));
+            account.rules.apply(review.getString("token"));
             runner.waitForIdleSync();
             BrokerVpn.request(context, BrokerVpn.START);
             waitFor(BrokerVpn.State.ONLINE);
             assertTrue(account.mayRecover());
+            verifyRuleMode(cm);
+            transfer("198.18.0.88");
+            transfer("2001:db8:5::88");
             BrokerVpn.request(context, BrokerVpn.STOP);
             waitFor(BrokerVpn.State.PAUSED);
         } finally {
             BrokerVpn.request(context, BrokerVpn.STOP);
+            account.rules.forget();
             account.remove();
         }
     }

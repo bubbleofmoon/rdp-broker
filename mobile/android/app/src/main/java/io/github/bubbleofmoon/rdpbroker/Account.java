@@ -47,6 +47,12 @@ final class Account {
         return hasLink() && automatic() && !paused();
     }
 
+    String displayLabel(BrokerVpn.State state) {
+        return state == BrokerVpn.State.IDLE && paused() && automatic() && hasLink()
+                ? BrokerVpn.State.PAUSED.label
+                : state.label;
+    }
+
     void automatic(boolean on) {
         prefs.edit().putBoolean("automatic", on).apply();
     }

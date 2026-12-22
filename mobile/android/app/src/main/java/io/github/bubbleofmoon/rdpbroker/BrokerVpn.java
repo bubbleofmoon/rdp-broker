@@ -74,6 +74,9 @@ public final class BrokerVpn extends VpnService {
             BrokerVpn service = owner;
             if (service != null) service.getMainExecutor().execute(service::manualStop);
         } else {
+            Account account = new Account(context);
+            if (!account.hasLink() || prepare(context) != null) return;
+            if (RESUME.equals(action) && !account.mayRecover()) return;
             context.startForegroundService(new Intent(context, BrokerVpn.class).setAction(action));
         }
     }
@@ -107,37 +110,31 @@ public final class BrokerVpn extends VpnService {
         }
         boolean manual = START.equals(action);
         managed = isAlwaysOn() || isLockdownEnabled();
-        if (!account.hasLink() || prepare(this) != null) {
-            if (current != null) current.end(State.REVOKED, true);
-            else {
-                account.pause(true);
-                status = State.REVOKED;
-                stopSelfResult(id);
-            }
-            return START_NOT_STICKY;
-        }
-        if (!managed && !manual && !account.mayRecover() && current == null) {
-            status = State.PAUSED;
-            stopSelfResult(id);
-            return START_NOT_STICKY;
-        }
         // Android may keep a VPN service bound after stopSelf. A new start
         // must publish a foreground notification even on a reused instance.
         try {
+            publishForeground(current == null ? State.CONNECTING : status);
+            // A user can revoke consent or pause recovery while the start
+            // request is being delivered. Never connect after either change.
+            if (!account.hasLink() || prepare(this) != null) {
+                account.pause(true);
+                if (current != null) current.end(State.REVOKED, true);
+                else retire(State.REVOKED);
+                return START_NOT_STICKY;
+            }
+            if (!managed && !manual && !account.mayRecover() && current == null) {
+                retire(State.PAUSED);
+                return START_NOT_STICKY;
+            }
             if (current == null) {
-                publishForeground(State.CONNECTING);
                 if (manual) account.pause(false);
                 startConnection();
             } else {
-                publishForeground(status);
                 if (manual && current.closing.get()) restartRequested = true;
             }
         } catch (RuntimeException error) {
             if (current != null) current.end(State.FAILED, false);
-            else {
-                status = State.FAILED;
-                stopSelfResult(id);
-            }
+            else retire(State.FAILED);
             return START_NOT_STICKY;
         }
         return managed || account.mayRecover() ? START_STICKY : START_NOT_STICKY;
@@ -153,13 +150,25 @@ public final class BrokerVpn extends VpnService {
         if (owner != this || current != ending) return;
         current = null;
         activeRevision = "";
-        if (restartRequested && account.hasLink() && prepare(this) == null) {
+        if (restartRequested
+                && reason != State.REVOKED
+                && account.hasLink()
+                && prepare(this) == null) {
             restartRequested = false;
-            publishForeground(State.CONNECTING);
-            account.pause(false);
-            startConnection();
+            try {
+                publishForeground(State.CONNECTING);
+                account.pause(false);
+                startConnection();
+            } catch (RuntimeException e) {
+                if (current != null) current.end(State.FAILED, false);
+                else retire(State.FAILED);
+            }
             return;
         }
+        retire(reason);
+    }
+
+    private void retire(State reason) {
         restartRequested = false;
         stopForeground(STOP_FOREGROUND_REMOVE);
         stopSelfResult(lastStartId);

@@ -69,4 +69,4 @@ if ! timeout 150 adb shell am instrument -w -r "$app.test/androidx.test.runner.A
         grep -viE 'rdpbroker:|pin=|@10\.' | head -55 || :
     exit 1
 fi
-echo 'PASS Android VPN permission, DNS settings, TCP/UDP over IPv4/IPv6, manual pause and resume.'
+echo 'PASS Android private preview, consent denial and approval, DNS settings, dual-stack TCP/UDP, background use, manual pause, restart and split routes.'

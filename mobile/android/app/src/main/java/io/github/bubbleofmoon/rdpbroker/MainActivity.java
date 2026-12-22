@@ -234,10 +234,7 @@ public final class MainActivity extends Activity {
         BrokerVpn.State live = BrokerVpn.status;
         boolean has = account.hasLink();
         boolean canEdit = !live.busy && !BrokerVpn.managed;
-        status.setText(
-                live == BrokerVpn.State.IDLE && account.paused() && account.automatic() && has
-                        ? "已暂停"
-                        : live.label);
+        status.setText(account.displayLabel(live));
         String message;
         if (BrokerVpn.managed) message = "系统常开 VPN 已启用，点按打开系统设置";
         else if (!has) message = "扫码或粘贴链接，导入后手动连接";
@@ -639,6 +636,7 @@ public final class MainActivity extends Activity {
     }
 
     private void run(Operation work, Consumer<String> done) {
+        if (isFinishing() || isDestroyed() || tasks.isShutdown()) return;
         tasks.execute(
                 () -> {
                     try {
