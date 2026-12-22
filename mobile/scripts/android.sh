@@ -9,6 +9,9 @@ if [ ! -x "build/$dist/bin/gradle" ]; then
     printf '%s  %s\n' "$sha" build/gradle.zip | shasum -a 256 -c -
     unzip -qo build/gradle.zip -d build
 fi
-"build/$dist/bin/gradle" -p android --no-daemon --console=plain :app:assembleDebug :app:assembleDebugAndroidTest :app:lintDebug
+if ! "build/$dist/bin/gradle" -p android --no-daemon --console=plain :app:assembleDebug :app:assembleDebugAndroidTest :app:lintDebug; then
+    find android/app/build -name lint-results-debug.txt -exec cat {} \;
+    exit 1
+fi
 cp android/app/build/outputs/apk/debug/app-debug.apk build/rdp-broker-android-debug.apk
 test -s build/rdp-broker-android-debug.apk

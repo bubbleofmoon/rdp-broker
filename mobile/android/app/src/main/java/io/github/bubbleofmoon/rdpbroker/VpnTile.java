@@ -47,7 +47,6 @@ public final class VpnTile extends TileService {
         }
     }
 
-    @SuppressWarnings("deprecation")
     private void open(Intent intent) {
         intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
         if (Build.VERSION.SDK_INT >= 34) {
@@ -57,6 +56,8 @@ public final class VpnTile extends TileService {
                             2,
                             intent,
                             PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT));
-        } else startActivityAndCollapse(intent);
+        } else {
+            startActivity(intent);
+        }
     }
 }
