@@ -176,6 +176,7 @@ test "$state" = running
             shell = """#!/bin/sh
 if [ "$1" = enabled ]; then exit "$DISABLED"; fi
 test "$1" = start || exit 2
+echo start >> steps
 procd_open_instance() { echo launch >> steps; }
 procd_set_param() { :; }
 procd_close_instance() { :; }
@@ -186,7 +187,6 @@ procd_close_instance() { :; }
                 (directory / filename).write_text(data)
                 (directory / filename).chmod(0o700)
             hook = hook.replace("/etc/openwrt_release", "./release").replace("/etc/init.d/rdp-broker", "./init")
-            hook = hook.replace("/tmp/rdp-broker-maintenance/resume", "./resume")
             env = {"PKG_UPGRADE": str(int(upgrade)), "IPKG_INSTROOT": "/image" if image else "",
                    "DISABLED": str(int(not enabled)), "PATH": "/bin:/usr/bin"}
             subprocess.run(["/bin/sh"], input=hook, cwd=tmp, text=True, env=env, timeout=5, check=True)
@@ -199,12 +199,13 @@ procd_close_instance() { :; }
     def test_kwrt_with_autostart_disabled(self):
         for state in ("running", "stopped", None):
             with self.subTest(state=state):
-                want = ["consume", "launch"] if state == "running" else ["consume"]
+                want = ["start", "consume", "launch"] if state == "running" else ["start", "consume"]
                 self.assertEqual(self.fixture("Kwrt", "25.12-SNAPSHOT", intent=state), want)
 
     def test_no_duplicate_resume_on_stock_or_enabled_service(self):
         for distro, version, enabled in (("OpenWrt", "24.10.8", False), ("Kwrt", "25.12-SNAPSHOT", True)):
-            self.assertEqual(self.fixture(distro, version, enabled=enabled), ["consume", "launch"])
+            with self.subTest(distro=distro, enabled=enabled):
+                self.assertEqual(self.fixture(distro, version, enabled=enabled), ["start", "consume", "launch"])
 
     def test_no_resume_for_fresh_install_or_image_creation(self):
         self.assertEqual(self.fixture("Kwrt", "25.12-SNAPSHOT", upgrade=False), [])
