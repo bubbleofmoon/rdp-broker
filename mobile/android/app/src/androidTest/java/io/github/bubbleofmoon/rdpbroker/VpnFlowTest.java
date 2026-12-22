@@ -181,12 +181,25 @@ public class VpnFlowTest {
             assertTrue(props.getDnsServers().contains(InetAddress.getByName("1.1.1.1")));
             transfer("198.18.0.88");
             transfer("2001:db8:5::88");
-            device.pressHome();
-            runner.waitForIdleSync();
+            assertTrue(device.pressHome());
+            assertTrue(
+                    "launcher did not reach foreground",
+                    device.wait(Until.hasObject(By.pkg(device.getLauncherPackageName())), 10000));
             transfer("198.18.0.88");
-            context.startActivity(
-                    new Intent(context, MainActivity.class)
-                            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
+            assertEquals(
+                    "VPN stopped while backgrounded", BrokerVpn.State.ONLINE, BrokerVpn.status);
+            // Relaunch from the test driver, as a user tapping the icon would.
+            // The background application itself may not open an activity.
+            String opened =
+                    device.executeShellCommand(
+                            "am start -W -a android.intent.action.MAIN "
+                                    + "-c android.intent.category.LAUNCHER -n "
+                                    + context.getPackageName()
+                                    + "/.MainActivity");
+            assertTrue("launcher could not reopen the app", opened.contains("Status: ok"));
+            assertTrue(
+                    "app did not become visible",
+                    device.wait(Until.hasObject(By.pkg(context.getPackageName())), 10000));
             assertTrue(
                     "return to active dashboard",
                     device.wait(Until.hasObject(By.desc("断开 VPN")), 10000));
