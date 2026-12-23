@@ -92,6 +92,14 @@ struct MacDashboard: View {
         } message: {
             Text("将断开连接、移除系统扩展和登录项，把应用移到废纸篓后删除本应用的链接及规则。终端版和其他 VPN 保持原样。")
         }
+        .alert("此 Mac 需要在访达中移除应用", isPresented: $desktop.finderRemoval) {
+            Button("保留资料", role: .cancel) {}
+            Button("清除资料并在访达中显示", role: .destructive) {
+                desktop.uninstall(model, finishInFinder: true)
+            }
+        } message: {
+            Text("应用无法自行移到废纸篓，连接和规则仍保留。继续会先删除个人资料并退出。请在访达中将选中的应用移到废纸篓，按提示取得管理员授权。")
+        }
         .alert("有新的 Mac 版本", isPresented: Binding(get: { desktop.update != nil }, set: { if !$0 { desktop.update = nil } }),
                presenting: desktop.update) { release in
             Button("取消", role: .cancel) {}

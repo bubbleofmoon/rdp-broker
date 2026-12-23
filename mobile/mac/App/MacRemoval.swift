@@ -4,13 +4,15 @@ import ServiceManagement
 
 @MainActor
 enum MacRemoval {
-    static func run(store: RuleStore?) async throws {
+    static func run(store: RuleStore?, finishInFinder: Bool = false) async throws {
         let app = Bundle.main.bundleURL.standardizedFileURL
         let preview = Identity.base == "io.github.bubbleofmoon.rdpbroker.mac.preview"
         let name = preview ? "RDP Broker Preview.app" : "RDP Broker.app"
-        let applications = URL(fileURLWithPath: "/Applications", isDirectory: true).resolvingSymlinksInPath()
-        guard app.path == "/Applications/" + name,
-              app.resolvingSymlinksInPath().path == applications.appendingPathComponent(name).path,
+        let system = URL(fileURLWithPath: "/Applications", isDirectory: true)
+        let personal = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Applications", isDirectory: true)
+        let applications = preview && app.deletingLastPathComponent().path == personal.path ? personal : system
+        guard app.path == applications.appendingPathComponent(name).path,
+              app.resolvingSymlinksInPath().path == applications.resolvingSymlinksInPath().appendingPathComponent(name).path,
               Bundle.main.bundleIdentifier == Identity.base else { throw MacIssue.location }
         guard preview || MacExtension.available else { throw MacIssue.development }
 
@@ -33,14 +35,15 @@ enum MacRemoval {
         }
         store?.cancel()
         guard let parent = RuleStore.macFolder else { throw MacIssue.removal }
-        // An administrator may refuse the move. Never erase the user's
-        // credentials, subscription or settings before the move succeeds.
-        try await recycle(app)
+        // Retain data if the move is refused. The alternative needs a
+        // separate, explicit confirmation to erase data before quitting.
+        if !finishInFinder { try await recycle(app) }
         do {
             if !preview { try ProfileKeychain.remove() }
             try clearRules(in: parent)
             Identity.shared.removePersistentDomain(forName: Identity.base)
-        } catch { throw MacIssue.cleanup }
+        } catch { throw finishInFinder ? MacIssue.removal : MacIssue.cleanup }
+        if finishInFinder { NSWorkspace.shared.activateFileViewerSelecting([app]) }
         NSApp.terminate(nil)
     }
 

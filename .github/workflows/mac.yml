@@ -109,7 +109,7 @@ jobs:
           test "$(uname -m)" = arm64
           bash scripts/check_mac_terminal.sh
           pkgutil --expand-full bin/mac/RDP-Broker-Preview.pkg bin/mac/unpacked
-          app="$PWD/bin/mac/unpacked/Payload/RDP Broker Preview.app"
+          app="$PWD/bin/mac/unpacked/Preview.pkg/Payload/RDP Broker Preview.app"
           python3 -I mobile/scripts/mac-package.py "$app"
           "$app/Contents/MacOS/RDP Broker Preview" &
           pid=$!

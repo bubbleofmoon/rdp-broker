@@ -16,7 +16,8 @@ enum MacSmoke {
         let env = ProcessInfo.processInfo.environment
         guard env["GITHUB_ACTIONS"] == "true", env["RUNNER_ENVIRONMENT"] == "github-hosted",
               Identity.base == "io.github.bubbleofmoon.rdpbroker.mac.preview",
-              Bundle.main.bundleURL.path == "/Applications/RDP Broker Preview.app",
+              Bundle.main.bundleURL.path == FileManager.default.homeDirectoryForCurrentUser
+                .appendingPathComponent("Applications/RDP Broker Preview.app").path,
               let root = env["MAC_TEST_OUTPUT"], !MacExtension.available else { exit(21) }
         do {
             let directory = URL(fileURLWithPath: root, isDirectory: true)

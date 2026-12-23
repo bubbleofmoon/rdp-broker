@@ -105,9 +105,17 @@ chmod -R u=rwX,go=rX "$app"
 pkgbuild --root "$scratch/payload" --component-plist "$scratch/components.plist" \
     --install-location /Applications --identifier "$id.pkg" --version "$version" \
     ${sign[@]+"${sign[@]}"} "$scratch/checked.pkg"
+component="$scratch/expanded"
+if [[ "$id" == *.preview ]]; then
+    # The preview never activates a system extension. Keep it owned by
+    # the installing user, with no scripts or administrator prompt.
+    mv "$scratch/checked.pkg" "$scratch/Preview.pkg"
+    productbuild --distribution mac/PreviewDistribution.xml --package-path "$scratch" "$scratch/checked.pkg"
+    component="$scratch/expanded/Preview.pkg"
+fi
 pkgutil --expand-full "$scratch/checked.pkg" "$scratch/expanded"
-test ! -e "$scratch/expanded/Scripts"
-"${verify[@]}" "$scratch/expanded/Payload/$name.app" "${options[@]}"
+test ! -e "$component/Scripts"
+"${verify[@]}" "$component/Payload/$name.app" "${options[@]}"
 umask 077
 if [[ "$mode" == distribute ]]; then
     pkgutil --check-signature "$scratch/checked.pkg" | grep -F "1. $INSTALLER_IDENTITY"

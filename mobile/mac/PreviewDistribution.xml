@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<installer-gui-script minSpecVersion="2">
+    <title>RDP Broker Preview</title>
+    <options customize="never" require-scripts="false" hostArchitectures="arm64,x86_64"/>
+    <domains enable_anywhere="false" enable_currentUserHome="true" enable_localSystem="false"/>
+    <choices-outline>
+        <line choice="preview"/>
+    </choices-outline>
+    <choice id="preview" visible="false">
+        <pkg-ref id="io.github.bubbleofmoon.rdpbroker.mac.preview.pkg"/>
+    </choice>
+    <pkg-ref id="io.github.bubbleofmoon.rdpbroker.mac.preview.pkg" version="0.1.0" onConclusion="none">Preview.pkg</pkg-ref>
+</installer-gui-script>

@@ -5,12 +5,25 @@ import plistlib
 import runpy
 import tempfile
 import unittest
+from xml.etree import ElementTree
 
 
 package = runpy.run_path(str(Path(__file__).with_name("mac-package.py")))
 
 
 class InstalledPayload(unittest.TestCase):
+    def test_preview_is_installed_for_the_current_user_only(self):
+        xml = ElementTree.parse(package["ROOT"] / "mac/PreviewDistribution.xml")
+        self.assertEqual(
+            xml.find("domains").attrib,
+            {"enable_anywhere": "false", "enable_currentUserHome": "true", "enable_localSystem": "false"},
+        )
+        self.assertEqual(xml.find("options").get("require-scripts"), "false")
+        components = xml.findall("./pkg-ref")
+        self.assertEqual(len(components), 1)
+        self.assertEqual(components[0].get("id"), package["IDENTITY"] + ".preview.pkg")
+        self.assertEqual(components[0].text, "Preview.pkg")
+
     def test_readable_after_root_install(self):
         # Owner-only data is readable in staging, but root owns it after
         # installation. In particular codesign adds new envelope files.

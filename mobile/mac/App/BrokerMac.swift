@@ -79,6 +79,7 @@ final class DesktopState: ObservableObject {
     @Published var login = false
     @Published var loginRequiresApproval = false
     @Published var removeApp = false
+    @Published var finderRemoval = false
     @Published var update: InstallerUpdate?
     @Published var editingRules = false
     private var refreshing = false
@@ -121,10 +122,11 @@ final class DesktopState: ObservableObject {
         }
     }
 
-    func uninstall(_ model: Dashboard) {
+    func uninstall(_ model: Dashboard, finishInFinder: Bool = false) {
         model.perform {
             guard !self.refreshing else { throw ProfileIssue.busy }
-            try await MacRemoval.run(store: model.store)
+            do { try await MacRemoval.run(store: model.store, finishInFinder: finishInFinder) }
+            catch MacIssue.trash { self.finderRemoval = true }
         }
     }
 }
