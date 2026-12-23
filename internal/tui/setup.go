@@ -22,6 +22,11 @@ import (
 // SetupOptions describes local capabilities. The wizard never needs to
 // read an existing connection link or server key.
 type SetupOptions struct {
+	Servers           *profile.Store
+	CurrentServer     profile.SavedServer
+	Temporary         bool
+	liveAddress       string
+	Privacy           bool
 	BBRIssue          server.BBRIssue
 	LinkPath          string
 	CanInstallService bool
@@ -50,10 +55,12 @@ const (
 	OpenSettings
 	CheckUpdate
 	RemoveInstallation
+	SwitchServer
 )
 
 type SetupResult struct {
 	Action   SetupAction
+	Server   profile.SavedServer
 	Settings profile.Settings
 	Link     string
 	Save     bool
@@ -67,9 +74,13 @@ const (
 	review
 	confirmRemove
 	confirmUpdate
+	serverList
+	serverForm
+	serverReview
 )
 
 type setupModel struct {
+	servers       serverPicker
 	options       SetupOptions
 	width, height int
 	page          setupPage
@@ -179,6 +190,9 @@ func (m *setupModel) validate() bool {
 			return false
 		}
 		m.target = obs.SanitizeTerminal(link.ServerAddr)
+		if m.options.Privacy {
+			m.target = "a private server"
+		}
 	}
 	if err := m.settings().Validate(); err != nil {
 		m.problem = err.Error()
@@ -300,12 +314,28 @@ func (m *setupModel) edit(key tea.KeyMsg) {
 }
 
 func (m *setupModel) mouse(ev tea.MouseMsg, l screen) (tea.KeyMsg, bool) {
+	if m.page == serverList {
+		switch ev.Button {
+		case tea.MouseButtonWheelUp:
+			return keyFor("up"), true
+		case tea.MouseButtonWheelDown:
+			return keyFor("down"), true
+		}
+	}
 	if ev.Button != tea.MouseButtonLeft {
 		return tea.KeyMsg{}, false
 	}
 	id := l.at(ev)
 	if id == "" {
 		return tea.KeyMsg{}, false
+	}
+	if text, ok := strings.CutPrefix(id, "server-"); ok && m.page == serverList {
+		n, err := strconv.Atoi(text)
+		if err != nil || n < 0 || n >= len(m.servers.items) {
+			return tea.KeyMsg{}, false
+		}
+		m.servers.index = n
+		return keyFor("enter"), true
 	}
 	if field, ok := strings.CutPrefix(id, "field-"); ok {
 		name, button, _ := strings.Cut(field, "-")
@@ -323,6 +353,9 @@ func (m *setupModel) mouse(ev tea.MouseMsg, l screen) (tea.KeyMsg, bool) {
 
 func (m setupModel) maintenanceActions() []control {
 	items := []control{{"u", "update"}}
+	if m.options.Servers != nil && (m.options.Editing || m.options.HasSavedLink) {
+		items = append([]control{{"c", "Saved servers"}}, items...)
+	}
 	if m.options.Installed {
 		items = append(items, control{"D", "uninstall"})
 	}
@@ -339,6 +372,9 @@ func (m setupModel) selectedAction(key tea.KeyMsg) tea.KeyMsg {
 }
 
 func (m setupModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
+	if m.page == serverList || m.page == serverForm || m.page == serverReview {
+		return m.updateServers(msg)
+	}
 	switch key := msg.(type) {
 	case tea.WindowSizeMsg:
 		m.width, m.height = key.Width, key.Height
@@ -377,6 +413,11 @@ func (m setupModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				return m, nil
 			}
 			switch key.String() {
+			case "c":
+				if m.options.Servers != nil {
+					cmd := m.openServers(false)
+					return m, cmd
+				}
 			case "q":
 				return m, tea.Quit
 			case "D":
@@ -481,6 +522,8 @@ func (m setupModel) layout() screen {
 	button := func(k, label string) control { return control{k, dim(label)} }
 	back := button("esc", "[Esc] back")
 	switch m.page {
+	case serverList, serverForm, serverReview:
+		m.serverRows(&l, w)
 	case chooseMode:
 		if m.options.Editing {
 			add("Settings", "")
@@ -490,7 +533,7 @@ func (m setupModel) layout() screen {
 		for i, mode := range m.choices() {
 			name, detail := "Import a connection link", "Connect local applications to another device."
 			if m.options.HasSavedLink {
-				name, detail = "Edit connection", "Replace a saved link or change connection settings."
+				name, detail = "Edit connection", "Save another link or change local connection settings."
 			}
 			switch mode {
 			case profile.Server:
@@ -532,10 +575,14 @@ func (m setupModel) layout() screen {
 			back = button("q", "[q] quit")
 		}
 		add("")
-		l.buttons(w, true, button("enter", "[→ Enter] open"), back)
+		actions := []control{button("enter", "[→ Enter] open"), back}
+		if m.options.Servers != nil && !m.options.Editing && !m.options.HasSavedLink {
+			actions = append(actions, button("c", "[c] Saved servers"))
+		}
+		l.buttons(w, true, actions...)
 	case confirmRemove:
 		add("Uninstall rdp-broker? [y/N]", "",
-			"This stops background connections and deletes this installation’s settings, saved link and private keys.",
+			"This stops background connections and deletes this installation’s settings, saved links and private keys.",
 			toastErrStyle.Render("Links you created here will stop working."), "")
 		l.buttons(w, true, m.confirm.controls("cancel", "uninstall")...)
 	case confirmUpdate:
@@ -550,7 +597,7 @@ func (m setupModel) layout() screen {
 		value := m.input
 		if m.mode == profile.Client {
 			if m.options.HasSavedLink {
-				placeholder = "Use saved link, or paste a replacement"
+				placeholder = "Use saved link, or paste another"
 			}
 			if value != "" {
 				value = "••••••••  (hidden)"
@@ -650,6 +697,9 @@ func (m setupModel) layout() screen {
 			add(dim("Other users on this computer can use the local port."), "")
 			no, yes = "connect once", "save & connect"
 			if m.options.Editing {
+				if m.input != "" && m.options.HasSavedLink {
+					add(dim("Your previous server stays in Saved servers."), "")
+				}
 				no, yes = "cancel", "save & reconnect"
 			}
 		case profile.Server:

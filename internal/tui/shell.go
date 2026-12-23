@@ -285,14 +285,15 @@ func (s *dashboardShell) handleShellKey(msg tea.KeyMsg, h shellKeyHooks) (bool, 
 		next, cmd := s.menu.Update(msg)
 		menu := next.(setupModel)
 		s.menu = &menu
-		if cmd == nil {
-			return true, nil
+		if cmd == nil || menu.servers.pending != nil {
+			return true, cmd
 		}
 		s.menu = nil
 		if menu.result.Action == OpenProfile && menu.result.Settings.Mode == "" {
 			return true, nil
 		}
 		s.settings.Result = menu.result
+		s.settings.Options.Privacy = s.privacy
 		s.quitting = true
 		if h.onQuit != nil {
 			h.onQuit()
@@ -341,7 +342,10 @@ func (s *dashboardShell) handleShellKey(msg tea.KeyMsg, h shellKeyHooks) (bool, 
 	}
 
 	switch msg.String() {
-	case ",":
+	case ",", "c":
+		if msg.String() == "c" && (h.prepareSettings == nil || s.settings == nil || s.settings.Options.Servers == nil) {
+			return false, nil
+		}
 		if s.settings == nil || msg.Paste || s.update.phase == updateInstalling {
 			return true, nil
 		}
@@ -351,6 +355,7 @@ func (s *dashboardShell) handleShellKey(msg tea.KeyMsg, h shellKeyHooks) (bool, 
 			return true, tea.Quit
 		}
 		options := s.settings.Options
+		options.Privacy = s.privacy
 		if h.prepareSettings != nil {
 			h.prepareSettings(&options)
 		}
@@ -358,6 +363,9 @@ func (s *dashboardShell) handleShellKey(msg tea.KeyMsg, h shellKeyHooks) (bool, 
 		menu := newSetup(options)
 		menu.width, menu.height = s.width, s.height
 		s.menu = &menu
+		if msg.String() == "c" {
+			return true, menu.openServers(true)
+		}
 		return true, nil
 	case "q":
 		if h.onQuit != nil {
@@ -609,6 +617,9 @@ func (s dashboardShell) dashboard(sections []string, redactor *obs.Redactor, con
 		}
 		if s.settings != nil {
 			add(",", "settings")
+			if controls.client && s.settings.Options.Servers != nil {
+				add("c", "servers")
+			}
 		}
 		if controls.overlay || controls.drawer {
 			add("esc", "back")

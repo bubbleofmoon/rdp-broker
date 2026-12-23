@@ -4,6 +4,10 @@ set -eu
 REPO="bubbleofmoon/rdp-broker"
 VERSION="latest"
 BOOTSTRAP_GH=""
+MAC_REPOSITORY='@@DARWIN_REPOSITORY@@'
+MAC_TAG='@@DARWIN_TAG@@'
+MAC_ARM64='@@DARWIN_ARM64@@'
+MAC_AMD64='@@DARWIN_AMD64@@'
 INSTALL_DIR=""
 LINK_FILE=""
 EXPLICIT_LINK_FILE=0
@@ -494,7 +498,11 @@ resolve_latest_tag() {
 
 sha256_file() {
   file="$1"
-  if has_cmd sha256sum; then
+  if [ "${GOOS:-}" = darwin ]; then
+    # The bootstrap pin protects the very first executable we run.
+    # Use the system tools even when Homebrew is ahead of them on PATH.
+    /usr/bin/shasum -a 256 "$file" | /usr/bin/awk '{print $1}'
+  elif has_cmd sha256sum; then
     sha256sum "$file" | awk '{print $1}'
   elif has_cmd shasum; then
     shasum -a 256 "$file" | awk '{print $1}'
@@ -519,7 +527,7 @@ bootstrap_verifier() {
       return
     fi
   fi
-  [ "${GOOS:-linux}" = linux ] || die "install GitHub CLI with attestation support on macOS"
+  [ "${GOOS:-linux}" = linux ] || die "unsupported verifier platform"
   case "${GOARCH:-${ARCH:-}}" in
     amd64) verifier_arch=amd64; verifier_hash=09e70fd99387e52be0194131aafbac111d3404970ccc0a936f77654bba5f691e ;;
     arm64) verifier_arch=arm64; verifier_hash=46bb1b078dc84ce817b6a14dc1eeb3e1d7c7e6c16f61a84b73ed8a2f4466df02 ;;
@@ -565,6 +573,39 @@ remove_verifier() {
     rmdir "$tools_dir" 2>/dev/null || :
   fi
   rm -f "$marker"
+}
+
+# Trust the release installer first. Never execute a candidate based on
+# its own manifest alone. For an explicit different version, authenticate
+# its manifest with the pinned version before downloading that candidate.
+fetch_mac_release() {
+  mac_output="$1"
+  [ "$REPO" = "$MAC_REPOSITORY" ] || die "use the published installer for this repository or --binary with a verified file"
+  validate_release_tag "$MAC_TAG"
+  case "$GOARCH" in
+    arm64) mac_pin="$MAC_ARM64" ;;
+    amd64) mac_pin="$MAC_AMD64" ;;
+    *) die "unsupported Mac architecture" ;;
+  esac
+  case "$mac_pin" in *[!a-f0-9]*|'') die "missing Mac installer pin" ;; esac
+  [ "${#mac_pin}" = 64 ] || die "invalid Mac installer pin"
+  mac_verifier="$TMP_DIR/mac-verifier"
+  fetch_url "https://github.com/$MAC_REPOSITORY/releases/download/$MAC_TAG/$ASSET" "$mac_verifier" 134217728 300
+  [ "$(sha256_file "$mac_verifier")" = "$mac_pin" ] || die "Mac bootstrap digest mismatch"
+  chmod 0700 "$mac_verifier"
+  fetch_url "$BASE_URL/SHA256SUMS.txt" "$TMP_DIR/SHA256SUMS.txt" 1048576 60
+  fetch_url "$BASE_URL/SHA256SUMS.txt.sigstore.json" "$TMP_DIR/SHA256SUMS.txt.sigstore.json" 1048576 60
+  (
+    unset RDP_BROKER_LINK RDP_BROKER_PSK RDP_BROKER_ADMIN_TOKEN
+    cd -P "$TMP_DIR" || exit 1
+    "$mac_verifier" -verify-release "$REPO" "$TAG" </dev/null
+  ) || die "Mac release verification failed for $TAG"
+  if [ "$TAG" = "$MAC_TAG" ]; then
+    mv "$mac_verifier" "$mac_output"
+  else
+    fetch_url "$BASE_URL/$ASSET" "$mac_output" 134217728 300
+  fi
+  verify_checksum "$TMP_DIR/SHA256SUMS.txt" "$ASSET" "$mac_output"
 }
 
 fetch_verified_release() {
@@ -634,6 +675,10 @@ detect_platform() {
     arm64|aarch64) GOARCH="arm64" ;;
     *) die "unsupported architecture: $raw_arch (supported: amd64, arm64)" ;;
   esac
+  if [ "$GOOS" = darwin ] && [ "$GOARCH" = amd64 ] &&
+      [ "$(sysctl -in sysctl.proc_translated 2>/dev/null || :)" = 1 ]; then
+    GOARCH=arm64
+  fi
 }
 
 default_install_dir() {
@@ -641,7 +686,10 @@ default_install_dir() {
     printf /usr/local/bin
     return
   fi
-  if [ "$GOOS" = "darwin" ]; then
+  # Reuse a previous marked installation, but keep new Macs per-user.
+  if [ "$GOOS" = "darwin" ] && [ -f /usr/local/bin/.rdp-broker.install ] &&
+      [ ! -L /usr/local/bin/.rdp-broker.install ] &&
+      [ "$(cat /usr/local/bin/.rdp-broker.install)" = rdp-broker-v1 ]; then
     if check_unix_dir_safety / 0 0 &&
       check_unix_dir_safety /usr 0 0 &&
       check_unix_dir_safety /usr/local 0 0 &&
@@ -688,15 +736,54 @@ remove_update_cache() (
   [ "$(pwd -P)" = "$cache_dir" ] || die "update cache directory changed"
   cache_file=./update-check.json
   [ ! -L "$cache_file" ] && [ -f "$cache_file" ] || exit 0
-  case "$GOOS" in
-    darwin) identity="$(stat -f '%u:%l' "$cache_file")" ;;
-    linux) identity="$(stat -c '%u:%h' "$cache_file")" ;;
-  esac
+  identity="$(file_owner_links "$cache_file")"
   [ "$identity" = "$(id -u):1" ] || exit 0
   rm -f "$cache_file"
   # Other files belong to the user. rmdir succeeds only for an empty folder.
   rmdir "$cache_dir" 2>/dev/null || :
 )
+
+file_owner_links() {
+  stat -c '%u:%h' "$1" 2>/dev/null || stat -f '%u:%l' "$1" 2>/dev/null
+}
+
+# Use the same narrow file inventory for a confirmed uninstall and an
+# explicit --purge after the program has already been removed. Hold the
+# checked directory as cwd, unlink only regular single-link user files.
+remove_mac_files() (
+  mac_dir="$1"
+  keep_dir="$2"
+  shift 2
+  [ ! -L "$mac_dir" ] && [ -d "$mac_dir" ] || exit 0
+  mac_dir="$(validate_existing_safe_dir "$mac_dir")" || exit 1
+  check_safe_unix_dir "$mac_dir" 1 0
+  CDPATH=
+  cd -P "$mac_dir" || exit 1
+  [ "$(pwd -P)" = "$mac_dir" ] || die "personal directory changed"
+  uid="$(id -u)"
+  for name do
+    [ ! -L "./$name" ] && [ -f "./$name" ] || continue
+    [ "$(file_owner_links "./$name")" = "$uid:1" ] || continue
+    rm -f "./$name"
+  done
+  if [ "$keep_dir" = no ]; then rmdir "$mac_dir" 2>/dev/null || :; fi
+)
+
+remove_mac_user_data() {
+  support="$HOME/Library/Application Support/rdp-broker"
+  for state in "$support/client-daemon.json" "$support/server-daemon.json" \
+      "$HOME/Library/LaunchAgents/com.bubbleofmoon.rdp-broker-client.plist"; do
+    if [ -e "$state" ] || [ -L "$state" ]; then
+      die "a runtime record or login agent remains; use the owning installation to uninstall"
+    fi
+  done
+  validate_user_data
+  remove_update_cache
+  remove_mac_files "$CONF_DIR/server" no psk rdp-broker-cert.pem rdp-broker-key.pem replay.log replay.log.lock
+  remove_mac_files "$CONF_DIR" no client.link servers.json settings.json settings.lock diagnostic-history.json diagnostic-history.json.lock
+  remove_mac_files "$support" no client.link
+  remove_mac_files "$HOME/Library/Logs" yes rdp-broker-client.err.log rdp-broker-client.out.log
+}
 
 validate_user_data() {
   if [ -e "$CONF_DIR" ] || [ -L "$CONF_DIR" ]; then
@@ -1063,16 +1150,33 @@ select_shell_path() {
   esac
 }
 
+editable_shell_profile() {
+  [ ! -L "$1" ] && [ -f "$1" ] && [ -w "$1" ] || return 1
+  [ "$GOOS" = darwin ] || return 0
+  profile_owner="$(file_owner_links "$1")" || return 1
+  [ "$profile_owner" = "$(id -u):1" ]
+}
+
 add_shell_path() {
   select_shell_path || return 0
   case "${SHELL:-}" in
     */zsh) rc="$HOME/.zshrc" ;;
-    */bash) rc="$HOME/.bashrc" ;;
+    */bash)
+      rc="$HOME/.bashrc"
+      if [ "$GOOS" = darwin ]; then
+        # Terminal opens a login shell. Use the first existing login file
+        # so creating .bash_profile cannot mask the user's .profile.
+        rc="$HOME/.bash_profile"
+        for login in "$rc" "$HOME/.bash_login" "$HOME/.profile"; do
+          if [ -e "$login" ] || [ -L "$login" ]; then rc="$login"; break; fi
+        done
+      fi
+      ;;
     *) rc="$HOME/.profile" ;;
   esac
   check_safe_unix_dir "$HOME" 1 0
   if [ -e "$rc" ] || [ -L "$rc" ]; then
-    [ ! -L "$rc" ] && [ -f "$rc" ] && [ -w "$rc" ] || return 0
+    editable_shell_profile "$rc" || { log "Shared or unwritable shell profile left unchanged"; return 0; }
     grep -Fqx "$path_entry" "$rc" && return 0
   fi
   (umask 077 && printf '\n%s\n' "$path_entry" >> "$rc")
@@ -1082,8 +1186,10 @@ add_shell_path() {
 remove_shell_path() {
   select_shell_path || return 0
   check_safe_unix_dir "$HOME" 1 0
-  for rc in "$HOME/.bashrc" "$HOME/.zshrc" "$HOME/.profile"; do
-    [ ! -L "$rc" ] && [ -f "$rc" ] && [ -w "$rc" ] || continue
+  set -- "$HOME/.bashrc" "$HOME/.zshrc" "$HOME/.profile"
+  if [ "$GOOS" = darwin ]; then set -- "$@" "$HOME/.bash_profile" "$HOME/.bash_login"; fi
+  for rc do
+    editable_shell_profile "$rc" || continue
     grep -Fqx "$path_entry" "$rc" || continue
     tmp_rc="$(umask 077 && mktemp "$HOME/.rdp-broker-path.XXXXXX")"
     awk -v line="$path_entry" '$0!=line' "$rc" > "$tmp_rc"
@@ -1095,10 +1201,30 @@ remove_shell_path() {
 # Begin installer entry point. Parse the entire body before making changes,
 # including when the script is piped from curl.
 main() {
+# The installed Mac program has checked its marker and stopped its agent.
+# Finish without dispatching to that program recursively.
+if [ "$#" -eq 2 ] && [ "$1" = --finish-mac-uninstall ]; then
+  detect_platform
+  [ "$GOOS" = darwin ] || die "Mac installation required"
+  INSTALL_DIR="$(validate_existing_safe_dir "$2")"
+  marker="$INSTALL_DIR/.rdp-broker.install"
+  [ ! -L "$marker" ] && [ -f "$marker" ] && [ "$(cat "$marker")" = rdp-broker-v1 ] ||
+    die "missing installation record"
+  validate_safe_unix_executable "$INSTALL_DIR/rdp-broker" "installed client binary"
+  CONF_DIR="$(default_config_dir)"
+  remove_mac_user_data
+  remove_shell_path
+  rm -f "$INSTALL_DIR/rdp-broker"
+  # No Mac release installs a private copy of gh.
+  rm -f "$marker"
+  log "Removed $INSTALL_DIR/rdp-broker and personal settings"
+  return 0
+fi
 # A system installation was already removed. Do not discover, validate
 # or stop a different per-user installation during this pass.
 if [ "$#" -eq 1 ] && [ "$1" = --uninstall-user-data ]; then
   detect_platform
+  [ "$GOOS" = linux ] || die "use rdp-broker uninstall on this platform"
   CONF_DIR="$(default_config_dir)"
   validate_user_data
   remove_user_data
@@ -1167,6 +1293,31 @@ if [ "$UNINSTALL" -eq 1 ]; then
     INSTALL_DIR="$(validate_existing_safe_dir "$INSTALL_DIR")"
     BIN_PATH="$INSTALL_DIR/rdp-broker"
   fi
+  if [ "$GOOS" = darwin ]; then
+    if [ ! -e "$BIN_PATH" ] && [ ! -L "$BIN_PATH" ]; then
+      if [ "$PURGE" -eq 1 ]; then
+        for other in "$HOME/.local/bin" "$HOME/.rdp-broker/bin" /usr/local/bin; do
+          if [ -f "$other/.rdp-broker.install" ] && [ -e "$other/rdp-broker" ]; then
+            die "another installation remains; use rdp-broker uninstall"
+          fi
+        done
+        remove_mac_user_data
+        marker="$INSTALL_DIR/.rdp-broker.install"
+        if [ ! -L "$marker" ] && [ -f "$marker" ] && [ "$(cat "$marker")" = rdp-broker-v1 ]; then
+          remove_shell_path
+          rm -f "$marker"
+        fi
+      fi
+      log "No installed Mac client in $INSTALL_DIR"
+      return 0
+    fi
+    marker="$INSTALL_DIR/.rdp-broker.install"
+    [ -f "$marker" ] && [ ! -L "$marker" ] && [ "$(cat "$marker")" = rdp-broker-v1 ] ||
+      die "refusing to run an unregistered program"
+    validate_safe_unix_executable "$BIN_PATH" "installed client binary"
+    "$BIN_PATH" uninstall --yes
+    return 0
+  fi
   if [ -f "$BIN_PATH" ]; then PURGE=1; fi
   if [ "$PURGE" -eq 1 ]; then validate_user_data; fi
   if [ "$INSTALL_DIR" = /usr/local/bin ] && [ -f /etc/systemd/system/rdp-broker-server.service ] &&
@@ -1207,6 +1358,9 @@ if [ -n "$LOCAL_BIN" ]; then
   cp "$LOCAL_BIN" "$TMP_DIR/rdp-broker"
 else
   TAG="$VERSION"
+  if [ "$GOOS" = darwin ] && [ "$TAG" = latest ]; then
+    TAG="$MAC_TAG"
+  fi
   if [ "$TAG" = "latest" ]; then
     log "Resolving latest release from github.com/$REPO..."
     TAG="$(resolve_latest_tag)"
@@ -1215,14 +1369,15 @@ else
   ASSET="rdp-broker-${GOOS}-${GOARCH}"
   BASE_URL="https://github.com/$REPO/releases/download/$TAG"
   log "Downloading $ASSET ($TAG)..."
-  bootstrap_verifier
-  fetch_verified_release "$TMP_DIR/rdp-broker"
+  if [ "$GOOS" = darwin ]; then
+    fetch_mac_release "$TMP_DIR/rdp-broker"
+  else
+    bootstrap_verifier
+    fetch_verified_release "$TMP_DIR/rdp-broker"
+  fi
 fi
 
 chmod 0755 "$TMP_DIR/rdp-broker"
-if [ "$GOOS" = "darwin" ] && has_cmd xattr; then
-  xattr -d com.apple.quarantine "$TMP_DIR/rdp-broker" >/dev/null 2>&1 || true
-fi
 ver_out="$("$TMP_DIR/rdp-broker" -version)"
 ver_cleaned="$(printf '%s' "$ver_out" | tr -d '\r\n')"
 [ "$ver_cleaned" = "$ver_out" ] || die "unexpected multi-line -version output"

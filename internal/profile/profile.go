@@ -15,7 +15,6 @@ import (
 	"strings"
 
 	"github.com/bubbleofmoon/rdp-broker/internal/autostart"
-	"github.com/bubbleofmoon/rdp-broker/internal/proto"
 	"github.com/bubbleofmoon/rdp-broker/internal/securefile"
 	"github.com/bubbleofmoon/rdp-broker/internal/transport"
 )
@@ -36,6 +35,19 @@ type Settings struct {
 	Port           int                  `json:"port,omitempty"`
 	Host           string               `json:"public_host,omitempty"`
 	ManagedService bool                 `json:"managed_service,omitempty"`
+}
+
+// SameClientOptions compares effective values, including defaults in older
+// settings files. A server-only change does not rewrite a startup job.
+func (s Settings) SameClientOptions(other Settings) bool {
+	pool := func(n int) int {
+		if n == 0 {
+			return transport.DefaultPoolSize
+		}
+		return n
+	}
+	return s.Mode == Client && other.Mode == Client && s.Port == other.Port &&
+		pool(s.PoolSize) == pool(other.PoolSize) && s.StreamIdle.String() == other.StreamIdle.String()
 }
 
 func (s Settings) Address() string {
@@ -125,15 +137,17 @@ func (s Settings) Validate() error {
 
 // Store uses the same configuration directory as the start-on-boot adapter.
 type Store struct {
-	Dir string
+	Dir      string
+	defaults *autostart.Manager
 }
 
 func DefaultStore() (Store, error) {
-	path, err := autostart.New(autostart.Options{}).DefaultLinkFilePath()
+	manager := autostart.New(autostart.Options{})
+	path, err := manager.DefaultLinkFilePath()
 	if err != nil {
 		return Store{}, err
 	}
-	return Store{Dir: filepath.Dir(path)}, nil
+	return Store{Dir: filepath.Dir(path), defaults: manager}, nil
 }
 
 func (s Store) LinkPath() string     { return filepath.Join(s.Dir, "client.link") }
@@ -156,32 +170,29 @@ func (s Store) Load() (Settings, error) {
 	return settings, settings.Validate()
 }
 
+func (s Store) lockSettings() (*securefile.FileLock, error) {
+	dir, err := securefile.EnsurePrivateDir(s.Dir)
+	if err != nil {
+		return nil, err
+	}
+	return securefile.AcquireFileLock(filepath.Join(dir, "settings.lock"))
+}
+
 // Save is called only after explicit confirmation. Reconfiguring a server
 // reuses its identity, so existing connection links continue to work.
 func (s Store) Save(settings Settings, link string) error {
+	if settings.Mode == Client {
+		return s.ApplyClient(settings, link, nil)
+	}
 	if err := settings.Validate(); err != nil {
 		return err
 	}
-	if settings.Mode == Client {
-		if _, err := proto.ParseConnectionLink(link); err != nil {
-			return errors.New("invalid connection link")
-		}
-	}
-	dir, err := securefile.EnsurePrivateDir(s.Dir)
-	if err != nil {
-		return err
-	}
-	lock, err := securefile.AcquireFileLock(filepath.Join(dir, "settings.lock"))
+	lock, err := s.lockSettings()
 	if err != nil {
 		return err
 	}
 	defer lock.Release()
-	switch settings.Mode {
-	case Client:
-		if _, err := autostart.New(autostart.Options{}).SaveLinkFile(s.LinkPath(), link); err != nil {
-			return err
-		}
-	case Server:
+	if settings.Mode == Server {
 		if _, err := securefile.EnsurePrivateDir(s.ServerDir()); err != nil {
 			return err
 		}
@@ -202,11 +213,16 @@ func (s Store) Save(settings Settings, link string) error {
 			return errors.New("empty server key, refusing to replace an existing identity")
 		}
 	}
-	raw, err := json.MarshalIndent(settings, "", "  ")
+	raw, err := settings.bytes()
 	if err != nil {
 		return err
 	}
-	return securefile.WriteOwnerOnlyFile(s.settingsPath(), append(raw, '\n'))
+	return securefile.WriteOwnerOnlyFile(s.settingsPath(), raw)
+}
+
+func (s Settings) bytes() ([]byte, error) {
+	raw, err := json.MarshalIndent(s, "", "  ")
+	return append(raw, '\n'), err
 }
 
 // ServerArgs contains only public options and filenames.

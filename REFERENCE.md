@@ -38,11 +38,28 @@ The history keeps at most 128 events within 48 KiB. Records older than seven day
 
 **e** writes a separate diagnostic bundle to the current working directory. It includes the available history, recent in-memory logs and the live snapshot. Use **x** and check for **PRIVACY ON** before exporting a copy to share. Clearing history leaves manually exported files and live logs alone.
 
+### Saved servers
+
+Open `rdp-broker` and press **c** in the client dashboard, or choose **Saved servers** from Actions or Settings. The server dashboard still uses **c** to copy a link. The list is local to the unified terminal app.
+
+| In Saved servers | Action |
+| --- | --- |
+| **a** | Paste a private link, optionally use **Tab** to enter a name, then review and confirm the save. This does not connect or enable startup. |
+| **↑/↓**, mouse wheel, **Home** or **End** | Choose a server. The current selection is marked. |
+| **Enter**, **→** or click a row | Review the target. Press **y** or choose **switch** to make it the default and reconnect. **Enter** alone cancels at the confirmation. |
+| **r** | Rename the selection. Save an empty name to display its address. |
+| **d** | Confirm deletion of a standby server. Switch away from the current server before deleting it. |
+| **Esc** | Go back without applying the pending action. |
+
+Only one server is active. Switching closes open connections and retains the local port, pool limit and stream idle timeout. A running Windows service or managed login client reloads the selection. A separately managed background process may need to be stopped by its owner first. There is no automatic failover or connection test when adding a link. You can switch again if a server is offline.
+
+The existing `client.link` appears automatically. Choosing **save & reconnect** with another link keeps the old server in the list. A one-time import stays in memory. Label-only changes to the same link do not create duplicates. Up to 64 servers can be saved. Private links are stored in owner-only `servers.json` and the selected one remains in `client.link` for startup. Keep both files and their backups private. The dashboard’s privacy mode hides names and addresses in the list.
+
 ### Storage and removal
 
-Personal settings are under `$XDG_CONFIG_HOME/rdp-broker` or `~/.config/rdp-broker` on Linux and `%APPDATA%\rdp-broker` on Windows. The settings file stores the selected mode, address, port and network options. A saved `client.link` and the foreground server's credentials are separate owner-only files. The server reuses its private key and certificate when reopening the same profile. Protect the configuration directory and its backups.
+Personal settings are under `$XDG_CONFIG_HOME/rdp-broker` or `~/.config/rdp-broker` on Linux, `~/.config/rdp-broker` on macOS and `%APPDATA%\rdp-broker` on Windows. The settings file stores the selected mode, address, port and network options. The active link, saved server list and foreground server credentials are separate owner-only files. The server reuses its private key and certificate when reopening the same profile. Protect the configuration directory and its backups.
 
-In settings press **Shift+D**, read the warning and press **y** to uninstall. The command-line equivalent is `rdp-broker uninstall`. It asks before removing app-owned startup entries, the program, saved personal settings, the default link and server keys. Links generated with removed keys will stop working. For unattended removal, pass `--yes`. The installer scripts' explicit uninstall switches also remove personal settings. The updater's `update-check.json` is removed from the operating system user cache. On Windows this may share a directory with the program. Unrelated cache files, custom links and separately installed xrdp packages stay in place.
+In settings press **Shift+D**, read the warning and press **y** to uninstall. The command-line equivalent is `rdp-broker uninstall`. It asks before removing app-owned startup entries, the program, saved personal settings, all saved servers, the default link and server keys. Links generated with removed keys will stop working. For unattended removal, pass `--yes`. The installer scripts' explicit uninstall switches also remove personal settings. The updater's `update-check.json` is removed from the operating system user cache. On Windows this may share a directory with the program. Unrelated cache files, custom links and separately installed xrdp packages stay in place.
 
 ### Upgrade from the split executables
 
@@ -234,7 +251,11 @@ Online installation and updates require an attested manifest for the selected ta
 
 For subsequent updates, the installed application verifies the new manifest **before downloading the candidate**. Neither path needs GitHub CLI. If an older Windows dashboard reports a missing `gh.exe`, close it and rerun the [PowerShell install command](README.md#install) once. The installer keeps saved settings. A running client may disconnect, so reopen `rdp-broker` afterwards. The same recovery applies if a trust root changes before an older verifier has been updated. See the [trust root guide](internal/releaseverify/README.md).
 
-**Linux and macOS.** Linux can bootstrap a private GitHub CLI verifier using a pinned archive digest. macOS needs a trusted GitHub CLI with attestation support.
+**Mac terminal from v0.7.2.** Use the [one-line installer](README.md#install) on Intel and Apple silicon Macs. If a previous installer failed on a group-writable Homebrew Cellar, rerun the current command once. Leave the directory permissions intact. After installation, open a new terminal and enter `rdp-broker`. Use **b** to opt into login startup and **q** to detach from a running background client. Uninstall with `rdp-broker uninstall`.
+
+The published `install.sh` selects the appropriate Mac program, including when Terminal is translated by Rosetta. The release workflow embeds both SHA-256 values before attesting the installer and checks an actual install before publication. The trusted script checks the matching digest before running any downloaded program. The pinned program verifies the tagged manifest. The script checks the file hash and version. A saved script defaults to its own tag. When requesting another tag explicitly, the installer verifies its manifest using the pinned program first. The unified Mac dashboard uses the same offline verifier for updates. The unstamped source script supports `--binary` with a trusted local file and refuses an online Mac install.
+
+**Linux.** Linux can bootstrap a private GitHub CLI verifier using a pinned archive digest.
 
 For offline verification, use a trusted GitHub CLI on a connected machine to fetch the Sigstore trust roots independently of the release. Transfer them and the release files to the offline machine. Run the following in a POSIX shell, substituting the selected tag and installer as needed.
 

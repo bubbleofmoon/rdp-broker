@@ -68,6 +68,7 @@ func dashboard(setup bool, signals <-chan os.Signal) (int, error) {
 	}
 	show := setup || d.current.Mode == "" || (legacy && d.current.Mode == profile.Service)
 	fromService := false
+	privacy := false
 	for {
 		existing := hasService()
 		var serviceSettings profile.Settings
@@ -75,12 +76,22 @@ func dashboard(setup bool, signals <-chan os.Signal) (int, error) {
 			serviceSettings = installedSettings()
 		}
 		session := &tui.SetupSession{Options: tui.SetupOptions{
-			LinkPath: store.LinkPath(), CanInstallService: canInstallService(), ExistingService: existing,
+			Temporary: d.onceLink != "",
+			Privacy:   privacy,
+			LinkPath:  store.LinkPath(), CanInstallService: canInstallService(), ExistingService: existing,
 			ServiceSettings: serviceSettings,
 			LegacyService:   legacyService(),
 			HasSavedLink:    autostart.New(autostart.Options{}).FindExistingLinkFile() != "",
 			Installed:       isInstalled(), Current: d.current, Editing: d.current.Mode != "", Notice: notice,
 		}}
+		if d.current.Mode == profile.Client || d.current.Mode == "" {
+			session.Options.Servers = &store
+			if d.current.Mode == profile.Client && d.onceLink == "" {
+				if list, err := store.Servers(); err == nil {
+					session.Options.CurrentServer = profile.CurrentServer(list)
+				}
+			}
+		}
 		if runtime.GOOS == "linux" {
 			session.Options.BBRIssue = server.BBRPreflight()
 		}
@@ -120,6 +131,7 @@ func dashboard(setup bool, signals <-chan os.Signal) (int, error) {
 			}
 		}
 		result := session.Result
+		privacy = session.Options.Privacy
 		switch result.Action {
 		case tui.CheckUpdate:
 			return run([]string{"update"}, signals)
@@ -227,7 +239,7 @@ func (d *desktop) apply(result tui.SetupResult) error {
 	if err := next.Validate(); err != nil {
 		return err
 	}
-	if next.Mode == profile.Client && result.Link == "" {
+	if next.Mode == profile.Client && result.Link == "" && result.Action != tui.SwitchServer {
 		path := autostart.New(autostart.Options{}).FindExistingLinkFile()
 		if path == "" {
 			return errors.New("saved connection is unavailable")
@@ -247,8 +259,11 @@ func (d *desktop) apply(result tui.SetupResult) error {
 		}
 		_ = ln.Close()
 	}
-	var resumeClient bool
 	next.ManagedService = next.ManagedService || d.current.ManagedService
+	if result.Action == tui.SwitchServer || next.Mode == profile.Client && result.Save && d.current.Mode == profile.Client && d.onceLink == "" {
+		return d.changeClient(result, next)
+	}
+	var resumeClient bool
 	if d.current.Mode == profile.Service && next.Mode != profile.Service && hasService() {
 		if err := manageService("disable", d.signals); err != nil {
 			return err
@@ -311,6 +326,91 @@ func (d *desktop) apply(result tui.SetupResult) error {
 	return nil
 }
 
+// Persist and validate a client edit before disturbing an existing daemon.
+// Applying a pasted replacement and selecting a saved server share the same
+// rollback boundary, including any new entry in the private list.
+func (d *desktop) changeClient(result tui.SetupResult, next profile.Settings) error {
+	if d.current.Mode != "" && d.current.Mode != profile.Client {
+		return errors.New("switch servers from a client dashboard")
+	}
+	previous := d.current
+	d.current = next
+	activate := func(link string) error {
+		if result.Action != tui.SwitchServer && !previous.SameClientOptions(next) {
+			return d.reconfigureClient(link)
+		}
+		if runtime.GOOS == "windows" {
+			return d.switchWindowsServer(link)
+		}
+		return d.reloadClientLink()
+	}
+	var err error
+	if result.Action == tui.SwitchServer {
+		err = d.store.SwitchServer(result.Server, next, activate)
+	} else {
+		err = d.store.ApplyClient(next, result.Link, activate)
+	}
+	if err != nil {
+		d.current = previous
+		return err
+	}
+	d.onceLink = ""
+	return nil
+}
+
+func (d *desktop) reconfigureClient(link string) error {
+	if windowsClientInstalled() {
+		return d.switchWindowsServer(link)
+	}
+	st, err := adminapi.LookupLiveRuntimeState(d.clientState)
+	live := err == nil
+	if err != nil && !errors.Is(err, adminapi.ErrNoRuntimeState) && !errors.Is(err, adminapi.ErrStaleRuntimeState) {
+		return err
+	}
+	if live {
+		if st.ExecID == "" || st.ExecID != adminapi.CurrentExecID() {
+			return errors.New("stop the separately managed client before changing its settings")
+		}
+		if clientcmd.Run([]string{"-stop", "-state-file", d.clientState}, "", d.signals, nil) != 0 {
+			return errors.New("could not stop the background client")
+		}
+	}
+	if runtime.GOOS == "windows" {
+		return d.saveWindowsClient(link)
+	}
+	return d.refreshClientRegistration(live)
+}
+
+// Request a graceful supervisor restart of the exact instance we checked.
+// Neither a foreground session nor an unrelated daemon gets a new unit.
+func (d *desktop) reloadClientLink() error {
+	st, err := adminapi.LookupLiveRuntimeState(d.clientState)
+	if errors.Is(err, adminapi.ErrNoRuntimeState) || errors.Is(err, adminapi.ErrStaleRuntimeState) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	if st.ExecID == "" || st.ExecID != adminapi.CurrentExecID() || adminapi.ValidateLoopbackAdminConfig(st.AdminAddr) != nil ||
+		st.SOCKSAddr != d.current.Address() ||
+		!autostart.New(autostart.Options{}).SupervisesDefaultLink(ctx, st.PID) {
+		return errors.New("stop the separately managed client before switching servers")
+	}
+	remote, err := tui.NewRemoteClient(adminapi.ClientConfig{
+		AdminAddr: st.AdminAddr, Token: st.Token, RequireHTTPS: true, CertPin: st.CertPin, ClientIdentity: st.ClientIdentity,
+	})
+	if err != nil {
+		return errors.New("cannot verify the running client")
+	}
+	defer remote.Close()
+	if err := remote.Shutdown(ctx, true); err != nil {
+		return errors.New("could not restart the registered client")
+	}
+	return d.waitForReplacement(ctx, st)
+}
+
 // Only refresh an existing user registration. Saving a foreground profile
 // on Unix must never opt the user in to a background service.
 func (d *desktop) refreshClientRegistration(wasRunning bool) error {
@@ -343,13 +443,23 @@ func (d *desktop) clientRegistration(mode autostart.Mode) autostart.Config {
 }
 
 func (d *desktop) waitForClient(ctx context.Context) error {
+	return d.waitForReplacement(ctx, adminapi.RuntimeState{})
+}
+
+func (d *desktop) waitForReplacement(ctx context.Context, previous adminapi.RuntimeState) error {
 	tick := time.NewTicker(100 * time.Millisecond)
 	defer tick.Stop()
 	for {
-		if live, err := liveState(d.clientState); err != nil {
-			return err
-		} else if live {
+		st, err := adminapi.LookupLiveRuntimeState(d.clientState)
+		// A supervisor can supply the same admin token on every start.
+		// Identify the new process by its published lifetime instead.
+		if err == nil && (previous.PID == 0 || st.PID != previous.PID || !st.StartedAt.Equal(previous.StartedAt)) {
+			if previous.PID != 0 && (st.ExecID != previous.ExecID || st.SOCKSAddr != previous.SOCKSAddr) {
+				return errors.New("a different background client started")
+			}
 			return nil
+		} else if err != nil && !errors.Is(err, adminapi.ErrNoRuntimeState) && !errors.Is(err, adminapi.ErrStaleRuntimeState) {
+			return err
 		}
 		select {
 		case <-ctx.Done():

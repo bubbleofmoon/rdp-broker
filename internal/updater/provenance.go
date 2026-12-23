@@ -17,7 +17,7 @@ const (
 	bundleName   = manifestName + ".sigstore.json"
 )
 
-// verifyWithCLI handles Unix installations and legacy split executables.
+// verifyWithCLI handles Linux installations and legacy split executables.
 func (u *Updater) verifyWithCLI(ctx context.Context, parent, tag, socksAddr string, manifest, bundle []byte) error {
 	name := "gh"
 	if runtime.GOOS == "windows" {

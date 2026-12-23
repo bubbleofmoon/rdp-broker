@@ -692,7 +692,9 @@ func TestAdaptersLifecycle(t *testing.T) {
 					{name: "launchctl", args: []string{"enable", "gui/501/" + autostart.ServiceLabel}},
 				}
 			},
-			wantStatusCalls: nil,
+			wantStatusCalls: []recordedCall{
+				{name: "launchctl", args: []string{"print-disabled", "gui/501"}},
+			},
 			wantDisableCalls: []recordedCall{
 				{name: "launchctl", args: []string{"disable", "gui/501/" + autostart.ServiceLabel}},
 			},
@@ -1805,11 +1807,21 @@ func TestModeSaveLinkAndModeStartAcrossBackends(t *testing.T) {
 
 	t.Run("start_launchd_bootout_bootstrap", func(t *testing.T) {
 		tmp := testutil.ExecutableDir(t)
-		runner := &fakeRunner{}
 		exe := filepath.Join(tmp, "rdp-broker-client")
 		if err := os.WriteFile(exe, []byte("bin"), 0o700); err != nil {
 			t.Fatal(err)
 		}
+		resolved, err := filepath.EvalSymlinks(exe)
+		if err != nil {
+			t.Fatal(err)
+		}
+		plist := filepath.Join(tmp, "home", "Library", "LaunchAgents", autostart.ServiceLabel+".plist")
+		runner := &fakeRunner{handler: func(_ string, args []string) autostart.CommandResult {
+			if args[0] == "print" {
+				return autostart.CommandResult{Output: []byte("path = " + plist + "\nprogram = " + resolved + "\n")}
+			}
+			return autostart.CommandResult{}
+		}}
 		mgr := autostart.New(autostart.Options{
 			OS:            "darwin",
 			Runner:        runner,

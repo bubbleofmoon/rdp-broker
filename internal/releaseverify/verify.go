@@ -1,5 +1,5 @@
 // Package releaseverify verifies a GitHub Actions release offline. The
-// installed application and the PowerShell bootstrap use the same policy.
+// installed application and the Windows and Mac installers use the same policy.
 package releaseverify
 
 import (

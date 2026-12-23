@@ -1,6 +1,6 @@
-# Windows release verification
+# Windows and Mac terminal release verification
 
-The [published PowerShell installer](../../REFERENCE.md#verified-installation) is the first trust decision. The release build stamps its application digest before signing the manifest. The script verifies that pin before launching the application in read-only verification mode. Later updates authenticate the manifest with the already installed program.
+The [published installers](../../REFERENCE.md#verified-installation) are the first trust decision. The release build stamps the Windows application digest in `install.ps1` and both Mac terminal program digests in `install.sh` before signing the manifest. Each script verifies the matching pin before launching the application in read-only verification mode. Later updates authenticate the manifest with the already installed program.
 
 [Sigstore Go](https://github.com/sigstore/sigstore-go) verifies the bundle locally. The same policy applies to the installer, dashboard, service update and command line. The official repository ID is pinned alongside its name. An explicit installer repository override selects a different publisher. The workflow must still be `.github/workflows/release.yml` on the exact release tag, signed by GitHub Actions on a GitHub-hosted runner.
 
@@ -14,4 +14,4 @@ For a rotation, use `github.com/sigstore/sigstore-go/pkg/tuf.DefaultClient()` in
 
 - `testdata/v0.6.2` contains the original public [manifest](https://github.com/bubbleofmoon/rdp-broker/releases/download/v0.6.2/SHA256SUMS.txt) and [bundle](https://github.com/bubbleofmoon/rdp-broker/releases/download/v0.6.2/SHA256SUMS.txt.sigstore.json). Preserve their exact bytes.
 - Run `go test ./internal/releaseverify` on any platform. On Windows, run `powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/check.ps1 -Smoke` to cover the dashboard, installer, protected paths and missing GitHub CLI.
-- `sh scripts/test_release_verification.sh` checks the installer stamp. After signing, the read-only Windows release job installs the actual pair using local copies of all four downloads. Publication also requires independent verification of the attestation and source commit.
+- `sh scripts/test_release_verification.sh` and `python3 -I scripts/test_mac_install.py` check the installer stamps. After signing, read-only Windows and Mac release jobs install the actual signed files. Publication also requires independent verification of the attestation and source commit.

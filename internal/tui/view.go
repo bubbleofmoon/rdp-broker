@@ -114,13 +114,35 @@ func (m Model) renderHeader(snap client.ClientStatusSnapshot, innerW int) string
 	if badge := m.update.headerBadge(); badge != "" {
 		top += " " + badge
 	}
-	top += fmt.Sprintf("  server=%s  socks=%s  sid=%s  log=%s",
-		obs.SanitizeTerminal(snap.ServerAddr), obs.SanitizeTerminal(snap.SOCKSAddr), obs.SanitizeTerminal(sid), obs.SanitizeTerminal(lvl))
-	sub := fmt.Sprintf("  pin=%s", obs.SanitizeTerminal(pins))
-	if visibleRuneLen(top)+visibleRuneLen(sub) <= innerW+2 {
-		return top + sub
+	addresses := fmt.Sprintf("server=%s  socks=%s", obs.SanitizeTerminal(snap.ServerAddr), obs.SanitizeTerminal(snap.SOCKSAddr))
+	info := fmt.Sprintf("  sid=%s  log=%s", obs.SanitizeTerminal(sid), obs.SanitizeTerminal(lvl))
+	name := ""
+	if m.settings != nil && !m.settings.Options.Temporary && !m.privacy {
+		active := m.settings.Options.CurrentServer
+		if active.Name != "" && active.Address == snap.ServerAddr {
+			name = "  " + titleStyle.Render(obs.SanitizeTerminal(redactor.StripSecrets(active.Name)))
+		}
 	}
-	return truncateANSI(top, innerW+2) + "\n" + truncateANSI(strings.TrimLeft(sub, " "), innerW+2)
+	pin := "  pin=" + obs.SanitizeTerminal(pins)
+	width := innerW + 2
+	if line := top + "  " + addresses + info + name + pin; lipgloss.Width(line) <= width {
+		return line
+	}
+	// Keep both endpoints together when a long version or service badge
+	// would otherwise hide the local port after switching servers.
+	sub := name + pin
+	if lipgloss.Width(top+"  "+addresses+info) <= width {
+		top += "  " + addresses + info
+	} else {
+		if lipgloss.Width(top+info) <= width {
+			top += info
+		} else if lipgloss.Width(addresses+name+info+pin) <= width {
+			name += info
+		}
+		sub = addresses + name + pin
+	}
+	line := lipgloss.NewStyle().MaxWidth(width)
+	return line.Render(top) + "\n" + line.Render(strings.TrimLeft(sub, " "))
 }
 
 func (m Model) renderBanner(snap client.ClientStatusSnapshot, redactor *obs.Redactor, innerW int) string {
@@ -434,6 +456,9 @@ func (m Model) renderHelpOverlay(innerW int) string {
 		lines = append(lines, "  q       Quit and stop this foreground connection (Ctrl+C also quits)")
 	}
 	if m.settings != nil {
+		if m.settings.Options.Servers != nil {
+			lines = append(lines, "  c       Saved servers, switch or manage connections")
+		}
 		lines = append(lines, "  ,       Settings, change link or port, update, uninstall")
 	}
 	return m.renderHelpBox(innerW, lines)

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -120,6 +121,36 @@ func (u windowsUpdater) Update(ctx context.Context, socks, expected string) (upd
 		return result, fmt.Errorf("app updated, Windows service did not finish updating: %w", err)
 	}
 	return result, nil
+}
+
+// A manual server selection must not install a service or re-prompt for
+// elevation. Reuse a service or restart the exact existing login task.
+func (d *desktop) switchWindowsServer(link string) error {
+	if winservice.Installed() {
+		return winservice.Configure(link, d.current.Address(), d.current.PoolSize, d.current.StreamIdle)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	mgr := autostart.New(autostart.Options{})
+	task, err := mgr.LoginTask(ctx)
+	if err != nil {
+		return err
+	}
+	if task != nil && !strings.EqualFold(filepath.Clean(task.LinkFile), filepath.Clean(d.store.LinkPath())) {
+		return errors.New("the login task uses an external link file, change its registration before switching")
+	}
+	live, err := liveState(d.clientState)
+	if err != nil || !live {
+		return err
+	}
+	running, err := winclient.Running(ctx, mgr)
+	if err != nil {
+		return err
+	}
+	if running == nil {
+		return errors.New("stop the separately managed client before switching servers")
+	}
+	return running.Restart()
 }
 
 func (d *desktop) saveWindowsClient(link string) error {

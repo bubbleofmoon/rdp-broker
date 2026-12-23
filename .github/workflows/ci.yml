@@ -2,7 +2,7 @@
 
 on:
   push:
-    branches: [main]
+    branches: [main, 'codex/release-*']
   pull_request:
 
 permissions:
@@ -100,12 +100,21 @@ jobs:
         shell: bash
 
   test-macos:
-    runs-on: macos-latest
+    runs-on: macos-15-intel
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
           cache-dependency-path: go.sum
+      - name: Fetch and verify pinned Go dependencies
+        run: sh scripts/mac-modules.sh
       - name: Run Darwin-sensitive package tests
-        run: go test -count=1 ./internal/securefile ./internal/autostart ./internal/updater
+        run: go test -count=1 ./internal/securefile ./internal/autostart ./internal/updater ./internal/releaseverify ./internal/profile ./internal/tui
+      - name: Test the terminal installer, login agent and upgrade without GitHub CLI
+        env:
+          RUNNER_ENVIRONMENT: ${{ runner.environment }}
+        run: bash scripts/test_mac_terminal.sh

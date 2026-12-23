@@ -472,6 +472,10 @@ func TestMeasuredSetupBoundaries(t *testing.T) {
 						defer conn.Close()
 						submissions.Add(1)
 						if tc == "cancel" {
+							// Reading the header does not imply the sender has
+							// returned from Write. Wait for the peer to block on
+							// status, so this exercises cancellation in that stage.
+							synctest.Wait()
 							cancel()
 						}
 						if tc == "queue" {

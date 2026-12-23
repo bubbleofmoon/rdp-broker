@@ -1,11 +1,14 @@
-"""Linux PTY smoke test for the actual first-run and attached dashboards."""
+"""PTY smoke tests for the first-run and attached dashboards."""
 
 import base64
+from contextlib import contextmanager
 import fcntl
 import json
 import os
 from pathlib import Path
 import pty
+import plistlib
+import secrets
 import select
 import signal
 import shutil
@@ -18,7 +21,7 @@ import time
 
 
 binary, root = sys.argv[1], Path(sys.argv[2])
-config = Path(os.environ["XDG_CONFIG_HOME"]) / "rdp-broker"
+config = (Path.home() / ".config" if sys.platform == "darwin" else Path(os.environ["XDG_CONFIG_HOME"])) / "rdp-broker"
 secret = "ui-test-secret-237"
 
 
@@ -111,7 +114,8 @@ def recv(sock, count):
     return data
 
 
-def roundtrip(port):
+@contextmanager
+def connected_pair(port):
     with socket.socket() as origin:
         origin.bind(("127.0.0.1", 0))
         origin.settimeout(5)
@@ -124,10 +128,68 @@ def roundtrip(port):
             peer, _ = origin.accept()
             with peer:
                 peer.settimeout(5)
-                peer.sendall(b"roundtrip")
-                assert recv(local, 9) == b"roundtrip"
-                local.sendall(b"response")
-                assert recv(peer, 8) == b"response"
+                yield local, peer
+
+
+def exchange(local, peer):
+    peer.sendall(b"roundtrip")
+    assert recv(local, 9) == b"roundtrip"
+    local.sendall(b"response")
+    assert recv(peer, 8) == b"response"
+
+
+def roundtrip(port):
+    with connected_pair(port) as pair:
+        exchange(*pair)
+
+
+def exercise_mac():
+    # This intentionally uses real launchd only in a fresh hosted Mac.
+    # Do not replace an existing plist, job or profile.
+    if os.environ.get("GITHUB_ACTIONS") != "true" or os.environ.get("RUNNER_ENVIRONMENT") != "github-hosted":
+        raise RuntimeError("requires a disposable GitHub-hosted Mac")
+    label = "com.bubbleofmoon.rdp-broker-client"
+    domain = f"gui/{os.getuid()}"
+    job = domain + "/" + label
+    plist = Path.home() / "Library/LaunchAgents" / (label + ".plist")
+    runtime = Path.home() / "Library/Application Support/rdp-broker/client-daemon.json"
+
+    def ctl(*args):
+        return subprocess.run(["/bin/launchctl", *args], stdout=subprocess.DEVNULL,
+                              stderr=subprocess.DEVNULL, timeout=8).returncode
+
+    if any(p.exists() or p.is_symlink() for p in (plist, config, runtime.parent)):
+        raise RuntimeError("existing profile")
+    if ctl("print", domain) != 0 or ctl("print", job) not in (3, 113):
+        raise RuntimeError("requires a clean GUI domain")
+    try:
+        assert b"disabled" in subprocess.check_output([binary, "-autostart=status"])
+        subprocess.run([binary, "-autostart=on", "-socks", address(port), "-pool", "8"],
+                       env=dict(os.environ, RDP_BROKER_LINK=link), stdout=subprocess.DEVNULL,
+                       check=True, timeout=15)
+        agent = plistlib.loads(plist.read_bytes())
+        assert agent["Label"] == label and agent["ProgramArguments"][0] == binary
+        assert "8" in agent["ProgramArguments"] and secret.encode() not in plist.read_bytes()
+        assert not runtime.exists(), "registering login must not start a second process"
+        assert b"enabled" in subprocess.check_output([binary, "-autostart=status"])
+        subprocess.run([binary, "-autostart=start", "-socks", address(port), "-pool", "8"],
+                       stdout=subprocess.DEVNULL, check=True, timeout=15)
+        wait_for(runtime)
+        pid = json.loads(runtime.read_bytes())["pid"]
+        assert ctl("print", job) == 0
+        with Dashboard() as ui:
+            ui.wait(b"[,] settings")
+            roundtrip(port)
+        assert json.loads(runtime.read_bytes())["pid"] == pid, "q must only detach"
+        roundtrip(port)
+        subprocess.run([binary, "uninstall", "--yes"], check=True, timeout=30)
+        assert not runtime.exists() and not plist.exists() and not Path(binary).exists()
+        assert not (config / "client.link").exists()
+        assert ctl("print", job) in (3, 113)
+        print("PASS Mac login opt-in, real launchd, attach, detach, data transfer and removal")
+    finally:
+        if plist.exists() and plistlib.loads(plist.read_bytes())["ProgramArguments"][0] == binary:
+            ctl("bootout", job)
 
 
 def exercise():
@@ -209,6 +271,170 @@ def exercise():
     assert settings["pool"] == 16 and settings["stream_idle"] == "1h"
 
 
+def exercise_saved_servers():
+    # Exercise independent peers. Only stopping the selected server should
+    # close the established connection to a controlled loopback origin.
+    other = root / "second"
+    other.mkdir(mode=0o700)
+    key = other / "server.psk"
+    key.write_text(secret + "-second")
+    key.chmod(0o600)
+    second_addr = address(free_port())
+    second = [binary, "server", "-listen", second_addr, "-psk-file", str(key)]
+    other_link = subprocess.check_output(second + ["-print-link", "127.0.0.1"], cwd=other, text=True).strip()
+    other_state = other / "test-state.json"
+    args = ["-tui=off", "-fallback=", "-allow-private", "-admin", "127.0.0.1:0", "-state-file"]
+    saved_settings = (config / "settings.json").read_bytes()
+    unit = config.parent / "systemd/user/rdp-broker-client.service"
+    registration = unit.read_bytes()
+
+    with subprocess.Popen(second + args + [str(other_state)], cwd=other, stderr=subprocess.DEVNULL) as backup:
+        try:
+            wait_for(other_state)
+            with Dashboard() as ui:
+                ui.wait(b"[c] servers")
+                roundtrip(next_port)
+                with connected_pair(next_port) as pair:
+                    ui.send(b"c")
+                    ui.wait(b"[a] add")
+                    ui.send(b"a")
+                    ui.wait(b"Private link")
+                    ui.send(b"\x1b[200~" + other_link.encode() + b"\x1b[201~")
+                    ui.wait(b"hidden")
+                    ui.send(b"\tOffice\r")
+                    ui.wait(b"Save server")
+                    ui.send(b"y")
+                    ui.wait(b"Office")
+                    ui.wait(b"[d] delete")
+                    assert (config / "client.link").read_text().strip() == link
+                    assert (config / "servers.json").stat().st_mode & 0o777 == 0o600
+                    exchange(*pair)
+                    ui.send(b"\r")
+                    ui.wait(b"Switch to")
+                    ui.send(b"\r")
+                    ui.wait(b"[d] delete")
+                    exchange(*pair)
+                ui.send(b"\x1b")
+                ui.wait(b"[c] servers")
+                ui.send(b"x")
+                ui.wait(b"PRIVACY ON")
+                ui.send(b"c")
+                ui.wait(b"[d] delete")
+                ui.send(b"\x1b[B\r")
+                ui.wait(b"Switch to")
+                ui.send(b"y")
+                ui.wait(b"\x1b[?1006l")
+                ui.wait(b"\x1b[?1006h")
+                ui.wait(b"PRIVACY ON")
+                ui.wait(b"[c] servers")
+                ui.send(b"x")
+                ui.wait(("server=" + second_addr).encode())
+                roundtrip(next_port)
+            assert (config / "client.link").read_text().strip() == other_link
+            assert (config / "settings.json").read_bytes() == saved_settings
+            assert unit.read_bytes() == registration
+            with Dashboard() as ui:
+                ui.wait(("server=" + second_addr).encode())
+                ui.wait(b"Office")
+                ui.wait(b"[c] servers")
+                with connected_pair(next_port) as (local, peer):
+                    exchange(local, peer)
+                    backup.terminate()
+                    backup.wait(timeout=10)
+                    assert peer.recv(1) == b"", "the stream did not go through the second server"
+        finally:
+            if backup.poll() is None:
+                backup.terminate()
+                backup.wait(timeout=10)
+    # The saved server is now unavailable. Switching back must still work.
+    exercise_attached_switch(address(server_port))
+    assert (config / "client.link").read_text().strip() == link
+    assert (config / "settings.json").read_bytes() == saved_settings
+    assert secret.encode() not in unit.read_bytes()
+    print("PASS saved servers, cancellation, two live peers, reopen and switch back")
+
+
+def exercise_attached_switch(expected_addr):
+    # Act as the test supervisor. A registered daemon requests restart
+    # with exit 75. No real systemd or desktop login tasks are used.
+    shim = root / "shim/systemctl"
+    assert shutil.which("systemctl") == str(shim)
+    original = shim.read_bytes()
+    pidfile = root / "active-client"
+    unit = config.parent / "systemd/user/rdp-broker-client.service"
+    before = unit.stat()
+    runtime = config / "client-daemon.json"
+    command = [binary, "-daemon", "-link-file", str(config / "client.link"),
+               "-socks", address(next_port), "-pool", "16", "-stream-idle", "1h"]
+    shim.write_text('#!/bin/sh\n[ "$1" = --user ] || exit 1\n'
+                    'case "$2" in is-enabled) exit 0;; show) cat "$HOME/../active-client";; *) exit 1;; esac\n')
+    # Explicit management credentials may stay the same across a real
+    # supervisor restart. They must not serve as a process identifier.
+    daemon_env = dict(os.environ, RDP_BROKER_ADMIN_TOKEN=secrets.token_hex(24))
+    daemon = subprocess.Popen(command, env=daemon_env, stderr=subprocess.DEVNULL)
+    try:
+        pidfile.write_text("0")
+        wait_for(runtime)
+        previous_link = (config / "client.link").read_bytes()
+        with Dashboard() as ui:
+            ui.wait(b"ATTACH")
+            ui.wait(b"[c] servers")
+            ui.send(b"c")
+            ui.wait(b"[d] delete")
+            ui.send(b"\x1b[B\r")
+            ui.wait(b"Switch to")
+            ui.send(b"y")
+            ui.wait(b"separately managed client")
+        assert daemon.poll() is None, "unrelated supervisor PID was ignored"
+        assert previous_link == (config / "client.link").read_bytes()
+        pidfile.write_text(str(daemon.pid))
+        # An unusable catalog must be detected before an edit can stop the
+        # current daemon. Keep the existing settings and link intact.
+        book = config / "servers.json"
+        previous_book = book.read_bytes()
+        book.write_bytes(b"partial")
+        try:
+            with Dashboard() as ui:
+                ui.wait(b"[c] servers")
+                ui.send(b",")
+                ui.wait(b"Edit connection")
+                ui.send(b"1")
+                ui.wait(b"Use saved link")
+                ui.send(b"\r")
+                ui.wait(b"Save this private link")
+                ui.send(b"y")
+                ui.wait(b"cannot read the saved servers")
+            assert daemon.poll() is None, "invalid catalog stopped the current client"
+            assert (config / "client.link").read_bytes() == previous_link
+        finally:
+            book.write_bytes(previous_book)
+        with Dashboard() as ui:
+            ui.wait(b"ATTACH")
+            ui.wait(b"[c] servers")
+            ui.send(b"c")
+            ui.wait(b"[d] delete")
+            ui.send(b"\x1b[B\r")
+            ui.wait(b"Switch to")
+            ui.send(b"y")
+            assert daemon.wait(timeout=8) == 75, "expected a supervised restart"
+            daemon = subprocess.Popen(command, env=daemon_env, stderr=subprocess.DEVNULL)
+            pidfile.write_text(str(daemon.pid))
+            wait_for(runtime)
+            ui.wait(b"ATTACH")
+            ui.wait(("server=" + expected_addr).encode())
+            ui.wait(b"[c] servers")
+            roundtrip(next_port)
+        assert daemon.poll() is None, "detaching stopped the selected server"
+        assert os.path.samestat(before, unit.stat()), "switch replaced the service registration"
+        roundtrip(next_port)
+    finally:
+        if daemon.poll() is None:
+            daemon.terminate()
+            daemon.wait(timeout=10)
+        shim.write_bytes(original)
+    print("PASS attached client switch without service registration changes")
+
+
 def create_and_reopen():
     os.environ["XDG_CONFIG_HOME"] = str(root / "publisher")
     public_port = free_port()
@@ -274,8 +500,12 @@ with subprocess.Popen(server + ["-tui=off", "-fallback=", "-allow-private",
         wait_for(state)
         port = free_port()
         next_port = free_port()
-        exercise()
-        create_and_reopen()
+        if sys.platform == "darwin":
+            exercise_mac()
+        else:
+            exercise()
+            exercise_saved_servers()
+            create_and_reopen()
     finally:
         proc.terminate()
         proc.wait(timeout=10)

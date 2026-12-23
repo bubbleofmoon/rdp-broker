@@ -152,6 +152,9 @@ func NewModel(c Client, opts Options) Model {
 	upd := newUpdateState(updater.RoleClient, c.AttachMode(), c.CanRestartDaemon, opts)
 	shell := newDashboardShell(opts.TickInterval, upd)
 	shell.settings = opts.Settings
+	if opts.Settings != nil {
+		shell.privacy = opts.Settings.Options.Privacy
+	}
 	shell.refreshLogs(c.LogStore())
 	m := Model{
 		dashboardShell:     shell,
@@ -306,6 +309,14 @@ func (m *Model) recordSample(snap client.ClientStatusSnapshot) {
 
 func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	switch msg := msg.(type) {
+	case serverListMsg:
+		if m.menu != nil && m.menu.servers.pending != nil && m.menu.servers.pending == msg.request {
+			menu := *m.menu
+			menu.finishServers(msg)
+			m.menu = &menu
+			m.settings.Options.CurrentServer = profile.CurrentServer(msg.items)
+		}
+		return m, nil
 	case historyResult:
 		if msg.request != m.history.request {
 			return m, nil
@@ -569,6 +580,7 @@ func (m Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		ctx:             m.ctx,
 		updateSOCKSAddr: m.updateSOCKSAddr(),
 		prepareSettings: func(o *SetupOptions) {
+			o.liveAddress = m.snap.ServerAddr
 			// An attached daemon may have been started with command-line
 			// overrides. Keep them when the user edits an unrelated field.
 			if o.Current.Mode == profile.Client && m.snap.PoolSize > 0 {

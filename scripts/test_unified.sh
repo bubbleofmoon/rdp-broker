@@ -4,7 +4,11 @@ set -eu
 work="$(mktemp -d /tmp/rdp-broker-ui.XXXXXXXX)"
 trap 'rm -rf "$work"' EXIT
 mkdir -m 0700 "$work/src" "$work/home" "$work/config" "$work/shim"
-go build -trimpath -o "$work/src/rdp-broker" ./cmd/rdp-broker
+# The real build label and startup badges have to leave room for both
+# endpoints. A three-letter dev build masked a clipped local port.
+test_version=v0.0.0+dashboard.smoke
+go build -trimpath -ldflags="-X github.com/bubbleofmoon/rdp-broker/internal/version.Version=$test_version" \
+  -o "$work/src/rdp-broker" ./cmd/rdp-broker
 export HOME="$work/home" XDG_CONFIG_HOME="$work/config" SHELL=/bin/bash
 unset XDG_CACHE_HOME
 export PATH="$work/shim:/usr/bin:/bin"
@@ -25,7 +29,7 @@ for attempt in 1 2; do
 done
 exe="$work/bin/rdp-broker"
 test -x "$exe"
-"$exe" version | grep -q '^rdp-broker dev '
+"$exe" version | grep -Fq "rdp-broker $test_version "
 "$exe" client -help 2>&1 | grep -q -- '-link-file'
 "$exe" server -help 2>&1 | grep -q -- '-print-link'
 if "$exe" </dev/null > "$work/headless" 2>&1; then

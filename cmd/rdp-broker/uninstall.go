@@ -48,7 +48,7 @@ func confirmUninstall(confirmed bool) error {
 		return errors.New("no installation record next to this executable, remove portable builds manually")
 	}
 	if !confirmed {
-		fmt.Println("This stops the installed service and removes saved links, settings and private keys. Links created here will stop working.")
+		fmt.Println("This stops the installed service and removes all saved server links, settings and private keys. Links created here will stop working.")
 		fmt.Print("Uninstall rdp-broker? [y/N] ")
 		var answer string
 		if _, err := fmt.Scanln(&answer); err != nil || !strings.EqualFold(answer, "y") {
