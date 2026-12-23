@@ -16,13 +16,9 @@ permissions:
 
 jobs:
   terminal:
-    strategy:
-      fail-fast: false
-      matrix:
-        host: [macos-26, macos-15-intel]
-    concurrency: mac-terminal-${{ matrix.host }}-${{ github.ref }}
-    runs-on: ${{ matrix.host }}
-    timeout-minutes: 25
+    concurrency: mac-terminal-intel-${{ github.ref }}
+    runs-on: macos-15-intel
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -31,6 +27,8 @@ jobs:
         with:
           go-version-file: go.mod
           cache-dependency-path: go.sum
+      - name: Fetch and verify the pinned Go dependencies
+        run: sh scripts/mac-modules.sh
       - name: Verify both Mac architectures, new shells and clean uninstall
         env:
           RUNNER_ENVIRONMENT: ${{ runner.environment }}
@@ -38,7 +36,6 @@ jobs:
       - name: Check release evidence, CLI, startup and updates on Darwin
         run: go test -count=1 ./cmd/rdp-broker ./internal/securefile ./internal/releaseverify ./internal/autostart ./internal/updater
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: matrix.host == 'macos-26'
         with:
           archive: false
           path: bin/mac/rdp-broker-terminal-mac.zip
@@ -46,10 +43,10 @@ jobs:
 
   native:
     concurrency:
-      group: mac-native-26-${{ github.ref }}
+      group: mac-native-intel-${{ github.ref }}
       cancel-in-progress: ${{ github.ref == 'refs/heads/codex/mac-client' }}
-    runs-on: macos-26
-    timeout-minutes: 35
+    runs-on: macos-15-intel
+    timeout-minutes: 55
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -58,6 +55,8 @@ jobs:
         with:
           go-version-file: mobile/go.mod
           cache-dependency-path: mobile/go.sum
+      - name: Fetch and verify the pinned Go dependencies
+        run: cd mobile && sh ../scripts/mac-modules.sh
       - name: Build Mac bridge for Intel and Apple silicon
         run: sh mobile/scripts/bind.sh mac
       - name: Build native app, system extension and preview installer
@@ -84,10 +83,10 @@ jobs:
           path: mobile/build/mac/RDP-Broker-Preview.pkg
           if-no-files-found: error
 
-  intel:
-    needs: native
-    runs-on: macos-15-intel
-    timeout-minutes: 10
+  apple-silicon:
+    needs: [native, terminal]
+    runs-on: macos-26
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -96,9 +95,16 @@ jobs:
         with:
           name: RDP-Broker-Preview.pkg
           path: bin/mac
-      - name: Verify and launch the same package payload on Intel
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: rdp-broker-terminal-mac.zip
+          path: bin/mac
+      - name: Verify and launch the delivered Universal 2 files on Apple silicon
+        env:
+          RUNNER_ENVIRONMENT: ${{ runner.environment }}
         run: |
-          test "$(uname -m)" = x86_64
+          test "$(uname -m)" = arm64
+          bash scripts/check_mac_terminal.sh
           pkgutil --expand-full bin/mac/RDP-Broker-Preview.pkg bin/mac/unpacked
           app="$PWD/bin/mac/unpacked/Payload/RDP Broker Preview.app"
           python3 -I mobile/scripts/mac-package.py "$app"

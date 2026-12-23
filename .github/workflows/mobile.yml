@@ -63,9 +63,11 @@ jobs:
           RUNNER_ENVIRONMENT: ${{ runner.environment }}
         run: bash mobile/scripts/emulator.sh
   ios:
-    concurrency: mobile-ios-${{ github.ref }}
-    runs-on: macos-15
-    timeout-minutes: 40
+    concurrency:
+      group: mobile-ios-${{ github.ref }}
+      cancel-in-progress: ${{ github.ref == 'refs/heads/codex/mac-client' }}
+    runs-on: ${{ github.ref == 'refs/heads/codex/mac-client' && 'macos-15-intel' || 'macos-15' }}
+    timeout-minutes: 55
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -74,6 +76,8 @@ jobs:
         with:
           go-version-file: mobile/go.mod
           cache-dependency-path: mobile/go.sum
+      - name: Fetch and verify the pinned Go dependencies
+        run: cd mobile && sh ../scripts/mac-modules.sh
       - name: Build device and simulator framework
         run: sh mobile/scripts/bind.sh ios
       - name: Build the iOS app, Packet Tunnel and Control Center extension
