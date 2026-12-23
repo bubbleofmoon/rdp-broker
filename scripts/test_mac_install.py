@@ -30,6 +30,12 @@ while [ "$#" -gt 1 ]; do
     case "$1" in -D) hdr=$2; shift;; esac
     shift
 done
+if [ "${FIX_MIRROR_ONLY:-}" = 1 ]; then
+    case "$1" in
+        https://gh-proxy.com/https://github.com/*) set -- "${1#https://gh-proxy.com/}" ;;
+        *) exit 92 ;;
+    esac
+fi
 case "$1" in
     "https://github.com/$FIX_REPO/releases/download/v0.0.0/rdp-broker-darwin-"*)
         test -n "${FIX_BOOTSTRAP:-}"
@@ -160,6 +166,19 @@ class TerminalInstall(unittest.TestCase):
         h = Home(Path(d.name).resolve(), **kw)
         h.fake()
         return h
+
+    def test_mirror_only_and_conflict(self):
+        h = self.context()
+        h.env["FIX_MIRROR_ONLY"] = "1"
+        h.env["RDP_BROKER_NO_MIRROR"] = "1"
+        h.run("--mirror-only", ok=False)
+        self.assertFalse(Path(h.env["FIX_REQUESTS"]).exists())
+        del h.env["RDP_BROKER_NO_MIRROR"]
+        out = h.run("--mirror-only")
+        self.assertIn(b"Mirror rdp-broker-darwin-arm64", out.stderr)
+        self.assertIn(b"KiB/s", out.stderr)
+        self.assertEqual(h.calls(), ["verified"])
+        self.assertEqual(h.executable.read_bytes(), (h.files / "rdp-broker-darwin-arm64").read_bytes())
 
     def test_native_and_translated(self):
         for arch, translated, expected in (

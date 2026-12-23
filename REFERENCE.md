@@ -258,15 +258,23 @@ Running `rdp-broker server` in an interactive terminal opens the server dashboar
 
 ### Verified installation
 
-The short commands on the [project page](README.md) execute an installer downloaded over HTTPS. This trusts the installer at that URL. For a reviewable installation, download the installer, `SHA256SUMS.txt` and `SHA256SUMS.txt.sigstore.json` from the **same** [tagged release](https://github.com/bubbleofmoon/rdp-broker/releases). Verify the installer before running it.
+The [README commands](README.md#install) install **v0.7.4** using a newer installer from a specific source commit. Copy the entire line from the official README. That line contains the SHA-256 of the script. The shell first downloads the full script, then checks the content it will run. A mismatch stops installation. The files already published with [v0.7.4](https://github.com/bubbleofmoon/rdp-broker/releases/tag/v0.7.4) retain their original signatures and timeouts.
 
-Online installation and updates require an attested manifest for the selected tag, a matching binary digest and a matching version. Missing or invalid evidence stops installation.
+| Stage | Direct GitHub | GH-Proxy | Total budget per file |
+|---|---|---|---|
+| README script | 5 s total | 12 s total | One attempt per route |
+| Checksums and signature | 5 s idle | 12 s idle | 20 s each |
+| Application, launcher or Linux verification tool | 5 s idle | 12 s idle | 120 s each |
 
-**Release downloads from v0.7.3.** The published installers default to the release they shipped with. Use the one-line command to fetch the latest installer. The installers prefer the compressed program when available and check both the archive and the unpacked executable. Raw executables remain available for direct use and older updaters. Windows extracts its matched launcher from the verified program and checks the launcher's own entry in the manifest.
+The first command uses curl's download meter. The installer shows the source, file, received bytes, average speed and elapsed time. When the server supplies a length, it also shows the percentage. A long transfer can continue while bytes arrive. Subsequent stages report checksum verification, unpacking, release verification, version checks and installation.
 
-The first script comes directly from GitHub. For supported public downloads, the PowerShell and curl installers can retry a stalled or interrupted transfer through [GH-Proxy](https://gh-proxy.com/). The mirror sees your download IP, public repository, version and filename. It does not receive your connection link, GitHub credentials, custom repository URLs or GitHub's temporary redirect query. The fallback is restricted to fixed release files, including the separately pinned Linux verifier. Mirror redirects are rejected. A failed signature, hash or size check stops installation. This fallback does not change the dashboard's update route.
+**Automatic mode** starts on GitHub. A stalled or interrupted transfer can retry on [GH-Proxy](https://gh-proxy.com/). A successful switch carries over to the rest of the installation. The retry shares the file's remaining budget. Signature, size and hash errors stop installation. The installer never forwards a temporary redirect query, connection link or GitHub credential to the mirror. GH-Proxy sees the public file paths and your download IP address.
 
-To require GitHub only, set `$env:RDP_BROKER_NO_MIRROR = '1'` in PowerShell or `export RDP_BROKER_NO_MIRROR=1` in a shell before running the installation command. The initial script must still be reachable on GitHub. If it is unavailable, transfer a verified Windows EXE from a trusted machine for offline setup.
+**Mirror only** is available under **Use the mirror from the first download** in the README. It skips the GitHub attempt even for the script. For a trusted local copy of the new installers, use `-MirrorOnly` in PowerShell or `--mirror-only` in either shell installer. This mode requires the official repository. It stops if the mirror fails.
+
+**GitHub only** is available by setting `$env:RDP_BROKER_NO_MIRROR = '1'` in PowerShell or `export RDP_BROKER_NO_MIRROR=1` in a shell before using the automatic command. This setting conflicts with mirror-only mode. Installation does not change the dashboard update route or timers.
+
+The README uses `-Bootstrap` or `--bootstrap` with the pinned source installer. Release installers use their own embedded pins. Both prefer a compressed program when available and verify the archive and unpacked executable. The program must match the signed manifest, repository, tag and expected version. Windows checks the extracted background launcher separately. To verify a published installer independently, use that release's own manifest, signature and files together.
 
 **Windows direct launch.** The official EXE can install offline for the current user. **Install and open** adds the command to the user PATH once. **Run once** skips installation. Opening the program alone does not opt you into background startup. Saving a new connection offers the normal Windows service setup. The same or an older downloaded version opens the installed dashboard. A newer download offers an update. Repeated interactive launches in the same Windows session leave the first dashboard running.
 
@@ -280,9 +288,9 @@ For subsequent updates, the installed application verifies the new manifest **be
 
 **Mac terminal from v0.7.2.** Use the [one-line installer](README.md#install) on Intel and Apple silicon Macs. If a previous installer failed on a group-writable Homebrew Cellar, rerun the current command once. Leave the directory permissions intact. After installation, open a new terminal and enter `rdp-broker`. Use **b** to opt into login startup and **q** to detach from a running background client. Uninstall with `rdp-broker uninstall`.
 
-The published `install.sh` selects the appropriate Mac program, including when Terminal is translated by Rosetta. The release workflow embeds both SHA-256 values before attesting the installer and checks an actual install before publication. The trusted script checks the matching digest before running any downloaded program. The pinned program verifies the tagged manifest. The script checks the file hash and version. A saved script defaults to its own tag. When requesting another tag explicitly, the installer verifies its manifest using the pinned program first. The unified Mac dashboard uses the same offline verifier for updates. The unstamped source script supports `--binary` with a trusted local file and refuses an online Mac install.
+The published `install.sh` selects the appropriate Mac program, including when Terminal is translated by Rosetta. The release workflow embeds both SHA-256 values before attesting the installer and checks an actual install before publication. The trusted script checks the matching digest before running any downloaded program. The pinned program verifies the tagged manifest. The script checks the file hash and version. A saved script defaults to its own tag. When requesting another tag explicitly, the installer verifies its manifest using the pinned program first. The unified Mac dashboard uses the same offline verifier for updates. The source script accepts a trusted local file via `--binary`. Online Mac setup from source requires the explicit README bootstrap or mirror-only option.
 
-**Linux.** Linux can bootstrap a private GitHub CLI verifier using a pinned archive digest.
+**Linux.** Linux can bootstrap a private GitHub CLI verifier using a pinned archive digest. Both new Linux installers supply the same public trust material as the native verifiers, so release verification can run offline even with an empty cache.
 
 For offline verification, use a trusted GitHub CLI on a connected machine to fetch the Sigstore trust roots independently of the release. Transfer them and the release files to the offline machine. Run the following in a POSIX shell, substituting the selected tag and installer as needed.
 

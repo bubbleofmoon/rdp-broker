@@ -4,6 +4,7 @@ param(
     [Parameter(Mandatory = $true)][string]$StageRoot
 )
 $ErrorActionPreference = "Stop"
+& (Join-Path $PSScriptRoot "test_install_commands.ps1")
 & (Join-Path $PSScriptRoot "test_windows_downloads.ps1") -Installer $Installer -StageRoot $StageRoot
 $fixtureApp = Join-Path $StageRoot "shim\pinned-app.exe"
 $fixtureHash = (Get-FileHash -LiteralPath $fixtureApp -Algorithm SHA256).Hash.ToLowerInvariant()

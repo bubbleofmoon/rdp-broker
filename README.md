@@ -4,10 +4,13 @@ Create a private connection link on a server you control. Import it on another d
 
 ## Install
 
-**Windows** · PowerShell
+Copy one line for your platform. These commands install **v0.7.4**. They show download speeds, check the installer before running it and verify the signed release. If GitHub stalls for 5 seconds, the installer switches to the mirror for the rest of this run.
 
+**Windows** · PowerShell with `curl.exe`
+
+<!-- install:windows:auto -->
 ```powershell
-irm https://github.com/bubbleofmoon/rdp-broker/releases/latest/download/install.ps1 | iex
+&{$u='https://raw.githubusercontent.com/bubbleofmoon/rdp-broker/2b8229d6a92d14092d2b52b04bef5553a3e82c71/contrib/install/install-client.ps1';'Installer | GitHub';$s=curl.exe -q -f --max-filesize 131072 -m 5 $u;$m=$LASTEXITCODE -in 6,7,18,28,52,55,56,92 -and !($env:RDP_BROKER_NO_MIRROR -and $env:RDP_BROKER_NO_MIRROR -ne '0');if($m){ 'Installer | gh-proxy.com';$s=curl.exe -q -f --max-filesize 131072 -m 12 "https://gh-proxy.com/$u"};if($LASTEXITCODE){throw "Installer download failed"};$s=($s -join "`n")+"`n";$b=[IO.MemoryStream]::new([Text.Encoding]::UTF8.GetBytes($s));if((Get-FileHash -InputStream $b -Algorithm SHA256).Hash -ne '67126d462df48e95ebafe8ecd107e2e2f0c30d1675dfcd584591d138a2f412ff'){throw 'Installer hash mismatch'};&([scriptblock]::Create($s)) -Bootstrap -MirrorOnly:$m}
 ```
 
 Or [download the Windows EXE](https://github.com/bubbleofmoon/rdp-broker/releases/latest/download/rdp-broker-windows-amd64.exe) and double-click it. Choose **Install and open** to add `rdp-broker` to your user PATH, or **Run once**. The download includes its matching launcher. Opening it again reuses the installed app.
@@ -16,11 +19,33 @@ If **u** says an older service is current, rerun the command above once and appr
 
 **macOS and Linux** · Terminal
 
+<!-- install:unix:auto -->
 ```bash
-curl -fsSL https://github.com/bubbleofmoon/rdp-broker/releases/latest/download/install.sh | bash
+(u=https://raw.githubusercontent.com/bubbleofmoon/rdp-broker/2b8229d6a92d14092d2b52b04bef5553a3e82c71/contrib/install/install-client.sh; echo 'Installer | GitHub'; m=--bootstrap; s=$(curl -q -f --max-filesize 131072 -m 5 "$u") || { case $? in 6|7|18|28|52|55|56|92) ;; *) exit 1;; esac; [ "${RDP_BROKER_NO_MIRROR:-0}" = 0 ] || exit 1; echo 'Installer | gh-proxy.com'; m=--mirror-only; s=$(curl -q -f --max-filesize 131072 -m 12 "https://gh-proxy.com/$u") || exit 1; }; h=$(printf '%s\n' "$s" | (/usr/bin/shasum -a 256 2>/dev/null || sha256sum)) && [ "${h%% *}" = 63e5719f3060bea2633a6e29ca8841d7f7431286a6b0d401386fd66bcb3fb303 ] || { echo 'Installer hash mismatch' >&2; exit 1; }; printf '%s\n' "$s" | bash -s -- "$m")
 ```
 
-These commands trust the official installer. It downloads compressed files and verifies the release before installation. If GitHub is slow, the installer can retry through a third-party mirror that sees your IP and the public filename. [Verification, mirror details and opt-out](REFERENCE.md#verified-installation).
+<details>
+<summary><strong>Use the mirror from the first download</strong> · Skip the GitHub wait</summary>
+
+The following commands use GH-Proxy for the installer and all release files. If the mirror fails, installation stops. The same script checksum and signature checks apply.
+
+**Windows** · PowerShell with `curl.exe`
+
+<!-- install:windows:mirror -->
+```powershell
+&{$u='https://raw.githubusercontent.com/bubbleofmoon/rdp-broker/2b8229d6a92d14092d2b52b04bef5553a3e82c71/contrib/install/install-client.ps1';if($env:RDP_BROKER_NO_MIRROR -and $env:RDP_BROKER_NO_MIRROR -ne '0'){throw 'Mirror disabled'}; 'Installer | gh-proxy.com';$s=curl.exe -q -f --max-filesize 131072 -m 12 "https://gh-proxy.com/$u";if($LASTEXITCODE){throw "Installer download failed"};$s=($s -join "`n")+"`n";$b=[IO.MemoryStream]::new([Text.Encoding]::UTF8.GetBytes($s));if((Get-FileHash -InputStream $b -Algorithm SHA256).Hash -ne '67126d462df48e95ebafe8ecd107e2e2f0c30d1675dfcd584591d138a2f412ff'){throw 'Installer hash mismatch'};&([scriptblock]::Create($s)) -MirrorOnly}
+```
+
+**macOS and Linux** · Terminal
+
+<!-- install:unix:mirror -->
+```bash
+(u=https://raw.githubusercontent.com/bubbleofmoon/rdp-broker/2b8229d6a92d14092d2b52b04bef5553a3e82c71/contrib/install/install-client.sh; [ "${RDP_BROKER_NO_MIRROR:-0}" = 0 ] || { echo 'Mirror disabled' >&2; exit 1; }; echo 'Installer | gh-proxy.com'; m=--mirror-only; s=$(curl -q -f --max-filesize 131072 -m 12 "https://gh-proxy.com/$u") || exit 1; h=$(printf '%s\n' "$s" | (/usr/bin/shasum -a 256 2>/dev/null || sha256sum)) && [ "${h%% *}" = 63e5719f3060bea2633a6e29ca8841d7f7431286a6b0d401386fd66bcb3fb303 ] || { echo 'Installer hash mismatch' >&2; exit 1; }; printf '%s\n' "$s" | bash -s -- "$m")
+```
+
+</details>
+
+The mirror can see your IP address and public file paths. [How downloads work and how to disable the mirror](REFERENCE.md#verified-installation).
 
 Open a new terminal if the installer updated PATH. On Intel and Apple silicon Macs, v0.7.2 and later install and update without Homebrew or GitHub CLI. If an older installer reported a Cellar permissions error, rerun the command above once. Leave Homebrew permissions unchanged. [Upgrading from v0.5 or earlier?](REFERENCE.md#upgrade-from-the-split-executables)
 
