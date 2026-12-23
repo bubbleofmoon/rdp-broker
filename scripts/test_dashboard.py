@@ -260,6 +260,51 @@ def exercise_mac():
             ctl("bootout", job)
 
 
+def exercise_server_usage():
+    # These clients use the same link and address, but distinct processes.
+    # The test server is still fresh and has seen no other application data.
+    children = []
+    try:
+        for i in range(2):
+            endpoint = free_port()
+            runtime = root / f"meter-client-{i}.json"
+            child = subprocess.Popen(
+                [binary, "client", "-daemon", "-socks", address(endpoint),
+                 "-pool", "1", "-state-file", str(runtime)],
+                env=dict(os.environ, RDP_BROKER_LINK=link),
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            )
+            children.append(child)
+            wait_for(runtime)
+            roundtrip(endpoint)
+        with Dashboard("server", "-attach", "-state-file", str(state), "-no-update-check") as ui:
+            ui.wait(b"Clients 2")
+            ui.wait(b"Sessions 2/64")
+            ui.wait(b"Steady")
+            ui.wait(b"[t] clients")
+            ui.send(b"t")
+            ui.wait(b"Clients & traffic")
+            ui.wait(b"Upload 16 B")
+            ui.wait(b"Download 18 B")
+            ui.wait(b"[r] monthly reset")
+            ui.send(b"r")
+            ui.wait(b"Monthly reset")
+            ui.send(b"31\r")
+            ui.wait(b"Keep current usage")
+            ui.send(b"y")
+            ui.wait(b"Schedule saved")
+            ui.send(b"\x1b")
+            ui.wait(b"[t] clients")
+        record = json.loads((root / "rdp-broker-replay.log.traffic.json").read_bytes())
+        assert record["reset_day"] == 31 and record["upload_bytes"] == 16 and record["download_bytes"] == 18
+        print("PASS server usage panel, two processes, exact byte counts and confirmed schedule")
+    finally:
+        for child in children:
+            if child.poll() is None:
+                child.terminate()
+            child.wait(timeout=10)
+
+
 def exercise():
     with Dashboard() as ui:
         ui.wait(b"\x1b[?1006h")
@@ -553,6 +598,7 @@ with subprocess.Popen(server + ["-tui=off", "-fallback=", "-allow-private",
         if sys.platform == "darwin":
             exercise_mac()
         else:
+            exercise_server_usage()
             exercise()
             exercise_saved_servers()
             create_and_reopen()

@@ -56,7 +56,7 @@ func main() {
 			}
 			switch os.Args[3] {
 			case "sync-service":
-				steps = []consoleStep{{"Client (v0.6.4)", "u"}, {"Sync service v0.6.4 to local v0.7.3", "y"}}
+				steps = []consoleStep{{"Client (v0.6.4)", "u"}, {"Sync service v0.6.4 to local v0.7.4", "y"}}
 			case "install":
 				steps = []consoleStep{{"Install and open", "i"}}
 			case "once":

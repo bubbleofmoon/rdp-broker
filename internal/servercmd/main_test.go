@@ -287,6 +287,15 @@ func TestServerCLIReplayFileFlagAndStartupErrors(t *testing.T) {
 		if cfg2.ReplayFile != custom {
 			t.Fatalf("ReplayFile = %q, want %q", cfg2.ReplayFile, custom)
 		}
+		if cfg2.TrafficFile != custom+".traffic.json" {
+			t.Fatal("expected per-installation traffic storage")
+		}
+		for _, override := range []string{"", custom + ".stats"} {
+			withOption, err := parseServerArgs([]string{"-psk", "traffic-test", "-replay-file", custom, "-traffic-file", override}, io.Discard)
+			if err != nil || withOption.TrafficFile != override {
+				t.Fatalf("traffic file override: %v", err)
+			}
+		}
 
 		cfgEmpty, err := parseServerArgs([]string{"-psk", "replay-test-psk", "-replay-file", ""}, io.Discard)
 		if err != nil {

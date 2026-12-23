@@ -21,6 +21,7 @@ import (
 	"github.com/bubbleofmoon/rdp-broker/internal/obs"
 	"github.com/bubbleofmoon/rdp-broker/internal/proto"
 	"github.com/bubbleofmoon/rdp-broker/internal/transport"
+	"github.com/bubbleofmoon/rdp-broker/internal/usage"
 )
 
 const (
@@ -72,7 +73,10 @@ type Config struct {
 	// ReplayFile optionally persists accepted knock nonces across server
 	// restarts. Empty keeps replay tracking in memory only (for tests).
 	ReplayFile string
-	Logger     *log.Logger
+	// TrafficFile stores aggregate counters and a reset calendar only.
+	// An empty path keeps usage in memory for this server's lifetime.
+	TrafficFile string
+	Logger      *log.Logger
 	// LogLevel configures structured log verbosity ("info" or "debug"; empty defaults to "info").
 	LogLevel string
 	// LogStore optionally provides a shared structured LogStore (created if nil).
@@ -111,7 +115,7 @@ type Server struct {
 	draining           atomic.Bool
 	adminHost          *adminapi.Host
 	startedAt          atomic.Pointer[time.Time]
-	activeSessions     atomic.Int64
+	traffic            *usage.Meter
 	bbrFailure         atomic.Pointer[BBRIssue]
 	bbrActive          atomic.Int64
 	egress             *egressDialer
@@ -265,6 +269,7 @@ func New(cfg Config) (*Server, error) {
 		ifaceAddrs:    net.InterfaceAddrs,
 		now:           nowFn,
 		sessionSem:    make(chan struct{}, vc.maxActiveSessions),
+		traffic:       usage.New(cfg.TrafficFile, nowFn),
 		datagramSem:   make(chan struct{}, maxDatagramSockets),
 		adminLoopback: vc.adminLoopback,
 		adminToken:    adminToken,
@@ -366,6 +371,9 @@ func (s *Server) Start() error {
 		}
 	}
 
+	if err := s.traffic.Start(); err != nil {
+		s.slog.Warn("[server] traffic totals unavailable on disk, keeping traffic in memory and retrying")
+	}
 	s.tcpLn = tcpLn
 	s.acceptDone = make(chan struct{})
 	s.adminHost = adminHost
@@ -482,7 +490,7 @@ func (s *Server) Close() error {
 		s.connMu.Unlock()
 	})
 	s.wg.Wait()
-	return err
+	return errors.Join(err, s.traffic.Close())
 }
 
 func (s *Server) trackConn(c net.Conn) bool {
@@ -592,12 +600,12 @@ func (s *Server) handleTCP(raw net.Conn) {
 	if err != nil {
 		return
 	}
-	s.activeSessions.Add(1)
+	account := s.traffic.Open()
+	defer account.Close()
 	if usingBBR {
 		s.bbrActive.Add(1)
 		defer s.bbrActive.Add(-1)
 	}
-	defer s.activeSessions.Add(-1)
 	defer sess.Close()
 
 	sessCtx, cancelSess := context.WithCancel(s.ctx)
@@ -617,10 +625,10 @@ func (s *Server) handleTCP(raw net.Conn) {
 	}()
 
 	sess.ServeStreams(func(stream net.Conn, target string) {
-		s.handleProxyStream(sessCtx, stream, target)
+		s.handleProxyStream(sessCtx, stream, target, account)
 	}, func(stream net.Conn, target string) {
-		s.handleDatagrams(sessCtx, stream, target)
-	})
+		s.handleDatagrams(sessCtx, stream, target, account)
+	}, account.Identify)
 }
 
 func (s *Server) newGrant() (proto.SessionGrant, error) {
@@ -630,12 +638,12 @@ func (s *Server) newGrant() (proto.SessionGrant, error) {
 		return g, err
 	}
 	g.Version = proto.GrantVersion
-	g.Flags = proto.GrantUDP
+	g.Flags = proto.GrantUDP | proto.GrantClientInfo
 	g.SessionID = binary.BigEndian.Uint32(idBuf[:])
 	return g, nil
 }
 
-func (s *Server) handleProxyStream(sessCtx context.Context, stream net.Conn, target string) {
+func (s *Server) handleProxyStream(sessCtx context.Context, stream net.Conn, target string, account *usage.Session) {
 	defer stream.Close()
 
 	dialCtx, cancel := context.WithTimeout(sessCtx, 10*time.Second)
@@ -663,5 +671,7 @@ func (s *Server) handleProxyStream(sessCtx context.Context, stream net.Conn, tar
 	transport.RelayOptions{
 		IdleTimeout:      idle,
 		HalfCloseTimeout: defaultProxyHalfCloseTimeout,
+		OnAToB:           account.Upload,
+		OnBToA:           account.Download,
 	}.Relay(stream, dst)
 }

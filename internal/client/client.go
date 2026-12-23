@@ -223,6 +223,7 @@ func New(cfg Config) *Client {
 		logger:    stdLogger,
 		startedAt: time.Now().UTC(),
 		tunnel: transport.NewTunnel(transport.TunnelOptions{
+			ClientInfo:     clientReport(cfg),
 			ServerAddr:     cfg.ServerAddr,
 			PSK:            cfg.PSK,
 			SNI:            cfg.SNI,

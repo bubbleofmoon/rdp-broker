@@ -36,6 +36,11 @@ func (s *Server) Handoff() (*os.File, error) {
 		_ = admin.Close()
 	}
 	s.replay.Close()
+	// Publish the current aggregate before the successor begins reading.
+	// The draining process continues to merge new deltas until its last close.
+	if err := s.traffic.Flush(); err != nil {
+		s.slog.Warn("[server] traffic checkpoint failed during handoff")
+	}
 	go func() {
 		s.wg.Wait()
 		_ = s.Close()

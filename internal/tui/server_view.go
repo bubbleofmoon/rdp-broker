@@ -18,6 +18,9 @@ import (
 func (m ServerModel) View() string { return m.layout().text() }
 
 func (m ServerModel) layout() screen {
+	if m.traffic.open {
+		return m.trafficLayout()
+	}
 	if m.menu != nil {
 		return m.menu.layout()
 	}
@@ -110,18 +113,21 @@ func (m ServerModel) renderDisconnectedBanner(redactor *obs.Redactor, innerW int
 }
 
 func (m ServerModel) renderTelemetry(snap server.ServerStatusSnapshot, innerW int) string {
-	sparkW := min(20, max(8, innerW/5))
-	sessSpark := m.sessionHist.render(sparkW)
-
 	borderColor := colorSuccess
 	badge := lipgloss.NewStyle().Bold(true).Foreground(colorSuccess).Render("● LISTENING")
 	if m.disconnected {
 		borderColor = colorDanger
 		badge = lipgloss.NewStyle().Bold(true).Foreground(colorDanger).Render("○ DISCONNECTED")
 	}
-	line1 := fmt.Sprintf("%s   active_sessions=%d %s   pending=%d/%d   fallback=%d/%d   egress_blocked=%d",
-		badge,
-		snap.ActiveSessions, sessSpark,
+	line1 := badge + "   " + sessionSummary(snap)
+	if trend := m.sessionTrend(); trend != "" && lipgloss.Width(line1)+len(trend)+3 <= innerW {
+		line1 += "   " + mutedStyle.Render(trend)
+	}
+	header := []string{truncateANSI(line1, innerW)}
+	if snap.Traffic != nil {
+		header = append(header, truncateRunes(trafficSummary(snap.Traffic), innerW))
+	}
+	gates := fmt.Sprintf("pending=%d/%d   fallback=%d/%d   egress_blocked=%d",
 		snap.PendingConns.InUse, snap.PendingConns.Capacity,
 		snap.FallbackConns.InUse, snap.FallbackConns.Capacity,
 		snap.EgressBlocked,
@@ -140,11 +146,11 @@ func (m ServerModel) renderTelemetry(snap server.ServerStatusSnapshot, innerW in
 		snap.Knocks.PersistError,
 	)
 
-	content := strings.Join([]string{
-		truncateANSI(line1, innerW),
+	content := strings.Join(append(header,
+		truncateRunes(gates, innerW),
 		truncateRunes(line2, innerW),
 		truncateRunes(line3, innerW),
-	}, "\n")
+	), "\n")
 	if runtime.GOOS == "linux" || snap.BBRRequested {
 		msg := "BBR   System default"
 		switch {
@@ -261,6 +267,7 @@ func (m ServerModel) renderHelpOverlay(innerW int) string {
 		titleStyle.Render("Keybindings") + "  " + mutedStyle.Render("[? or Esc to close]"),
 		"  Arrows  Actions • type to filter • Enter opens • Esc returns",
 		"  Mouse   Click actions or fields • wheel scrolls logs",
+		"  t       Clients, traffic and monthly reset day",
 		"  c       Copy one-line connection link to clipboard (OSC 52)",
 		"  v       Toggle masked-by-default connection link drawer (m reveal, h host)",
 		"  l       Toggle log level (info <-> debug)",

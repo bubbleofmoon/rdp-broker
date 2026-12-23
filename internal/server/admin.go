@@ -11,6 +11,7 @@ import (
 
 	"github.com/bubbleofmoon/rdp-broker/internal/adminapi"
 	"github.com/bubbleofmoon/rdp-broker/internal/obs"
+	"github.com/bubbleofmoon/rdp-broker/internal/usage"
 )
 
 const maxServerAdminBodyBytes = 4096
@@ -61,6 +62,7 @@ func (s *Server) newAdminHost(loopbackOnly bool, startedAt time.Time) (*adminapi
 func (s *Server) registerAdminRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("/api/v1/status", s.handleAdminStatus)
 	mux.HandleFunc("/api/v1/link", s.handleAdminLink)
+	mux.HandleFunc("/api/v1/traffic", s.handleTrafficCalendar)
 	if s.cfg.Pprof {
 		mux.HandleFunc("/debug/pprof/cmdline", http.NotFound)
 		mux.HandleFunc("/debug/pprof/cmdline/", http.NotFound)
@@ -92,6 +94,28 @@ func (s *Server) handleAdminStatus(w http.ResponseWriter, r *http.Request) {
 		redactor = s.logStore.Redactor()
 	}
 	adminapi.WriteJSON(w, http.StatusOK, s.Status().Redacted(redactor, privacy))
+}
+
+func (s *Server) handleTrafficCalendar(w http.ResponseWriter, r *http.Request) {
+	if !adminapi.RequirePostMethod(w, r) {
+		return
+	}
+	var change struct {
+		Day *int `json:"reset_day"`
+	}
+	if err := adminapi.DecodeJSONBody(w, r, maxServerAdminBodyBytes, &change); err != nil || change.Day == nil {
+		adminapi.WriteError(w, http.StatusBadRequest, "reset_day is required")
+		return
+	}
+	if err := s.SetTrafficResetDay(*change.Day); err != nil {
+		if errors.Is(err, usage.ErrInvalidDay) {
+			adminapi.WriteError(w, http.StatusBadRequest, usage.ErrInvalidDay.Error())
+		} else {
+			adminapi.WriteError(w, http.StatusInternalServerError, "traffic schedule could not be saved")
+		}
+		return
+	}
+	adminapi.WriteJSON(w, http.StatusOK, change)
 }
 
 func (s *Server) handleAdminLink(w http.ResponseWriter, r *http.Request) {

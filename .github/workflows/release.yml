@@ -122,7 +122,7 @@ jobs:
       - name: Fetch and verify pinned Go dependencies
         run: sh scripts/mac-modules.sh
       - name: Run Darwin-sensitive package tests
-        run: go test -count=1 ./internal/securefile ./internal/autostart ./internal/updater ./internal/releaseverify ./internal/profile ./internal/tui
+        run: go test -count=1 ./internal/securefile ./internal/autostart ./internal/updater ./internal/releaseverify ./internal/profile ./internal/tui ./internal/usage
       - name: Test the Mac installer with isolated homes
         run: python3 -I scripts/test_mac_install.py
 

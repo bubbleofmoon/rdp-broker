@@ -15,6 +15,8 @@ const (
 	// GrantUDP means this authenticated session accepts application datagrams.
 	// Older peers send zero or ignore the capability field.
 	GrantUDP uint32 = 1 << 0
+	// GrantClientInfo accepts a single optional report after authentication.
+	GrantClientInfo uint32 = 1 << 1
 )
 
 // SessionGrant is sent server -> client immediately inside the authenticated TLS

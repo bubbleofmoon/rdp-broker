@@ -5,4 +5,6 @@ bin/
 rdp-broker-cert.pem
 rdp-broker-key.pem
 rdp-broker-replay.log
+rdp-broker-replay.log.traffic.json
+rdp-broker-replay.log.traffic.json.lock
 rdp-broker-diag-*.json

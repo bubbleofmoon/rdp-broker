@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/bubbleofmoon/rdp-broker/internal/proto"
+	"github.com/bubbleofmoon/rdp-broker/internal/usage"
 )
 
 const (
@@ -13,7 +14,7 @@ const (
 	datagramWriteTimeout = 10 * time.Second
 )
 
-func (s *Server) handleDatagrams(ctx context.Context, stream net.Conn, target string) {
+func (s *Server) handleDatagrams(ctx context.Context, stream net.Conn, target string, account *usage.Session) {
 	defer stream.Close()
 	reply := func(ok bool) error {
 		// Resolution can use the entire dial budget. Bound the status write
@@ -43,12 +44,12 @@ func (s *Server) handleDatagrams(ctx context.Context, stream net.Conn, target st
 	if err = reply(true); err != nil {
 		return
 	}
-	relayDatagrams(ctx, stream, dst, s.cfg.StreamIdle.DatagramIdle())
+	relayDatagrams(ctx, stream, dst, s.cfg.StreamIdle.DatagramIdle(), account)
 }
 
 // Both directions may be active independently. Traffic in either direction
 // keeps the channel alive. A blocked write has its own finite deadline.
-func relayDatagrams(ctx context.Context, stream, dst net.Conn, idle time.Duration) {
+func relayDatagrams(ctx context.Context, stream, dst net.Conn, idle time.Duration, account *usage.Session) {
 	abort := func() {
 		_ = dst.Close()
 		_ = stream.Close()
@@ -79,6 +80,7 @@ func relayDatagrams(ctx context.Context, stream, dst net.Conn, idle time.Duratio
 			if proto.WriteDatagram(stream, buf[:n]) != nil {
 				return
 			}
+			account.Download(int64(n))
 		}
 	}()
 	buf := make([]byte, proto.MaxDatagram)
@@ -93,6 +95,7 @@ func relayDatagrams(ctx context.Context, stream, dst net.Conn, idle time.Duratio
 		if err != nil || written != n {
 			break
 		}
+		account.Upload(int64(n))
 	}
 	abort()
 	<-done

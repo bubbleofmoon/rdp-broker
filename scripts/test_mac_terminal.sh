@@ -72,6 +72,7 @@ for shell in zsh bash; do
     printf "unrelated" > "$personal/my-notes"
     printf "unrelated" > "$personal/server/my-cert"
     touch "$personal/servers.json" "$personal/server/psk" "$personal/settings.json" "$personal/diagnostic-history.json"
+    touch "$personal/server/replay.log.traffic.json" "$personal/server/replay.log.traffic.json.lock"
     touch "$HOME/Library/Logs/rdp-broker-client.err.log" "$HOME/Library/Caches/rdp-broker/update-check.json"
     ln -s "$personal/my-notes" "$HOME/Library/Logs/rdp-broker-client.out.log"
     printf 'n\n' | "$program" uninstall
@@ -86,6 +87,8 @@ for shell in zsh bash; do
     test ! -e "$personal/client.link"
     test ! -e "$personal/servers.json"
     test ! -e "$personal/server/psk"
+    test ! -e "$personal/server/replay.log.traffic.json"
+    test ! -e "$personal/server/replay.log.traffic.json.lock"
     test ! -e "$personal/diagnostic-history.json"
     test ! -e "$personal/settings.json"
     test ! -e "$HOME/Library/Caches/rdp-broker/update-check.json"

@@ -646,6 +646,9 @@ func (s dashboardShell) dashboard(sections []string, redactor *obs.Redactor, con
 				add("c", "servers")
 			}
 		}
+		if !controls.client && !controls.drawer {
+			add("t", "clients")
+		}
 		if controls.overlay || controls.drawer {
 			add("esc", "back")
 		}

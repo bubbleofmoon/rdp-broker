@@ -22,6 +22,7 @@ func TestHandoffKeepsOpenStreamsAndReleasesLeases(t *testing.T) {
 	cfg := server.Config{
 		ListenAddr: "127.0.0.1:0", AdminAddr: "127.0.0.1:0",
 		StateFile: filepath.Join(dir, "server-daemon.json"), ReplayFile: filepath.Join(dir, "replay.log"),
+		TrafficFile:  filepath.Join(dir, "traffic.json"),
 		AutoCertFile: filepath.Join(dir, "cert.pem"), AutoKeyFile: filepath.Join(dir, "key.pem"),
 		PSK: []byte("loopback-handoff-test"), AllowPrivate: true,
 	}
@@ -127,6 +128,10 @@ func TestHandoffKeepsOpenStreamsAndReleasesLeases(t *testing.T) {
 	cfg.ListenTCP = func(string, string) (net.Listener, error) { return net.FileListener(listener) }
 	cfg.AdminAddr = state.AdminAddr
 	next := start()
+	// A periodic checkpoint can also include "during" on a slow host.
+	if got := next.Status().Traffic.Period; got.Upload < 6 || got.Download < 6 || got.Upload > 12 || got.Download > 12 {
+		t.Fatalf("successor missed the initial checkpoint: %+v", got)
+	}
 	if err := listener.Close(); err != nil {
 		t.Fatal(err)
 	}
@@ -157,6 +162,18 @@ func TestHandoffKeepsOpenStreamsAndReleasesLeases(t *testing.T) {
 		t.Fatal("previous server did not exit when drained")
 	}
 	echo(fresh, "still connected")
+	if err := old.Close(); err != nil {
+		t.Fatal(err)
+	}
+	// A schedule edit must merge outstanding bytes from both processes.
+	if err := dashboard.SetTrafficResetDay(ctx, 23); err != nil {
+		t.Fatal(err)
+	}
+	got := dashboard.Snapshot()
+	wantBytes := uint64(len("beforeduringnewafterstill connected"))
+	if got.Traffic.Period.Upload != wantBytes || got.Traffic.Period.Download != wantBytes || got.Traffic.ResetDay != 23 {
+		t.Fatalf("handoff usage %+v, want %d each way", got.Traffic, wantBytes)
+	}
 	if _, err := adminapi.LookupLiveRuntimeState(cfg.StateFile); err != nil {
 		t.Fatalf("previous server removed successor state: %v", err)
 	}

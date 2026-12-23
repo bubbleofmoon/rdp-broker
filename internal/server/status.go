@@ -10,6 +10,7 @@ import (
 
 	"github.com/bubbleofmoon/rdp-broker/internal/obs"
 	"github.com/bubbleofmoon/rdp-broker/internal/proto"
+	"github.com/bubbleofmoon/rdp-broker/internal/usage"
 	"github.com/bubbleofmoon/rdp-broker/internal/version"
 )
 
@@ -59,6 +60,8 @@ type ServerStatusSnapshot struct {
 	UptimeSeconds  int64            `json:"uptime_seconds"`
 	StartedAt      time.Time        `json:"started_at"`
 	ActiveSessions int64            `json:"active_sessions"`
+	SessionLimit   int              `json:"session_limit,omitempty"`
+	Traffic        *usage.Snapshot  `json:"traffic,omitempty"`
 	PendingConns   SemaphoreUsage   `json:"pending_conns"`
 	FallbackConns  SemaphoreUsage   `json:"fallback_conns"`
 	DecoySplices   DecoySpliceStats `json:"decoy_splices"`
@@ -78,6 +81,20 @@ func (s ServerStatusSnapshot) Redacted(r *obs.Redactor, privacy bool) ServerStat
 	out.CertPin = r.StripSecrets(out.CertPin)
 	out.ListenAddr = r.StripSecrets(out.ListenAddr)
 	out.PublicHost = r.StripSecrets(out.PublicHost)
+	if s.Traffic != nil {
+		stats := *s.Traffic
+		stats.Clients = append([]usage.Client(nil), stats.Clients...)
+		for i := range stats.Clients {
+			row := &stats.Clients[i]
+			if privacy {
+				row.App, row.System = "", ""
+			} else {
+				row.App = obs.SanitizeTerminal(r.StripSecrets(row.App))
+				row.System = obs.SanitizeTerminal(r.StripSecrets(row.System))
+			}
+		}
+		out.Traffic = &stats
+	}
 	if !privacy {
 		return out
 	}
@@ -227,6 +244,7 @@ func (s *Server) status() ServerStatusSnapshot {
 	if failure := s.bbrFailure.Load(); failure != nil {
 		issue = *failure
 	}
+	traffic := s.traffic.Snapshot()
 	return ServerStatusSnapshot{
 		Version:        version.Version,
 		ListenAddr:     listenAddr,
@@ -237,7 +255,9 @@ func (s *Server) status() ServerStatusSnapshot {
 		CertNotAfter:   s.certNotAfter,
 		UptimeSeconds:  uptimeSec,
 		StartedAt:      startedAt,
-		ActiveSessions: s.activeSessions.Load(),
+		ActiveSessions: traffic.Sessions(),
+		SessionLimit:   cap(s.sessionSem),
+		Traffic:        &traffic,
 		BBRRequested:   s.cfg.BBR,
 		BBRUnavailable: issue != "",
 		BBRReason:      issue,
@@ -250,6 +270,9 @@ func (s *Server) status() ServerStatusSnapshot {
 		EgressBlocked:  s.egress.BlockedCount(),
 	}
 }
+
+// SetTrafficResetDay changes the next boundary, preserving the existing totals.
+func (s *Server) SetTrafficResetDay(day int) error { return s.traffic.SetResetDay(day) }
 
 // SetLogLevel dynamically updates the server's structured log threshold ("info" or "debug").
 func (s *Server) SetLogLevel(level string) error {

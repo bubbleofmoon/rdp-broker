@@ -25,6 +25,15 @@ jobs:
         run: sh scripts/test_release_verification.sh
       - name: Test unified installer and command
         run: sh scripts/test_unified.sh
+      - name: Test both peer directions against the previous release
+        run: |
+          old="$RUNNER_TEMP/prior-cli"
+          curl -q --proto '=https' --proto-redir '=https' --retry 3 --max-time 180 --max-filesize 33554432 -fsSL \
+            https://github.com/bubbleofmoon/rdp-broker/releases/download/v0.7.3/rdp-broker-linux-amd64 -o "$old"
+          echo "4b2bea6370bb6f0ce230f86c060b949583802e54caaa43858453a4f48dd5a175  $old" | sha256sum -c -
+          chmod 0700 "$old"
+          go build -trimpath -o "$RUNNER_TEMP/new-cli" ./cmd/rdp-broker
+          python3 -I scripts/test_application_udp.py "$old" "$RUNNER_TEMP/new-cli" --previous-has-udp
       - name: Check OpenWrt package scripts, LuCI and installation matrix
         run: sh scripts/check_openwrt.sh
       - name: Check formatting
@@ -113,7 +122,7 @@ jobs:
       - name: Fetch and verify pinned Go dependencies
         run: sh scripts/mac-modules.sh
       - name: Run Darwin-sensitive package tests
-        run: go test -count=1 ./internal/securefile ./internal/autostart ./internal/updater ./internal/releaseverify ./internal/profile ./internal/tui
+        run: go test -count=1 ./internal/securefile ./internal/autostart ./internal/updater ./internal/releaseverify ./internal/profile ./internal/tui ./internal/usage
       - name: Test the terminal installer, login agent and upgrade without GitHub CLI
         env:
           RUNNER_ENVIRONMENT: ${{ runner.environment }}

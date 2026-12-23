@@ -155,6 +155,7 @@ func DialControl(ctx context.Context, opts DialControlOptions) (DialControlResul
 
 // TunnelOptions configures a stateful control-channel Tunnel.
 type TunnelOptions struct {
+	ClientInfo     proto.ClientInfo
 	ServerAddr     string
 	PSK            []byte
 	SNI            string
@@ -669,6 +670,9 @@ func (t *Tunnel) dialDefault(ctx context.Context) (*ClientSession, proto.ErrorCa
 	if err != nil {
 		_ = res.Conn.Close()
 		return nil, proto.ErrCatTransport, err
+	}
+	if res.Grant.Flags&proto.GrantClientInfo != 0 && !t.opts.Insecure && len(t.opts.CertPins) > 0 && t.opts.ClientInfo.Valid() {
+		sess.reportClient(ctx, t.opts.ClientInfo)
 	}
 	return sess, "", nil
 }

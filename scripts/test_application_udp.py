@@ -117,9 +117,10 @@ def exercise(client, expect_udp):
 
 
 def main():
-    if len(sys.argv) != 3:
-        raise SystemExit("usage: test_application_udp.py /path/to/v0.6.4 /path/to/candidate")
-    old, new = [str(Path(arg).resolve(strict=True)) for arg in sys.argv[1:]]
+    if len(sys.argv) != 3 and not (len(sys.argv)==4 and sys.argv[3]=="--previous-has-udp"):
+        raise SystemExit("usage: test_application_udp.py OLD CANDIDATE [--previous-has-udp]")
+    old, new = [str(Path(arg).resolve(strict=True)) for arg in sys.argv[1:3]]
+    previous_has_udp = len(sys.argv) == 4
     check(old != new, "expected separate builds")
     env = {k: v for k, v in os.environ.items() if not k.startswith("RDP_BROKER_")}
     os.umask(0o077)
@@ -141,7 +142,7 @@ def main():
                     endpoint = (LOOP, int(local.split(":")[1]))
                     args = [client, "client", "-tui=off", "-socks", local, "-pool", "1",
                             "-link-file", str(link), "-no-update-check"]
-                    supported = client == server == new
+                    supported = previous_has_udp or client == server == new
                     with running(args, endpoint, home, env):
                         exercise(endpoint, supported)
                     print("PASS client=%s server=%s TCP=ok UDP=%s" %

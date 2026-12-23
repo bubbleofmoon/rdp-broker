@@ -851,7 +851,7 @@ remove_mac_user_data() {
   done
   validate_user_data
   remove_update_cache
-  remove_mac_files "$CONF_DIR/server" no psk rdp-broker-cert.pem rdp-broker-key.pem replay.log replay.log.lock
+  remove_mac_files "$CONF_DIR/server" no psk rdp-broker-cert.pem rdp-broker-key.pem replay.log replay.log.lock replay.log.traffic.json replay.log.traffic.json.lock
   remove_mac_files "$CONF_DIR" no client.link servers.json settings.json settings.lock diagnostic-history.json diagnostic-history.json.lock
   remove_mac_files "$support" no client.link
   remove_mac_files "$HOME/Library/Logs" yes rdp-broker-client.err.log rdp-broker-client.out.log

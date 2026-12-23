@@ -31,7 +31,7 @@ if ($Scenario -eq "Install") {
         (Test-Path -LiteralPath "HKLM:\SOFTWARE\rdp-broker") -or (Get-Service rdp-broker -ErrorAction SilentlyContinue)) {
         throw "Expected a clean account before first launch"
     }
-    $flags = "-s -w -X github.com/bubbleofmoon/rdp-broker/internal/version.Version=v0.7.3"
+    $flags = "-s -w -X github.com/bubbleofmoon/rdp-broker/internal/version.Version=v0.7.4"
     python -I (Join-Path $PSScriptRoot "build_windows_pair.py") $work $flags
     if ($LASTEXITCODE) { throw "Windows pair build failed" }
     go build -o $console (Join-Path $PSScriptRoot "test_windows_console.go")
@@ -79,7 +79,7 @@ if ($LASTEXITCODE -or ($cancelled -join " ") -notmatch "Service sync cancelled" 
 if ($LASTEXITCODE -or (Get-TestServiceProcess) -eq $running -or (Get-TestImageHash $target) -ne (Get-TestImageHash $serviceExe)) {
     throw "The dashboard did not repair the old service"
 }
-& $console $target "Client (v0.7.3)"
+& $console $target "Client (v0.7.4)"
 if ($LASTEXITCODE) { throw "The reopened dashboard did not report the new service version" }
 if ($before -cne [Convert]::ToBase64String((Get-ItemPropertyValue -LiteralPath $conf -Name Data))) {
     throw "Service repair changed the connection settings"

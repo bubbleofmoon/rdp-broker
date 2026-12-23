@@ -115,6 +115,7 @@ func parseServerCLI(args []string, errOut io.Writer) (serverCLIOptions, error) {
 	bbr := fs.Bool("bbr", false, "Request BBR for new Linux server connections")
 	allowPrivate := fs.Bool("allow-private", false, "Allow proxy egress to loopback/private/link-local targets (dev/test only)")
 	replayFile := fs.String("replay-file", defaultReplayFile, "Path to persistent knock replay log (empty disables disk persistence)")
+	trafficFile := fs.String("traffic-file", "", "Aggregate traffic state (defaults to <replay-file>.traffic.json, empty keeps usage in memory)")
 	logLevel := fs.String("log-level", "info", "Log verbosity: info or debug")
 	tuiFlag := fs.String("tui", string(tui.ModeAuto), "Interactive CLI TUI mode: auto, on, or off")
 	systemdMode := fs.Bool("systemd", false, "Run under the installed Linux systemd unit with live binary handoff")
@@ -270,6 +271,9 @@ func parseServerCLI(args []string, errOut io.Writer) (serverCLIOptions, error) {
 		}
 		return serverCLIOptions{}, err
 	}
+	if !visited["traffic-file"] && strings.TrimSpace(*replayFile) != "" {
+		*trafficFile = *replayFile + ".traffic.json"
+	}
 	cfg := server.Config{
 		ListenAddr:   *listenAddr,
 		PublicHost:   strings.TrimSpace(*publicHost),
@@ -281,6 +285,7 @@ func parseServerCLI(args []string, errOut io.Writer) (serverCLIOptions, error) {
 		KeyFile:      *keyFile,
 		AllowPrivate: *allowPrivate,
 		ReplayFile:   *replayFile,
+		TrafficFile:  *trafficFile,
 		LogLevel:     strings.ToLower(strings.TrimSpace(*logLevel)),
 		AdminAddr:    strings.TrimSpace(*adminAddr),
 		AdminToken:   resolvedAdminToken,

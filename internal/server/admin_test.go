@@ -14,6 +14,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -891,8 +892,8 @@ func TestServerAdminLogLevelAndLinkEndpoints(t *testing.T) {
 	base := "https://" + st.AdminAddr
 	auth := "Bearer " + st.Token
 
-	// 1. Both POST routes ALWAYS require Bearer token even though GET /api/v1/status is open on loopback.
-	for _, path := range []string{"/api/v1/log-level", "/api/v1/link"} {
+	// All administrative writes require a bearer token and the checked host.
+	for _, path := range []string{"/api/v1/log-level", "/api/v1/link", "/api/v1/traffic"} {
 		resp, _ := doAdminPostJSON(t, hc, base+path, "", "", "application/json", "{}")
 		if resp.StatusCode != http.StatusUnauthorized {
 			t.Fatalf("unauthenticated POST %s = %d, want 401", path, resp.StatusCode)
@@ -912,6 +913,20 @@ func TestServerAdminLogLevelAndLinkEndpoints(t *testing.T) {
 		resp, _ = doAdminReq(t, hc, http.MethodGet, base+path, "", auth)
 		if resp.StatusCode != http.StatusMethodNotAllowed {
 			t.Fatalf("GET %s = %d, want 405", path, resp.StatusCode)
+		}
+	}
+
+	for _, payload := range []string{`{}`, `{"reset_day":-1}`, `{"reset_day":32}`, `{"reset_day":null}`, `{"reset_day":"1"}`, `{"reset_day":1}{}`} {
+		resp, _ := doAdminPostJSON(t, hc, base+"/api/v1/traffic", "", auth, "application/json", payload)
+		if resp.StatusCode != http.StatusBadRequest || srv.Status().Traffic.ResetDay != 1 {
+			t.Fatalf("invalid traffic day accepted, status %d", resp.StatusCode)
+		}
+	}
+	for _, day := range []int{31, 0, 1} {
+		payload := `{"reset_day":` + strconv.Itoa(day) + `}`
+		resp, _ := doAdminPostJSON(t, hc, base+"/api/v1/traffic", "", auth, "application/json", payload)
+		if resp.StatusCode != http.StatusOK || srv.Status().Traffic.ResetDay != day {
+			t.Fatalf("set traffic day %d failed, status %d", day, resp.StatusCode)
 		}
 	}
 

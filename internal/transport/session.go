@@ -42,6 +42,7 @@ func newSmuxConfig() *smux.Config {
 type ServerSession struct {
 	tcpMux    *smux.Session
 	datagrams bool
+	reports   bool
 	streamSem chan struct{}
 	done      chan struct{}
 	closeOnce sync.Once
@@ -72,6 +73,7 @@ func OpenServerSession(controlConn net.Conn, grant proto.SessionGrant, logger *s
 	return &ServerSession{
 		tcpMux:    tcpMux,
 		datagrams: grant.Flags&proto.GrantUDP != 0,
+		reports:   grant.Flags&proto.GrantClientInfo != 0,
 		streamSem: make(chan struct{}, DefaultMaxConcurrentStreams),
 		done:      make(chan struct{}),
 	}, nil
@@ -80,14 +82,15 @@ func OpenServerSession(controlConn net.Conn, grant proto.SessionGrant, logger *s
 // Serve accepts mux streams on the TCP control channel until it closes,
 // dispatching proxy streams to handleProxy and joining active stream handlers.
 func (s *ServerSession) Serve(handleProxy func(stream net.Conn, target string)) {
-	s.ServeStreams(handleProxy, nil)
+	s.ServeStreams(handleProxy, nil, nil)
 }
 
 type StreamHandler func(stream net.Conn, target string)
 
 // ServeStreams dispatches only commands advertised in the session grant.
 // Both protocols share the session's existing admission and shutdown limits.
-func (s *ServerSession) ServeStreams(handleProxy, handleDatagram StreamHandler) {
+func (s *ServerSession) ServeStreams(handleProxy, handleDatagram StreamHandler, report func(proto.ClientInfo)) {
+	var reported atomic.Bool
 	streamSem := s.streamSem
 	if streamSem == nil {
 		streamSem = make(chan struct{}, DefaultMaxConcurrentStreams)
@@ -111,6 +114,18 @@ func (s *ServerSession) ServeStreams(handleProxy, handleDatagram StreamHandler) 
 			var target string
 			var handler StreamHandler
 			proxyConn, err := proto.ReadWithBufferedConn(stream, streamHeaderReadTimeout, func(br *bufio.Reader) error {
+				if s.reports && report != nil {
+					if prefix, err := br.Peek(1); err == nil && prefix[0] == proto.StreamTypeClientInfo {
+						if !reported.CompareAndSwap(false, true) {
+							return errUnexpectedStreamType
+						}
+						info, err := proto.ReadClientInfo(br)
+						if err == nil {
+							report(info)
+						}
+						return err
+					}
+				}
 				st, t, rerr := proto.ReadStreamHeader(br)
 				if rerr != nil {
 					return rerr
@@ -129,7 +144,7 @@ func (s *ServerSession) ServeStreams(handleProxy, handleDatagram StreamHandler) 
 				target = t
 				return nil
 			})
-			if err != nil {
+			if err != nil || handler == nil {
 				_ = stream.Close()
 				return
 			}
@@ -317,15 +332,7 @@ func (c *ClientSession) OpenProxyStream(ctx context.Context, rawAddr []byte) (ne
 	return c.openStream(ctx, proto.StreamTypeProxy, rawAddr, 0, &setupClock{})
 }
 
-// Only the queue before WriteProxyHeader is eligible for early failover.
-// Once a destination is submitted, wait for its status on the original stream.
-func (c *ClientSession) openStream(ctx context.Context, kind byte, rawAddr []byte, queueLimit time.Duration, timing *setupClock) (net.Conn, error) {
-	timing.enter(SetupOpen)
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	dialCtx, cancel := context.WithTimeout(ctx, defaultProxyStreamSetupTimeout)
-	defer cancel()
+func (c *ClientSession) openMuxStream(dialCtx context.Context, queueLimit time.Duration) (*smux.Stream, error) {
 	if err := dialCtx.Err(); err != nil {
 		return nil, err
 	}
@@ -373,6 +380,42 @@ func (c *ClientSession) openStream(ctx context.Context, kind byte, rawAddr []byt
 	case <-c.closed:
 		c.abandonOpenReq(req)
 		return nil, net.ErrClosed
+	}
+
+	return stream, nil
+}
+
+// The one-way report is optional. No server reply or extra round trip
+// is required before application streams can start.
+func (c *ClientSession) reportClient(ctx context.Context, info proto.ClientInfo) {
+	send, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	stream, err := c.openMuxStream(send, 0)
+	if err != nil {
+		return
+	}
+	deadline, _ := send.Deadline()
+	_ = stream.SetWriteDeadline(deadline)
+	stop := context.AfterFunc(send, func() { _ = stream.SetWriteDeadline(time.Now()) })
+	_ = proto.WriteClientInfo(stream, info)
+	stop()
+	// smux FIN can wait longer than the report deadline on a stalled
+	// connection. Join it on session close, not on the first user request.
+	c.spawnAbort(func() { _ = stream.Close() })
+}
+
+// Only the queue before WriteProxyHeader is eligible for early failover.
+// Once a destination is submitted, wait for its status on the original stream.
+func (c *ClientSession) openStream(ctx context.Context, kind byte, rawAddr []byte, queueLimit time.Duration, timing *setupClock) (net.Conn, error) {
+	timing.enter(SetupOpen)
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	dialCtx, cancel := context.WithTimeout(ctx, defaultProxyStreamSetupTimeout)
+	defer cancel()
+	stream, err := c.openMuxStream(dialCtx, queueLimit)
+	if err != nil {
+		return nil, err
 	}
 
 	var closeOnce sync.Once

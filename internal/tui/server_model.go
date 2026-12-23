@@ -129,6 +129,7 @@ type ServerModel struct {
 
 	snap        server.ServerStatusSnapshot
 	sessionHist sparkHistory
+	traffic     trafficPanel
 
 	showLinkDrawer bool
 	linkRevealed   bool
@@ -270,6 +271,12 @@ func (m ServerModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.disconnected = msg.disconnected
 		m.disconnectErr = msg.errMsg
 		if !msg.disconnected {
+			if !m.snap.StartedAt.Equal(msg.snap.StartedAt) {
+				m.sessionHist = newSparkHistory(32)
+				if m.traffic.open && !m.traffic.busy {
+					m.traffic = trafficPanel{open: true, notice: "Server restarted. Review the current settings."}
+				}
+			}
 			m.snap = msg.snap
 			m.sessionHist.push(float64(msg.snap.ActiveSessions))
 		}
@@ -287,8 +294,18 @@ func (m ServerModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		return m, nil
 
+	case trafficSavedMsg:
+		m.traffic.busy = false
+		m.traffic.editing, m.traffic.review = false, false
+		if msg.err != nil {
+			m.traffic.notice = "Could not confirm the change. Check storage and the connection."
+		} else {
+			m.traffic.notice = "Schedule saved. Current traffic kept."
+		}
+		m.refreshAll()
+		return m, nil
 	case updateCheckResultMsg, updateInstallResultMsg:
-		otherConfirm := m.hostEditing
+		otherConfirm := m.hostEditing || m.traffic.open
 		prevPhase := m.update.phase
 		m.handleUpdateMsg(msg)
 		if otherConfirm && prevPhase == updateChecking && m.update.phase == updateConfirming {
@@ -421,6 +438,9 @@ func (m ServerModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, nil
 
 	case tea.MouseMsg:
+		if m.traffic.open {
+			return m.trafficMouse(msg)
+		}
 		if key, ok := m.mouse(msg, m.layout(), m.commands()); ok {
 			return m.handleKey(key)
 		}
@@ -460,6 +480,9 @@ func (m *ServerModel) syncCopyGuard() {
 }
 
 func (m ServerModel) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
+	if m.traffic.open {
+		return m.trafficKey(msg)
+	}
 	var dispatch bool
 	msg, dispatch = m.navigate(msg, m.commands(), m.hostEditing, m.update.phase == updateConfirming)
 	if !dispatch {
@@ -474,6 +497,16 @@ func (m ServerModel) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	}
 
 	switch msg.String() {
+	case "t":
+		if m.update.phase == updateInstalling || m.update.phase == updateChecking {
+			return m, nil
+		}
+		m.showHelp, m.showLinkDrawer, m.linkRevealed = false, false, false
+		m.linkSeq++
+		m.linkCopySeq++
+		m.syncCopyGuard()
+		m.traffic = trafficPanel{open: true}
+		return m, nil
 	case "g":
 		m.groupProbes = !m.groupProbes
 		m.refreshLogGroups()

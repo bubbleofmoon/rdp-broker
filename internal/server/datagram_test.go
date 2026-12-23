@@ -31,7 +31,7 @@ func TestUDPStatusSurvivesResolverTimeout(t *testing.T) {
 			egress:      newEgressDialer(egressDialerOptions{Resolver: expiredLookup{}}),
 			datagramSem: make(chan struct{}, 1),
 		}
-		go s.handleDatagrams(t.Context(), stream, "timeout.invalid:1234")
+		go s.handleDatagrams(t.Context(), stream, "timeout.invalid:1234", nil)
 		if err := proto.ReadProxyDialStatus(client); !errors.Is(err, proto.ErrTargetUnreachable) {
 			t.Fatalf("resolver timeout lost its status response: %v", err)
 		}
