@@ -692,7 +692,9 @@ func TestAdaptersLifecycle(t *testing.T) {
 					{name: "launchctl", args: []string{"enable", "gui/501/" + autostart.ServiceLabel}},
 				}
 			},
-			wantStatusCalls: nil,
+			wantStatusCalls: []recordedCall{
+				{name: "launchctl", args: []string{"print-disabled", "gui/501"}},
+			},
 			wantDisableCalls: []recordedCall{
 				{name: "launchctl", args: []string{"disable", "gui/501/" + autostart.ServiceLabel}},
 			},

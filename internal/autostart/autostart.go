@@ -156,6 +156,9 @@ func (execCommandRunner) Run(ctx context.Context, name string, args ...string) C
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	if runtime.GOOS == "darwin" && name == "launchctl" {
+		name = "/bin/launchctl"
+	}
 	cmd := exec.CommandContext(ctx, name, args...)
 	env := os.Environ()
 	filtered := make([]string, 0, len(env))
@@ -320,7 +323,7 @@ func New(opts Options) *Manager {
 	case "linux":
 		m.backend = newSystemdBackend(cfg)
 	case "darwin":
-		m.backend = newLaunchdBackend(cfg)
+		m.backend = &launchdBackend{cfg: cfg, resolveExecutable: m.resolveExecPath}
 	case "windows":
 		m.backend = newSchtasksBackend(cfg)
 	default:
@@ -674,6 +677,12 @@ func (m *Manager) enableForConfig(ctx context.Context, cfg Config) (Status, erro
 	socksAddr, err := normalizeSOCKSAddr(cfg.SOCKSAddr, cfg.AllowNonLoopbackSOCKS)
 	if err != nil {
 		return Status{}, err
+	}
+	// Do not replace a saved link until we know the registration is ours.
+	if agent, ok := m.backend.(*launchdBackend); ok {
+		if _, _, err := agent.readRegistration(); err != nil {
+			return Status{}, err
+		}
 	}
 	linkFile, err := m.resolveEnableLinkFile(cfg)
 	if err != nil {

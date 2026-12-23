@@ -19,7 +19,7 @@ for arch in arm64 amd64; do
         -o "$work/rdp-broker-darwin-$arch" ./cmd/rdp-broker
 done
 lipo -create "$work"/rdp-broker-darwin-* -output "$package/rdp-broker"
-lipo -verify_arch x86_64 arm64 "$package/rdp-broker"
+lipo "$package/rdp-broker" -verify_arch x86_64 arm64
 chmod 755 "$package/rdp-broker"
 cp contrib/install/install-client.sh "$package/install.sh"
 cat > "$package/Install.command" <<'EOF'
@@ -48,11 +48,6 @@ package="$work/unpacked/RDP Broker Terminal"
 # Check an actual terminal installation only under private, temporary homes.
 export PATH=/usr/bin:/bin:/usr/sbin:/sbin
 if command -v gh; then exit 1; fi
-# Never change a login job in this shell-only test.
-mkdir "$work/tools"
-printf '#!/bin/sh\nexit 0\n' > "$work/tools/launchctl"
-chmod 700 "$work/tools/launchctl"
-export PATH="$work/tools:$PATH"
 export TMPDIR="$work/"
 for shell in zsh bash; do
     export HOME="$work/New $shell user" SHELL="/bin/$shell"
