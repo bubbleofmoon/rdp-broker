@@ -38,6 +38,17 @@ func claimDashboard(name string) (windows.Handle, error) {
 	return h, err
 }
 
+func installedDashboard() bool {
+	// PATH callers may omit the extension or supply an alias in argv[0].
+	// Resolve the actual image before consulting its installation record.
+	exe, err := executablePath()
+	if err != nil || !strings.EqualFold(filepath.Base(exe), "rdp-broker.exe") {
+		return false
+	}
+	_, err = localWindowsApp(exe)
+	return err == nil
+}
+
 func windowsDashboard(setup bool, signals <-chan os.Signal) (int, error) {
 	account, err := windows.GetCurrentProcessToken().GetTokenUser()
 	if err != nil {
@@ -56,7 +67,7 @@ func windowsDashboard(setup bool, signals <-chan os.Signal) (int, error) {
 			_ = windows.CloseHandle(guard)
 		}
 	}()
-	if setup || pairedLauncher == "" || strings.EqualFold(filepath.Base(os.Args[0]), "rdp-broker.exe") && isInstalled() {
+	if setup || pairedLauncher == "" || installedDashboard() {
 		return dashboard(setup, signals)
 	}
 	ctx, cancel := cli.SignalContext(signals)

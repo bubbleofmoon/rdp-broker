@@ -4,7 +4,9 @@ import (
 	"crypto/rand"
 	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/bubbleofmoon/rdp-broker/internal/e2e/testutil"
@@ -49,5 +51,43 @@ func TestLocalWindowsAppRequiresInstallationRecord(t *testing.T) {
 	}
 	if _, err := localWindowsApp(app); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestWindowsDashboardUsesActualImage(t *testing.T) {
+	const child = "RDP_BROKER_TEST_DASHBOARD_IMAGE"
+	if expect := os.Getenv(child); expect != "" {
+		if installedDashboard() != (expect == "installed") {
+			t.Fatalf("wrong installation status for %s with argv[0]=%q", expect, os.Args[0])
+		}
+		return
+	}
+	exe, err := executablePath()
+	if err != nil {
+		t.Fatal(err)
+	}
+	image, err := os.ReadFile(exe)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := filepath.Join(testutil.ExecutableDir(t), "custom installation")
+	if err := securefile.WriteOwnerOnlyFile(filepath.Join(dir, ".rdp-broker.install"), []byte("rdp-broker-v1")); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct{ file, argv, want string }{
+		{"rdp-broker.exe", "rdp-broker", "installed"},
+		{"download.exe", "rdp-broker.exe", "portable"},
+	} {
+		app := filepath.Join(dir, tc.file)
+		if err := securefile.WriteOwnerOnlyFile(app, image); err != nil {
+			t.Fatal(err)
+		}
+		cmd := exec.CommandContext(t.Context(), app, "-test.run=^TestWindowsDashboardUsesActualImage$", "-test.v")
+		cmd.Args[0] = tc.argv
+		cmd.Env = append(os.Environ(), child+"="+tc.want)
+		out, err := cmd.CombinedOutput()
+		if err != nil || !strings.Contains(string(out), "--- PASS: TestWindowsDashboardUsesActualImage") {
+			t.Errorf("dashboard image %s: %v\n%s", tc.file, err, out)
+		}
 	}
 }
