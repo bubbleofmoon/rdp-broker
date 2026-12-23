@@ -1107,6 +1107,13 @@ select_shell_path() {
   esac
 }
 
+editable_shell_profile() {
+  [ ! -L "$1" ] && [ -f "$1" ] && [ -w "$1" ] || return 1
+  [ "$GOOS" = darwin ] || return 0
+  profile_owner="$(stat -c '%u:%h' "$1" 2>/dev/null || stat -f '%u:%l' "$1" 2>/dev/null)" || return 1
+  [ "$profile_owner" = "$(id -u):1" ]
+}
+
 add_shell_path() {
   select_shell_path || return 0
   case "${SHELL:-}" in
@@ -1126,7 +1133,7 @@ add_shell_path() {
   esac
   check_safe_unix_dir "$HOME" 1 0
   if [ -e "$rc" ] || [ -L "$rc" ]; then
-    [ ! -L "$rc" ] && [ -f "$rc" ] && [ -w "$rc" ] || return 0
+    editable_shell_profile "$rc" || { log "Shared or unwritable shell profile left unchanged"; return 0; }
     grep -Fqx "$path_entry" "$rc" && return 0
   fi
   (umask 077 && printf '\n%s\n' "$path_entry" >> "$rc")
@@ -1139,7 +1146,7 @@ remove_shell_path() {
   set -- "$HOME/.bashrc" "$HOME/.zshrc" "$HOME/.profile"
   if [ "$GOOS" = darwin ]; then set -- "$@" "$HOME/.bash_profile" "$HOME/.bash_login"; fi
   for rc do
-    [ ! -L "$rc" ] && [ -f "$rc" ] && [ -w "$rc" ] || continue
+    editable_shell_profile "$rc" || continue
     grep -Fqx "$path_entry" "$rc" || continue
     tmp_rc="$(umask 077 && mktemp "$HOME/.rdp-broker-path.XXXXXX")"
     awk -v line="$path_entry" '$0!=line' "$rc" > "$tmp_rc"
@@ -1164,7 +1171,8 @@ if [ "$#" -eq 2 ] && [ "$1" = --finish-mac-uninstall ]; then
   validate_safe_unix_executable "$INSTALL_DIR/rdp-broker" "installed client binary"
   remove_shell_path
   rm -f "$INSTALL_DIR/rdp-broker"
-  remove_verifier "$INSTALL_DIR"
+  # No Mac release installs a private copy of gh.
+  rm -f "$marker"
   log "Removed $INSTALL_DIR/rdp-broker and personal settings"
   return 0
 fi

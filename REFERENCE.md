@@ -234,7 +234,11 @@ Online installation and updates require an attested manifest for the selected ta
 
 For subsequent updates, the installed application verifies the new manifest **before downloading the candidate**. Neither path needs GitHub CLI. If an older Windows dashboard reports a missing `gh.exe`, close it and rerun the [PowerShell install command](README.md#install) once. The installer keeps saved settings. A running client may disconnect, so reopen `rdp-broker` afterwards. The same recovery applies if a trust root changes before an older verifier has been updated. See the [trust root guide](internal/releaseverify/README.md).
 
-**Linux and macOS.** Linux can bootstrap a private GitHub CLI verifier using a pinned archive digest. macOS needs a trusted GitHub CLI with attestation support.
+**Mac terminal.** The v0.7.1 installer still checks GitHub CLI. A Homebrew installation with a group-writable Cellar can fail that check. Keep those permissions intact. Use the [Mac development archive](mobile/mac/README.md) while this branch is under test.
+
+When a release includes this change, its `install.sh` will select an Intel or Apple silicon program, including when Terminal is translated by Rosetta. The release workflow embeds both SHA-256 values before attesting the installer. It tests a real install after attestation and before publication. The downloaded script is the initial trust decision. It checks the appropriate pin before running any downloaded program. The pinned program verifies the tagged manifest and the script checks the file hash and version. A saved script defaults to its own tag. When requesting another tag explicitly, the installer verifies its manifest using the pinned program first. The unified Mac dashboard uses the same offline verifier for updates. The unstamped source script supports `--binary` with a trusted local file. It refuses an online Mac install.
+
+**Linux.** Linux can bootstrap a private GitHub CLI verifier using a pinned archive digest.
 
 For offline verification, use a trusted GitHub CLI on a connected machine to fetch the Sigstore trust roots independently of the release. Transfer them and the release files to the offline machine. Run the following in a POSIX shell, substituting the selected tag and installer as needed.
 

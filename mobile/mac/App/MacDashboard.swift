@@ -11,6 +11,8 @@ struct MacDashboard: View {
     @ObservedObject var model: Dashboard
     @ObservedObject var desktop: DesktopState
     @State private var manual = false
+    @State private var pendingLink = ""
+    @State private var pendingRemoval = false
     @State private var forget = false
     @State private var readingImage = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -42,7 +44,11 @@ struct MacDashboard: View {
                 .toggleStyle(.switch).disabled(!model.canEdit)
                 Spacer(minLength: 0)
                 if desktop.needsApproval {
-                    Label("请在系统设置中允许更改网络扩展。", systemImage: "person.badge.key")
+                    HStack {
+                        Text("请在系统设置中允许更改网络扩展。")
+                        Spacer()
+                        Button("停止等待") { MacExtension.shared.stopWaiting() }
+                    }
                 } else if !MacExtension.available {
                     Label("无签名开发包仅供预览。保存和连接需要 Apple 授权。", systemImage: "info.circle")
                         .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
@@ -53,16 +59,28 @@ struct MacDashboard: View {
         }
         .frame(minWidth: 690, maxWidth: 865, minHeight: 455, maxHeight: 720)
         .background(Color(nsColor: .windowBackgroundColor))
-        .sheet(isPresented: $manual) { LinkEntry { raw in manual = false; model.preview(raw) } }
+        .sheet(isPresented: $manual, onDismiss: {
+            defer { pendingLink = "" }
+            if !pendingLink.isEmpty { model.preview(pendingLink) }
+        }) { LinkEntry { raw in pendingLink = raw; manual = false } }
         .sheet(isPresented: $desktop.editingRules, onDismiss: { Task { await model.reload() } }) {
             if let store = model.store { RuleEditor(store: store, current: model.routing) }
         }
-        .sheet(isPresented: $desktop.settings) { preferences }
-        .alert("保存这个连接？", isPresented: Binding(get: { model.importHost != nil }, set: { if !$0 { model.importHost = nil } })) {
-            Button("取消", role: .cancel) { model.discard() }
-            Button("保存到钥匙串") { model.save() }
+        .sheet(isPresented: $desktop.settings, onDismiss: {
+            if pendingRemoval { pendingRemoval = false; desktop.removeApp = true }
+        }) { preferences }
+        .alert(MacExtension.available ? "保存这个连接？" : "连接预览",
+               isPresented: Binding(get: { model.importHost != nil }, set: { if !$0 { model.importHost = nil } })) {
+            if MacExtension.available {
+                Button("取消", role: .cancel) { model.discard() }
+                Button("保存到钥匙串") { model.save() }
+            } else {
+                Button("完成", role: .cancel) { model.discard() }
+            }
         } message: {
-            Text("\(model.importHost ?? "")\n保存后仍需手动连接。首次连接需要系统授权。")
+            let notice = MacExtension.available ? "保存后仍需手动连接。首次连接需要系统授权。" :
+                "链接格式有效。预览版未保存这条链接，也没有发起连接。"
+            Text("\(model.importHost ?? "")\n\(notice)")
         }
         .alert("移除本机连接？", isPresented: $forget) {
             Button("取消", role: .cancel) {}
@@ -106,7 +124,7 @@ struct MacDashboard: View {
             .animation(reduceMotion ? nil : .easeOut(duration: 0.2), value: model.status)
             VStack(spacing: 8) {
                 Text(model.headline).font(.system(size: 24, weight: .semibold))
-                Text(model.endpoint == nil ? "导入链接后，手动连接" : model.caption)
+                Text(model.endpoint == nil ? (MacExtension.available ? "导入链接后，手动连接" : "导入链接，预览连接地址") : model.caption)
                     .font(.body).foregroundStyle(seafoam).multilineTextAlignment(.center)
             }
             Spacer()
@@ -180,7 +198,10 @@ struct MacDashboard: View {
             Toggle("登录时打开 RDP Broker", isOn: Binding(get: { desktop.login }, set: { desktop.changeLogin($0, model) }))
                 .toggleStyle(.switch).disabled(model.busy)
             if desktop.loginRequiresApproval {
-                Button("在系统设置中允许登录项") { SMAppService.openSystemSettingsLoginItems() }
+                HStack {
+                    Button("在系统设置中允许登录项") { SMAppService.openSystemSettingsLoginItems() }
+                    Button("取消登录请求") { desktop.changeLogin(false, model) }
+                }
             }
             Text("登录时打开不会自动连接。关闭窗口后仍可使用菜单栏控制 VPN。")
                 .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
@@ -193,7 +214,7 @@ struct MacDashboard: View {
             if let message = model.message { Text(message).foregroundStyle(.orange) }
             Divider()
             HStack {
-                Button("卸载应用…", role: .destructive) { desktop.settings = false; desktop.removeApp = true }
+                Button("卸载应用…", role: .destructive) { pendingRemoval = true; desktop.settings = false }
                 Spacer()
                 Button("完成") { desktop.settings = false; model.message = nil }.keyboardShortcut(.defaultAction)
             }

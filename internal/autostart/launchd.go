@@ -157,8 +157,13 @@ func (b *launchdBackend) enable(ctx context.Context, cfg resolvedEnableConfig) (
 	if err != nil {
 		return Status{}, err
 	}
-	if err := os.MkdirAll(logDir, 0o755); err != nil {
+	if _, err := securefile.EnsurePrivateDir(logDir); err != nil {
 		return Status{}, fmt.Errorf("create launchd log dir %q: %w", logDir, err)
+	}
+	for _, name := range []string{agentOutput, agentErrors} {
+		if err := securefile.ValidateSafeTargetFile(joinLaunchdLogPath(logDir, name)); err != nil {
+			return Status{}, fmt.Errorf("unsafe launchd log destination: %w", err)
+		}
 	}
 	content, err := renderLaunchdPlist(cfg, logDir)
 	if err != nil {
@@ -324,11 +329,11 @@ func launchdPlist(args []string, logDir string) (string, error) {
 	b.WriteString("  <key>Umask</key>\n")
 	b.WriteString("  <integer>63</integer>\n")
 
-	outEsc, err := xmlEscapeString(joinLaunchdLogPath(logDir, "rdp-broker-client.out.log"))
+	outEsc, err := xmlEscapeString(joinLaunchdLogPath(logDir, agentOutput))
 	if err != nil {
 		return "", err
 	}
-	errEsc, err := xmlEscapeString(joinLaunchdLogPath(logDir, "rdp-broker-client.err.log"))
+	errEsc, err := xmlEscapeString(joinLaunchdLogPath(logDir, agentErrors))
 	if err != nil {
 		return "", err
 	}
@@ -340,6 +345,11 @@ func launchdPlist(args []string, logDir string) (string, error) {
 	b.WriteString("</plist>\n")
 	return b.String(), nil
 }
+
+const (
+	agentOutput = "rdp-broker-client.out.log"
+	agentErrors = "rdp-broker-client.err.log"
+)
 
 func joinLaunchdLogPath(logDir, name string) string {
 	if strings.HasPrefix(logDir, "/") {

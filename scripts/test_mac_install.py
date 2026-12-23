@@ -243,6 +243,21 @@ class TerminalInstall(unittest.TestCase):
                 self.assertIn("# personal settings", rc.read_text())
                 self.assertFalse((h.home / ".bashrc").exists())
 
+    def test_mac_preserves_linked_shell_profiles(self):
+        for kind in ("symlink", "hardlink"):
+            with self.subTest(kind=kind):
+                h = self.context()
+                external = h.home.parent / "other"
+                external.write_text("# my shared profile\n")
+                profile = h.home / ".zshrc"
+                if kind == "symlink":
+                    profile.symlink_to(external)
+                else:
+                    profile.hardlink_to(external)
+                h.run()
+                self.assertEqual(external.read_text(), "# my shared profile\n")
+                self.assertTrue(h.executable.exists())
+
     def test_malformed_versions_and_missing_targets(self):
         h = self.context()
         for bad in ("latest", "v2.1.1-rc1", "1.2", "v1.2.3\n"):

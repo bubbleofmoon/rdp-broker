@@ -14,8 +14,14 @@ work="$(cd "$work" && pwd -P)"
 trap 'rm -rf "$work"' EXIT
 package="$work/RDP Broker Terminal"
 mkdir -p "$package" bin/mac
+version_pkg=github.com/bubbleofmoon/rdp-broker/internal/version
+# "dev" is always eligible for an update, including a downgrade to the
+# last pre-verifier release. Keep preview metadata on this branch's base.
+revision="$(git rev-parse --short=12 HEAD)"
+build_date="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+flags="-s -w -X $version_pkg.Version=v0.7.1+mac.preview -X $version_pkg.Commit=$revision -X $version_pkg.BuildDate=$build_date"
 for arch in arm64 amd64; do
-    CGO_ENABLED=0 GOOS=darwin GOARCH=$arch go build -trimpath -ldflags="-s -w" \
+    CGO_ENABLED=0 GOOS=darwin GOARCH=$arch go build -trimpath -ldflags="$flags" \
         -o "$work/rdp-broker-darwin-$arch" ./cmd/rdp-broker
 done
 lipo -create "$work"/rdp-broker-darwin-* -output "$package/rdp-broker"
@@ -25,6 +31,7 @@ cp contrib/install/install-client.sh "$package/install.sh"
 cat > "$package/Install.command" <<'EOF'
 #!/bin/bash
 set -eu
+export PATH=/usr/bin:/bin:/usr/sbin:/sbin
 cd "$(dirname "$0")"
 echo "RDP Broker Terminal • Development build"
 shasum -a 256 -c SHA256SUMS.txt
@@ -47,6 +54,7 @@ if [[ ${GITHUB_ACTIONS:-} == true && ${RUNNER_ENVIRONMENT:-} == github-hosted ]]
             "https://github.com/bubbleofmoon/rdp-broker/releases/download/v0.7.1/$asset" -o "$archive/$asset"
     done
     python3 -I scripts/test_mac_install.py --archived "$work" "$archive"
+    RDP_BROKER_MAC_RELEASE_FIXTURE="$archive" go test -count=1 -v -run '^TestMacAuthenticatedUpgrade$' ./internal/updater
     mkdir "$work/launch"
     bash "$package/install.sh" --install-dir "$work/launch/bin" --binary "$package/rdp-broker"
     python3 -I scripts/test_dashboard.py "$work/launch/bin/rdp-broker" "$work/launch"
@@ -75,7 +83,8 @@ for shell in zsh bash; do
     test "$(grep -c '# rdp-broker install' "$profile")" = 1
     program="$HOME/.local/bin/rdp-broker"
     test -x "$program"
-    "$SHELL" -lic 'test "$(command -v rdp-broker)" = "$HOME/.local/bin/rdp-broker" && rdp-broker version' </dev/null
+    "$SHELL" -lic 'test "$(command -v rdp-broker)" = "$HOME/.local/bin/rdp-broker" && rdp-broker version' </dev/null |
+        grep -F 'v0.7.1+mac.preview'
     "$program" -autostart=status | grep -i disabled
     personal="$HOME/.config/rdp-broker"
     mkdir -p "$personal/server" "$HOME/Library/Logs" "$HOME/Library/Caches/rdp-broker"

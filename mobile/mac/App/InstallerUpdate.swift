@@ -65,12 +65,32 @@ struct InstallerUpdate: Identifiable, Sendable {
             let details = try Self.run("/usr/sbin/pkgutil", ["--check-signature", file.path])
             guard Self.matchesSigner(details, team: team) else { throw MacIssue.update }
             _ = try Self.run("/usr/sbin/spctl", ["--assess", "--type", "install", file.path])
+            // A valid Developer ID may sign several different products.
+            // The package must be this app at the version just approved.
+            let metadata = dir.appendingPathComponent("inspected", isDirectory: true)
+            defer { try? fm.removeItem(at: metadata) }
+            _ = try Self.run("/usr/sbin/pkgutil", ["--expand", file.path, metadata.path])
+            let info = metadata.appendingPathComponent("PackageInfo")
+            let values = try info.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey])
+            guard values.isRegularFile == true, values.isSymbolicLink != true,
+                  let length = values.fileSize, (1...262144).contains(length),
+                  matchesPackage(try Data(contentsOf: info)),
+                  !fm.fileExists(atPath: metadata.appendingPathComponent("Scripts").path) else { throw MacIssue.update }
             return file
         } catch {
             try? fm.removeItem(at: file)
             try? fm.removeItem(at: dir)
             throw MacIssue.update
         }
+    }
+
+    func matchesPackage(_ data: Data) -> Bool {
+        guard data.count <= 262144,
+              let doc = try? XMLDocument(data: data, options: .nodeLoadExternalEntitiesNever),
+              let root = doc.rootElement(), root.name == "pkg-info" else { return false }
+        return root.attribute(forName: "identifier")?.stringValue == "io.github.bubbleofmoon.rdpbroker.mac.pkg"
+            && root.attribute(forName: "version")?.stringValue == String(tag.dropFirst())
+            && root.attribute(forName: "install-location")?.stringValue == "/Applications"
     }
 
     // Gatekeeper assesses the package. The leaf certificate must also

@@ -95,3 +95,31 @@ func TestLaunchAgentOwnershipAndSystemState(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestLaunchAgentDeclinesRedirectedLog(t *testing.T) {
+	dir := testutil.ExecutableDir(t)
+	home := filepath.Join(dir, "home")
+	logs := filepath.Join(home, "Library", "Logs")
+	if err := os.MkdirAll(logs, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	outside := filepath.Join(dir, "unrelated")
+	if err := os.WriteFile(outside, []byte("keep"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, filepath.Join(logs, "rdp-broker-client.err.log")); err != nil {
+		t.Skipf("symlink not available: %v", err)
+	}
+	r := &fakeRunner{}
+	mgr := autostart.New(autostart.Options{
+		OS: "darwin", UID: "501", Runner: r, HomeDir: home,
+		ConfigDir: filepath.Join(dir, "cfg"), ExecPath: writeTestExecutable(t, filepath.Join(dir, "rdp-broker")),
+	})
+	if _, err := mgr.Enable(t.Context(), autostart.Config{CanonicalLink: testSampleLink, AllowSave: true,
+		SOCKSAddr: autostart.DefaultSOCKSAddr}); err == nil || len(r.calls) != 0 {
+		t.Fatal("registered a job with redirected log output")
+	}
+	if data, err := os.ReadFile(outside); err != nil || string(data) != "keep" {
+		t.Fatal("modified external file")
+	}
+}

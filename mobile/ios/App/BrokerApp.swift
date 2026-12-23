@@ -80,18 +80,44 @@ final class Dashboard: ObservableObject {
 
     func statusChanged(_ connection: NEVPNConnection) {
         if let manager, connection === manager.connection {
-            status = connection.status
+            record(connection.status)
             Identity.refreshControls()
         } else { Task { await reload() } }
+    }
+
+    private func record(_ next: NEVPNStatus) {
+        #if os(macOS)
+        if next == .connected {
+            Identity.shared.removeObject(forKey: "failure")
+        } else if next == .disconnected || next == .invalid {
+            if (status == .connecting || status == .reasserting) && !Identity.paused {
+                Identity.shared.set("unreachable", forKey: "failure")
+            }
+            Identity.shared.removeObject(forKey: "activeRevision")
+            if active || status == .disconnecting { Identity.shared.set(true, forKey: "paused") }
+        }
+        #endif
+        status = next
     }
 
     func reload() async {
         version &+= 1
         let id = version
-        let current = try? await VPNControl.profile()
+        let current: NETunnelProviderManager?
+        do { current = try await VPNControl.profile() }
+        catch {
+            guard version == id else { return }
+            #if os(macOS)
+            // A failed preferences read is not a disconnect notification.
+            message = ProfileIssue.permissions.errorDescription
+            return
+            #else
+            current = nil
+            #endif
+        }
         guard id == version else { return }
         manager = current
-        status = current?.connection.status ?? .disconnected
+        record(current?.connection.status ?? .disconnected)
         automatic = Identity.automatic
         #if os(macOS)
         endpoint = MacExtension.available ? (try? ProfileKeychain.read()).flatMap { RBPreview($0) } : nil

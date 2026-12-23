@@ -29,21 +29,32 @@ final class RuleStore: @unchecked Sendable {
     }
     #endif
     init() throws {
-        let files = FileManager.default
         #if os(macOS)
         let parent = Self.macFolder
         #elseif targetEnvironment(simulator)
-        let parent = files.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+        let parent = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
         #else
-        let parent = files.containerURL(forSecurityApplicationGroupIdentifier: Identity.group)
+        let parent = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: Identity.group)
         #endif
         guard let parent else { throw ProfileIssue.access }
         var dir = parent.appendingPathComponent("RuleStorage", isDirectory: true)
+        #if os(macOS)
+        // A pre-existing folder or symlink is not automatically private.
+        // Validate both application levels before exposing the path to Go.
+        for folder in [parent, dir] {
+            guard folder.resolvingSymlinksInPath().standardizedFileURL.path == folder.standardizedFileURL.path else {
+                throw ProfileIssue.access
+            }
+            if mkdir(folder.path, 0o700) != 0 && errno != EEXIST { throw ProfileIssue.access }
+            var info = stat()
+            guard lstat(folder.path, &info) == 0, info.st_mode & S_IFMT == S_IFDIR,
+                  info.st_uid == geteuid(), info.st_mode & 0o077 == 0 else { throw ProfileIssue.access }
+        }
+        #else
         var permissions: [FileAttributeKey: Any] = [.posixPermissions: 0o700]
-        #if os(iOS)
         permissions[.protectionKey] = FileProtectionType.completeUntilFirstUserAuthentication
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true, attributes: permissions)
         #endif
-        try files.createDirectory(at: dir, withIntermediateDirectories: true, attributes: permissions)
         var flags = URLResourceValues()
         flags.isExcludedFromBackup = true
         try dir.setResourceValues(flags)

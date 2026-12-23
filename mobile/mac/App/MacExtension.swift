@@ -4,12 +4,14 @@ import SystemExtensions
 
 enum MacIssue: LocalizedError {
     case development, location, approval, restart, olderBuild, login, image, removal, update, noUpdatePackage
+    case approvalPending
 
     var errorDescription: String? {
         switch self {
         case .development: return "开发包没有 Apple 授权。请安装已签名并公证的版本后再保存连接或启用 VPN。"
         case .location: return "请先用安装包将 RDP Broker 安装到“应用程序”文件夹。"
         case .approval: return "系统扩展未获批准。请在“系统设置”中检查网络扩展权限，然后重试。"
+        case .approvalPending: return "已停止等待系统授权。请在“系统设置”中确认网络扩展状态，应用不会继续本次操作。"
         case .restart: return "系统要求重新启动 Mac。请重启后再次打开应用完成这项操作。"
         case .olderBuild: return "已安装的系统扩展版本更新，请使用新版应用。"
         case .login: return "未能更改登录设置。请在“系统设置”中检查登录项。"
@@ -23,21 +25,24 @@ enum MacIssue: LocalizedError {
 
 // The delegate and the request live until the system accepts or rejects
 // the change. A pending approval is never a successful activation.
+// The Objective-C delegate predates actor isolation. Both requests below
+// explicitly deliver to .main, so enforce the same boundary at runtime.
 @MainActor
-final class MacExtension: NSObject, OSSystemExtensionRequestDelegate {
+final class MacExtension: NSObject, @preconcurrency OSSystemExtensionRequestDelegate {
     static let shared = MacExtension()
     private var pending: CheckedContinuation<Void, Error>?
     private var request: OSSystemExtensionRequest?
     private var removing = false
     private var refusedDowngrade = false
+    private var timeout: Task<Void, Never>?
 
-    static var available: Bool {
+    static let available: Bool = {
         guard let task = SecTaskCreateFromSelf(nil),
               SecTaskCopyValueForEntitlement(task, "com.apple.developer.system-extension.install" as CFString, nil) as? Bool == true,
               let providers = SecTaskCopyValueForEntitlement(task, "com.apple.developer.networking.networkextension" as CFString, nil) as? [String]
         else { return false }
         return providers.contains("packet-tunnel-provider-systemextension")
-    }
+    }()
 
     static func activate() async throws {
         guard available else { throw MacIssue.development }
@@ -70,12 +75,24 @@ final class MacExtension: NSObject, OSSystemExtensionRequestDelegate {
             pending = completion
             request = next
             next.delegate = self
+            timeout = Task { [weak self, weak next] in
+                do { try await Task.sleep(for: .seconds(180)) } catch { return }
+                if let next { self?.complete(next, error: .approvalPending) }
+            }
             OSSystemExtensionManager.shared.submitRequest(next)
         }
     }
 
+    // macOS owns the system prompt. Abandon only this app operation and
+    // ignore late delegate callbacks, including any later approval.
+    func stopWaiting() {
+        if let request { complete(request, error: .approvalPending) }
+    }
+
     private func complete(_ current: OSSystemExtensionRequest, error: MacIssue? = nil) {
         guard request === current, let result = pending else { return }
+        timeout?.cancel()
+        timeout = nil
         request = nil
         pending = nil
         NotificationCenter.default.post(name: .approvalChanged, object: nil)
@@ -93,7 +110,8 @@ final class MacExtension: NSObject, OSSystemExtensionRequestDelegate {
 
     func request(_ request: OSSystemExtensionRequest, actionForReplacingExtension existing: OSSystemExtensionProperties,
                  withExtension next: OSSystemExtensionProperties) -> OSSystemExtensionRequest.ReplacementAction {
-        guard self.request === request, !removing, existing.bundleIdentifier == Identity.provider,
+        guard self.request === request, !removing else { return .cancel }
+        guard existing.bundleIdentifier == Identity.provider,
               next.bundleIdentifier == Identity.provider,
               next.bundleVersion.compare(existing.bundleVersion, options: .numeric) != .orderedAscending else {
             refusedDowngrade = true

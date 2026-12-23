@@ -34,7 +34,7 @@ echo "PASS repeated installation and launch of delivered preview"
 bash scripts/mac.sh smoke
 check_install "$out/smoke.pkg"
 mkdir -p "$folder/RuleStorage" "$out/evidence"
-chmod 700 "$folder/RuleStorage"
+chmod 700 "$folder" "$folder/RuleStorage"
 printf 'keep' > "$folder/RuleStorage/my-notes"
 export MAC_TEST_OUTPUT="$out/evidence"
 python3 -I - "$app/Contents/MacOS/RDP Broker Preview" <<'PY'

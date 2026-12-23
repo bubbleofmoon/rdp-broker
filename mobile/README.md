@@ -1,5 +1,7 @@
 # RDP Broker · iPhone 与 Android 测试版
 
+[Mac 原生预览和终端版](mac/README.md)共用此仓库。Mac 原生应用和 iPhone 共用链接预览、规则管理、连接状态和数据包处理。Mac 版使用独立的安装包、系统扩展和用户钥匙串。
+
 两个 App 都在本机建立 VPN，离开家庭 Wi-Fi 后可直接连接服务器。仅接受本项目带证书指纹的私密链接。手机端需要 v0.7.0 或更新的服务器，建议使用 [v0.7.1](https://github.com/bubbleofmoon/rdp-broker/releases/tag/v0.7.1)。旧版服务器只支持 TCP，手机端将拒绝建立不完整的连接。
 
 [使用方法](#使用方法) · [构建](#构建) · [分流与订阅](#分流与订阅) · [测试](#测试)

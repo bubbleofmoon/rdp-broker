@@ -8,7 +8,7 @@ enum MacRemoval {
         let app = Bundle.main.bundleURL.standardizedFileURL
         let preview = Identity.base == "io.github.bubbleofmoon.rdpbroker.mac.preview"
         let name = preview ? "RDP Broker Preview.app" : "RDP Broker.app"
-        guard app.path == "/Applications/" + name, app.resolvingSymlinksInPath() == app,
+        guard app.path == "/Applications/" + name, app.resolvingSymlinksInPath().path == app.path,
               Bundle.main.bundleIdentifier == Identity.base else { throw MacIssue.location }
         guard preview || MacExtension.available else { throw MacIssue.development }
 

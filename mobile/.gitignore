@@ -15,7 +15,11 @@
 *.keystore
 *.jks
 *.mobileprovision
+*.provisionprofile
 *.p12
+*.pfx
+*.key
+*.keychain-db
 *.cer
 *.pem
 *.aar

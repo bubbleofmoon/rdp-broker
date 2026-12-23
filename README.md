@@ -22,6 +22,12 @@ These commands trust the downloaded installer. It verifies the release and file 
 
 Open a new terminal on Linux if the installer updated PATH. [Upgrading from v0.5 or earlier?](REFERENCE.md#upgrade-from-the-split-executables)
 
+**Mac** · [Preview downloads and instructions](mobile/mac/README.md)
+
+For the terminal, extract `mac-terminal-development` and open `Install.command`. Reopen Terminal and type `rdp-broker`. Remove it with `rdp-broker uninstall`. This preview works without Homebrew or GitHub CLI. The published v0.7.1 installer still needs `gh`.
+
+The separate **RDP Broker Preview** app runs on Intel and Apple silicon with macOS 14 or later. The development package supports interface and rule previews. Live system VPN connections require an Apple-authorized build.
+
 **OpenWrt** · x86/64
 
 Download the [IPK or APK bundle](contrib/openwrt/README.md) for your router. Verify and extract the archive, then run `sh ./install.sh` on the router. Open **LuCI → Services → RDP Broker** to import your link.

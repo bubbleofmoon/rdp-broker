@@ -100,8 +100,13 @@ enum MacSmoke {
             ])
         }
         let data = try manifest("v1.10.0", digest: sha)
-        guard try InstallerUpdate.parse(data, installed: "1.9.0")?.tag == "v1.10.0",
+        guard let candidate = try InstallerUpdate.parse(data, installed: "1.9.0"), candidate.tag == "v1.10.0",
               try InstallerUpdate.parse(data, installed: "1.11.0") == nil else { exit(39) }
+        let package = #"<pkg-info identifier="io.github.bubbleofmoon.rdpbroker.mac.pkg" version="1.10.0" install-location="/Applications"/>"#
+        guard candidate.matchesPackage(Data(package.utf8)),
+              !candidate.matchesPackage(Data(package.replacingOccurrences(of: ".mac.pkg", with: ".other.pkg").utf8)),
+              !candidate.matchesPackage(Data(package.replacingOccurrences(of: "1.10.0", with: "1.9.0").utf8))
+        else { exit(41) }
         for bad in [try manifest("v1.11.0/other", digest: sha), try manifest("v1.11.0", digest: "invalid"),
                     try manifest("v1.11.0", size: 1 << 28, digest: sha)] {
             do {
