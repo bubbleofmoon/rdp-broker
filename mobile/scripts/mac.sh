@@ -4,6 +4,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 test "$(uname -s)" = Darwin
+python3 -I scripts/test-mac-package.py
 umask 077
 mode="${1:-preview}"
 id=io.github.bubbleofmoon.rdpbroker.mac
@@ -79,7 +80,11 @@ chmod 755 "$scratch/payload"
 app="$scratch/payload/$name.app"
 ditto "$derived/Build/Products/Release/$name.app" "$app"
 test -z "$(find "$app" -type l -print -quit)"
-chmod -R u+rwX,go+rX "$app"
+# The scratch directory stays private. The installed payload is owned by
+# root and must be readable by a different user, including CodeResources
+# created by codesign *after* copying the unsigned bundle.
+umask 022
+chmod -R u=rwX,go=rX "$app"
 provider="$app/Contents/Library/SystemExtensions/$id.tunnel.systemextension"
 if [[ "$mode" == distribute ]]; then
     install -m 644 "$EXTENSION_PROFILE" "$provider/Contents/embedded.provisionprofile"
@@ -95,6 +100,7 @@ else
     codesign --force --sign - --timestamp=none "$provider"
     codesign --force --sign - --timestamp=none "$app"
 fi
+chmod -R u=rwX,go=rX "$app"
 "${verify[@]}" "$app" "${options[@]}" --components "$scratch/components.plist"
 pkgbuild --root "$scratch/payload" --component-plist "$scratch/components.plist" \
     --install-location /Applications --identifier "$id.pkg" --version "$version" \
@@ -102,6 +108,7 @@ pkgbuild --root "$scratch/payload" --component-plist "$scratch/components.plist"
 pkgutil --expand-full "$scratch/checked.pkg" "$scratch/expanded"
 test ! -e "$scratch/expanded/Scripts"
 "${verify[@]}" "$scratch/expanded/Payload/$name.app" "${options[@]}"
+umask 077
 if [[ "$mode" == distribute ]]; then
     pkgutil --check-signature "$scratch/checked.pkg" | grep -F "1. $INSTALLER_IDENTITY"
     xcrun notarytool submit "$scratch/checked.pkg" --keychain-profile "$NOTARY_PROFILE" --wait \

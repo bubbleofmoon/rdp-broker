@@ -15,7 +15,11 @@ test ! -e "$app" && test ! -L "$app" || exit 2
 test ! -e "$folder" && test ! -L "$folder" || exit 2
 if pkgutil --pkg-info "$receipt" >/dev/null 2>&1; then exit 2; fi
 function check_install {
+    expanded="$(mktemp -d)"
+    pkgutil --expand-full "$1" "$expanded/pkg"
     sudo -n /usr/sbin/installer -pkg "$1" -target /
+    diff -qr "$expanded/pkg/Payload/RDP Broker Preview.app" "$app"
+    rm -rf "$expanded"
     python3 -I scripts/mac-package.py "$app"
     pkgutil --pkg-info "$receipt"
 }

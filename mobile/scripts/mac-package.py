@@ -72,13 +72,22 @@ def verify_profile(path, team, required):
     )
 
 
+def check_access(item):
+    require(not item.is_symlink(), "unexpected symlink")
+    mode = item.stat().st_mode
+    require(mode & 0o022 == 0, f"group or world writable component {item.name}")
+    required = 0o005 if item.is_dir() or item.parent.name == "MacOS" else 0o004
+    require(mode & required == required, f"component not readable by the installed user {item.name}")
+
+
 def check(app, base, version, build, team, signed):
     ext_id = base + ".tunnel"
     folder = app / "Contents/Library/SystemExtensions"
     provider = folder / (ext_id + ".systemextension")
     require(list(folder.iterdir()) == [provider], "expected one matching provider")
+    check_access(app)
     for item in app.rglob("*"):
-        require(not item.is_symlink(), "unexpected symlink")
+        check_access(item)
         require(
             item.suffix.lower() not in {".pem", ".key", ".p12", ".cer", ".link", ".mobileprovision"},
             "unexpected credential or local state",
@@ -125,7 +134,9 @@ def check(app, base, version, build, team, signed):
                 ["/usr/bin/codesign", "-d", "--entitlements", ":-", bundle], stderr=subprocess.DEVNULL
             )
             require(plistlib.loads(actual) == required, "signed entitlements")
-    subprocess.run(["/usr/bin/codesign", "--verify", "--deep", "--strict", app], check=True)
+    subprocess.run(
+        ["/usr/bin/codesign", "--verify", "--deep", "--strict", "--verbose=3", app], check=True
+    )
     print(
         "PASS Universal 2 host and provider, runtime dependencies, version, identities and capabilities"
     )

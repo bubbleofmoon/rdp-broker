@@ -258,6 +258,41 @@ class TerminalInstall(unittest.TestCase):
                 self.assertEqual(external.read_text(), "# my shared profile\n")
                 self.assertTrue(h.executable.exists())
 
+    def test_explicit_cleanup_without_binary_never_touches_another_client(self):
+        h = self.context()
+        h.run()
+        h.executable.unlink()
+        marker = h.executable.parent / ".rdp-broker.install"
+        config = h.home / ".config/rdp-broker"
+        runtime = h.home / "Library/Application Support/rdp-broker"
+        cache = h.home / "Library/Caches/rdp-broker"
+        for d in [config, runtime, cache]:
+            d.mkdir(mode=0o700, parents=True)
+        history = config / "diagnostic-history.json"
+        history.write_text("{}")
+        (config / "diagnostic-history.json.lock").touch()
+        (cache / "update-check.json").touch()
+        (config / "my-notes").write_text("keep")
+        (config / "client.link").symlink_to(config / "my-notes")
+        live = runtime / "client-daemon.json"
+        live.touch()
+        h.run("--uninstall", "--purge", ok=False)
+        self.assertTrue(history.exists())
+        self.assertTrue(marker.is_file())
+        live.unlink()
+        h.run("--uninstall")
+        self.assertTrue(history.exists())
+        h.run("--uninstall", "--purge")
+        self.assertFalse(cache.exists())
+        self.assertFalse(marker.exists())
+        self.assertNotIn("# rdp-broker install", (h.home / ".zshrc").read_text())
+        self.assertCountEqual([p.name for p in config.iterdir()], ["client.link", "my-notes"])
+        self.assertEqual((config / "my-notes").read_text(), "keep")
+        (config / "client.link").unlink()
+        (config / "my-notes").unlink()
+        h.run("--uninstall", "--purge")
+        self.assertFalse(config.exists())
+
     def test_malformed_versions_and_missing_targets(self):
         h = self.context()
         for bad in ("latest", "v2.1.1-rc1", "1.2", "v1.2.3\n"):

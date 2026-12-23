@@ -20,6 +20,8 @@
 
 默认命令位于 `~/.local/bin/rdp-broker`。若这个目录不符合权限要求，则使用 `~/.rdp-broker/bin/rdp-broker`。安装器只为默认的个人安装目录添加 PATH 行，遇到软链接或不可写的 shell 配置会保留原文件。
 
+若此前手动删除了程序，并且确定不再需要本机连接，可在解压后的终端版文件夹运行 `bash install.sh --uninstall --purge` 清理剩余文件。这条命令直接删除已知的个人设置和密钥，不再提示确认。若仍有登录项、运行记录或其他安装，请先通过原安装处理。
+
 ### 已发布的安装器提示 Cellar 不安全
 
 v0.7.1 及之前的安装脚本可能在检查 Homebrew 的 `gh` 时报告 `unsafe group/world-writable directory without sticky bit`。不要递归修改 Homebrew 权限。使用上面的终端测试附件即可避开这个旧依赖。终端预览包依靠你信任的构建来源，包内校验和用于发现文件损坏。

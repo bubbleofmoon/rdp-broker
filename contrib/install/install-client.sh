@@ -732,15 +732,54 @@ remove_update_cache() (
   [ "$(pwd -P)" = "$cache_dir" ] || die "update cache directory changed"
   cache_file=./update-check.json
   [ ! -L "$cache_file" ] && [ -f "$cache_file" ] || exit 0
-  case "$GOOS" in
-    darwin) identity="$(stat -f '%u:%l' "$cache_file")" ;;
-    linux) identity="$(stat -c '%u:%h' "$cache_file")" ;;
-  esac
+  identity="$(file_owner_links "$cache_file")"
   [ "$identity" = "$(id -u):1" ] || exit 0
   rm -f "$cache_file"
   # Other files belong to the user. rmdir succeeds only for an empty folder.
   rmdir "$cache_dir" 2>/dev/null || :
 )
+
+file_owner_links() {
+  stat -c '%u:%h' "$1" 2>/dev/null || stat -f '%u:%l' "$1" 2>/dev/null
+}
+
+# Use the same narrow file inventory for a confirmed uninstall and an
+# explicit --purge after the program has already been removed. Hold the
+# checked directory as cwd, unlink only regular single-link user files.
+remove_mac_files() (
+  mac_dir="$1"
+  keep_dir="$2"
+  shift 2
+  [ ! -L "$mac_dir" ] && [ -d "$mac_dir" ] || exit 0
+  mac_dir="$(validate_existing_safe_dir "$mac_dir")" || exit 1
+  check_safe_unix_dir "$mac_dir" 1 0
+  CDPATH=
+  cd -P "$mac_dir" || exit 1
+  [ "$(pwd -P)" = "$mac_dir" ] || die "personal directory changed"
+  uid="$(id -u)"
+  for name do
+    [ ! -L "./$name" ] && [ -f "./$name" ] || continue
+    [ "$(file_owner_links "./$name")" = "$uid:1" ] || continue
+    rm -f "./$name"
+  done
+  if [ "$keep_dir" = no ]; then rmdir "$mac_dir" 2>/dev/null || :; fi
+)
+
+remove_mac_user_data() {
+  support="$HOME/Library/Application Support/rdp-broker"
+  for state in "$support/client-daemon.json" "$support/server-daemon.json" \
+      "$HOME/Library/LaunchAgents/com.bubbleofmoon.rdp-broker-client.plist"; do
+    if [ -e "$state" ] || [ -L "$state" ]; then
+      die "a runtime record or login agent remains; use the owning installation to uninstall"
+    fi
+  done
+  validate_user_data
+  remove_update_cache
+  remove_mac_files "$CONF_DIR/server" no psk rdp-broker-cert.pem rdp-broker-key.pem replay.log replay.log.lock
+  remove_mac_files "$CONF_DIR" no client.link settings.json settings.lock diagnostic-history.json diagnostic-history.json.lock
+  remove_mac_files "$support" no client.link
+  remove_mac_files "$HOME/Library/Logs" yes rdp-broker-client.err.log rdp-broker-client.out.log
+}
 
 validate_user_data() {
   if [ -e "$CONF_DIR" ] || [ -L "$CONF_DIR" ]; then
@@ -1110,7 +1149,7 @@ select_shell_path() {
 editable_shell_profile() {
   [ ! -L "$1" ] && [ -f "$1" ] && [ -w "$1" ] || return 1
   [ "$GOOS" = darwin ] || return 0
-  profile_owner="$(stat -c '%u:%h' "$1" 2>/dev/null || stat -f '%u:%l' "$1" 2>/dev/null)" || return 1
+  profile_owner="$(file_owner_links "$1")" || return 1
   [ "$profile_owner" = "$(id -u):1" ]
 }
 
@@ -1158,9 +1197,8 @@ remove_shell_path() {
 # Begin installer entry point. Parse the entire body before making changes,
 # including when the script is piped from curl.
 main() {
-# The installed Mac program has checked its marker, stopped its own agent
-# and purged only known data files. Finish with the same PATH policy used
-# at install time, without calling the program recursively.
+# The installed Mac program has checked its marker and stopped its agent.
+# Finish without dispatching to that program recursively.
 if [ "$#" -eq 2 ] && [ "$1" = --finish-mac-uninstall ]; then
   detect_platform
   [ "$GOOS" = darwin ] || die "Mac installation required"
@@ -1169,6 +1207,8 @@ if [ "$#" -eq 2 ] && [ "$1" = --finish-mac-uninstall ]; then
   [ ! -L "$marker" ] && [ -f "$marker" ] && [ "$(cat "$marker")" = rdp-broker-v1 ] ||
     die "missing installation record"
   validate_safe_unix_executable "$INSTALL_DIR/rdp-broker" "installed client binary"
+  CONF_DIR="$(default_config_dir)"
+  remove_mac_user_data
   remove_shell_path
   rm -f "$INSTALL_DIR/rdp-broker"
   # No Mac release installs a private copy of gh.
@@ -1251,6 +1291,19 @@ if [ "$UNINSTALL" -eq 1 ]; then
   fi
   if [ "$GOOS" = darwin ]; then
     if [ ! -e "$BIN_PATH" ] && [ ! -L "$BIN_PATH" ]; then
+      if [ "$PURGE" -eq 1 ]; then
+        for other in "$HOME/.local/bin" "$HOME/.rdp-broker/bin" /usr/local/bin; do
+          if [ -f "$other/.rdp-broker.install" ] && [ -e "$other/rdp-broker" ]; then
+            die "another installation remains; use rdp-broker uninstall"
+          fi
+        done
+        remove_mac_user_data
+        marker="$INSTALL_DIR/.rdp-broker.install"
+        if [ ! -L "$marker" ] && [ -f "$marker" ] && [ "$(cat "$marker")" = rdp-broker-v1 ]; then
+          remove_shell_path
+          rm -f "$marker"
+        fi
+      fi
       log "No installed Mac client in $INSTALL_DIR"
       return 0
     fi
