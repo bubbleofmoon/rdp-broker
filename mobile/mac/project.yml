@@ -23,6 +23,9 @@ targets:
     productName: RDP Broker Preview
     sources:
       - App
+      - Tests/MacSmoke.swift
+      - path: ../build/mac/Broker.icns
+        buildPhase: resources
       - ../ios/Shared
       - ../ios/Native
       - ../ios/Actions/VPNControl.swift

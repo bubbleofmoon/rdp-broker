@@ -14,6 +14,7 @@
     <key>LSMinimumSystemVersion</key><string>$(MACOSX_DEPLOYMENT_TARGET)</string>
     <key>BrokerID</key><string>$(BROKER_BASE)</string>
     <key>NSPrincipalClass</key><string>NSApplication</string>
+    <key>CFBundleIconFile</key><string>Broker.icns</string>
     <key>LSApplicationCategoryType</key><string>public.app-category.utilities</string>
     <key>NSSystemExtensionUsageDescription</key>
     <string>RDP Broker 需要网络扩展来建立你授权的 VPN 连接。</string>

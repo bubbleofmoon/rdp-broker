@@ -16,8 +16,12 @@ permissions:
 
 jobs:
   terminal:
-    concurrency: mac-terminal-${{ github.ref }}
-    runs-on: macos-15
+    strategy:
+      fail-fast: false
+      matrix:
+        host: [macos-26, macos-15-intel]
+    concurrency: mac-terminal-${{ matrix.host }}-${{ github.ref }}
+    runs-on: ${{ matrix.host }}
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -34,14 +38,15 @@ jobs:
       - name: Check release evidence, CLI, startup and updates on Darwin
         run: go test -count=1 ./cmd/rdp-broker ./internal/securefile ./internal/releaseverify ./internal/autostart ./internal/updater
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: matrix.host == 'macos-26'
         with:
           name: mac-terminal-development
           path: bin/mac/rdp-broker-terminal-mac.zip
           if-no-files-found: error
 
   native:
-    concurrency: mac-native-${{ github.ref }}
-    runs-on: macos-15
+    concurrency: mac-native-26-${{ github.ref }}
+    runs-on: macos-26
     timeout-minutes: 35
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -55,8 +60,46 @@ jobs:
         run: sh mobile/scripts/bind.sh mac
       - name: Build native app, system extension and preview installer
         run: bash mobile/scripts/mac.sh
+      - name: Exercise distribution identifiers without signing or submitting
+        run: bash mobile/scripts/mac.sh check-distribution
+      - name: Install twice, launch the native app, check its controls and remove it
+        if: github.event_name == 'push' && github.repository == 'bubbleofmoon/rdp-broker'
+        env:
+          RUNNER_ENVIRONMENT: ${{ runner.environment }}
+        run: bash mobile/scripts/mac-smoke.sh
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always() && github.event_name == 'push'
+        with:
+          name: mac-window
+          path: mobile/build/mac/evidence/mac-*.png
+          if-no-files-found: ignore
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: mac-native-preview
           path: mobile/build/mac/RDP-Broker-Preview.pkg
           if-no-files-found: error
+
+  intel:
+    needs: native
+    runs-on: macos-15-intel
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: mac-native-preview
+          path: bin/mac
+      - name: Verify and launch the same package payload on Intel
+        run: |
+          test "$(uname -m)" = x86_64
+          pkgutil --expand-full bin/mac/RDP-Broker-Preview.pkg bin/mac/unpacked
+          app="$PWD/bin/mac/unpacked/Payload/RDP Broker Preview.app"
+          python3 -I mobile/scripts/mac-package.py "$app"
+          "$app/Contents/MacOS/RDP Broker Preview" &
+          pid=$!
+          sleep 5
+          kill -0 "$pid"
+          kill -TERM "$pid"
+          wait "$pid" || true
