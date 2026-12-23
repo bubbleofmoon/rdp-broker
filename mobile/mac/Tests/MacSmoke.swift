@@ -35,6 +35,9 @@ enum MacSmoke {
             print("PASS Mac preview, QR, canceled import, denied signing, rules and update validation")
             fflush(stdout)
             try await MacRemoval.run(store: store)
+        } catch let issue as MacIssue {
+            print("Mac installation check stopped at \(issue)")
+            exit(23)
         } catch {
             print("Mac smoke test failed: \(type(of: error))")
             exit(23)

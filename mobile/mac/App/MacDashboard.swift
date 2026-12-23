@@ -90,7 +90,7 @@ struct MacDashboard: View {
             Button("取消", role: .cancel) {}
             Button("卸载", role: .destructive) { desktop.uninstall(model) }
         } message: {
-            Text("将断开连接、移除系统扩展和登录项，删除本应用的链接及规则，再将应用移到废纸篓。终端版和其他 VPN 保持原样。")
+            Text("将断开连接、移除系统扩展和登录项，把应用移到废纸篓后删除本应用的链接及规则。终端版和其他 VPN 保持原样。")
         }
         .alert("有新的 Mac 版本", isPresented: Binding(get: { desktop.update != nil }, set: { if !$0 { desktop.update = nil } }),
                presenting: desktop.update) { release in
@@ -105,6 +105,11 @@ struct MacDashboard: View {
 
     private var statusPanel: some View {
         VStack(spacing: 16) {
+            HStack(spacing: 7) {
+                Image(nsImage: NSApplication.shared.applicationIconImage).resizable().frame(width: 34, height: 34)
+                    .accessibilityHidden(true)
+                Text("RDP Broker").font(.system(size: 16, weight: .semibold))
+            }.frame(maxWidth: .infinity, alignment: .leading)
             Spacer()
             Button {
                 if model.endpoint == nil && !model.active { manual = true }
@@ -169,11 +174,14 @@ struct MacDashboard: View {
                 Button("管理规则…") { desktop.editingRules = true }
                     .disabled(model.store == nil || model.busy)
             }
-            Picker("路由模式", selection: Binding(get: { model.routing?.rules == true }, set: model.selectRules)) {
+            Picker("路由模式", selection: Binding(get: { model.routing?.rules == true }, set: { requested in
+                if requested && model.routing?.ready != true { desktop.editingRules = true }
+                else { model.selectRules(requested) }
+            })) {
                 Text("全局").tag(false)
                 Text("按网段").tag(true)
             }
-            .pickerStyle(.segmented).labelsHidden().disabled(model.busy || model.routing?.ready != true)
+            .pickerStyle(.segmented).labelsHidden().disabled(model.busy || model.routing == nil)
             Text(helpText).font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             if let state = model.routing, state.next > 0 {
                 HStack {
@@ -189,7 +197,7 @@ struct MacDashboard: View {
     private var helpText: String {
         guard let state = model.routing else { return "正在读取本机规则。如无法读取，连接将停止。" }
         if state.rules { return "按已批准的 IPv4 和 IPv6 网段连接。更改在下次连接时生效。" }
-        return "IPv4、IPv6 和 DNS 经 VPN 发送。导入可用规则后可按网段分流。"
+        return "连接后，IPv4、IPv6 和 DNS 经 VPN 发送。选择「按网段」可导入规则。"
     }
 
     private var preferences: some View {

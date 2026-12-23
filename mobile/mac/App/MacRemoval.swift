@@ -8,7 +8,9 @@ enum MacRemoval {
         let app = Bundle.main.bundleURL.standardizedFileURL
         let preview = Identity.base == "io.github.bubbleofmoon.rdpbroker.mac.preview"
         let name = preview ? "RDP Broker Preview.app" : "RDP Broker.app"
-        guard app.path == "/Applications/" + name, app.resolvingSymlinksInPath().path == app.path,
+        let applications = URL(fileURLWithPath: "/Applications", isDirectory: true).resolvingSymlinksInPath()
+        guard app.path == "/Applications/" + name,
+              app.resolvingSymlinksInPath().path == applications.appendingPathComponent(name).path,
               Bundle.main.bundleIdentifier == Identity.base else { throw MacIssue.location }
         guard preview || MacExtension.available else { throw MacIssue.development }
 
@@ -28,13 +30,17 @@ enum MacRemoval {
                 do { try await SMAppService.mainApp.unregister() }
                 catch { throw MacIssue.login }
             }
-            try ProfileKeychain.remove()
         }
         store?.cancel()
         guard let parent = RuleStore.macFolder else { throw MacIssue.removal }
-        try clearRules(in: parent)
-        Identity.shared.removePersistentDomain(forName: Identity.base)
+        // An administrator may refuse the move. Never erase the user's
+        // credentials, subscription or settings before the move succeeds.
         try await recycle(app)
+        do {
+            if !preview { try ProfileKeychain.remove() }
+            try clearRules(in: parent)
+            Identity.shared.removePersistentDomain(forName: Identity.base)
+        } catch { throw MacIssue.cleanup }
         NSApp.terminate(nil)
     }
 
@@ -65,14 +71,27 @@ enum MacRemoval {
     }
 
     private static func recycle(_ app: URL) async throws {
-        try await withCheckedThrowingContinuation { (completion: CheckedContinuation<Void, Error>) in
-            NSWorkspace.shared.recycle([app]) { moved, error in
-                guard error == nil, !moved.isEmpty else {
-                    completion.resume(throwing: MacIssue.removal)
-                    return
-                }
-                completion.resume()
+        do {
+            // Use the system trash operation directly. No recursive delete,
+            // administrator helper, or script runs after the application quits.
+            try await Task.detached(priority: .userInitiated) {
+                try FileManager.default.trashItem(at: app, resultingItemURL: nil)
+            }.value
+        } catch {
+            let reason = error as NSError
+            #if BROKER_SMOKE
+            print("Trash operation refused (\(reason.domain) \(reason.code))")
+            #endif
+            if reason.domain == NSCocoaErrorDomain && reason.code == CocoaError.Code.userCancelled.rawValue {
+                throw MacIssue.trash
             }
+            // Finder can request system approval for a root-owned bundle.
+            // A user cancellation always leaves the profile recoverable.
+            do {
+                let moved = try await NSWorkspace.shared.recycle([app])
+                guard !moved.isEmpty else { throw MacIssue.trash }
+            } catch { throw MacIssue.trash }
         }
+        guard !FileManager.default.fileExists(atPath: app.path) else { throw MacIssue.trash }
     }
 }

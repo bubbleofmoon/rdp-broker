@@ -4,7 +4,7 @@ import SystemExtensions
 
 enum MacIssue: LocalizedError {
     case development, location, approval, restart, olderBuild, login, image, removal, update, noUpdatePackage
-    case approvalPending
+    case approvalPending, trash, cleanup
 
     var errorDescription: String? {
         switch self {
@@ -17,6 +17,8 @@ enum MacIssue: LocalizedError {
         case .login: return "未能更改登录设置。请在“系统设置”中检查登录项。"
         case .image: return "未找到唯一的连接二维码。请选择清晰的 PNG 或 JPEG 图片，大小不超过 8 MB。"
         case .removal: return "卸载尚未完成。请检查当前用户的权限，然后重试。"
+        case .trash: return "无法将应用移到废纸篓，连接和规则仍保留。请确认有权移除应用，或联系 Mac 管理员。"
+        case .cleanup: return "应用已移到废纸篓，但个人资料未完全清理。请先还原应用，再检查权限并重试。"
         case .update: return "无法验证此更新。现有应用已保留，请检查网络后重试。"
         case .noUpdatePackage: return "最新发行版还没有适用于 Mac 的原生安装包。"
         }
