@@ -4,8 +4,8 @@
 
 | 要做什么 | 下载哪个附件 | 如何安装 | 如何卸载 |
 | --- | --- | --- | --- |
-| 在终端使用客户端 | `mac-terminal-development` | 解压到能看到 `Install.command`，双击它 | 输入 `rdp-broker uninstall` 并确认 |
-| 在 Mac 窗口和菜单栏预览原生应用 | `mac-native-preview` | 解压后打开 `RDP-Broker-Preview.pkg`，按系统提示安装 | 打开应用的「设置 → 卸载应用」并确认 |
+| 在终端使用客户端 | `rdp-broker-terminal-mac.zip` | 解压后双击 `Install.command` | 输入 `rdp-broker uninstall` 并确认 |
+| 在 Mac 窗口和菜单栏预览原生应用 | `RDP-Broker-Preview.pkg` | 双击安装包，按系统提示安装 | 打开应用的「设置 → 卸载应用」并确认 |
 
 两份附件均为开发构建。原生版需要 macOS 14 或更新版本。**原生预览版没有 Developer ID 签名、公证或 VPN 授权**，可试用界面、二维码识别和规则管理。只有获得 Apple 授权的正式构建才能保存连接、开启登录项和使用系统 VPN。请保留 macOS 的安全保护。如果系统拦截预览包，请使用自己的本机开发构建或等待经过公证的安装包。
 

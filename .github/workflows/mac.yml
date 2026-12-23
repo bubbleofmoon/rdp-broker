@@ -40,12 +40,14 @@ jobs:
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: matrix.host == 'macos-26'
         with:
-          name: mac-terminal-development
+          archive: false
           path: bin/mac/rdp-broker-terminal-mac.zip
           if-no-files-found: error
 
   native:
-    concurrency: mac-native-26-${{ github.ref }}
+    concurrency:
+      group: mac-native-26-${{ github.ref }}
+      cancel-in-progress: ${{ github.ref == 'refs/heads/codex/mac-client' }}
     runs-on: macos-26
     timeout-minutes: 35
     steps:
@@ -59,11 +61,14 @@ jobs:
       - name: Build Mac bridge for Intel and Apple silicon
         run: sh mobile/scripts/bind.sh mac
       - name: Build native app, system extension and preview installer
+        id: preview
         run: bash mobile/scripts/mac.sh
       - name: Exercise distribution identifiers without signing or submitting
         run: bash mobile/scripts/mac.sh check-distribution
       - name: Install twice, launch the native app, check its controls and remove it
-        if: github.event_name == 'push' && github.repository == 'bubbleofmoon/rdp-broker'
+        if: >-
+          ${{ !cancelled() && steps.preview.outcome == 'success' &&
+          github.event_name == 'push' && github.repository == 'bubbleofmoon/rdp-broker' }}
         env:
           RUNNER_ENVIRONMENT: ${{ runner.environment }}
         run: bash mobile/scripts/mac-smoke.sh
@@ -75,7 +80,7 @@ jobs:
           if-no-files-found: ignore
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: mac-native-preview
+          archive: false
           path: mobile/build/mac/RDP-Broker-Preview.pkg
           if-no-files-found: error
 
@@ -89,7 +94,7 @@ jobs:
           persist-credentials: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: mac-native-preview
+          name: RDP-Broker-Preview.pkg
           path: bin/mac
       - name: Verify and launch the same package payload on Intel
         run: |

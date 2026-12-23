@@ -8,8 +8,8 @@ settings:
     SWIFT_VERSION: "5.0"
     CURRENT_PROJECT_VERSION: 1
     MARKETING_VERSION: 0.1.0
-    BROKER_BASE: io.github.bubbleofmoon.rdpbroker.mac.preview
-    BROKER_NAME: RDP Broker Preview
+    BROKER_BASE: "${MAC_BUNDLE_ID}"
+    BROKER_NAME: "${MAC_PRODUCT}"
     BROKER_TEAM: UNSIGNED00
     BROKER_GROUP: $(BROKER_TEAM).$(BROKER_BASE).ipc
     ENABLE_HARDENED_RUNTIME: YES
@@ -20,7 +20,7 @@ targets:
   BrokerMac:
     type: application
     platform: macOS
-    productName: RDP Broker Preview
+    productName: "${MAC_PRODUCT}"
     sources:
       - App
       - Tests/MacSmoke.swift
@@ -55,7 +55,7 @@ targets:
   BrokerMacTunnel:
     type: system-extension
     platform: macOS
-    productName: io.github.bubbleofmoon.rdpbroker.mac.preview.tunnel
+    productName: "${MAC_BUNDLE_ID}.tunnel"
     sources:
       - SystemExtension
       - ../ios/Tunnel

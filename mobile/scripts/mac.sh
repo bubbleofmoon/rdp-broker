@@ -58,7 +58,7 @@ if [[ "$mode" == distribute ]]; then
 fi
 xcrun --sdk macosx swift scripts/mac-icon.swift "$out/Broker.iconset"
 iconutil -c icns "$out/Broker.iconset" -o "$out/Broker.icns"
-bash scripts/apple-project.sh mac
+MAC_BUNDLE_ID="$id" MAC_PRODUCT="$name" bash scripts/apple-project.sh mac
 for plist in mac/Plists/*; do plutil -lint "$plist"; done
 xcodebuild -version
 xcrun --sdk macosx swiftc ios/Shared/TunnelStart.swift mac/Tests/StartRequest.swift -o "$out/request-check"
