@@ -61,6 +61,8 @@ type dashboardShell struct {
 	filterCaret  caret
 
 	logs          []obs.LogEntry
+	logRevision   obs.LogRevision
+	groupedLogs   []obs.LogEntry
 	pausedLogs    []obs.LogEntry
 	logsPaused    bool
 	logScrollBack int
@@ -118,9 +120,24 @@ func (s *dashboardShell) handleWindowSize(msg tea.WindowSizeMsg) {
 
 func (s *dashboardShell) refreshLogs(store *obs.LogStore) {
 	if store == nil {
+		s.logRevision, s.logs, s.groupedLogs = obs.LogRevision{}, nil, nil
 		return
 	}
-	s.logs = store.Entries()
+	rows, revision := store.EntriesIfChanged(s.logRevision)
+	if revision == s.logRevision {
+		return
+	}
+	s.logs, s.logRevision = rows, revision
+	s.refreshLogGroups()
+}
+
+func (s *dashboardShell) refreshLogGroups() {
+	s.groupedLogs = nil
+	if s.groupProbes {
+		if rows := groupProbeWarnings(s.logs); len(rows) != len(s.logs) {
+			s.groupedLogs = rows
+		}
+	}
 }
 
 func (s dashboardShell) clockNow() time.Time {
@@ -474,8 +491,8 @@ func (s *dashboardShell) togglePause() {
 	s.logsPaused = !s.logsPaused
 	s.logScrollBack = 0
 	if s.logsPaused {
-		s.pausedLogs = make([]obs.LogEntry, len(s.logs))
-		copy(s.pausedLogs, s.logs)
+		// Each refresh replaces the detached snapshot, never mutating it.
+		s.pausedLogs = s.logs
 		s.setToast(toastInfo, "Log scroll paused")
 		return
 	}
@@ -500,16 +517,20 @@ func (s dashboardShell) renderLogPanel(redactor *obs.Redactor, innerW, boxLines 
 	}
 	needle := strings.ToLower(strings.TrimSpace(s.filterQuery))
 	total := len(src)
-	if s.groupProbes && !s.logsPaused && needle == "" && !s.filterEditing {
-		src = groupProbeWarnings(src)
+	if s.groupedLogs != nil && !s.logsPaused && needle == "" && !s.filterEditing {
+		src = s.groupedLogs
 	}
-	filtered := make([]obs.LogEntry, 0, len(src))
-	for _, entry := range src {
-		red := redactor.RedactEntry(entry, s.privacy)
-		if needle != "" && !matchesLogFilter(red, needle) {
-			continue
+	// An unfiltered view only needs the visible window. Search still
+	// evaluates every entry after applying the current privacy settings.
+	filtered := src
+	if needle != "" {
+		filtered = nil
+		for _, entry := range src {
+			red := redactor.RedactEntry(entry, s.privacy)
+			if matchesLogFilter(red, needle) {
+				filtered = append(filtered, red)
+			}
 		}
-		filtered = append(filtered, red)
 	}
 
 	header := titleStyle.Render("Logs")
@@ -539,6 +560,9 @@ func (s dashboardShell) renderLogPanel(redactor *obs.Redactor, innerW, boxLines 
 		lines = append(lines, mutedStyle.Render("  (no matching log entries)"))
 	} else {
 		for _, e := range filtered[start:end] {
+			if needle == "" {
+				e = redactor.RedactEntry(e, s.privacy)
+			}
 			lines = append(lines, formatLogLine(e, innerW))
 		}
 	}

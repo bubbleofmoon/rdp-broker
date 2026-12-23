@@ -148,6 +148,7 @@ type LogStore struct {
 	head             int
 	count            int
 	nextSeq          uint64
+	revision         uint64
 	monotonic        bool
 	subs             map[uint64]*subscriber
 	nextSubID        uint64
@@ -283,17 +284,32 @@ func (s *LogStore) StdLogger(component string) *log.Logger {
 
 // Entries returns all retained log entries in chronological order.
 func (s *LogStore) Entries() []LogEntry {
+	entries, _ := s.EntriesIfChanged(LogRevision{})
+	return entries
+}
+
+// LogRevision identifies a particular snapshot, independently of remote
+// sequence numbers, which may be reused after a daemon restart.
+type LogRevision struct {
+	store *LogStore
+	value uint64
+}
+
+// EntriesIfChanged returns a detached chronological snapshot and its revision.
+// When the returned revision equals previous, keep the existing snapshot.
+func (s *LogStore) EntriesIfChanged(previous LogRevision) ([]LogEntry, LogRevision) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	if s.count == 0 {
-		return nil
+	current := LogRevision{store: s, value: s.revision}
+	if previous == current || s.count == 0 {
+		return nil, current
 	}
 	out := make([]LogEntry, s.count)
 	for i := 0; i < s.count; i++ {
 		idx := (s.head + i) % s.cap
 		out[i] = s.buf[idx].Clone()
 	}
-	return out
+	return out, current
 }
 
 // Query returns retained entries matching minimum level (if non-empty) capped
@@ -491,6 +507,7 @@ func computeLogEntryBytes(entry LogEntry) int {
 }
 
 func (s *LogStore) appendLocked(entry LogEntry) {
+	s.revision++
 	entry = boundLogEntry(entry)
 	nb := computeLogEntryBytes(entry)
 	if s.count == s.cap {

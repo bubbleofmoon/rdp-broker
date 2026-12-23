@@ -12,6 +12,40 @@ import (
 	"unsafe"
 )
 
+func TestLogRevisionsTrackRolloverAndRemoteRestarts(t *testing.T) {
+	s := NewLogStore(LogStoreOptions{Capacity: 1})
+	var cursor LogRevision
+	for _, seq := range []uint64{10, 11, 11, 1} {
+		s.IngestRemote(LogEntry{Seq: seq, Message: "current", Attrs: []LogAttr{{Key: "k", Value: "original"}}})
+		rows, next := s.EntriesIfChanged(cursor)
+		if next == cursor || len(rows) != 1 || rows[0].Seq != seq {
+			t.Fatalf("missed a change at remote sequence %d", seq)
+		}
+		rows[0].Attrs[0].Value = "edited"
+		if s.Entries()[0].Attrs[0].Value != "original" {
+			t.Fatal("snapshot shared mutable attributes with the log store")
+		}
+		cursor = next
+	}
+	if n := testing.AllocsPerRun(20, func() {
+		if rows, same := s.EntriesIfChanged(cursor); rows != nil || same != cursor {
+			t.Fatal("unchanged revision returned a new snapshot")
+		}
+	}); n != 0 {
+		t.Fatalf("unchanged log allocated %.0f times", n)
+	}
+	other := NewLogStore(LogStoreOptions{})
+	if rows, next := other.EntriesIfChanged(cursor); next == cursor || len(rows) != 0 {
+		t.Fatal("did not clear snapshot when switching to an empty store")
+	}
+	for range 4 {
+		other.Logger("test").Info("other store")
+	}
+	if rows, next := other.EntriesIfChanged(cursor); next == cursor || len(rows) != 4 {
+		t.Fatal("different log stores shared a revision")
+	}
+}
+
 func TestParseLogLevel(t *testing.T) {
 	t.Parallel()
 

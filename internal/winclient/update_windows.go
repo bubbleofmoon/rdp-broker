@@ -73,17 +73,23 @@ func refreshService(ctx context.Context, from, target string, live func() (admin
 	if err != nil && !errors.Is(err, adminapi.ErrNoRuntimeState) {
 		return err
 	}
-	if from != "" {
-		if !wasRunning || !updater.StableUpgrade(from, target) {
-			return errors.New("the Windows service changed, check its version again")
-		}
+	if target == "" || from != "" && (!wasRunning || !updater.StableUpgrade(from, target)) {
+		return errors.New("the Windows service changed, check its version again")
+	}
+	if wasRunning {
 		running, err := backgroundVersion(ctx, before)
 		if err != nil {
 			return err
 		}
-		if running != from {
+		if updater.StableUpgrade(target, running) {
+			return errors.New("the running Windows service is newer, reopen the latest app")
+		}
+		if running == "" || from != "" && running != from {
 			return errors.New("the Windows service version changed, check again")
 		}
+	}
+	if err := ctx.Err(); err != nil {
+		return err
 	}
 	if err := request("update"); err != nil {
 		return err

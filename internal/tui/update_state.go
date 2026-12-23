@@ -178,6 +178,9 @@ func (u updateState) headerBadge() string {
 	if u.needsServiceSync() && u.phase != updateSucceeded {
 		return badgeUpdateStyle.Render("app " + u.displayVersion() + " · sync service [u]")
 	}
+	if updater.StableUpgrade(u.currentVersion, u.serviceVersion) && u.phase != updateSucceeded {
+		return badgeUpdateStyle.Render("app " + u.displayVersion() + " · check app [u]")
+	}
 	if u.retryCheck && u.phase == updateIdle {
 		return badgeUpdateStyle.Render("retry update [u]")
 	}

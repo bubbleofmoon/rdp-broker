@@ -84,7 +84,7 @@ func (m installPrompt) layout() screen {
 		l.add(body.Render("Keep saved connections. Updating the Windows service may ask for approval and briefly disconnect."))
 	} else {
 		l.add(body.Render("Install for your account and add rdp-broker to PATH. Open a new terminal to use the command."))
-		l.add(body.Render("Saving a connection can set up background startup."))
+		l.add(body.Render("An existing service may briefly reconnect. Saving a connection can enable startup."))
 	}
 	l.add("")
 	for i, action := range []control{{"i", install}, {"o", "[o] Run once"}, {"esc", "[Esc] Cancel"}} {

@@ -773,6 +773,9 @@ func TestWindowsSyncRefusesChangedOrNewerService(t *testing.T) {
 	next, _ := m.Update(remoteSyncMsg{})
 	m = applyKey(t, next.(Model), setupKey("y"))
 	m = applyKey(t, m, setupKey("u"))
+	if !strings.Contains(m.View(), "v0.7.2") || !strings.Contains(m.View(), "v0.7.10") {
+		t.Fatal("a newer service still needs separate app and service versions")
+	}
 	if f.calls != 0 || strings.Contains(m.View(), "Sync service") || strings.Contains(m.View(), "Already up to date") {
 		t.Fatal("a newer service must not be downgraded or reported as matching")
 	}

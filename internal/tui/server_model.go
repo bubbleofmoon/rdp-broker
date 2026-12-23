@@ -476,6 +476,7 @@ func (m ServerModel) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	switch msg.String() {
 	case "g":
 		m.groupProbes = !m.groupProbes
+		m.refreshLogGroups()
 		if m.groupProbes {
 			m.setToast(toastInfo, "Repeated input grouped in live logs")
 		} else {

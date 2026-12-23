@@ -53,6 +53,7 @@ func TestVersionedServiceRefresh(t *testing.T) {
 		{name: "declined", from: "v0.6.4", target: "v0.7.2", decline: true, wantCall: true},
 		{name: "changed_after_prompt", from: "v0.6.3", target: "v0.7.2"},
 		{name: "downgrade", from: "v0.6.4", target: "v0.6.3"},
+		{name: "installer_behind_service", target: "v0.6.3"},
 		{name: "same_identity", from: "v0.6.4", target: "v0.7.2", after: old, wantCall: true},
 		{name: "new_process_old_build", from: "v0.6.4", target: "v0.7.2", after: unchanged, wantCall: true},
 	} {
