@@ -38,6 +38,12 @@ Enable Windows Task Scheduler logon autostart via rdp-broker.exe -autostart=on.
 .PARAMETER Start
 Enable autostart and start the registered Windows Task Scheduler task now.
 
+.PARAMETER MirrorOnly
+Use the approved mirror for every public download, without contacting GitHub directly.
+
+.PARAMETER Bootstrap
+Use the release pinned for the README when running the source script.
+
 .PARAMETER AddToPath
 Append InstallDir to the current user's PATH environment variable.
 
@@ -77,6 +83,8 @@ param(
     [switch]$Autostart,
     [switch]$Start,
     [switch]$AddToPath,
+    [switch]$MirrorOnly,
+    [switch]$Bootstrap,
     [string]$Binary = "",
     [string]$Repo = "bubbleofmoon/rdp-broker",
     [switch]$Uninstall,
@@ -86,6 +94,7 @@ param(
 
 $script:ExpectingPipelineInput = $MyInvocation.ExpectingInput
 $script:PipelineInputLines = @($input | ForEach-Object { [string]$_ })
+$releaseRoute = @{ PreferMirror = $false }
 
 $ErrorActionPreference = "Stop"
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
@@ -1249,16 +1258,16 @@ function Assert-AllowedGitHubDownloadUri {
         "github-releases.githubusercontent.com"
     )
     if ($null -eq $TargetUri -or -not $TargetUri.IsAbsoluteUri) {
-        throw "Download URI must be absolute: $TargetUri"
+        throw "Download URI must be absolute"
     }
     if ($TargetUri.Scheme -cne "https") {
-        throw "Refusing non-HTTPS download URI '$TargetUri'"
+        throw "Refusing non-HTTPS download URI"
     }
     if (-not $TargetUri.IsDefaultPort) {
-        throw "Refusing non-default HTTPS port in URI '$TargetUri'"
+        throw "Refusing non-default HTTPS port in URI"
     }
     if (-not [string]::IsNullOrEmpty($TargetUri.UserInfo)) {
-        throw "Refusing userinfo in download URI '$TargetUri'"
+        throw "Refusing userinfo in download URI"
     }
     $hostLower = $TargetUri.Host.ToLowerInvariant()
     if ($hostLower -notin $allowedHosts) {
@@ -1283,20 +1292,60 @@ function Invoke-SafeGitHubDownload {
         [string]$OutFile,
         [int]$MaxRedirects = 10,
         [int64]$MaxBytes = 134217728,
-        [int]$TotalTimeoutSeconds = 300
+        [int]$TotalTimeoutSeconds = 120
     )
     $alternate = Get-ReleaseMirrorUri $Uri
+    if ($MirrorOnly -or ($releaseRoute.PreferMirror -and $alternate)) {
+        if (-not $alternate) { throw "Mirror-only mode needs an approved public file and an enabled mirror." }
+        Invoke-ReleaseTransfer $Uri $OutFile 0 $MaxBytes $TotalTimeoutSeconds -Mirror
+        return
+    }
     $clock = [Diagnostics.Stopwatch]::StartNew()
     try {
-        Invoke-ReleaseTransfer $Uri $OutFile $MaxRedirects $MaxBytes $TotalTimeoutSeconds -DetectSlow:([bool]$alternate)
+        Invoke-ReleaseTransfer $Uri $OutFile $MaxRedirects $MaxBytes $TotalTimeoutSeconds
     } catch [Net.WebException] {
         if (-not $alternate -or $_.Exception.Status.ToString() -notin @(
             "NameResolutionFailure","ConnectFailure","ReceiveFailure","ConnectionClosed","Timeout","KeepAliveFailure"
         )) { throw }
         $remaining = $TotalTimeoutSeconds - [int][Math]::Ceiling($clock.Elapsed.TotalSeconds)
         if ($remaining -le 0) { throw }
-        Write-Host "[rdp-broker] GitHub transfer interrupted. Trying gh-proxy.com for the public file."
+        Write-Host "[rdp-broker] GitHub unavailable ($($_.Exception.Status)). Retrying via gh-proxy.com."
         Invoke-ReleaseTransfer $Uri $OutFile 0 $MaxBytes $remaining -Mirror
+        if ($releaseRoute) { $releaseRoute.PreferMirror = $true }
+    }
+}
+
+function Show-ReleaseProgress {
+    param($Transfer, [switch]$Done)
+    $elapsed = [Math]::Max(0.001, $Transfer.Clock.Elapsed.TotalSeconds)
+    if (-not $Done -and $elapsed -lt $Transfer.Next) { return }
+    $Transfer.Next = $elapsed + 1
+    $part = if ($Transfer.Length -gt 0) { " {0,3:N0}%" -f (100.0 * $Transfer.Bytes / $Transfer.Length) } else { "" }
+    $phase = if ($Done) { "Done" } elseif (!$Transfer.Bytes) { "Waiting" } else { "Downloading" }
+    Write-Host ("[rdp-broker] {0} {1} | {2}{3} | {4:N0} B | {5:N1} KiB/s | {6:N1}s" -f
+        $Transfer.Source, $Transfer.Name, $phase, $part, $Transfer.Bytes, ($Transfer.Bytes / 1024.0 / $elapsed), $elapsed)
+}
+
+# A single idle clock spans DNS, redirects, headers and the first body byte.
+# Only receiving actual data extends it. Async I/O also bounds a blocked read
+# on streams that do not implement ReadTimeout (including PowerShell 7).
+function Wait-ReleaseIO {
+    param([Threading.Tasks.Task]$Task, $Request, $Transfer)
+    while ($true) {
+        $left = $Transfer.Deadline - $Transfer.Clock.ElapsedMilliseconds
+        if ($left -le 0) {
+            $Request.Abort()
+            throw [Net.WebException]::new("Download stalled or exceeded its time budget", [Net.WebExceptionStatus]::Timeout)
+        }
+        if ($Task.IsCompleted) { break }
+        Show-ReleaseProgress $Transfer
+        $null = ([IAsyncResult]$Task).AsyncWaitHandle.WaitOne([int][Math]::Min(1000L, $left))
+    }
+    try { return $Task.GetAwaiter().GetResult() }
+    catch {
+        $cause = $_.Exception
+        while ($cause.InnerException -and $cause -isnot [Net.WebException]) { $cause = $cause.InnerException }
+        throw $cause
     }
 }
 
@@ -1306,9 +1355,8 @@ function Invoke-ReleaseTransfer {
         [string]$OutFile,
         [int]$MaxRedirects = 10,
         [int64]$MaxBytes = 134217728,
-        [int]$TotalTimeoutSeconds = 300,
-        [switch]$Mirror,
-        [switch]$DetectSlow
+        [int]$TotalTimeoutSeconds = 120,
+        [switch]$Mirror
     )
     $currentUri = [Uri]$Uri
     Assert-AllowedGitHubDownloadUri -TargetUri $currentUri
@@ -1317,24 +1365,37 @@ function Invoke-ReleaseTransfer {
         if (-not $approved) { throw "Unsupported mirror request" }
         $currentUri = [Uri]$approved
     }
-    $hopTimeout = if ($DetectSlow) { 12000 } else { 60000 }
+    $idleMs = if ($Mirror) { 12000L } else { 5000L }
+    $limitMs = 1000L * $TotalTimeoutSeconds
     $sw = [System.Diagnostics.Stopwatch]::StartNew()
+    $name = [IO.Path]::GetFileName(([Uri]$Uri).AbsolutePath)
+    if ($name -cnotmatch '^[a-zA-Z0-9_.-]+$') { $name = "release file" }
+    $transfer = @{
+        Source = $(if ($Mirror) { "Mirror" } else { "GitHub" })
+        Name = $name
+        Clock = $sw
+        Deadline = [Math]::Min($idleMs, $limitMs)
+        Next = 0
+        Bytes = 0L
+        Length = -1L
+    }
+    Show-ReleaseProgress $transfer
     for ($hop = 0; $hop -le $MaxRedirects; $hop++) {
-        $remainingMs = [int](($TotalTimeoutSeconds * 1000) - $sw.ElapsedMilliseconds)
+        $remainingMs = [int]($transfer.Deadline - $sw.ElapsedMilliseconds)
         if ($remainingMs -le 0) {
-            throw "Download timed out after $TotalTimeoutSeconds seconds: $Uri"
+            throw [Net.WebException]::new("Download deadline reached", [Net.WebExceptionStatus]::Timeout)
         }
         $req = [System.Net.HttpWebRequest]::Create($currentUri)
         $req.Method = "GET"
         $req.AllowAutoRedirect = $false
         $req.UserAgent = "rdp-broker-install/1.0"
         $req.UseDefaultCredentials = $false
-        $req.Timeout = [Math]::Min($hopTimeout, $remainingMs)
-        $req.ReadWriteTimeout = [Math]::Min($hopTimeout, $remainingMs)
+        $req.Timeout = $remainingMs
+        $req.ReadWriteTimeout = [int]$idleMs
         $resp = $null
         try {
             try {
-                $resp = [System.Net.HttpWebResponse]$req.GetResponse()
+                $resp = Wait-ReleaseIO ($req.GetResponseAsync()) $req $transfer
             }
             catch [System.Net.WebException] {
                 if ($null -eq $_.Exception.Response) {
@@ -1350,11 +1411,11 @@ function Invoke-ReleaseTransfer {
                 }
                 $loc = $resp.Headers["Location"]
                 if ([string]::IsNullOrWhiteSpace($loc)) {
-                    throw "Redirect ($status) missing Location header from $currentUri"
+                    throw "Redirect ($status) missing Location header"
                 }
                 $nextUri = $null
                 if (-not [Uri]::TryCreate($currentUri, $loc.Trim(), [ref]$nextUri)) {
-                    throw "Invalid redirect Location '$loc' from $currentUri"
+                    throw "Invalid release redirect"
                 }
                 Assert-AllowedGitHubDownloadUri -TargetUri $nextUri
                 $currentUri = $nextUri
@@ -1367,7 +1428,7 @@ function Invoke-ReleaseTransfer {
                 throw "Unexpected HTTP $status downloading the release"
             }
             if ($resp.ContentLength -gt $MaxBytes) {
-                throw "Download exceeds maximum allowed size ($($resp.ContentLength) > $MaxBytes bytes): $currentUri"
+                throw "Download exceeds maximum allowed size ($($resp.ContentLength) > $MaxBytes bytes)"
             }
             $winOut = ConvertTo-WinLongPath -Path $OutFile
             $respStream = $resp.GetResponseStream()
@@ -1375,38 +1436,27 @@ function Invoke-ReleaseTransfer {
                 $fsOut = [System.IO.File]::Create($winOut)
                 try {
                     $buf = New-Object byte[] 65536
-                    [int64]$totalRead = 0
+                    $transfer.Length = $resp.ContentLength
                     while ($true) {
-                        $remReadMs = [int](($TotalTimeoutSeconds * 1000) - $sw.ElapsedMilliseconds)
-                        if ($remReadMs -le 0) {
-                            throw "Download timed out after $TotalTimeoutSeconds seconds: $currentUri"
-                        }
-                        if ($respStream.CanTimeout) {
-                            $respStream.ReadTimeout = [Math]::Max(1, [Math]::Min($hopTimeout, $remReadMs))
-                        }
                         try {
-                            $n = $respStream.Read($buf, 0, $buf.Length)
+                            $n = Wait-ReleaseIO ($respStream.ReadAsync($buf, 0, $buf.Length)) $req $transfer
                         } catch [IO.IOException] {
                             throw [Net.WebException]::new("Incomplete response", [Net.WebExceptionStatus]::ReceiveFailure)
                         }
                         if ($n -le 0) { break }
-                        if ($sw.Elapsed.TotalSeconds -gt $TotalTimeoutSeconds) {
-                            throw "Download timed out after $TotalTimeoutSeconds seconds: $currentUri"
-                        }
-                        $totalRead += $n
-                        if ($totalRead -gt $MaxBytes) {
-                            throw "Download exceeded maximum allowed size ($MaxBytes bytes): $currentUri"
-                        }
-                        if ($DetectSlow -and $sw.Elapsed.TotalSeconds -ge 12 -and
-                            $totalRead -lt 65536 * $sw.Elapsed.TotalSeconds -and $totalRead -ne $resp.ContentLength) {
-                            throw [Net.WebException]::new("Slow GitHub transfer", [Net.WebExceptionStatus]::Timeout)
+                        $transfer.Deadline = [Math]::Min($limitMs, $sw.ElapsedMilliseconds + $idleMs)
+                        $transfer.Bytes += $n
+                        if ($transfer.Bytes -gt $MaxBytes) {
+                            throw "Download exceeded maximum allowed size ($MaxBytes bytes)"
                         }
                         $fsOut.Write($buf, 0, $n)
+                        Show-ReleaseProgress $transfer
                     }
-                    if ($resp.ContentLength -ge 0 -and $totalRead -ne $resp.ContentLength) {
+                    if ($resp.ContentLength -ge 0 -and $transfer.Bytes -ne $resp.ContentLength) {
                         throw [Net.WebException]::new("Truncated release", [Net.WebExceptionStatus]::ReceiveFailure)
                     }
                     $fsOut.Flush()
+                    Show-ReleaseProgress $transfer -Done
                 }
                 finally {
                     $fsOut.Dispose()
@@ -1435,6 +1485,16 @@ function Get-ReleasePin {
         Tag = '@@BROKER_TAG@@'
         Hash = '@@BROKER_SHA256@@'
         PackedHash = '@@BROKER_GZIP_SHA256@@'
+    }
+    # An explicit README installation can use this verified release from
+    # the source script. A stamped release always uses its own pins.
+    if (($Bootstrap -or $MirrorOnly) -and $pin.Tag.StartsWith('@@') -and $pin.Hash.StartsWith('@@')) {
+        $pin = @{
+            Repo = 'bubbleofmoon/rdp-broker'
+            Tag = 'v0.7.4'
+            Hash = '8d76020d5cf207869daa7e631c37d4f0194f972ab16927f85d7f3a9fbe1a3163'
+            PackedHash = '1337083653ea164a72f17da6d17c4e7cf16e1d241e079452ceb1418a6c38b1c6'
+        }
     }
     if ($pin.Hash -cnotmatch '^[a-f0-9]{64}\z') {
         throw "This source template has no pinned verifier. Use install.ps1 from a published release or supply -Binary."
@@ -1473,7 +1533,7 @@ function Get-WinFileDigest {
 function Get-CheckedAsset {
     param([string]$Asset, [string]$Expected, [string]$BaseUrl, [string]$Destination)
     Write-Host "[rdp-broker] Downloading $Asset..."
-    Invoke-SafeGitHubDownload -Uri "$BaseUrl/$Asset" -OutFile $Destination -MaxBytes 134217728 -TotalTimeoutSeconds 300
+    Invoke-SafeGitHubDownload -Uri "$BaseUrl/$Asset" -OutFile $Destination -MaxBytes 134217728 -TotalTimeoutSeconds 120
     $actual = Get-WinFileDigest -Path $Destination
     if ($actual -cne $Expected) { throw "SHA-256 mismatch for $Asset (got $actual, want $Expected)" }
 }
@@ -1659,8 +1719,8 @@ function Get-VerifiedClientRelease {
     $launcher = "rdp-broker-background-windows-amd64.exe"
     $baseUrl = "https://github.com/$RepoSlug/releases/download/$TagVersion"
     $sumsPath = Join-Path $StageDir "SHA256SUMS.txt"
-    Invoke-SafeGitHubDownload -Uri "$baseUrl/SHA256SUMS.txt" -OutFile $sumsPath -MaxBytes 1048576 -TotalTimeoutSeconds 60
-    Invoke-SafeGitHubDownload -Uri "$baseUrl/SHA256SUMS.txt.sigstore.json" -OutFile "$sumsPath.sigstore.json" -MaxBytes 1048576 -TotalTimeoutSeconds 60
+    Invoke-SafeGitHubDownload -Uri "$baseUrl/SHA256SUMS.txt" -OutFile $sumsPath -MaxBytes 1048576 -TotalTimeoutSeconds 20
+    Invoke-SafeGitHubDownload -Uri "$baseUrl/SHA256SUMS.txt.sigstore.json" -OutFile "$sumsPath.sigstore.json" -MaxBytes 1048576 -TotalTimeoutSeconds 20
 
     # Normally the application doubles as the verifier and is downloaded once.
     # A saved installer targeting another release must still run its own pin.
@@ -1672,14 +1732,16 @@ function Get-VerifiedClientRelease {
     $emit = ""
     if ($packed) {
         $archive = Join-Path $StageDir "app.gz"
-        Invoke-SafeGitHubDownload -Uri "$verifierUrl.gz" -OutFile $archive -MaxBytes 134217728 -TotalTimeoutSeconds 300
+        Invoke-SafeGitHubDownload -Uri "$verifierUrl.gz" -OutFile $archive -MaxBytes 134217728 -TotalTimeoutSeconds 120
+        Write-Host "[rdp-broker] Checking and expanding the verified archive..."
         Expand-ReleaseImage -Archive $archive -Destination $verifierPath -Expected $pin.PackedHash
         if ($sameRelease) { $emit = $LauncherFile }
     } else {
-        Invoke-SafeGitHubDownload -Uri $verifierUrl -OutFile $verifierPath -MaxBytes 134217728 -TotalTimeoutSeconds 300
+        Invoke-SafeGitHubDownload -Uri $verifierUrl -OutFile $verifierPath -MaxBytes 134217728 -TotalTimeoutSeconds 120
     }
 
     # The parser must see exactly the bytes authenticated by the verifier.
+    Write-Host "[rdp-broker] Verifying release signature, version and hashes..."
     $manifest = [IO.File]::OpenRead($sumsPath)
     try {
         Invoke-ReleaseVerification -RepoSlug $RepoSlug -TagVersion $TagVersion -StageDir $StageDir -VerifierPath $verifierPath -CurrentUserSid $CurrentUserSid -PinnedHash $pin.Hash -LauncherOutput $emit
@@ -1710,7 +1772,7 @@ function Resolve-LatestTag {
     $req = [System.Net.HttpWebRequest]::Create($latestUrl)
     $req.AllowAutoRedirect = $false
     $req.UserAgent = "rdp-broker-install/1.0"
-    $req.Timeout = 30000
+    $req.Timeout = 5000
     $resp = $null
     try {
         try {
@@ -1912,14 +1974,20 @@ try {
             Launcher = Get-WinFileDigest -Path $sourceLauncher
         }
     } else {
+        if ($MirrorOnly -and ($Repo -cne "bubbleofmoon/rdp-broker" -or
+            ($env:RDP_BROKER_NO_MIRROR -and $env:RDP_BROKER_NO_MIRROR -ne "0"))) {
+            throw "Mirror-only mode requires the official repository and conflicts with RDP_BROKER_NO_MIRROR."
+        }
         if ($tag -ceq "latest") {
             $published = Get-ReleasePin
-            if ($published.Repo -ceq $Repo -and -not $PSBoundParameters.ContainsKey("Version")) {
+            if ($published.Repo -ceq $Repo -and ($MirrorOnly -or -not $PSBoundParameters.ContainsKey("Version"))) {
                 $tag = $published.Tag
             } else {
+                Write-Host "[rdp-broker] Checking the latest GitHub release..."
                 $tag = Resolve-LatestTag -RepoSlug $Repo
             }
         }
+        Write-Host "[rdp-broker] Preparing Windows $tag. Fetching checksums and signature..."
         $digests = Get-VerifiedClientRelease -RepoSlug $Repo -TagVersion $tag -StageDir $tmpDir -OutFile $tmpExe -CurrentUserSid $currentSid -LauncherFile $tmpLauncher
     }
 
@@ -1928,6 +1996,7 @@ try {
     }
     Assert-SafeWindowsExecutable -ExePath $tmpExe -CurrentUserSid $currentSid -Purpose "staged client binary"
     Assert-SafeWindowsExecutable -ExePath $tmpLauncher -CurrentUserSid $currentSid -Purpose "staged background launcher"
+    Write-Host "[rdp-broker] Checking program and launcher versions..."
     # Keep both verified images read-only through their version probes and copies.
     $appGuard = [IO.File]::OpenRead($tmpExe)
     $launcherGuard = [IO.File]::OpenRead($tmpLauncher)
@@ -1995,6 +2064,7 @@ try {
         }
     }
 
+    Write-Host "[rdp-broker] Installing the verified files..."
     foreach ($winMissing in $missingInstallDirs) {
         [System.IO.Directory]::CreateDirectory($winMissing) | Out-Null
         if (Test-IsReparsePoint -Path $winMissing) {

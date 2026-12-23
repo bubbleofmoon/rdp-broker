@@ -33,7 +33,7 @@ function Invoke-SafeGitHubDownload {
     $url = "https://github.com/example/project/releases/download/v1.2.3"
     $downloads.Add($Uri)
     if ($Uri -ceq "$url/SHA256SUMS.txt" -or $Uri -ceq "$url/SHA256SUMS.txt.sigstore.json") {
-        if ($MaxBytes -ne 1048576 -or $TotalTimeoutSeconds -ne 60) { throw "Unexpected metadata limits" }
+        if ($MaxBytes -ne 1048576 -or $TotalTimeoutSeconds -ne 20) { throw "Unexpected metadata limits" }
         if ($Uri -ceq "$url/SHA256SUMS.txt") {
             $hash = if ($scenario -eq "conflict") { '0' * 64 } else { $fixtureHash }
             $line = "$hash  $fixtureAsset" + [char]10 + "$fixtureHash  $fixtureLauncher" + [char]10
@@ -47,7 +47,7 @@ function Invoke-SafeGitHubDownload {
         }
         return
     }
-    if ($MaxBytes -ne 134217728 -or $TotalTimeoutSeconds -ne 300) { throw "Unexpected asset limits" }
+    if ($MaxBytes -ne 134217728 -or $TotalTimeoutSeconds -ne 120) { throw "Unexpected asset limits" }
     if ($Uri -cnotin @("$url/$fixtureAsset", "$url/$fixtureLauncher", "https://github.com/example/project/releases/download/$pinTag/$fixtureAsset")) {
         throw "Unexpected release fixture URL $Uri"
     }

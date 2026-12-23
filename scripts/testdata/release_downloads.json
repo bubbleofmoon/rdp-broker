@@ -85,5 +85,45 @@
     "failure": "timeout",
     "badMirror": true,
     "route": "stop-after-mirror"
+  },
+  {
+    "name": "mirror-only",
+    "failure": "none",
+    "mirrorOnly": true,
+    "route": "mirror"
+  },
+  {
+    "name": "mirror-only-reject-redirect",
+    "failure": "none",
+    "mirrorOnly": true,
+    "badMirror": true,
+    "route": "stop-after-mirror"
+  },
+  {
+    "name": "mirror-only-custom",
+    "failure": "none",
+    "repo": "other/repo",
+    "mirrorOnly": true,
+    "route": "stop"
+  },
+  {
+    "name": "mirror-only-conflict",
+    "failure": "none",
+    "disabled": true,
+    "mirrorOnly": true,
+    "route": "stop"
+  },
+  {
+    "name": "mirror-only-unapproved",
+    "failure": "none",
+    "asset": "SHA256SUMS.txt?extra=signed",
+    "mirrorOnly": true,
+    "route": "stop"
+  },
+  {
+    "name": "mirror-only-no-direct-retry",
+    "failure": "mirror-failed",
+    "mirrorOnly": true,
+    "route": "stop-after-mirror"
   }
 ]

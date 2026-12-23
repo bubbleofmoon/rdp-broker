@@ -23,11 +23,12 @@ mkdir "$work/bin"
 cat > "$work/bin/gh" <<'EOF'
 #!/bin/sh
 set -eu
-[ "$#" = 12 ] && [ "$1 $2" = 'attestation verify' ] || exit 2
+[ "$#" = 14 ] && [ "$1 $2" = 'attestation verify' ] || exit 2
 [ "$4" = --bundle ] && [ "$6" = --repo ] && [ "$7" = example/project ] || exit 2
 [ "$8" = --signer-workflow ] && [ "$9" = example/project/.github/workflows/release.yml ] || exit 2
 [ "${10}" = --source-ref ] && [ "${11}" = refs/tags/v1.2.3 ] || exit 2
 [ "${12}" = --deny-self-hosted-runners ] || exit 2
+[ "${13}" = --custom-trusted-root ] && [ -s "${14}" ] || exit 2
 [ -z "${RDP_BROKER_LINK:-}${RDP_BROKER_PSK:-}" ] || exit 2
 [ "$(sha256sum "$3" | awk '{print $1}')" = "$(cat "$5")" ]
 EOF
@@ -51,18 +52,18 @@ for role in client server; do
     fetch_url() {
       case "$1" in
         "$BASE_URL/SHA256SUMS.txt")
-          [ "$3:$4" = 1048576:60 ] || die "unexpected manifest limits"
+          [ "$3:$4" = 1048576:20 ] || die "unexpected manifest limits"
           printf '%s  %s\n' "$digest" "$ASSET" > "$2"
           if [ "$scenario" = duplicate ]; then printf '%s  *./%s\n' "$digest" "$ASSET" >> "$2"; fi
           ;;
         "$BASE_URL/SHA256SUMS.txt.sigstore.json")
-          [ "$3:$4" = 1048576:60 ] || die "unexpected bundle limits"
+          [ "$3:$4" = 1048576:20 ] || die "unexpected bundle limits"
           [ "$scenario" != missing ] || die "missing bundle"
           sha256_file "$TMP_DIR/SHA256SUMS.txt" > "$2"
           if [ "$scenario" = changed ]; then printf 'changed\n' >> "$TMP_DIR/SHA256SUMS.txt"; fi
           ;;
         "$BASE_URL/$ASSET")
-          [ "$3:$4" = 134217728:300 ] || die "unexpected asset limits"
+          [ "$3:$4" = 134217728:120 ] || die "unexpected asset limits"
           cp "$work/$ASSET" "$2"
           if [ "$scenario" = mismatch ]; then printf 'changed' >> "$2"; fi
           ;;

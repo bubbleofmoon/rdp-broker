@@ -3,6 +3,9 @@ set -eu
 
 REPO="bubbleofmoon/rdp-broker"
 VERSION="latest"
+MIRROR_ONLY=0
+PREFER_MIRROR=0
+README_BOOTSTRAP=0
 SERVER_RELEASE_TAG='@@SERVER_RELEASE_TAG@@'
 BOOTSTRAP_GH=""
 LISTEN=":3389"
@@ -42,6 +45,8 @@ Usage:
   install-server.sh [options]
 
 Options:
+  --mirror-only         Download all supported public files through gh-proxy.com only
+  --bootstrap           Use the README pins with the source installer
   --version <tag>       Release tag to install (default: latest, verified GitHub release)
   --listen <addr>       Control channel address with numeric port (default: :3389)
   --public-host <host>  Public host[:port] advertised in connection links
@@ -81,33 +86,6 @@ has_cmd() {
   command -v "$1" >/dev/null 2>&1
 }
 
-check_https_download_url() {
-  url="$1"
-  cleaned="$(printf '%s' "$url" | tr -d '[:cntrl:]')"
-  [ "$cleaned" = "$url" ] || die "URL contains invalid control characters"
-  case "$url" in
-    https://*) ;;
-    *) die "refusing non-HTTPS download URL: $url" ;;
-  esac
-  rest="${url#https://}"
-  authority="${rest%%[/?#]*}"
-  case "$authority" in
-    ''|*@*) die "refusing unsafe URL authority: $url" ;;
-  esac
-  case "$authority" in
-    *:443) host="${authority%:443}" ;;
-    *:*)   die "refusing URL with non-443 port: $url" ;;
-    *)     host="$authority" ;;
-  esac
-  host_lower="$(printf '%s' "$host" | LC_ALL=C tr '[:upper:]' '[:lower:]')"
-  case "$host_lower" in
-    github.com|api.github.com|objects.githubusercontent.com|release-assets.githubusercontent.com|github-releases.githubusercontent.com)
-      ;;
-    *)
-      die "refusing unexpected download host: $url" ;;
-  esac
-}
-
 validate_repo() {
   repo="$1"
   cleaned="$(printf '%s' "$repo" | tr -d '[:cntrl:]')"
@@ -128,6 +106,87 @@ validate_tag() {
   [ "$cleaned" = "$val" ] || die "$label contains invalid control characters"
   printf '%s\n' "$val" | LC_ALL=C grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+$' || \
     die "$label must match v<major>.<minor>.<patch> (got: $val)"
+}
+
+# BEGIN shared release downloads
+check_allowlisted_github_url() {
+  cagu_u="$1"
+  case "$cagu_u" in
+    ""|*[[:space:]]*) die "refusing empty or whitespace URL: $cagu_u" ;;
+  esac
+  cagu_cleaned="$(printf '%s' "$cagu_u" | tr -d '[:cntrl:]')"
+  [ "$cagu_cleaned" = "$cagu_u" ] || die "refusing URL with control characters"
+  case "$cagu_u" in
+    https://*) ;;
+    *) die "refusing non-HTTPS URL: $cagu_u" ;;
+  esac
+  cagu_rest="${cagu_u#https://}"
+  cagu_auth="${cagu_rest%%/*}"
+  cagu_auth="${cagu_auth%%\?*}"
+  cagu_auth="${cagu_auth%%#*}"
+  case "$cagu_auth" in
+    ""|*@*|*\\*) die "refusing URL with invalid authority: $cagu_u" ;;
+  esac
+  case "$cagu_auth" in
+    *:*)
+      cagu_host="${cagu_auth%%:*}"
+      cagu_port="${cagu_auth#*:}"
+      case "$cagu_port" in
+        443) ;;
+        *) die "refusing non-443 port in URL: $cagu_u" ;;
+      esac
+      ;;
+    *)
+      cagu_host="$cagu_auth"
+      ;;
+  esac
+  cagu_lower="$(printf '%s' "$cagu_host" | LC_ALL=C tr '[:upper:]' '[:lower:]')"
+  case "$cagu_lower" in
+    github.com|api.github.com|objects.githubusercontent.com|release-assets.githubusercontent.com|github-releases.githubusercontent.com)
+      ;;
+    *)
+      die "refusing redirect to non-allowlisted host ($cagu_lower): $cagu_u"
+      ;;
+  esac
+}
+
+extract_http_locations() {
+  LC_ALL=C awk '{
+    line=$0; sub(/\r$/, "", line);
+    if (line ~ /^[[:space:]]*[Ll][Oo][Cc][Aa][Tt][Ii][Oo][Nn]:/) {
+      sub(/^[[:space:]]*[Ll][Oo][Cc][Aa][Tt][Ii][Oo][Nn]:[[:space:]]*/, "", line);
+      sub(/[[:space:]]*$/, "", line);
+      if (line != "") print line
+    }
+  }' "$@"
+}
+
+extract_http_status() {
+  LC_ALL=C awk '{
+    line=$0; sub(/\r$/, "", line);
+    if (line ~ /^[[:space:]]*HTTP\/[0-9.]*[[:space:]]+[0-9][0-9][0-9]([[:space:]]|$)/) {
+      sub(/^[[:space:]]*HTTP\/[0-9.]*[[:space:]]+/, "", line);
+      sub(/[[:space:]].*$/, "", line);
+      code=line
+    }
+  } END { if (code != "") print code }' "$@"
+}
+
+extract_single_location() {
+  esl_hdr="$1"
+  esl_url="$2"
+  esl_locs="$(extract_http_locations "$esl_hdr")"
+  [ -n "$esl_locs" ] || die "redirect missing Location header from $esl_url"
+  case "$esl_locs" in
+    *'
+'*) die "refusing ambiguous multiple Location headers from $esl_url" ;;
+  esac
+  case "$esl_locs" in
+    *[[:space:]]*) die "refusing redirect Location with whitespace from $esl_url" ;;
+  esac
+  esl_cleaned="$(printf '%s' "$esl_locs" | tr -d '[:cntrl:]')"
+  [ "$esl_cleaned" = "$esl_locs" ] || die "refusing redirect Location with control characters from $esl_url"
+  printf '%s' "$esl_locs"
 }
 
 normalize_url_path() {
@@ -215,37 +274,11 @@ resolve_redirect_url() {
   printf '%s%s%s' "$origin" "$norm_path" "$target_suffix"
 }
 
-parse_http_status() {
-  LC_ALL=C awk '
-    {
-      sub(/\r$/, "")
-      sub(/^[[:space:]]+/, "")
-    }
-    /^HTTP\/[0-9]+(\.[0-9]+)?[[:space:]]+[0-9][0-9][0-9]([[:space:]]|$)/ {
-      status = $2
-    }
-    END { print status }
-  ' "$1"
-}
-
-parse_http_location() {
-  LC_ALL=C awk '
-    {
-      sub(/\r$/, "")
-      sub(/^[[:space:]]+/, "")
-    }
-    /^HTTP\/[0-9]+(\.[0-9]+)?[[:space:]]+[0-9][0-9][0-9]([[:space:]]|$)/ {
-      loc = ""
-      next
-    }
-    /^[Ll][Oo][Cc][Aa][Tt][Ii][Oo][Nn]:/ {
-      val = $0
-      sub(/^[Ll][Oo][Cc][Aa][Tt][Ii][Oo][Nn]:[[:space:]]*/, "", val)
-      sub(/[[:space:]]+$/, "", val)
-      loc = val
-    }
-    END { print loc }
-  ' "$1"
+verify_wget_support() {
+  vws_help="$(wget --help 2>&1 || true)"
+  case "$vws_help" in *--https-only*) ;; *) die "wget does not support --https-only; please install curl or GNU wget" ;; esac
+  case "$vws_help" in *--max-redirect*) ;; *) die "wget does not support --max-redirect; please install curl or GNU wget" ;; esac
+  case "$vws_help" in *--server-response*) ;; *) die "wget does not support --server-response; please install curl or GNU wget" ;; esac
 }
 
 run_wget_with_deadline() {
@@ -266,7 +299,7 @@ run_wget_with_deadline() {
     ' EXIT
     trap 'exit 1' HUP INT TERM
 
-    wget -q --https-only --max-redirect=0 --timeout=30 --tries=1 --server-response "$@" &
+    wget --no-config --no-netrc --no-hsts -q --https-only --max-redirect=0 --timeout=5 --tries=1 --server-response "$@" &
     rwd_child=$!
     (
       rwd_sleep=""
@@ -291,89 +324,10 @@ run_wget_with_deadline() {
   )
 }
 
-run_http_hop() {
-  method="$1"
-  url="$2"
-  dest="$3"
-  hdr_file="$4"
-  max_bytes="${5:-134217728}"
-  hhr_max_time="${6:-300}"
-  HOP_RC=0
-  if has_cmd curl; then
-    if [ "$method" = "HEAD" ]; then
-      curl -q --proto =https -fsSI --connect-timeout 15 --max-time "$hhr_max_time" -D "$hdr_file" -o /dev/null "$url" || HOP_RC=$?
-    else
-      hhr_limit=$((max_bytes + 1))
-      hhr_rc_file="$(mktemp "${TMP_DIR:-/tmp}/.http.rc.XXXXXX")"
-      {
-        set --
-        if [ -n "${download_mirror:-}" ] && [ "$url" != "$download_mirror" ]; then
-          set -- --speed-time 12 --speed-limit 65536
-        fi
-        if curl -q --proto =https -fsS "$@" --connect-timeout 12 --max-time "$hhr_max_time" --max-filesize "$max_bytes" -D "$hdr_file" -o - "$url"; then
-          hhr_sub_rc=0
-        else
-          hhr_sub_rc=$?
-        fi
-        printf '%s\n' "$hhr_sub_rc" > "$hhr_rc_file"
-      } | head -c "$hhr_limit" > "$dest"
-      HOP_RC="$(cat "$hhr_rc_file" 2>/dev/null || printf '1')"
-      rm -f "$hhr_rc_file"
-      if [ -f "$dest" ]; then
-        dl_cap_bytes="$(wc -c < "$dest" | tr -d '[:space:]')"
-        if [ -n "$dl_cap_bytes" ] && [ "$dl_cap_bytes" -gt "$max_bytes" ]; then
-          rm -f "$dest" "$hdr_file"
-          die "downloaded file exceeds size limit (>${max_bytes} bytes) from $url"
-        fi
-      fi
-    fi
-    if [ "$HOP_RC" -ne 0 ]; then
-      status="$(parse_http_status "$hdr_file")"
-      if [ "$method" = GET ] && [ -n "${download_mirror:-}" ] && retryable_download "$HOP_RC" "$status"; then
-        return 0
-      fi
-      rm -f "$hdr_file" "$dest"
-      die "HTTP request failed for $url (curl exit $HOP_RC${status:+, HTTP $status})"
-    fi
-  elif has_cmd wget; then
-    if ! wget --help 2>&1 | grep -q -- '--https-only'; then
-      rm -f "$hdr_file"
-      die "wget does not support --https-only; install curl or GNU wget"
-    fi
-    if [ "$method" = "HEAD" ]; then
-      run_wget_with_deadline "$hhr_max_time" --spider "$url" 2>"$hdr_file" || HOP_RC=$?
-    else
-      hhr_limit=$((max_bytes + 1))
-      hhr_rc_file="$(mktemp "${TMP_DIR:-/tmp}/.http.rc.XXXXXX")"
-      {
-        if run_wget_with_deadline "$hhr_max_time" -O - "$url" 2>"$hdr_file"; then
-          hhr_sub_rc=0
-        else
-          hhr_sub_rc=$?
-        fi
-        printf '%s\n' "$hhr_sub_rc" > "$hhr_rc_file"
-      } | head -c "$hhr_limit" > "$dest"
-      HOP_RC="$(cat "$hhr_rc_file" 2>/dev/null || printf '1')"
-      rm -f "$hhr_rc_file"
-      if [ -f "$dest" ]; then
-        dl_cap_bytes="$(wc -c < "$dest" | tr -d '[:space:]')"
-        if [ -n "$dl_cap_bytes" ] && [ "$dl_cap_bytes" -gt "$max_bytes" ]; then
-          rm -f "$dest" "$hdr_file"
-          die "downloaded file exceeds size limit (>${max_bytes} bytes) from $url"
-        fi
-      fi
-    fi
-  else
-    rm -f "$hdr_file"
-    die "neither curl nor wget is installed"
-  fi
-}
-
-# BEGIN shared release downloads
 # Only original, fixed public asset URLs may leave GitHub. Never pass a
 # redirect (which may contain a signed query), a custom repo or a script.
 release_mirror() {
-  [ "${RDP_BROKER_NO_MIRROR:-0}" = 0 ] && has_cmd curl || return 0
+  [ "${RDP_BROKER_NO_MIRROR:-0}" = 0 ] || return 0
   case "$1" in *[!A-Za-z0-9_./:-]*) return 0 ;; esac
   if printf '%s\n' "$1" | LC_ALL=C grep -Eq '^https://github\.com/(bubbleofmoon/rdp-broker/releases/download/v[0-9]+\.[0-9]+\.[0-9]+/(rdp-broker-(darwin|linux)-(amd64|arm64)(\.gz)?|SHA256SUMS\.txt(\.sigstore\.json)?)|cli/cli/releases/download/v2\.108\.0/gh_2\.108\.0_linux_(amd64|arm64)\.tar\.gz)$'; then
     printf 'https://gh-proxy.com/%s' "$1"
@@ -390,6 +344,7 @@ retryable_download() {
 # Decompress only authenticated archives, and limit both output and disk
 # usage. Keep the decompressor's exit status even on a non-pipefail shell.
 expand_release_image() {
+  release_step "Expanding verified archive..."
   eri_result="$(mktemp "$TMP_DIR/gzip-status.XXXXXX")"
   {
     eri_code=0
@@ -406,123 +361,267 @@ expand_release_image() {
 
 fetch_signed_image() {
   if has_cmd gzip && awk -v name="$ASSET.gz" '{f=$2;sub(/^\*/, "", f);sub(/^\.\//, "", f);if(f==name) found=1} END{exit !found}' "$TMP_DIR/SHA256SUMS.txt"; then
-    fetch_url "$BASE_URL/$ASSET.gz" "$TMP_DIR/image.gz" 134217728 300
+    fetch_url "$BASE_URL/$ASSET.gz" "$TMP_DIR/image.gz" 134217728 120
     verify_checksum "$TMP_DIR/SHA256SUMS.txt" "$ASSET.gz" "$TMP_DIR/image.gz"
     expand_release_image "$TMP_DIR/image.gz" "$1"
   else
-    fetch_url "$BASE_URL/$ASSET" "$1" 134217728 300
+    fetch_url "$BASE_URL/$ASSET" "$1" 134217728 120
   fi
   verify_checksum "$TMP_DIR/SHA256SUMS.txt" "$ASSET" "$1"
 }
-# END shared release downloads
 
-fetch_url() {
-  download_mirror="$(release_mirror "$1")"
-  cur_url="$1"
-  dest="$2"
-  max_bytes="${3:-134217728}"
-  max_time="${4:-300}"
-  fetch_deadline=$(( $(date +%s) + max_time ))
-  max_hops=10
-  hop=0
-  while :; do
-    check_https_download_url "$cur_url"
-    rem=$(( fetch_deadline - $(date +%s) ))
-    [ "$rem" -gt 0 ] || die "download deadline exceeded for $cur_url"
-    hdr_file="$(mktemp "${TMP_DIR:-/tmp}/rdp-broker-hdr.XXXXXX")"
-    run_http_hop "GET" "$cur_url" "$dest" "$hdr_file" "$max_bytes" "$rem"
-    if [ "$HOP_RC" -ne 0 ] && [ -n "$download_mirror" ]; then
-      rm -f "$dest" "$hdr_file"
-      rem=$(( fetch_deadline - $(date +%s) ))
-      [ "$rem" -gt 0 ] || die "download deadline exceeded"
-      log "GitHub transfer interrupted. Trying gh-proxy.com for the public file."
-      run_http_hop "GET" "$download_mirror" "$dest" "$hdr_file" "$max_bytes" "$rem"
-      status="$(parse_http_status "$hdr_file")"
-      rm -f "$hdr_file"
-      if [ "$HOP_RC" -eq 0 ] && [ "$status" = 200 ]; then
-        return 0
-      fi
-      rm -f "$dest"
-      die "failed to download $1"
-    fi
-    status="$(parse_http_status "$hdr_file")"
-    loc="$(parse_http_location "$hdr_file")"
-    rm -f "$hdr_file"
-
-    case "$status" in
-      2[0-9][0-9])
-        if [ "$HOP_RC" -ne 0 ]; then
-          rm -f "$dest"
-          die "download failed for $cur_url (HTTP $status, exit $HOP_RC)"
-        fi
-        dl_size="$(wc -c < "$dest" | tr -d '[:space:]')"
-        if [ -z "$dl_size" ] || [ "$dl_size" -gt "$max_bytes" ]; then
-          rm -f "$dest"
-          die "downloaded file exceeds size limit (${dl_size:-unknown} > $max_bytes bytes) from $cur_url"
-        fi
-        return 0
-        ;;
-      301|302|303|307|308)
-        rm -f "$dest"
-        [ "$HOP_RC" -eq 0 ] || [ "$HOP_RC" -eq 8 ] ||
-          die "redirect request failed for $cur_url (HTTP $status, exit $HOP_RC)"
-        [ -n "$loc" ] || die "HTTP $status redirect missing Location header for $cur_url"
-        if [ "$hop" -ge "$max_hops" ]; then
-          die "too many redirects (max $max_hops) while fetching $cur_url"
-        fi
-        cur_url="$(resolve_redirect_url "$cur_url" "$loc")"
-        hop=$((hop + 1))
-        ;;
-      *)
-        rm -f "$dest"
-        die "unexpected HTTP response for $cur_url (status: ${status:-none}, exit $HOP_RC)"
-        ;;
-    esac
-  done
+# Progress belongs on stderr. stdout can carry a tag, a checksum or a link.
+release_step() {
+  printf '[rdp-broker] %s\n' "$*" >&2
 }
 
-resolve_latest_tag() {
-  cur_url="https://github.com/$REPO/releases/latest"
-  fetch_deadline=$(( $(date +%s) + 60 ))
-  expected_prefix="https://github.com/$REPO/releases/tag/"
-  max_hops=10
-  hop=0
-  while :; do
-    check_https_download_url "$cur_url"
-    rem=$(( fetch_deadline - $(date +%s) ))
-    [ "$rem" -gt 0 ] || die "release tag resolution deadline exceeded for $cur_url"
-    hdr_file="$(mktemp "${TMP_DIR:-/tmp}/rdp-broker-hdr.XXXXXX")"
-    run_http_hop "HEAD" "$cur_url" "" "$hdr_file" 0 "$rem"
-    status="$(parse_http_status "$hdr_file")"
-    loc="$(parse_http_location "$hdr_file")"
-    rm -f "$hdr_file"
+report_bytes() {
+  # Sum redirect and payload times so the final reading never jumps back.
+  LC_ALL=C awk -v source="$dl_route" -v name="$dl_name" -v n="$1" -v elapsed="$2" -v status="$3" '
+    tolower($1) ~ /^http\// { length_seen=0 }
+    tolower($1) == "content-length:" && $2 ~ /^[0-9]+\r?$/ { length_seen=$2+0 }
+    END {
+      percent=""
+      if (status == "Done") percent=" 100%"
+      else if (length_seen > 0 && n > 0 && n <= length_seen) percent=sprintf(" %d%%", 100*n/length_seen)
+      printf "[rdp-broker] %s %s | %s%s | %.0f B | %s%.1f KiB/s | %.1fs\n", source, name, status, percent, n, (elapsed > 0 ? "" : ">="), n / 1024 / (elapsed > 0 ? elapsed : 1), elapsed
+    }' "$dl_hdr" >&2
+}
 
-    case "$status" in
+# Supervise a single GET. The watchdog covers DNS, headers and stalled reads
+# even when the transport has already buffered a burst of fast data.
+release_transfer() {
+  (
+    dl_pid="" dl_timer=""
+    trap '
+      if [ -n "$dl_timer" ]; then
+        kill "$dl_timer" 2>/dev/null || :
+        wait "$dl_timer" 2>/dev/null || :
+      fi
+      if [ -n "$dl_pid" ]; then
+        kill -KILL "$dl_pid" 2>/dev/null || :
+        wait "$dl_pid" 2>/dev/null || :
+      fi
+    ' EXIT
+    trap 'exit 1' HUP INT TERM
+    if [ "$dl_tool" = curl ]; then
+      curl -q --proto =https -fsS --connect-timeout "$dl_idle" --speed-time "$dl_idle" --speed-limit 1 \
+        --max-time "$dl_rem" --max-filesize "$dl_cap" -D "$dl_hdr" -o - \
+        -w '%{stderr}%{time_total}\n' "$dl_url" 2>"$dl_rcfile.timing" &
+    else
+      wget --no-config --no-netrc --no-hsts -q --https-only --max-redirect=0 --timeout="$dl_idle" \
+        --tries=1 --server-response -O - "$dl_url" 2>"$dl_hdr" &
+    fi
+    dl_pid=$!
+    (
+      dl_sleep=""
+      trap 'if [ -n "$dl_sleep" ]; then kill "$dl_sleep" 2>/dev/null || :; wait "$dl_sleep" 2>/dev/null || :; fi; exit 0' HUP INT TERM
+      dl_prev=0 dl_tick=0
+      # Four samples per second keep a partially received response within
+      # one sample of the idle deadline. Limit user feedback to once a second.
+      dl_silent="$(LC_ALL=C awk -v old="$dl_elapsed" 'BEGIN {print int(old*4)}')"
+      while :; do
+        LC_ALL=C sleep 0.25 &
+        dl_sleep=$!
+        wait "$dl_sleep" || exit 0
+        dl_sleep=""
+        dl_tick=$((dl_tick + 1))
+        dl_size="$(wc -c < "$dl_dest")"
+        if [ "$dl_size" -gt "$dl_prev" ]; then
+          dl_silent=0
+          dl_prev=$dl_size
+        else
+          dl_silent=$((dl_silent + 1))
+        fi
+        if [ $((dl_tick % 4)) -eq 0 ]; then
+          if [ "$dl_size" -gt 0 ]; then dl_phase=Downloading; else dl_phase=Waiting; fi
+          dl_live="$(LC_ALL=C awk -v old="$dl_elapsed" -v tick="$dl_tick" 'BEGIN {print old+tick/4}')"
+          report_bytes "$dl_size" "$dl_live" "$dl_phase"
+        fi
+        if [ "$dl_silent" -ge $((dl_idle * 4)) ] || [ "$dl_tick" -ge $((dl_rem * 4)) ]; then
+          : > "$dl_rcfile.timeout"
+          kill -KILL "$dl_pid" 2>/dev/null || :
+          exit 0
+        fi
+      done
+    ) </dev/null >/dev/null &
+    dl_timer=$!
+    dl_exit=0
+    wait "$dl_pid" 2>/dev/null || dl_exit=$?
+    dl_pid=""
+    printf '%s\n' "$dl_exit" > "$dl_rcfile"
+  ) | head -c "$((dl_cap + 1))" > "$dl_dest"
+}
+
+# Restart from the original public URL after a retryable transport error.
+# Do not forward a Location header, query, credentials or arbitrary files.
+fetch_url() {
+  dl_original="$1" dl_dest="$2" dl_cap="${3:-134217728}"
+  dl_mirror="$(release_mirror "$dl_original")"
+  dl_name="${dl_original##*/}"
+  case "$dl_name" in ''|*[!A-Za-z0-9_.-]*) dl_name="release file" ;; esac
+  dl_url=$dl_original dl_route=GitHub dl_idle=5
+  if [ "$MIRROR_ONLY" = 1 ] || { [ "$PREFER_MIRROR" = 1 ] && [ -n "$dl_mirror" ]; }; then
+    [ -n "$dl_mirror" ] || die "mirror-only mode requires an approved public file and an enabled mirror"
+    dl_url=$dl_mirror dl_route=Mirror dl_idle=12
+  fi
+  if has_cmd curl; then dl_tool=curl
+  elif has_cmd wget; then verify_wget_support; dl_tool=wget
+  else die "install curl or GNU wget"; fi
+  dl_start="$(date +%s)"
+  dl_deadline=$((dl_start + ${4:-120}))
+  dl_hdr="$(mktemp "${TMP_DIR:-/tmp}/.http.hdr.XXXXXX")"
+  dl_rcfile="$(mktemp "${TMP_DIR:-/tmp}/.http.rc.XXXXXX")"
+  dl_hops=0 dl_elapsed=0
+  release_step "$dl_route $dl_name | Waiting for data (idle limit $dl_idle s)"
+  while :; do
+    if [ "$dl_route" = GitHub ]; then
+      (check_allowlisted_github_url "$dl_url") 2>/dev/null || die "refusing unexpected download URL"
+    fi
+    dl_now="$(date +%s)"
+    dl_rem=$((dl_deadline - dl_now))
+    [ "$dl_rem" -gt 0 ] || die "download deadline exceeded for $dl_name"
+    : > "$dl_hdr"
+    : > "$dl_rcfile"
+    : > "$dl_dest"
+    if [ "${dl_elapsed%%.*}" -ge "$dl_idle" ]; then
+      dl_rc=28 dl_status=""
+    else
+      release_transfer || die "could not write $dl_name"
+      dl_rc="$(cat "$dl_rcfile")"
+      dl_status="$(extract_http_status "$dl_hdr")"
+      if [ -f "$dl_rcfile.timeout" ]; then
+        dl_rc=28
+        rm -f "$dl_rcfile.timeout"
+      elif [ "$dl_tool" = wget ]; then
+        case "$dl_rc:$dl_status" in
+          4:*) dl_rc=56 ;;
+          8:301|8:302|8:303|8:307|8:308) dl_rc=0 ;;
+          8:*) dl_rc=22 ;;
+        esac
+      fi
+    fi
+    dl_prior=$dl_elapsed
+    dl_elapsed=$(( $(date +%s) - dl_start ))
+    if [ -f "$dl_rcfile.timing" ]; then
+      dl_time="$(LC_ALL=C awk '/^[0-9]+[.][0-9]+$/ {print;exit}' "$dl_rcfile.timing")"
+      if [ -n "$dl_time" ]; then
+        dl_elapsed="$(LC_ALL=C awk -v old="$dl_prior" -v hop="$dl_time" 'BEGIN {printf "%.6f", old+hop}')"
+      fi
+      rm -f "$dl_rcfile.timing"
+    fi
+    dl_bytes="$(wc -c < "$dl_dest" | tr -d '[:space:]')"
+    if [ "$dl_bytes" -gt "$dl_cap" ]; then
+      rm -f "$dl_dest" "$dl_hdr" "$dl_rcfile"
+      die "downloaded file exceeds size limit for $dl_name"
+    fi
+    case "$dl_rc:$dl_status" in
+      0:200)
+        [ "$dl_bytes" -gt 0 ] || die "empty response for $dl_name"
+        if [ "$dl_route" = Mirror ]; then PREFER_MIRROR=1; fi
+        report_bytes "$dl_bytes" "$dl_elapsed" Done
+        rm -f "$dl_hdr" "$dl_rcfile"
+        return 0 ;;
+      0:301|0:302|0:303|0:307|0:308)
+        [ "$dl_route" = GitHub ] || die "release mirror redirects are not allowed"
+        dl_hops=$((dl_hops + 1))
+        [ "$dl_hops" -le 10 ] || die "too many redirects for $dl_name"
+        dl_loc="$(extract_single_location "$dl_hdr" "$dl_name")"
+        dl_url="$(resolve_redirect_url "$dl_url" "$dl_loc")"
+        continue ;;
+    esac
+    rm -f "$dl_dest"
+    if [ "$dl_route" = GitHub ] && [ -n "$dl_mirror" ] && retryable_download "$dl_rc" "$dl_status"; then
+      dl_url=$dl_mirror dl_route=Mirror dl_idle=12
+      dl_start="$(date +%s)" dl_elapsed=0
+      release_step "GitHub interrupted. Trying gh-proxy.com for $dl_name (idle limit 12 s)"
+      continue
+    fi
+    rm -f "$dl_hdr" "$dl_rcfile"
+    die "$dl_route download failed for $dl_name (HTTP ${dl_status:-none}, exit ${dl_rc:-unknown})"
+  done
+}
+# Same public verification material as the native verifiers. gh expects JSONL.
+# The installer tests compare this line to internal/releaseverify/trusted_root.json.
+write_release_root() {
+  cat > "$TMP_DIR/root.jsonl" <<'TRUSTED_ROOT'
+{"mediaType":"application/vnd.dev.sigstore.trustedroot+json;version=0.1","tlogs":[{"baseUrl":"https://rekor.sigstore.dev","hashAlgorithm":"SHA2_256","publicKey":{"rawBytes":"MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAE2G2Y+2tabdTV5BcGiBIx0a9fAFwrkBbmLSGtks4L3qX6yYY0zufBnhC8Ur/iy55GhWP/9A/bY2LhC30M9+RYtw==","keyDetails":"PKIX_ECDSA_P256_SHA_256","validFor":{"start":"2021-01-12T11:53:27Z"}},"logId":{"keyId":"wNI9atQGlz+VWfO6LRygH4QUfY/8W4RFwiT5i5WRgB0="}},{"baseUrl":"https://log2025-1.rekor.sigstore.dev","hashAlgorithm":"SHA2_256","publicKey":{"rawBytes":"MCowBQYDK2VwAyEAt8rlp1knGwjfbcXAYPYAkn0XiLz1x8O4t0YkEhie244=","keyDetails":"PKIX_ED25519","validFor":{"start":"2025-09-23T00:00:00Z"}},"logId":{"keyId":"zxGZFVvd0FEmjR8WrFwMdcAJ9vtaY/QXf44Y1wUeP6A="}}],"certificateAuthorities":[{"subject":{"organization":"sigstore.dev","commonName":"sigstore"},"uri":"https://fulcio.sigstore.dev","certChain":{"certificates":[{"rawBytes":"MIIB+DCCAX6gAwIBAgITNVkDZoCiofPDsy7dfm6geLbuhzAKBggqhkjOPQQDAzAqMRUwEwYDVQQKEwxzaWdzdG9yZS5kZXYxETAPBgNVBAMTCHNpZ3N0b3JlMB4XDTIxMDMwNzAzMjAyOVoXDTMxMDIyMzAzMjAyOVowKjEVMBMGA1UEChMMc2lnc3RvcmUuZGV2MREwDwYDVQQDEwhzaWdzdG9yZTB2MBAGByqGSM49AgEGBSuBBAAiA2IABLSyA7Ii5k+pNO8ZEWY0ylemWDowOkNa3kL+GZE5Z5GWehL9/A9bRNA3RbrsZ5i0JcastaRL7Sp5fp/jD5dxqc/UdTVnlvS16an+2Yfswe/QuLolRUCrcOE2+2iA5+tzd6NmMGQwDgYDVR0PAQH/BAQDAgEGMBIGA1UdEwEB/wQIMAYBAf8CAQEwHQYDVR0OBBYEFMjFHQBBmiQpMlEk6w2uSu1KBtPsMB8GA1UdIwQYMBaAFMjFHQBBmiQpMlEk6w2uSu1KBtPsMAoGCCqGSM49BAMDA2gAMGUCMH8liWJfMui6vXXBhjDgY4MwslmN/TJxVe/83WrFomwmNf056y1X48F9c4m3a3ozXAIxAKjRay5/aj/jsKKGIkmQatjI8uupHr/+CxFvaJWmpYqNkLDGRU+9orzh5hI2RrcuaQ=="}]},"validFor":{"start":"2021-03-07T03:20:29Z","end":"2022-12-31T23:59:59.999Z"}},{"subject":{"organization":"sigstore.dev","commonName":"sigstore"},"uri":"https://fulcio.sigstore.dev","certChain":{"certificates":[{"rawBytes":"MIICGjCCAaGgAwIBAgIUALnViVfnU0brJasmRkHrn/UnfaQwCgYIKoZIzj0EAwMwKjEVMBMGA1UEChMMc2lnc3RvcmUuZGV2MREwDwYDVQQDEwhzaWdzdG9yZTAeFw0yMjA0MTMyMDA2MTVaFw0zMTEwMDUxMzU2NThaMDcxFTATBgNVBAoTDHNpZ3N0b3JlLmRldjEeMBwGA1UEAxMVc2lnc3RvcmUtaW50ZXJtZWRpYXRlMHYwEAYHKoZIzj0CAQYFK4EEACIDYgAE8RVS/ysH+NOvuDZyPIZtilgUF9NlarYpAd9HP1vBBH1U5CV77LSS7s0ZiH4nE7Hv7ptS6LvvR/STk798LVgMzLlJ4HeIfF3tHSaexLcYpSASr1kS0N/RgBJz/9jWCiXno3sweTAOBgNVHQ8BAf8EBAMCAQYwEwYDVR0lBAwwCgYIKwYBBQUHAwMwEgYDVR0TAQH/BAgwBgEB/wIBADAdBgNVHQ4EFgQU39Ppz1YkEZb5qNjpKFWixi4YZD8wHwYDVR0jBBgwFoAUWMAeX5FFpWapesyQoZMi0CrFxfowCgYIKoZIzj0EAwMDZwAwZAIwPCsQK4DYiZYDPIaDi5HFKnfxXx6ASSVmERfsynYBiX2X6SJRnZU84/9DZdnFvvxmAjBOt6QpBlc4J/0DxvkTCqpclvziL6BCCPnjdlIB3Pu3BxsPmygUY7Ii2zbdCdliiow="},{"rawBytes":"MIIB9zCCAXygAwIBAgIUALZNAPFdxHPwjeDloDwyYChAO/4wCgYIKoZIzj0EAwMwKjEVMBMGA1UEChMMc2lnc3RvcmUuZGV2MREwDwYDVQQDEwhzaWdzdG9yZTAeFw0yMTEwMDcxMzU2NTlaFw0zMTEwMDUxMzU2NThaMCoxFTATBgNVBAoTDHNpZ3N0b3JlLmRldjERMA8GA1UEAxMIc2lnc3RvcmUwdjAQBgcqhkjOPQIBBgUrgQQAIgNiAAT7XeFT4rb3PQGwS4IajtLk3/OlnpgangaBclYpsYBr5i+4ynB07ceb3LP0OIOZdxexX69c5iVuyJRQ+Hz05yi+UF3uBWAlHpiS5sh0+H2GHE7SXrk1EC5m1Tr19L9gg92jYzBhMA4GA1UdDwEB/wQEAwIBBjAPBgNVHRMBAf8EBTADAQH/MB0GA1UdDgQWBBRYwB5fkUWlZql6zJChkyLQKsXF+jAfBgNVHSMEGDAWgBRYwB5fkUWlZql6zJChkyLQKsXF+jAKBggqhkjOPQQDAwNpADBmAjEAj1nHeXZp+13NWBNa+EDsDP8G1WWg1tCMWP/WHPqpaVo0jhsweNFZgSs0eE7wYI4qAjEA2WB9ot98sIkoF3vZYdd3/VtWB5b9TNMea7Ix/stJ5TfcLLeABLE4BNJOsQ4vnBHJ"}]},"validFor":{"start":"2022-04-13T20:06:15Z"}}],"ctlogs":[{"baseUrl":"https://ctfe.sigstore.dev/test","hashAlgorithm":"SHA2_256","publicKey":{"rawBytes":"MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEbfwR+RJudXscgRBRpKX1XFDy3PyudDxz/SfnRi1fT8ekpfBd2O1uoz7jr3Z8nKzxA69EUQ+eFCFI3zeubPWU7w==","keyDetails":"PKIX_ECDSA_P256_SHA_256","validFor":{"start":"2021-03-14T00:00:00Z","end":"2022-10-31T23:59:59.999Z"}},"logId":{"keyId":"CGCS8ChS/2hF0dFrJ4ScRWcYrBY9wzjSbea8IgY2b3I="}},{"baseUrl":"https://ctfe.sigstore.dev/2022","hashAlgorithm":"SHA2_256","publicKey":{"rawBytes":"MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEiPSlFi0CmFTfEjCUqF9HuCEcYXNKAaYalIJmBZ8yyezPjTqhxrKBpMnaocVtLJBI1eM3uXnQzQGAJdJ4gs9Fyw==","keyDetails":"PKIX_ECDSA_P256_SHA_256","validFor":{"start":"2022-10-20T00:00:00Z"}},"logId":{"keyId":"3T0wasbHETJjGR4cmWc3AqJKXrjePK3/h4pygC8p7o4="}}],"timestampAuthorities":[{"subject":{"organization":"sigstore.dev","commonName":"sigstore-tsa-selfsigned"},"uri":"https://timestamp.sigstore.dev/api/v1/timestamp","certChain":{"certificates":[{"rawBytes":"MIICEDCCAZagAwIBAgIUOhNULwyQYe68wUMvy4qOiyojiwwwCgYIKoZIzj0EAwMwOTEVMBMGA1UEChMMc2lnc3RvcmUuZGV2MSAwHgYDVQQDExdzaWdzdG9yZS10c2Etc2VsZnNpZ25lZDAeFw0yNTA0MDgwNjU5NDNaFw0zNTA0MDYwNjU5NDNaMC4xFTATBgNVBAoTDHNpZ3N0b3JlLmRldjEVMBMGA1UEAxMMc2lnc3RvcmUtdHNhMHYwEAYHKoZIzj0CAQYFK4EEACIDYgAE4ra2Z8hKNig2T9kFjCAToGG30jky+WQv3BzL+mKvh1SKNR/UwuwsfNCg4sryoYAd8E6isovVA3M4aoNdm9QDi50Z8nTEyvqgfDPtTIwXItfiW/AFf1V7uwkbkAoj0xxco2owaDAOBgNVHQ8BAf8EBAMCB4AwHQYDVR0OBBYEFIn9eUOHz9BlRsMCRscsc1t9tOsDMB8GA1UdIwQYMBaAFJjsAe9/u1H/1JUeb4qImFMHic6/MBYGA1UdJQEB/wQMMAoGCCsGAQUFBwMIMAoGCCqGSM49BAMDA2gAMGUCMDtpsV/6KaO0qyF/UMsX2aSUXKQFdoGTptQGc0ftq1csulHPGG6dsmyMNd3JB+G3EQIxAOajvBcjpJmKb4Nv+2Taoj8Uc5+b6ih6FXCCKraSqupe07zqswMcXJTe1cExvHvvlw=="},{"rawBytes":"MIIB9zCCAXygAwIBAgIUV7f0GLDOoEzIh8LXSW80OJiUp14wCgYIKoZIzj0EAwMwOTEVMBMGA1UEChMMc2lnc3RvcmUuZGV2MSAwHgYDVQQDExdzaWdzdG9yZS10c2Etc2VsZnNpZ25lZDAeFw0yNTA0MDgwNjU5NDNaFw0zNTA0MDYwNjU5NDNaMDkxFTATBgNVBAoTDHNpZ3N0b3JlLmRldjEgMB4GA1UEAxMXc2lnc3RvcmUtdHNhLXNlbGZzaWduZWQwdjAQBgcqhkjOPQIBBgUrgQQAIgNiAAQUQNtfRT/ou3YATa6wB/kKTe70cfJwyRIBovMnt8RcJph/COE82uyS6FmppLLL1VBPGcPfpQPYJNXzWwi8icwhKQ6W/Qe2h3oebBb2FHpwNJDqo+TMaC/tdfkv/ElJB72jRTBDMA4GA1UdDwEB/wQEAwIBBjASBgNVHRMBAf8ECDAGAQH/AgEAMB0GA1UdDgQWBBSY7AHvf7tR/9SVHm+KiJhTB4nOvzAKBggqhkjOPQQDAwNpADBmAjEAwGEGrfGZR1cen1R8/DTVMI943LssZmJRtDp/i7SfGHmGRP6gRbuj9vOK3b67Z0QQAjEAuT2H673LQEaHTcyQSZrkp4mX7WwkmF+sVbkYY5mXN+RMH13KUEHHOqASaemYWK/E"}]},"validFor":{"start":"2025-07-04T00:00:00Z"}}]}
+TRUSTED_ROOT
+}
+
+validate_download_mode() {
+  [ "$MIRROR_ONLY" = 1 ] || return 0
+  [ "${RDP_BROKER_NO_MIRROR:-0}" = 0 ] || die "--mirror-only conflicts with RDP_BROKER_NO_MIRROR"
+  [ "$REPO" = bubbleofmoon/rdp-broker ] || die "--mirror-only requires the official repository"
+}
+# END shared release downloads
+
+resolve_latest_tag() {
+  [ "$MIRROR_ONLY" = 0 ] || die "mirror-only mode requires a fixed release"
+  latest_url="https://github.com/$REPO/releases/latest"
+  fetch_deadline=$(( $(date +%s) + 5 ))
+  expected_prefix="https://github.com/$REPO/releases/tag/"
+  hdr_file="$(mktemp "${TMP_DIR:-/tmp}/.http.hdr.XXXXXX")"
+  hop=0
+  max_hops=10
+  cur_url="$latest_url"
+  effective=""
+  while :; do
+    if ! (check_allowlisted_github_url "$cur_url"); then
+      rm -f "$hdr_file"
+      exit 1
+    fi
+    rem=$(( fetch_deadline - $(date +%s) ))
+    if [ "$rem" -le 0 ]; then
+      rm -f "$hdr_file"
+      die "release tag resolution deadline exceeded for $latest_url"
+    fi
+    if has_cmd curl; then
+      curl -q --proto =https -fsSI --connect-timeout 5 --max-time "$rem" -D "$hdr_file" -o /dev/null "$cur_url" || die "cannot resolve latest release"
+    else
+      verify_wget_support
+      r=0
+      run_wget_with_deadline "$rem" --spider "$cur_url" 2>"$hdr_file" || r=$?
+      [ "$r" -eq 0 ] || [ "$r" -eq 8 ] || die "cannot resolve latest release"
+    fi
+    HTTP_HOP_STATUS="$(extract_http_status "$hdr_file")"
+    case "$HTTP_HOP_STATUS" in
       301|302|303|307|308)
-        [ "$HOP_RC" -eq 0 ] || [ "$HOP_RC" -eq 8 ] ||
-          die "redirect request failed for $cur_url (HTTP $status, exit $HOP_RC)"
-        [ -n "$loc" ] || die "HTTP $status redirect missing Location header for $cur_url"
+        if ! loc="$(extract_single_location "$hdr_file" "$cur_url")"; then
+          rm -f "$hdr_file"
+          exit 1
+        fi
         next_url="$(resolve_redirect_url "$cur_url" "$loc")"
-        check_https_download_url "$next_url"
+        if ! (check_allowlisted_github_url "$next_url"); then
+          rm -f "$hdr_file"
+          exit 1
+        fi
         case "$next_url" in
           "$expected_prefix"*)
-            tag="${next_url#"$expected_prefix"}"
-            validate_tag "resolved release tag" "$tag"
-            printf '%s' "$tag"
-            return 0
+            effective="$next_url"
+            break
             ;;
         esac
-        if [ "$hop" -ge "$max_hops" ]; then
-          die "too many redirects (max $max_hops) resolving latest release from $cur_url"
+        hop=$((hop + 1))
+        if [ "$hop" -gt "$max_hops" ]; then
+          rm -f "$hdr_file"
+          die "too many redirects (>$max_hops) resolving $latest_url"
         fi
         cur_url="$next_url"
-        hop=$((hop + 1))
         ;;
       *)
-        die "unexpected HTTP response resolving latest release (url: $cur_url, status: ${status:-none}, exit $HOP_RC)"
+        rm -f "$hdr_file"
+        die "failed to resolve latest release tag from $latest_url (HTTP $HTTP_HOP_STATUS from $cur_url)"
         ;;
     esac
   done
+  rm -f "$hdr_file"
+  tag="${effective#"$expected_prefix"}"
+  if [ -z "$tag" ] || [ "$tag" = "latest" ]; then
+    die "failed to resolve latest release tag from $latest_url"
+  fi
+  validate_tag "resolved release tag" "$tag"
+  printf '%s' "$tag"
 }
 
 sha256_file() {
@@ -559,9 +658,10 @@ bootstrap_verifier() {
   esac
   verifier_name="gh_2.108.0_linux_$verifier_arch"
   log "Preparing the pinned GitHub release verifier..."
-  fetch_url "https://github.com/cli/cli/releases/download/v2.108.0/$verifier_name.tar.gz" "$TMP_DIR/gh.tar.gz" 33554432 180
+  fetch_url "https://github.com/cli/cli/releases/download/v2.108.0/$verifier_name.tar.gz" "$TMP_DIR/gh.tar.gz" 33554432 120
   [ "$(sha256_file "$TMP_DIR/gh.tar.gz")" = "$verifier_hash" ] || die "GitHub CLI digest mismatch"
   BOOTSTRAP_GH="$TMP_DIR/gh"
+  release_step "Unpacking the verified release tool..."
   tar -xOzf "$TMP_DIR/gh.tar.gz" "$verifier_name/bin/gh" > "$BOOTSTRAP_GH"
   chmod 0700 "$BOOTSTRAP_GH"
 }
@@ -613,20 +713,24 @@ fetch_verified_release() {
     fi
     validate_root_install_binary "$gh_bin"
   fi
-  fetch_url "$BASE_URL/SHA256SUMS.txt" "$TMP_DIR/SHA256SUMS.txt" 1048576 60
-  fetch_url "$BASE_URL/SHA256SUMS.txt.sigstore.json" "$TMP_DIR/SHA256SUMS.txt.sigstore.json" 1048576 60
+  fetch_url "$BASE_URL/SHA256SUMS.txt" "$TMP_DIR/SHA256SUMS.txt" 1048576 20
+  fetch_url "$BASE_URL/SHA256SUMS.txt.sigstore.json" "$TMP_DIR/SHA256SUMS.txt.sigstore.json" 1048576 20
   (
     unset RDP_BROKER_LINK RDP_BROKER_PSK RDP_BROKER_ADMIN_TOKEN
+    release_step "Verifying the signed release offline..."
+    write_release_root
     GH_HOST=github.com GH_PROMPT_DISABLED=1 GH_NO_UPDATE_NOTIFIER=1 \
       "$gh_bin" attestation verify "$TMP_DIR/SHA256SUMS.txt" \
       --bundle "$TMP_DIR/SHA256SUMS.txt.sigstore.json" --repo "$REPO" \
       --signer-workflow "$REPO/.github/workflows/release.yml" \
-      --source-ref "refs/tags/$TAG" --deny-self-hosted-runners </dev/null
+      --source-ref "refs/tags/$TAG" --deny-self-hosted-runners \
+      --custom-trusted-root "$TMP_DIR/root.jsonl" </dev/null
   ) || die "release attestation verification failed for $REPO $TAG (check the signature and gh version)"
   fetch_signed_image "$1"
 }
 
 verify_checksum() {
+  release_step "Checking SHA-256 for $2..."
   sums_file="$1"
   asset_name="$2"
   target_file="$3"
@@ -1388,6 +1492,8 @@ report_bbr_availability() {
 main() {
 while [ "$#" -gt 0 ]; do
   case "$1" in
+    --mirror-only) MIRROR_ONLY=1; README_BOOTSTRAP=1; shift ;;
+    --bootstrap) README_BOOTSTRAP=1; shift ;;
     --version)
       [ "$#" -ge 2 ] || die "--version requires a value"
       VERSION="$2"; shift 2 ;;
@@ -1440,6 +1546,10 @@ while [ "$#" -gt 0 ]; do
       die "unknown option: $1 (see --help)" ;;
   esac
 done
+validate_download_mode
+if [ "$README_BOOTSTRAP" = 1 ]; then
+  case "$SERVER_RELEASE_TAG" in @@*) SERVER_RELEASE_TAG=v0.7.4 ;; esac
+fi
 
 need_root
 check_safe_root_dir /run
@@ -1551,6 +1661,7 @@ else
 fi
 
 chmod 0755 "$TMP_DIR/rdp-broker"
+release_step "Checking program version..."
 ver_out="$("$TMP_DIR/rdp-broker" -version)" || die "rdp-broker -version failed"
 if [ -n "$LOCAL_BIN" ]; then
   case "$ver_out" in
@@ -1563,6 +1674,7 @@ else
     *) die "binary version mismatch: expected prefix 'rdp-broker $TAG ', got: $ver_out" ;;
   esac
 fi
+release_step "Installing the verified program..."
 BIN_DIR="$(dirname "$BIN_PATH")"
 check_safe_root_dir "$BIN_DIR"
 [ ! -L "$BIN_PATH" ] || die "refusing to overwrite symlink binary path: $BIN_PATH"
