@@ -23,11 +23,34 @@ type record struct {
 	Bytes
 }
 
+// localStart returns the first instant on the requested civil date. Some
+// zones skip midnight or repeat it. Go may otherwise normalize 00:00 into
+// the previous evening, which would clear an hour of the wrong day.
+func localStart(year int, month time.Month, day int, loc *time.Location) time.Time {
+	date := time.Date(year, month, day, 0, 0, 0, 0, time.UTC)
+	y, m, d := date.Date()
+	start := time.Date(y, m, d, 0, 0, 0, 0, loc)
+	if start.Day() == d && start.Hour() == 0 && start.Add(-time.Second).Day() != d {
+		return start
+	}
+	lo, hi := date.Add(-36*time.Hour).Unix(), date.Add(36*time.Hour).Unix()
+	for lo+1 < hi {
+		mid := lo + (hi-lo)/2
+		y, m, d := time.Unix(mid, 0).In(loc).Date()
+		if time.Date(y, m, d, 0, 0, 0, 0, time.UTC).Before(date) {
+			lo = mid
+		} else {
+			hi = mid
+		}
+	}
+	return time.Unix(hi, 0).In(loc)
+}
+
 func boundary(now time.Time, monthOffset, day int) time.Time {
 	y, month, _ := now.Date()
 	month += time.Month(monthOffset)
-	last := time.Date(y, month+1, 0, 12, 0, 0, 0, now.Location()).Day()
-	return time.Date(y, month, min(day, last), 0, 0, 0, 0, now.Location())
+	last := time.Date(y, month+1, 0, 0, 0, 0, 0, time.UTC).Day()
+	return localStart(y, month, min(day, last), now.Location())
 }
 
 func (r *record) advance(now time.Time) {
@@ -70,7 +93,7 @@ type deltas []delta
 
 func (p *deltas) add(now time.Time, b Bytes) {
 	list := *p
-	if n := len(list); n > 0 && now.Before(list[n-1].until) {
+	if n := len(list); n > 0 && now.Location() == list[n-1].at.Location() && now.Before(list[n-1].until) {
 		list[n-1].bytes.merge(b)
 		return
 	}
@@ -79,7 +102,7 @@ func (p *deltas) add(now time.Time, b Bytes) {
 		list = list[1:]
 	}
 	y, month, d := now.Date()
-	*p = append(list, delta{now, time.Date(y, month, d+1, 0, 0, 0, 0, now.Location()), b})
+	*p = append(list, delta{now, localStart(y, month, d+1, now.Location()), b})
 }
 func (p deltas) include(r *record) {
 	for _, block := range p {
@@ -182,7 +205,7 @@ func (m *Meter) checkpoint(day *int) (err error) {
 	if !existed {
 		next = l.base
 	}
-	now := m.clock()
+	now := m.nowLocked()
 	next.advance(now)
 	l.flushing, l.pending = l.pending, nil
 	l.flushing.include(&next)

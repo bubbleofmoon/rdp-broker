@@ -97,12 +97,17 @@ func trafficSize(n uint64) string {
 	return "—"
 }
 
-func trafficSummary(t *usage.Snapshot) string {
+func trafficSummary(t *usage.Snapshot, width int) string {
 	prefix := ""
 	if t.StorageError {
 		prefix = "NOT SAVED  "
 	}
-	return fmt.Sprintf("%s↑ Upload %s   ↓ Download %s   Total %s", prefix, trafficSize(t.Period.Upload), trafficSize(t.Period.Download), trafficSize(t.Period.Total()))
+	up, down, total := trafficSize(t.Period.Upload), trafficSize(t.Period.Download), trafficSize(t.Period.Total())
+	full := fmt.Sprintf("%s↑ Upload %s   ↓ Download %s   Total %s", prefix, up, down, total)
+	if visibleRuneLen(full) <= width {
+		return full
+	}
+	return fmt.Sprintf("%s↑ %s  ↓ %s  Total %s", prefix, up, down, total)
 }
 
 func dayLabel(day int) string {
@@ -134,7 +139,7 @@ func (m ServerModel) trafficLayout() screen {
 		l.buttons(w, true, back)
 		return l
 	}
-	line(trafficSummary(t))
+	line(trafficSummary(t, w))
 	line(mutedStyle.Render("Since " + t.Since.Format("2006-01-02 15:04 -07:00") + " · client perspective"))
 	next := "Monthly reset off"
 	if t.ResetDay != 0 {
@@ -168,7 +173,7 @@ func (m ServerModel) trafficLayout() screen {
 		perPage := m.clientPageSize()
 		start := min(p.offset, max(0, len(rows)-perPage))
 		end := min(len(rows), start+perPage)
-		title := "Online now · current server process"
+		title := "This server process · since connected"
 		if m.disconnected {
 			title = "Last known clients · disconnected"
 		}
@@ -178,13 +183,14 @@ func (m ServerModel) trafficLayout() screen {
 		line(titleStyle.Render(title))
 		if len(rows) == 0 {
 			if t.Unclassified > 0 {
-				line("Older clients have no instance report.")
+				line("No client reports yet. Check both versions.")
 			} else {
 				line("No clients online.")
 			}
 		} else {
-			if w >= 79 {
-				line(mutedStyle.Render(fmt.Sprintf("%-6s %-12s %-23s %6s %12s %12s", "ID", "App", "System", "Sess", "↑ Upload", "↓ Download")))
+			table := m.clientTable()
+			if table {
+				line(mutedStyle.Render(fmt.Sprintf("%-6s %-12s %-25s %6s %12s %12s", "Row", "App", "System", "Sess", "↑ Upload", "↓ Download")))
 			}
 			for _, row := range rows[start:end] {
 				app, system := emptyDash(row.App), emptyDash(row.System)
@@ -192,8 +198,8 @@ func (m ServerModel) trafficLayout() screen {
 					app, system = "hidden", "hidden"
 				}
 				id := fmt.Sprintf("#%d", row.Number)
-				if w >= 79 {
-					line(fmt.Sprintf("%-6s %-12s %-23s %6d %12s %12s", id, truncateRunes(app, 12), truncateRunes(system, 23), row.Sessions, trafficSize(row.Upload), trafficSize(row.Download)))
+				if table {
+					line(fmt.Sprintf("%-6s %-12s %-25s %6d %12s %12s", id, app, system, row.Sessions, trafficSize(row.Upload), trafficSize(row.Download)))
 				} else {
 					line(fmt.Sprintf("%s  %s  %s", id, app, system))
 					line(fmt.Sprintf("  %d sess   ↑ %s   ↓ %s", row.Sessions, trafficSize(row.Upload), trafficSize(row.Download)))
@@ -201,12 +207,10 @@ func (m ServerModel) trafficLayout() screen {
 			}
 		}
 		l.add("")
-		if m.disconnected {
-			l.buttons(w, true, back)
-			l.fit(m.height)
-			return l
+		buttons := []control{back, {"x", "[x] privacy"}}
+		if !m.disconnected {
+			buttons = append([]control{{"r", "[r] monthly reset"}}, buttons...)
 		}
-		buttons := []control{{"r", "[r] monthly reset"}, back, {"x", "[x] privacy"}}
 		if len(rows) > perPage {
 			buttons = append(buttons, control{"up", "[↑] up"}, control{"down", "[↓] down"})
 		}
@@ -216,9 +220,23 @@ func (m ServerModel) trafficLayout() screen {
 	return l
 }
 
+// A long release label must still be readable. Keep one layout across
+// pages so scrolling never skips a row when the label width changes.
+func (m ServerModel) clientTable() bool {
+	if m.width < 79 {
+		return false
+	}
+	for _, row := range m.snap.Traffic.Clients {
+		if row.Number > 99999 || len(row.App) > 12 || len(row.System) > 25 {
+			return false
+		}
+	}
+	return true
+}
+
 func (m ServerModel) clientPageSize() int {
 	n := max(1, m.height-14)
-	if m.width < 79 {
+	if !m.clientTable() {
 		n = max(1, n/2)
 	}
 	return n
@@ -253,7 +271,7 @@ func (m ServerModel) trafficKey(k tea.KeyMsg) (tea.Model, tea.Cmd) {
 		return m, nil
 	}
 	stats := m.snap.Traffic
-	if stats == nil || m.disconnected {
+	if stats == nil {
 		switch k.String() {
 		case "esc", "t", "q":
 			m.traffic = trafficPanel{}
@@ -331,6 +349,9 @@ func (m ServerModel) trafficKey(k tea.KeyMsg) (tea.Model, tea.Cmd) {
 	p.offset = min(p.offset, end)
 	switch k.String() {
 	case "r":
+		if m.disconnected {
+			return m, nil
+		}
 		p.editing = true
 		p.day = stats.ResetDay
 		p.digits = ""

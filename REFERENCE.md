@@ -22,6 +22,19 @@ Run `rdp-broker` on either device. Press **,** for settings, **u** for a verifie
 - **Edit a saved connection** from settings. Leave the link field blank to reuse the saved link, or paste a new one. Tab selects the port. Confirm changes only when ready for the connection to restart.
 - **Detach** with **q** from an attached service. A foreground session stops with **q**. Use **Shift+Q** and confirm to stop an attached client. A running service and a successfully connected remote endpoint are separate states. Check the dashboard or press **d** for diagnostics.
 
+### Online clients and traffic
+
+Press **t** on the server or choose **Actions → Clients & traffic**. Use the arrows, **PgUp** / **PgDn** or the wheel to browse. **x** hides version labels on screen. **Esc** returns to the dashboard.
+
+- **Clients** counts running client processes with at least one authenticated session on this server process. One client can hold eight sessions and still count once. Opening another dashboard attached to that client adds nothing. Two clients with the same link or address count separately. **Sessions 8/64** means eight live sessions out of a limit of 64. **Steady** means the recent session count stayed flat.
+- **Known clients** means some sessions have no valid report. These appear as **unclassified** sessions and still contribute traffic. Update both ends to v0.7.4 or later for reporting. A dashboard attached to an older server shows **Clients unavailable**. During a Linux handoff the list covers the new server process. Older connections can still be draining.
+- A client that verifies the server pin sends a random process value and short app and operating system versions when the server supports reporting. These labels are self-reported and carry no permissions. The dashboard assigns local row numbers. After the last session closes the server discards the row, versions and process value. A later connection starts fresh.
+- **Upload** counts application bytes the server wrote to destinations. **Download** counts application bytes the server wrote back towards clients. Both include TCP and UDP and exclude transport framing, handshakes and management messages. The top totals cover the current period, including disconnected clients. Each row shows that client's continuous time online, even across a monthly reset.
+
+Press **r** in this view, enter **1–31** or **0** for off, then press **Enter** to review. Choose **Apply** or press **y** to confirm. The default is day 1 at midnight in the server's local time. Short months use the last day. If the clock skips midnight, the first valid time of the day applies. Changing the schedule keeps current usage until the next reset. An offline server catches up at startup.
+
+By default a private file next to the replay log holds only aggregate byte totals and the reset schedule. The server checks for changes every five seconds and saves on a clean shutdown. During a handoff, each reporting process merges its progress at these checkpoints. Abrupt power loss can lose uncommitted bytes. **NOT SAVED** indicates a storage failure. The server keeps tracking in memory and retries without replacing an invalid file. **Memory only** means the totals and schedule last until the server exits.
+
 ### Windows client lifecycle
 
 Look for **FOREGROUND** or **ATTACH** before closing the terminal. **BOOT ON** only confirms that a startup entry is enabled. **LOGIN TASK** and **WINDOWS SERVICE** distinguish managed background clients.
@@ -131,6 +144,7 @@ Both CLIs resolve the PSK in strict precedence order and fail closed if none is 
 | `-psk-file` | `""` | Path to file containing pre-shared key (overrides `-psk` and `RDP_BROKER_PSK`) |
 | `-cert`, `-key` | `""`, `""` | Optional TLS PEM paths. Point to `xrdp`'s cert/key PEM pair for shared-cert **decoy parity**. If both are omitted, auto-generates and persists `./rdp-broker-cert.pem` (`0644`) and `./rdp-broker-key.pem` (`0600` on Unix; protected owner-only NTFS DACL on Windows, re-restricted on startup if broader) across restarts. |
 | `-replay-file` | `./rdp-broker-replay.log` | Persistent **knock** replay log path. Loads unexpired entries on startup (tolerating a truncated trailing line), compacts expired entries, and syncs accepted nonces to disk. Fails loudly at startup if unwritable; `""` disables disk persistence. |
+| `-traffic-file` | `<replay-file>.traffic.json` | Private [traffic totals and monthly schedule](#online-clients-and-traffic). Pass `-traffic-file=` for memory only. An empty replay path also selects memory only unless a separate traffic path is set. |
 | `-allow-private` | `false` | Allow proxy egress to loopback, RFC1918/RFC4193 private, link-local, CGNAT, multicast, and unspecified targets (dev/test only; default `false` enforces default-deny egress ACL) |
 | `-log-level` | `info` | Structured `log/slog` verbosity (`info` or `debug`) mirrored into the 1,000-entry in-memory log ring buffer |
 | `-bbr` | `false` | Request BBR for new authenticated Linux server connections. If unavailable, keep the system default and show a warning. |
@@ -228,6 +242,7 @@ Running `rdp-broker server` in an interactive terminal opens the server dashboar
 
 | Key | Action |
 |---|---|
+| `t` | Show [online clients and traffic](#online-clients-and-traffic). Use `r` here to edit the reset day and `Esc` to go back. |
 | `g` | Expand or group repeated non-tunnel and malformed input from the same source within a UTC minute. Filtering or pausing shows individual events. The raw journal and authentication warnings remain intact. |
 | `c` | Copy the single-line `rdpbroker://` **connection link** to clipboard via OSC 52 (`go-osc52/v2`, works over SSH without `xclip`/`pbcopy`) |
 | `v` | Toggle the masked-by-default **connection link** reveal drawer (`m` unmasks/masks, `c` copies via OSC 52, `h` sets public `host[:port]` inline) |
@@ -436,6 +451,8 @@ On Windows, saving a connection offers a machine-wide Windows service under Loca
 
 ### 5. Local administration
 
+The authenticated server `GET /api/v1/status` includes `session_limit` and a `traffic` snapshot with anonymous live rows, unclassified session count, current period totals and the next reset. Use `?privacy=true` to omit version labels. Authenticated `POST /api/v1/traffic` accepts `{"reset_day":31}` with any integer from 0 (off) through 31. It updates the schedule without disconnecting clients.
+
 The client daemon and loopback server admin listeners use TLS 1.3 with a pinned server certificate and a per-boot client certificate. The admin API also checks the loopback Host header and bearer token. Store access to the management identity is limited by the owner-only state file or the protected Windows service record. An identity from another installation or previous boot does not authenticate. Neither the tunnel PSK nor a connection link is stored in the runtime record. Treat the **whole** record as confidential.
 
 The Linux service uses `/var/lib/rdp-broker/server-daemon.json` under its own account. The installed launcher runs the attach session with that account's privileges. It can apply a confirmed stable update without giving the server write access to its own executable.
@@ -513,11 +530,12 @@ go test -race -count=1 ./...  # race detector (requires CGO / gcc)
    | Offset | Size | Field | Notes |
    |---|---|---|---|
    | `0` | `1B` | `Version` | Must equal `4` (`GrantVersion`); clients reject any other version |
-   | `1..3` | `3B` | `Flags` | Bit 0 permits application datagrams on this session. Older servers send zero. Ignore unknown bits. |
+   | `1..3` | `3B` | `Flags` | Bit 0 permits application datagrams. Bit 1 permits one optional client report. Ignore unknown bits. |
    | `4..7` | `4B` | `SessionID` | Ephemeral session identifier |
 
 3. **Stream Multiplexing & Padded Proxy Headers (`smux` v2):**
    - Authenticated connections transition directly from the **session grant** into `smux` v2 (`KeepAliveInterval = 10s`, `KeepAliveTimeout = 30s`, `MaxReceiveBuffer = 16 MiB`, `MaxStreamBuffer = 4 MiB`).
+   - A client report on an eligible session occupies one stream with type `0x04`, report version `1`, a 16-byte random process value, two one-byte label lengths, then the app and system labels (up to 24 and 40 bytes). It ends at stream close and expects no reply. Missing or invalid reports leave the session unclassified.
    - Each SOCKS5 `CONNECT` stream begins with `[1B StreamTypeProxy (0x01)][SOCKS5 rawAddr][1B padLen][32..223 random padding bytes]` to smear inner TLS record sizes, followed by a 1-byte server dial-status reply (`0x00` OK, `0x01` unreachable).
 
 4. **Application datagrams**

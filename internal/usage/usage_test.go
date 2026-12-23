@@ -10,6 +10,7 @@ import (
 	"sync"
 	"testing"
 	"time"
+	_ "time/tzdata"
 
 	"github.com/bubbleofmoon/rdp-broker/internal/e2e/testutil"
 	"github.com/bubbleofmoon/rdp-broker/internal/proto"
@@ -114,6 +115,64 @@ func TestCalendarAcrossShortMonthsAndPolicyChanges(t *testing.T) {
 		}
 		s.Close()
 	}
+}
+
+func TestLocalCalendarClockChanges(t *testing.T) {
+	t.Run("midnight skipped by DST", func(t *testing.T) {
+		location, err := time.LoadLocation("America/Sao_Paulo")
+		if err != nil {
+			t.Fatal(err)
+		}
+		now := time.Date(2018, 11, 3, 22, 0, 0, 0, location)
+		m := usage.New("", func() time.Time { return now })
+		a := m.Open()
+		a.Upload(24)
+		if err = m.SetResetDay(4); err != nil {
+			t.Fatal(err)
+		}
+		want := time.Date(2018, 11, 4, 1, 0, 0, 0, location)
+		if got := m.Snapshot().NextReset; !got.Equal(want) {
+			t.Errorf("expected first real instant of reset date %v, got %v", want, got)
+		}
+		now = want.Add(-time.Second)
+		if m.Snapshot().Period.Total() != 24 {
+			t.Error("reset before the local date changed")
+		}
+		now = want
+		a.Download(7)
+		if got := m.Snapshot().Period.Total(); got != 7 {
+			t.Errorf("want 7 after midnight, got %d", got)
+		}
+	})
+	t.Run("server time zone", func(t *testing.T) {
+		now := time.Date(2028, 6, 30, 14, 0, 0, 0, time.UTC)
+		m := usage.New("", func() time.Time { return now })
+		s := m.Open()
+		s.Upload(1)
+		now = now.In(time.FixedZone("other", 8*3600))
+		if got := m.Snapshot().NextReset; !got.Equal(time.Date(2028, 6, 30, 16, 0, 0, 0, time.UTC)) {
+			t.Fatalf("did not use new local midnight: %v", got)
+		}
+		now = now.Add(2 * time.Hour)
+		s.Download(5)
+		if got := m.Snapshot().Period.Total(); got != 5 {
+			t.Fatalf("old time zone retained, got %d", got)
+		}
+	})
+	t.Run("clock moved back", func(t *testing.T) {
+		now := time.Date(2028, 1, 1, 0, 2, 0, 0, time.UTC)
+		m := usage.New("", func() time.Time { return now })
+		a := m.Open()
+		a.Upload(55)
+		if err := m.Flush(); err != nil {
+			t.Fatal(err)
+		}
+		now = now.Add(-time.Minute)
+		a.Upload(5)
+		if got := m.Snapshot().Period.Upload; got != 60 {
+			t.Fatalf("lost new payload after clock correction, got %d", got)
+		}
+	})
 }
 
 func TestPersistentTrafficRestartHandoffAndDowntime(t *testing.T) {

@@ -34,6 +34,9 @@ jobs:
           chmod 0700 "$old"
           go build -trimpath -o "$RUNNER_TEMP/new-cli" ./cmd/rdp-broker
           python3 -I scripts/test_application_udp.py "$old" "$RUNNER_TEMP/new-cli" --previous-has-udp
+          work="$(mktemp -d)"
+          mkdir -m 0700 "$work/home" "$work/config"
+          HOME="$work/home" XDG_CONFIG_HOME="$work/config" python3 -I scripts/test_dashboard.py "$RUNNER_TEMP/new-cli" "$work" "$old"
       - name: Check OpenWrt package scripts, LuCI and installation matrix
         run: sh scripts/check_openwrt.sh
       - name: Check formatting

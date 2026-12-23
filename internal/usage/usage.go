@@ -69,10 +69,25 @@ var ErrInvalidDay = errors.New("reset day must be 0 (off) or 1 through 31")
 type Meter struct {
 	mu         sync.Mutex
 	clock      func() time.Time
+	lastSeen   time.Time
 	rows       map[[16]byte]*Client
 	nextNumber uint64
 	unknown    int
 	ledger     ledger
+}
+
+// A backward wall-clock correction must not discard newly forwarded bytes
+// or revive a previous reporting period. Keep the current server time zone.
+func (m *Meter) nowLocked() time.Time {
+	now := m.clock()
+	if m.ledger.base.Since.After(m.lastSeen) {
+		m.lastSeen = m.ledger.base.Since
+	}
+	if now.Before(m.lastSeen) {
+		return m.lastSeen.In(now.Location())
+	}
+	m.lastSeen = now.UTC()
+	return now
 }
 
 func New(file string, clock func() time.Time) *Meter {
@@ -149,7 +164,7 @@ func (s *Session) count(b Bytes) {
 	} else {
 		s.pending.merge(b)
 	}
-	m.ledger.pending.add(m.clock(), b)
+	m.ledger.pending.add(m.nowLocked(), b)
 }
 
 func (s *Session) Close() {
@@ -174,7 +189,7 @@ func (s *Session) Close() {
 
 func (m *Meter) Snapshot() Snapshot {
 	m.mu.Lock()
-	now := m.clock()
+	now := m.nowLocked()
 	rec := m.ledger.base
 	rec.advance(now)
 	m.ledger.flushing.include(&rec)

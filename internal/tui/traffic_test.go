@@ -191,3 +191,38 @@ func TestTrafficPanelMouseAndResizing(t *testing.T) {
 		t.Fatal("failed to return to dashboard")
 	}
 }
+
+func TestTrafficLifecycleLabels(t *testing.T) {
+	b := trafficFixture(2)
+	b.snap.ActiveSessions++
+	b.snap.Traffic.Unclassified++
+	b.snap.Traffic.Clients[0].System = "Windows Server 10.0.26100"
+	b.snap.Traffic.Clients[1].App = "v12345.12345.12345"
+	m := NewServerModel(b, Options{NoUpdateCheck: true})
+	m = sendTraffic(t, m, keyFor("t"))
+	for _, width := range []int{48, 64, 80, 112} {
+		m = sendTraffic(t, m, tea.WindowSizeMsg{Width: width, Height: 25})
+		view := m.View()
+		for _, text := range []string{"Windows Server 10.0.26100", "v12345.12345.12345", "1 unclassified", "3.00 KiB", "since connected"} {
+			if !strings.Contains(view, text) {
+				t.Errorf("missing %q at width %d", text, width)
+			}
+		}
+	}
+	m = sendTraffic(t, m, keyFor("r"))
+	m = sendTraffic(t, m, keyFor("3"))
+	m = sendTraffic(t, m, keyFor("enter"))
+	m = sendTraffic(t, m, serverPollMsg{disconnected: true})
+	if strings.Contains(m.View(), "[y] Apply") {
+		t.Error("disconnected view still offers confirmation")
+	}
+	m = sendTraffic(t, m, keyFor("x"))
+	if strings.Contains(m.View(), "Windows") || !strings.Contains(m.View(), "PRIVACY ON") {
+		t.Error("cannot hide stale version labels during reconnect")
+	}
+	m = sendTraffic(t, m, serverPollMsg{snap: b.snap})
+	m = sendTraffic(t, m, keyFor("y"))
+	if b.writes != 0 {
+		t.Error("stale confirmation survived disconnect")
+	}
+}

@@ -48,6 +48,7 @@ Press an arrow key or click **Actions**. Type to filter, then press **Enter** to
 | Key | Action |
 | --- | --- |
 | `c` | [Saved servers](REFERENCE.md#saved-servers) on the client, copy the link on the server |
+| `t` | On the server, see [online clients and traffic](REFERENCE.md#online-clients-and-traffic). Press `r` there to set the monthly reset day. |
 | `,` | Edit the link, host, port or [network settings](REFERENCE.md#connection-performance) |
 | `s` / `Shift+S` | Test speed / compare uploads (+5 MB) |
 | `h` / `e` | Manage [private client history](REFERENCE.md#diagnostic-history) / export diagnostics |

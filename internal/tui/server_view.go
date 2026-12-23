@@ -120,12 +120,16 @@ func (m ServerModel) renderTelemetry(snap server.ServerStatusSnapshot, innerW in
 		badge = lipgloss.NewStyle().Bold(true).Foreground(colorDanger).Render("○ DISCONNECTED")
 	}
 	line1 := badge + "   " + sessionSummary(snap)
-	if trend := m.sessionTrend(); trend != "" && lipgloss.Width(line1)+len(trend)+3 <= innerW {
+	if trend := m.sessionTrend(); trend != "" && lipgloss.Width(line1)+lipgloss.Width(trend)+3 <= innerW {
 		line1 += "   " + mutedStyle.Render(trend)
+	}
+	const scope = "   This server process"
+	if snap.Traffic != nil && lipgloss.Width(line1)+len(scope) <= innerW {
+		line1 += mutedStyle.Render(scope)
 	}
 	header := []string{truncateANSI(line1, innerW)}
 	if snap.Traffic != nil {
-		header = append(header, truncateRunes(trafficSummary(snap.Traffic), innerW))
+		header = append(header, truncateRunes(trafficSummary(snap.Traffic, innerW), innerW))
 	}
 	gates := fmt.Sprintf("pending=%d/%d   fallback=%d/%d   egress_blocked=%d",
 		snap.PendingConns.InUse, snap.PendingConns.Capacity,

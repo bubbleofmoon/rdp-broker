@@ -260,16 +260,19 @@ def exercise_mac():
             ctl("bootout", job)
 
 
-def exercise_server_usage():
+def exercise_server_usage(previous=None):
     # These clients use the same link and address, but distinct processes.
     # The test server is still fresh and has seen no other application data.
     children = []
     try:
-        for i in range(2):
+        executables = [binary, binary]
+        if previous:
+            executables.append(previous)
+        for i, client in enumerate(executables):
             endpoint = free_port()
             runtime = root / f"meter-client-{i}.json"
             child = subprocess.Popen(
-                [binary, "client", "-daemon", "-socks", address(endpoint),
+                [client, "client", "-daemon", "-socks", address(endpoint),
                  "-pool", "1", "-state-file", str(runtime)],
                 env=dict(os.environ, RDP_BROKER_LINK=link),
                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
@@ -277,15 +280,18 @@ def exercise_server_usage():
             children.append(child)
             wait_for(runtime)
             roundtrip(endpoint)
+        upload, download = 8 * len(children), 9 * len(children)
         with Dashboard("server", "-attach", "-state-file", str(state), "-no-update-check") as ui:
-            ui.wait(b"Clients 2")
-            ui.wait(b"Sessions 2/64")
+            ui.wait(b"Known clients 2" if previous else b"Clients 2")
+            ui.wait(f"Sessions {len(children)}/64".encode())
+            if previous:
+                ui.wait(b"1 unclassified")
             ui.wait(b"Steady")
             ui.wait(b"[t] clients")
             ui.send(b"t")
             ui.wait(b"Clients & traffic")
-            ui.wait(b"Upload 16 B")
-            ui.wait(b"Download 18 B")
+            ui.wait(f"Upload {upload} B".encode())
+            ui.wait(f"Download {download} B".encode())
             ui.wait(b"[r] monthly reset")
             ui.send(b"r")
             ui.wait(b"Monthly reset")
@@ -296,8 +302,10 @@ def exercise_server_usage():
             ui.send(b"\x1b")
             ui.wait(b"[t] clients")
         record = json.loads((root / "rdp-broker-replay.log.traffic.json").read_bytes())
-        assert record["reset_day"] == 31 and record["upload_bytes"] == 16 and record["download_bytes"] == 18
-        print("PASS server usage panel, two processes, exact byte counts and confirmed schedule")
+        assert record["reset_day"] == 31 and record["upload_bytes"] == upload and record["download_bytes"] == download
+        print("PASS server usage panel, two reported clients, exact byte counts and confirmed schedule")
+        if previous:
+            print("PASS previous release contributes bytes and one unclassified session")
     finally:
         for child in children:
             if child.poll() is None:
@@ -595,7 +603,9 @@ with subprocess.Popen(server + ["-tui=off", "-fallback=", "-allow-private",
         wait_for(state)
         port = free_port()
         next_port = free_port()
-        if sys.platform == "darwin":
+        if len(sys.argv) == 4:
+            exercise_server_usage(previous=sys.argv[3])
+        elif sys.platform == "darwin":
             exercise_mac()
         else:
             exercise_server_usage()

@@ -270,6 +270,9 @@ func (m ServerModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		m.disconnected = msg.disconnected
 		m.disconnectErr = msg.errMsg
+		if msg.disconnected && m.traffic.open && !m.traffic.busy {
+			m.traffic = trafficPanel{open: true, offset: m.traffic.offset}
+		}
 		if !msg.disconnected {
 			if !m.snap.StartedAt.Equal(msg.snap.StartedAt) {
 				m.sessionHist = newSparkHistory(32)
