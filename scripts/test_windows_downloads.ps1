@@ -57,7 +57,35 @@ function Get-FixtureResponse([System.Net.HttpWebRequest]$Request) {
     }
     $len = if ($reply.Text -ceq "partial") { 10 } else { $reply.Text.Length }
     $reply | Add-Member NoteProperty ContentLength $len
-    $reply | Add-Member ScriptMethod GetResponseStream { return [IO.MemoryStream]::new([Text.Encoding]::ASCII.GetBytes($this.Text)) }
+    $reply | Add-Member ScriptMethod GetResponseStream {
+        if ($case.failure -in "reset-io","reset-socket","tls-io","unexpected-io" -and $this.Text -eq "official") {
+            # The first read succeeds. The next task faults, including the
+            # IOException -> SocketException chain used by network streams.
+            $stream = [pscustomobject]@{First=$true;Failure=$case.failure}
+            $stream | Add-Member ScriptMethod Dispose {}
+            $stream | Add-Member ScriptMethod ReadAsync {
+                param($Buffer,$Offset,$Count)
+                $completion = [Threading.Tasks.TaskCompletionSource[int]]::new()
+                if ($this.First) {
+                    $this.First = $false
+                    $Buffer[$Offset] = 65
+                    $completion.SetResult(1)
+                } else {
+                    $reset = [Net.Sockets.SocketException]::new(10054)
+                    switch ($this.Failure) {
+                        "reset-io" { $fault = [IO.IOException]::new("network read", $reset) }
+                        "reset-socket" { $fault = $reset }
+                        "tls-io" { $fault = [IO.IOException]::new("read", [Security.Authentication.AuthenticationException]::new("certificate")) }
+                        default { $fault = [InvalidOperationException]::new("unexpected") }
+                    }
+                    $completion.SetException($fault)
+                }
+                return $completion.Task
+            }
+            return $stream
+        }
+        return [IO.MemoryStream]::new([Text.Encoding]::ASCII.GetBytes($this.Text))
+    }
     $reply | Add-Member ScriptMethod Close {}
     return $reply
 }
@@ -69,6 +97,12 @@ $dir = Join-Path $StageRoot ("routes-" + [guid]::NewGuid().ToString("N"))
 $output = Join-Path $dir "response"
 $signedLocation = "https://release-assets.githubusercontent.com/asset?temporary=signed"
 try {
+    $cases += @(
+        @{name="nested socket reset"; failure="reset-io"; route="mirror"},
+        @{name="socket reset"; failure="reset-socket"; route="mirror"},
+        @{name="certificate error in read"; failure="tls-io"; route="stop"},
+        @{name="unexpected read failure"; failure="unexpected-io"; route="stop"}
+    )
     foreach ($case in $cases) {
         $releaseRoute = @{ PreferMirror = $false }
         $repo = if ($case.repo) { $case.repo } else { "bubbleofmoon/rdp-broker" }

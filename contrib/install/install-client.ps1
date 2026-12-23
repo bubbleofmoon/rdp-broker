@@ -6,7 +6,7 @@ Install or uninstall rdp-broker on Windows.
 Verifies downloaded releases with PowerShell and the pinned application, supports offline -Binary,
 optionally stores a single-line rdpbroker:// connection link with a protected owner-only
 NTFS DACL, and delegates start-on-boot registration/removal to rdp-broker.exe.
-Online installation requires the published install.ps1 with its embedded SHA-256 pin.
+Online installation requires a stamped release or the explicit README bootstrap pins.
 The installer stages executables under LOCALAPPDATA. Staging, installation, and local
 binary paths require directory permissions that prevent replacement by other users.
 
@@ -1341,12 +1341,32 @@ function Wait-ReleaseIO {
         Show-ReleaseProgress $Transfer
         $null = ([IAsyncResult]$Task).AsyncWaitHandle.WaitOne([int][Math]::Min(1000L, $left))
     }
-    try { return $Task.GetAwaiter().GetResult() }
-    catch {
-        $cause = $_.Exception
-        while ($cause.InnerException -and $cause -isnot [Net.WebException]) { $cause = $cause.InnerException }
-        throw $cause
+    return $Task.GetAwaiter().GetResult()
+}
+
+# Classify only network operations, never local file writes. Both Windows
+# PowerShell and pwsh may wrap an interrupted read in several exceptions.
+function Resolve-ReleaseIOFailure {
+    param([Exception]$Failure)
+    $interrupted = $false
+    $web = $null
+    for ($cause = $Failure; $cause; $cause = $cause.InnerException) {
+        if ($cause -is [Security.Authentication.AuthenticationException]) {
+            return [Net.WebException]::new("Release TLS authentication failed", [Net.WebExceptionStatus]::TrustFailure)
+        }
+        if ($cause -is [Net.WebException]) {
+            if ($cause.Status -in @("TrustFailure","SecureChannelFailure")) { return $cause }
+            if (!$web) { $web = $cause }
+        }
+        if ($cause -is [IO.IOException] -or $cause -is [Net.Sockets.SocketException]) {
+            $interrupted = $true
+        }
     }
+    if ($web -and $web.Status -ne [Net.WebExceptionStatus]::UnknownError) { return $web }
+    if ($interrupted) {
+        return [Net.WebException]::new("Interrupted network read", [Net.WebExceptionStatus]::ReceiveFailure)
+    }
+    return $Failure
 }
 
 function Invoke-ReleaseTransfer {
@@ -1397,11 +1417,12 @@ function Invoke-ReleaseTransfer {
             try {
                 $resp = Wait-ReleaseIO ($req.GetResponseAsync()) $req $transfer
             }
-            catch [System.Net.WebException] {
-                if ($null -eq $_.Exception.Response) {
-                    throw
+            catch {
+                $errorResponse = Resolve-ReleaseIOFailure $_.Exception
+                if ($errorResponse -isnot [Net.WebException] -or $null -eq $errorResponse.Response) {
+                    throw $errorResponse
                 }
-                $resp = [System.Net.HttpWebResponse]$_.Exception.Response
+                $resp = [System.Net.HttpWebResponse]$errorResponse.Response
             }
             $status = [int]$resp.StatusCode
             if ($status -in @(301, 302, 303, 307, 308)) {
@@ -1440,8 +1461,8 @@ function Invoke-ReleaseTransfer {
                     while ($true) {
                         try {
                             $n = Wait-ReleaseIO ($respStream.ReadAsync($buf, 0, $buf.Length)) $req $transfer
-                        } catch [IO.IOException] {
-                            throw [Net.WebException]::new("Incomplete response", [Net.WebExceptionStatus]::ReceiveFailure)
+                        } catch {
+                            throw (Resolve-ReleaseIOFailure $_.Exception)
                         }
                         if ($n -le 0) { break }
                         $transfer.Deadline = [Math]::Min($limitMs, $sw.ElapsedMilliseconds + $idleMs)
