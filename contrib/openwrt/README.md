@@ -20,7 +20,7 @@ On a trusted computer, verify the [release](https://github.com/bubbleofmoon/rdp-
 
 ```sh
 repo=bubbleofmoon/rdp-broker
-tag=v0.7.1
+tag=v0.7.2
 bundle=rdp-broker-openwrt-24.10-x86_64-ipk.tar.gz
 gh release download "$tag" -R "$repo" -p "$bundle" -p SHA256SUMS.txt -p SHA256SUMS.txt.sigstore.json
 gh attestation verify SHA256SUMS.txt --bundle SHA256SUMS.txt.sigstore.json --repo "$repo" \
@@ -66,10 +66,10 @@ The listener is bound to IPv4 loopback on the router. It has no separate local a
 Use a **dedicated** official OpenWrt SDK for each x86/64 firmware line. The build writes its own staging recipe, changes the SDK package selections and uses its signing identity. Use a clean output directory. The host needs the Go version in the module, the normal SDK prerequisites and a private build location. Keep the SDK's private signing material off the router.
 
 ```sh
-BROKER_VERSION=0.7.1 BROKER_RELEASE=1 sh scripts/build_openwrt.sh "$SDK" "$OUTPUT"
+sh scripts/build_openwrt.sh "$SDK" "$OUTPUT"
 ```
 
-The package version follows the release tag. Increment the numeric package revision when rebuilding the same version for upgrades. The package manager owns updates for the router client. Run `sh scripts/check_openwrt.sh` on Linux for offline checks. The release workflow runs `sh scripts/release_openwrt.sh v0.7.1 dist` with the selected tag. This downloads the two pinned SDKs, checks each digest, builds and checks both package sets and confirms the core binary is identical across them. Locally built APKs use a new build key and differ from the attested release archives.
+The build uses the package version in the OpenWrt Makefile. Set `BROKER_VERSION` to override it and increment `BROKER_RELEASE` when rebuilding the same version for upgrades. The package manager owns updates for the router client. Run `sh scripts/check_openwrt.sh` on Linux for offline checks. The release workflow checks the selected tag against the package version and runs `sh scripts/release_openwrt.sh "$tag" dist`. This downloads the two pinned SDKs, checks each digest, builds and checks both package sets and confirms the core binary is identical across them. Locally built APKs use a new build key and differ from the attested release archives.
 
 ## Offline validation
 

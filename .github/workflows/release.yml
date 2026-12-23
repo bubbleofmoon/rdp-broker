@@ -48,7 +48,7 @@ jobs:
         run: go test -count=1 ./...
       - name: Test router installer and release inventory
         run: |
-          sh scripts/check_openwrt.sh
+          sh scripts/check_openwrt.sh "$GITHUB_REF_NAME"
           go run ./scripts/check_installers.go -self-test -install-dir contrib/install -release-workflow .github/workflows/release.yml
       - name: Build OpenWrt IPK and APK archives with pinned SDKs
         run: |
