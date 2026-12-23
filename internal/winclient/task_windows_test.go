@@ -70,7 +70,7 @@ func (s *scheduler) Run(ctx context.Context, name string, args ...string) autost
 }
 
 func TestRecoverLoginClient(t *testing.T) {
-	for _, scenario := range []string{"running", "switch-link", "stopped", "disabled", "disabled-foreign", "different-executable", "different-generation", "stop-rejected", "open-stopped", "not-ready"} {
+	for _, scenario := range []string{"running", "switch-link", "external-link", "stopped", "disabled", "disabled-foreign", "unreadable", "different-executable", "different-generation", "stop-rejected", "open-stopped", "not-ready"} {
 		t.Run(scenario, func(t *testing.T) {
 			root := testutil.ExecutableDir(t)
 			t.Setenv("APPDATA", root)
@@ -92,9 +92,23 @@ func TestRecoverLoginClient(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			_, err = mgr.Enable(t.Context(), autostart.Config{SOCKSAddr: listen, PoolSize: 12, StreamIdle: "2h", AllowSave: true, CanonicalLink: "rdpbroker://local-only-fixture@127.0.0.1:1?pin=" + strings.Repeat("a", 64)})
+			cfg := autostart.Config{SOCKSAddr: listen, PoolSize: 12, StreamIdle: "2h", AllowSave: true, CanonicalLink: "rdpbroker://local-only-fixture@127.0.0.1:1?pin=" + strings.Repeat("a", 64)}
+			if scenario == "external-link" {
+				cfg.LinkFilePath, err = mgr.SaveLinkFile(filepath.Join(root, "custom link.txt"), cfg.CanonicalLink)
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			_, err = mgr.Enable(t.Context(), cfg)
 			if err != nil {
 				t.Fatal(err)
+			}
+			if scenario == "unreadable" {
+				sch.xml = []byte("malformed")
+				if err := winclient.SwitchLink(t.Context(), mgr); err == nil || sch.runs != 0 {
+					t.Fatal("unreadable task treated as absent")
+				}
+				return
 			}
 			if scenario == "not-ready" {
 				local.Close()
@@ -203,6 +217,17 @@ func TestRecoverLoginClient(t *testing.T) {
 			}
 			if active == nil {
 				t.Fatal("missing running login task")
+			}
+			if scenario == "external-link" {
+				before := string(sch.xml)
+				if err := winclient.SwitchLink(t.Context(), mgr); err == nil {
+					t.Fatal("switched a task that does not use client.link")
+				}
+				saved, err := os.ReadFile(cfg.LinkFilePath)
+				if err != nil || string(saved) != cfg.CanonicalLink+"\n" || string(sch.xml) != before || sch.runs != 0 || stopped.Load() != 0 {
+					t.Fatal("switch changed an externally configured task or its link")
+				}
+				return
 			}
 			if scenario == "stop-rejected" {
 				digest, err := active.PauseForInstall(t.Context())

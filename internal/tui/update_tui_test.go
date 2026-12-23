@@ -113,6 +113,11 @@ func runInitCmd(t *testing.T, model tea.Model, cmd tea.Cmd) tea.Model {
 }
 
 func TestStartupUpdateCheckClientAndServer(t *testing.T) {
+	// The init driver drains tick commands synchronously. These cases
+	// supply their own ticks and do not depend on the display refresh rate.
+	startupOptions := func(service *fakeUpdateService) Options {
+		return Options{Version: "v1.0.0", Updater: service, TickInterval: time.Millisecond}
+	}
 	t.Run("client_runs_at_most_once_routes_socks5_when_connected_and_shows_normalized_badge", func(t *testing.T) {
 		fu := &fakeUpdateService{
 			checkRes: updater.CheckResult{
@@ -126,10 +131,7 @@ func TestStartupUpdateCheckClientAndServer(t *testing.T) {
 			ServerAddr: "198.51.100.10:3389",
 			SOCKSAddr:  "127.0.0.1:1080",
 		})
-		m := NewModel(fc, Options{
-			Version: "v1.0.0",
-			Updater: fu,
-		})
+		m := NewModel(fc, startupOptions(fu))
 		// Call Init twice on copies + send tickMsg; Check must still execute at most once.
 		m = runInitCmd(t, m, m.Init()).(Model)
 		m = runInitCmd(t, m, m.Init()).(Model)
@@ -154,7 +156,7 @@ func TestStartupUpdateCheckClientAndServer(t *testing.T) {
 	t.Run("disconnected_client_waits_for_a_local_connection", func(t *testing.T) {
 		fu := &fakeUpdateService{}
 		fc := newFakeClient(client.ClientStatusSnapshot{State: client.StateDisconnected, SOCKSAddr: "127.0.0.1:1080"})
-		m := NewModel(fc, Options{Version: "v1.0.0", Updater: fu})
+		m := NewModel(fc, startupOptions(fu))
 		m = runInitCmd(t, m, m.Init()).(Model)
 		next, cmd := m.Update(setupKey("u"))
 		if cmd != nil || fu.checkCount() != 0 || !strings.Contains(next.View(), "retry") {
@@ -175,10 +177,7 @@ func TestStartupUpdateCheckClientAndServer(t *testing.T) {
 			ServerAddr: "198.51.100.10:3389",
 			SOCKSAddr:  "127.0.0.1:1080",
 		})
-		m := NewModel(fc, Options{
-			Version: "v1.0.0",
-			Updater: fu,
-		})
+		m := NewModel(fc, startupOptions(fu))
 		m = runInitCmd(t, m, m.Init()).(Model)
 		if fu.checkCount() != 0 {
 			t.Fatalf("expected startup Check to defer while StateConnecting, got %d calls", fu.checkCount())
@@ -205,7 +204,7 @@ func TestStartupUpdateCheckClientAndServer(t *testing.T) {
 	t.Run("slow_client_never_falls_back_to_direct", func(t *testing.T) {
 		fu := &fakeUpdateService{}
 		fc := newFakeClient(client.ClientStatusSnapshot{State: client.StateConnecting, SOCKSAddr: "127.0.0.1:1080"})
-		m := NewModel(fc, Options{Version: "v1.0.0", Updater: fu})
+		m := NewModel(fc, startupOptions(fu))
 		m = runInitCmd(t, m, m.Init()).(Model)
 		next, cmd := m.Update(tickMsg(time.Now().Add(time.Minute)))
 		m = runInitCmd(t, next.(Model), cmd).(Model)
@@ -235,10 +234,7 @@ func TestStartupUpdateCheckClientAndServer(t *testing.T) {
 			PublicHost: "vpn.example.test",
 			LogLevel:   "info",
 		}, "secret")
-		m := NewServerModel(fb, Options{
-			Version: "v1.0.0",
-			Updater: fu,
-		})
+		m := NewServerModel(fb, startupOptions(fu))
 		m = runInitCmd(t, m, m.Init()).(ServerModel)
 		m = runInitCmd(t, m, m.Init()).(ServerModel)
 		next, _ := m.Update(tickMsg{})
@@ -271,6 +267,7 @@ func TestStartupUpdateCheckClientAndServer(t *testing.T) {
 				}
 				opts := tc.opts
 				opts.Updater = fu
+				opts.TickInterval = time.Millisecond
 
 				cm := NewModel(newFakeClient(client.ClientStatusSnapshot{State: client.StateConnected, SOCKSAddr: "127.0.0.1:1080"}), opts)
 				cm = runInitCmd(t, cm, cm.Init()).(Model)
@@ -292,10 +289,7 @@ func TestStartupUpdateCheckClientAndServer(t *testing.T) {
 		fu := &fakeUpdateService{
 			checkErr: errors.New("network unreachable"),
 		}
-		cm := NewModel(newFakeClient(client.ClientStatusSnapshot{State: client.StateConnected, SOCKSAddr: "127.0.0.1:1080"}), Options{
-			Version: "v1.0.0",
-			Updater: fu,
-		})
+		cm := NewModel(newFakeClient(client.ClientStatusSnapshot{State: client.StateConnected, SOCKSAddr: "127.0.0.1:1080"}), startupOptions(fu))
 		cm = runInitCmd(t, cm, cm.Init()).(Model)
 		if ft := footerToastLine(cm.View()); ft != "" {
 			t.Fatalf("client startup error should be silent, got toast=%q", ft)
@@ -304,10 +298,7 @@ func TestStartupUpdateCheckClientAndServer(t *testing.T) {
 			t.Fatal("startup check did not offer retry")
 		}
 
-		sm := NewServerModel(newFakeServerBackend(server.ServerStatusSnapshot{ListenAddr: ":3389"}, "secret"), Options{
-			Version: "v1.0.0",
-			Updater: fu,
-		})
+		sm := NewServerModel(newFakeServerBackend(server.ServerStatusSnapshot{ListenAddr: ":3389"}, "secret"), startupOptions(fu))
 		sm = runInitCmd(t, sm, sm.Init()).(ServerModel)
 		if ft := footerToastLine(sm.View()); ft != "" {
 			t.Fatalf("server startup error should be silent, got toast=%q", ft)
