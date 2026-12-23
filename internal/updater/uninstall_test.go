@@ -10,6 +10,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"testing"
 	"time"
 
@@ -196,6 +197,13 @@ func TestUninstallRemovesPrivateHistoryAndAbandonedLock(t *testing.T) {
 		t.Fatal("expected private test home")
 	}
 	path := filepath.Join(home.Dir, history.FileName)
+	if err := home.AddServer("backup", "rdpbroker://test-only@secondary.example:443?pin="+strings.Repeat("a", 64)); err != nil {
+		t.Fatal(err)
+	}
+	servers := filepath.Join(home.Dir, "servers.json")
+	if _, err := securefile.ReadOwnerOnlyFile(servers, 1<<20); err != nil {
+		t.Fatal(err)
+	}
 	rec := history.New(history.File(path), history.Foreground)
 	if _, err := rec.Manage(history.Enable); err != nil {
 		t.Fatal(err)
@@ -214,9 +222,9 @@ func TestUninstallRemovesPrivateHistoryAndAbandonedLock(t *testing.T) {
 	if err := runInstallerUninstall(t, root); err != nil {
 		t.Fatal(err)
 	}
-	for _, p := range []string{path, path + ".lock", home.Dir} {
+	for _, p := range []string{path, path + ".lock", servers, home.Dir} {
 		if _, err := os.Lstat(p); !errors.Is(err, os.ErrNotExist) {
-			t.Fatalf("history residue %q: %v", p, err)
+			t.Fatalf("personal data residue %q: %v", p, err)
 		}
 	}
 	if data, err := os.ReadFile(saved); err != nil || string(data) != "keep" {

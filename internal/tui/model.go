@@ -314,7 +314,10 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			menu := *m.menu
 			menu.finishServers(msg)
 			m.menu = &menu
-			m.settings.Options.CurrentServer = profile.CurrentServer(msg.items)
+			// A failed read says nothing about the running connection.
+			if msg.items != nil {
+				m.settings.Options.CurrentServer = profile.CurrentServer(msg.items)
+			}
 		}
 		return m, nil
 	case historyResult:

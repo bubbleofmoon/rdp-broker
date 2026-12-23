@@ -228,20 +228,24 @@ func (m *Manager) RemoveLoginAgent(ctx context.Context) error {
 	return err
 }
 
-func (b *launchdBackend) bootout(ctx context.Context, file string) error {
+type loadedAgent struct {
+	path, program, pid string
+}
+
+func (b *launchdBackend) loaded(ctx context.Context) (*loadedAgent, error) {
 	target := b.launchdDomainTarget()
 	res := b.cfg.runner.Run(ctx, "launchctl", "print", target)
 	// ESRCH and launchd's service-not-found code both mean that no job
 	// is loaded. Other failures must not be mistaken for a stopped job.
 	if res.ExitCode == 113 || res.ExitCode == 3 {
-		return nil
+		return nil, nil
 	}
 	if res.Err != nil || res.ExitCode != 0 {
-		return errors.New("could not inspect the loaded login agent")
+		return nil, errors.New("could not inspect the loaded login agent")
 	}
 	// A user may have loaded a different job with the same label, or
 	// replaced a plist on disk. Do not stop the job on the label alone.
-	var path, program string
+	var job loadedAgent
 	for line := range strings.SplitSeq(string(res.Output), "\n") {
 		key, value, ok := strings.Cut(strings.TrimSpace(line), " = ")
 		if !ok {
@@ -249,23 +253,35 @@ func (b *launchdBackend) bootout(ctx context.Context, file string) error {
 		}
 		switch key {
 		case "program":
-			if program == "" {
-				program = value
+			if job.program == "" {
+				job.program = value
 			}
 		case "path":
-			if path == "" {
-				path = value
+			if job.path == "" {
+				job.path = value
+			}
+		case "pid":
+			if job.pid == "" {
+				job.pid = value
 			}
 		}
+	}
+	return &job, nil
+}
+
+func (b *launchdBackend) bootout(ctx context.Context, file string) error {
+	job, err := b.loaded(ctx)
+	if err != nil || job == nil {
+		return err
 	}
 	exe, err := b.resolveExecutable()
 	if err != nil {
 		return err
 	}
-	if program != exe || path != file {
+	if job.program != exe || job.path != file {
 		return fmt.Errorf("%w: loaded login agent does not match this installation", ErrInvalidConfig)
 	}
-	if res := b.cfg.runner.Run(ctx, "launchctl", "bootout", target); res.Err != nil || res.ExitCode != 0 {
+	if res := b.cfg.runner.Run(ctx, "launchctl", "bootout", b.launchdDomainTarget()); res.Err != nil || res.ExitCode != 0 {
 		return formatCmdErr("launchctl bootout", res)
 	}
 	return nil

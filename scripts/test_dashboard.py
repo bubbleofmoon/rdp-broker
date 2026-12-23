@@ -66,8 +66,8 @@ class Dashboard:
         # not select a second action on the newly opened page.
         self.send(f"\x1b[<0;{col};{row}M\x1b[<0;{col};{row}m".encode())
 
-    def wait(self, marker):
-        until = time.monotonic() + 10
+    def wait(self, marker, timeout=10):
+        until = time.monotonic() + timeout
         while time.monotonic() < until:
             if marker in self.seen:
                 self.seen = self.seen.split(marker, 1)[1]
@@ -143,6 +143,28 @@ def roundtrip(port):
         exchange(*pair)
 
 
+@contextmanager
+def second_server():
+    other = root / "second"
+    other.mkdir(mode=0o700)
+    key = other / "server.psk"
+    key.write_text(secret + "-second")
+    key.chmod(0o600)
+    endpoint = address(free_port())
+    command = [binary, "server", "-listen", endpoint, "-psk-file", str(key)]
+    other_link = subprocess.check_output(command + ["-print-link", "127.0.0.1"], cwd=other, text=True).strip()
+    state_file = other / "test-state.json"
+    args = ["-tui=off", "-fallback=", "-allow-private", "-admin", "127.0.0.1:0", "-state-file", str(state_file)]
+    with subprocess.Popen(command + args, cwd=other, stderr=subprocess.DEVNULL) as backup:
+        try:
+            wait_for(state_file)
+            yield backup, endpoint, other_link
+        finally:
+            if backup.poll() is None:
+                backup.terminate()
+                backup.wait(timeout=10)
+
+
 def exercise_mac():
     # This intentionally uses real launchd only in a fresh hosted Mac.
     # Do not replace an existing plist, job or profile.
@@ -182,9 +204,39 @@ def exercise_mac():
             roundtrip(port)
         assert json.loads(runtime.read_bytes())["pid"] == pid, "q must only detach"
         roundtrip(port)
+        registration = plist.read_bytes()
+        with second_server() as (_, endpoint, other_link):
+            with Dashboard() as ui:
+                ui.wait(b"[c] servers")
+                ui.send(b"c")
+                ui.wait(b"[a] add")
+                ui.send(b"a")
+                ui.wait(b"Private link")
+                ui.send(b"\x1b[200~" + other_link.encode() + b"\x1b[201~")
+                ui.wait(b"hidden")
+                ui.send(b"\r")
+                ui.wait(b"Save server")
+                ui.send(b"y")
+                ui.wait(endpoint.encode())
+                ui.wait(b"[d] delete")
+                assert json.loads(runtime.read_bytes())["pid"] == pid
+                ui.send(b"\r")
+                ui.wait(b"Switch to")
+                ui.send(b"y")
+                # launchd may throttle a process that was just started.
+                ui.wait(b"ATTACH", timeout=30)
+                ui.wait(("server=" + endpoint).encode())
+                roundtrip(port)
+            assert plist.read_bytes() == registration
+            assert json.loads(runtime.read_bytes())["pid"] != pid
+            assert (config / "client.link").read_text().strip() == other_link
+            assert (config / "servers.json").stat().st_mode & 0o777 == 0o600
+            roundtrip(port)
+            print("PASS Mac terminal switch via launchd without re-registration")
         subprocess.run([binary, "uninstall", "--yes"], check=True, timeout=30)
         assert not runtime.exists() and not plist.exists() and not Path(binary).exists()
         assert not (config / "client.link").exists()
+        assert not (config / "servers.json").exists()
         assert ctl("print", job) in (3, 113)
         print("PASS Mac login opt-in, real launchd, attach, detach, data transfer and removal")
     finally:
@@ -274,78 +326,62 @@ def exercise():
 def exercise_saved_servers():
     # Exercise independent peers. Only stopping the selected server should
     # close the established connection to a controlled loopback origin.
-    other = root / "second"
-    other.mkdir(mode=0o700)
-    key = other / "server.psk"
-    key.write_text(secret + "-second")
-    key.chmod(0o600)
-    second_addr = address(free_port())
-    second = [binary, "server", "-listen", second_addr, "-psk-file", str(key)]
-    other_link = subprocess.check_output(second + ["-print-link", "127.0.0.1"], cwd=other, text=True).strip()
-    other_state = other / "test-state.json"
-    args = ["-tui=off", "-fallback=", "-allow-private", "-admin", "127.0.0.1:0", "-state-file"]
     saved_settings = (config / "settings.json").read_bytes()
     unit = config.parent / "systemd/user/rdp-broker-client.service"
     registration = unit.read_bytes()
 
-    with subprocess.Popen(second + args + [str(other_state)], cwd=other, stderr=subprocess.DEVNULL) as backup:
-        try:
-            wait_for(other_state)
-            with Dashboard() as ui:
-                ui.wait(b"[c] servers")
-                roundtrip(next_port)
-                with connected_pair(next_port) as pair:
-                    ui.send(b"c")
-                    ui.wait(b"[a] add")
-                    ui.send(b"a")
-                    ui.wait(b"Private link")
-                    ui.send(b"\x1b[200~" + other_link.encode() + b"\x1b[201~")
-                    ui.wait(b"hidden")
-                    ui.send(b"\tOffice\r")
-                    ui.wait(b"Save server")
-                    ui.send(b"y")
-                    ui.wait(b"Office")
-                    ui.wait(b"[d] delete")
-                    assert (config / "client.link").read_text().strip() == link
-                    assert (config / "servers.json").stat().st_mode & 0o777 == 0o600
-                    exchange(*pair)
-                    ui.send(b"\r")
-                    ui.wait(b"Switch to")
-                    ui.send(b"\r")
-                    ui.wait(b"[d] delete")
-                    exchange(*pair)
-                ui.send(b"\x1b")
-                ui.wait(b"[c] servers")
-                ui.send(b"x")
-                ui.wait(b"PRIVACY ON")
+    with second_server() as (backup, second_addr, other_link):
+        with Dashboard() as ui:
+            ui.wait(b"[c] servers")
+            roundtrip(next_port)
+            with connected_pair(next_port) as pair:
                 ui.send(b"c")
-                ui.wait(b"[d] delete")
-                ui.send(b"\x1b[B\r")
-                ui.wait(b"Switch to")
+                ui.wait(b"[a] add")
+                ui.send(b"a")
+                ui.wait(b"Private link")
+                ui.send(b"\x1b[200~" + other_link.encode() + b"\x1b[201~")
+                ui.wait(b"hidden")
+                ui.send(b"\tOffice\r")
+                ui.wait(b"Save server")
                 ui.send(b"y")
-                ui.wait(b"\x1b[?1006l")
-                ui.wait(b"\x1b[?1006h")
-                ui.wait(b"PRIVACY ON")
-                ui.wait(b"[c] servers")
-                ui.send(b"x")
-                ui.wait(("server=" + second_addr).encode())
-                roundtrip(next_port)
-            assert (config / "client.link").read_text().strip() == other_link
-            assert (config / "settings.json").read_bytes() == saved_settings
-            assert unit.read_bytes() == registration
-            with Dashboard() as ui:
-                ui.wait(("server=" + second_addr).encode())
                 ui.wait(b"Office")
-                ui.wait(b"[c] servers")
-                with connected_pair(next_port) as (local, peer):
-                    exchange(local, peer)
-                    backup.terminate()
-                    backup.wait(timeout=10)
-                    assert peer.recv(1) == b"", "the stream did not go through the second server"
-        finally:
-            if backup.poll() is None:
+                ui.wait(b"[d] delete")
+                assert (config / "client.link").read_text().strip() == link
+                assert (config / "servers.json").stat().st_mode & 0o777 == 0o600
+                exchange(*pair)
+                ui.send(b"\r")
+                ui.wait(b"Switch to")
+                ui.send(b"\r")
+                ui.wait(b"[d] delete")
+                exchange(*pair)
+            ui.send(b"\x1b")
+            ui.wait(b"[c] servers")
+            ui.send(b"x")
+            ui.wait(b"PRIVACY ON")
+            ui.send(b"c")
+            ui.wait(b"[d] delete")
+            ui.send(b"\x1b[B\r")
+            ui.wait(b"Switch to")
+            ui.send(b"y")
+            ui.wait(b"\x1b[?1006l")
+            ui.wait(b"\x1b[?1006h")
+            ui.wait(b"PRIVACY ON")
+            ui.wait(b"[c] servers")
+            ui.send(b"x")
+            ui.wait(("server=" + second_addr).encode())
+            roundtrip(next_port)
+        assert (config / "client.link").read_text().strip() == other_link
+        assert (config / "settings.json").read_bytes() == saved_settings
+        assert unit.read_bytes() == registration
+        with Dashboard() as ui:
+            ui.wait(("server=" + second_addr).encode())
+            ui.wait(b"Office")
+            ui.wait(b"[c] servers")
+            with connected_pair(next_port) as (local, peer):
+                exchange(local, peer)
                 backup.terminate()
                 backup.wait(timeout=10)
+                assert peer.recv(1) == b"", "the stream did not go through the second server"
     # The saved server is now unavailable. Switching back must still work.
     exercise_attached_switch(address(server_port))
     assert (config / "client.link").read_text().strip() == link

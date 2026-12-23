@@ -2,6 +2,7 @@ package tui
 
 import (
 	"fmt"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -166,6 +167,25 @@ func TestLiveClientCanReturnToDifferentSavedDefault(t *testing.T) {
 	servers, err := session.Options.Servers.Servers()
 	if err != nil || len(servers) != 2 || profile.CurrentServer(servers).Address != "first.example:3389" {
 		t.Fatal("saved a temporary connection")
+	}
+}
+
+func TestUnreadableServerListKeepsLiveHeader(t *testing.T) {
+	m, session := pickerDashboard(t)
+	m = pickerInput(t, m, "c", "r", "Office", tea.KeyEnter, tea.KeyEsc)
+	if !strings.Contains(m.View(), "Office") {
+		t.Fatal("missing initial alias")
+	}
+	if err := os.WriteFile(filepath.Join(session.Options.Servers.Dir, "servers.json"), []byte("incomplete"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	m = pickerInput(t, m, "c")
+	if !strings.Contains(m.View(), "Cannot access saved servers") {
+		t.Fatal("unreadable list not reported")
+	}
+	m = pickerInput(t, m, tea.KeyEsc)
+	if !strings.Contains(m.View(), "Office") {
+		t.Fatal("failed list lookup lost the current server name")
 	}
 }
 

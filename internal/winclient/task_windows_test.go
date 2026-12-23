@@ -70,7 +70,7 @@ func (s *scheduler) Run(ctx context.Context, name string, args ...string) autost
 }
 
 func TestRecoverLoginClient(t *testing.T) {
-	for _, scenario := range []string{"running", "stopped", "disabled", "disabled-foreign", "different-executable", "different-generation", "stop-rejected", "open-stopped", "not-ready"} {
+	for _, scenario := range []string{"running", "switch-link", "stopped", "disabled", "disabled-foreign", "different-executable", "different-generation", "stop-rejected", "open-stopped", "not-ready"} {
 		t.Run(scenario, func(t *testing.T) {
 			root := testutil.ExecutableDir(t)
 			t.Setenv("APPDATA", root)
@@ -179,6 +179,12 @@ func TestRecoverLoginClient(t *testing.T) {
 					doc = strings.Replace(doc, "<UserId>", "<UserId>foreign-", 1)
 				}
 				sch.xml = []byte(doc)
+				if found, err := winclient.DashboardTask(t.Context(), mgr); found != nil || err != nil {
+					t.Fatalf("disabled or foreign task blocked the foreground client: %v", err)
+				}
+				if err := winclient.SwitchLink(t.Context(), mgr); err != nil {
+					t.Fatalf("foreground selection touched an inactive task: %v", err)
+				}
 			}
 			sch.running.Store(scenario != "stopped")
 			h := start()
@@ -187,6 +193,9 @@ func TestRecoverLoginClient(t *testing.T) {
 				t.Fatal(err)
 			}
 			if scenario == "stopped" || strings.HasPrefix(scenario, "disabled") || scenario == "different-executable" {
+				if err := winclient.SwitchLink(t.Context(), mgr); err == nil {
+					t.Fatal("an unrelated live daemon must still prevent a switch")
+				}
 				if active != nil || sch.runs != 0 || stopped.Load() != 0 {
 					t.Fatal("selected unmanaged process")
 				}
@@ -222,7 +231,12 @@ func TestRecoverLoginClient(t *testing.T) {
 				sch.running.Store(true)
 				start()
 			}
-			if err := active.Restart(); err != nil {
+			if scenario == "switch-link" {
+				err = winclient.SwitchLink(t.Context(), mgr)
+			} else {
+				err = active.Restart()
+			}
+			if err != nil {
 				t.Fatal(err)
 			}
 			if stopped.Load() != 1 || sch.runs != 1 || queries.Load() < 3 {

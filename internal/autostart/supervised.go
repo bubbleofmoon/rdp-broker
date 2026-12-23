@@ -53,15 +53,8 @@ func (m *Manager) SupervisesDefaultLink(ctx context.Context, pid int) bool {
 		if xml.Unmarshal(raw, &job) != nil || len(job.Args) < 4 || job.Args[0] != exe || job.Args[3] != link {
 			return false
 		}
-		result := b.cfg.runner.Run(ctx, "launchctl", "print", b.launchdDomainTarget())
-		if result.Err != nil || result.ExitCode != 0 {
-			return false
-		}
-		for line := range strings.SplitSeq(string(result.Output), "\n") {
-			if value, ok := strings.CutPrefix(strings.TrimSpace(line), "pid = "); ok {
-				return value == wantPID
-			}
-		}
+		loaded, err := b.loaded(ctx)
+		return err == nil && loaded != nil && loaded.pid == wantPID && loaded.program == exe && loaded.path == status.ConfigPath
 	}
 	return false
 }

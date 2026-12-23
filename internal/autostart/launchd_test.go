@@ -8,6 +8,7 @@ import (
 
 	"github.com/bubbleofmoon/rdp-broker/internal/autostart"
 	"github.com/bubbleofmoon/rdp-broker/internal/e2e/testutil"
+	"github.com/bubbleofmoon/rdp-broker/internal/securefile"
 )
 
 func TestLaunchAgentOwnershipAndSystemState(t *testing.T) {
@@ -93,6 +94,50 @@ func TestLaunchAgentOwnershipAndSystemState(t *testing.T) {
 	}
 	if err := first.RemoveLoginAgent(ctx); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestLaunchAgentSupervisesOnlyTheLoadedDefaultLink(t *testing.T) {
+	root := testutil.ExecutableDir(t)
+	exe := writeTestExecutable(t, filepath.Join(root, "rdp-broker"))
+	canonical, err := filepath.EvalSymlinks(exe)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var printed string
+	runner := &fakeRunner{handler: func(_ string, args []string) autostart.CommandResult {
+		if args[0] == "print" {
+			return autostart.CommandResult{Output: []byte(printed)}
+		}
+		return autostart.CommandResult{}
+	}}
+	m := autostart.New(autostart.Options{OS: "darwin", ExecPath: exe, HomeDir: filepath.Join(root, "user"), Runner: runner, UID: "501"})
+	cfg := autostart.Config{CanonicalLink: testSampleLink, AllowSave: true, SOCKSAddr: autostart.DefaultSOCKSAddr}
+	st, err := m.Enable(t.Context(), cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	job := "path = " + st.ConfigPath + "\nprogram = " + canonical + "\npid = 123\n"
+	printed = job
+	if !m.SupervisesDefaultLink(t.Context(), 123) || m.SupervisesDefaultLink(t.Context(), 456) {
+		t.Fatal("wrong process identity")
+	}
+	for _, other := range []string{"pid = 123\n", "path = elsewhere\n" + job, "program = elsewhere\n" + job} {
+		printed = other
+		if m.SupervisesDefaultLink(t.Context(), 123) {
+			t.Fatal("accepted a different loaded launch agent with the same PID")
+		}
+	}
+	printed = job
+	cfg.LinkFilePath = filepath.Join(root, "private.link")
+	if err := securefile.WriteOwnerOnlyFile(cfg.LinkFilePath, []byte(testSampleLink)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m.Enable(t.Context(), cfg); err != nil {
+		t.Fatal(err)
+	}
+	if m.SupervisesDefaultLink(t.Context(), 123) {
+		t.Fatal("a custom link does not reload client.link")
 	}
 }
 

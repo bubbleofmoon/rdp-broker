@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"path/filepath"
 	"strings"
 	"time"
 
@@ -131,26 +130,7 @@ func (d *desktop) switchWindowsServer(link string) error {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	mgr := autostart.New(autostart.Options{})
-	task, err := mgr.LoginTask(ctx)
-	if err != nil {
-		return err
-	}
-	if task != nil && !strings.EqualFold(filepath.Clean(task.LinkFile), filepath.Clean(d.store.LinkPath())) {
-		return errors.New("the login task uses an external link file, change its registration before switching")
-	}
-	live, err := liveState(d.clientState)
-	if err != nil || !live {
-		return err
-	}
-	running, err := winclient.Running(ctx, mgr)
-	if err != nil {
-		return err
-	}
-	if running == nil {
-		return errors.New("stop the separately managed client before switching servers")
-	}
-	return running.Restart()
+	return winclient.SwitchLink(ctx, autostart.New(autostart.Options{}))
 }
 
 func (d *desktop) saveWindowsClient(link string) error {
@@ -213,7 +193,7 @@ func (d *desktop) startLoginTask() (bool, error) {
 	ctx, cancel := cli.SignalContext(d.signals)
 	defer cancel()
 	lookup, stop := context.WithTimeout(ctx, 5*time.Second)
-	task, err := autostart.New(autostart.Options{}).LoginTask(lookup)
+	task, err := winclient.DashboardTask(lookup, autostart.New(autostart.Options{}))
 	stop()
 	if err != nil {
 		return false, fmt.Errorf("cannot open your login task: %w", err)
@@ -237,7 +217,7 @@ func (d *desktop) startLoginTask() (bool, error) {
 func (d *desktop) discoverLoginTask() error {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	task, err := autostart.New(autostart.Options{}).LoginTask(ctx)
+	task, err := winclient.DashboardTask(ctx, autostart.New(autostart.Options{}))
 	if err != nil {
 		return err
 	}

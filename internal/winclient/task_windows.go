@@ -38,6 +38,50 @@ func live() (adminapi.RuntimeState, error) {
 	return state, err
 }
 
+// DashboardTask is for interactive discovery only. An inactive, disabled
+// or foreign registration cannot authorize a launch or prevent foreground
+// use. Keep query errors distinct and retain strict validation for updates.
+func DashboardTask(ctx context.Context, mgr *autostart.Manager) (*autostart.LoginTask, error) {
+	task, err := mgr.LoginTask(ctx)
+	if errors.Is(err, autostart.ErrTaskDisabled) || errors.Is(err, autostart.ErrTaskMismatch) {
+		return nil, nil
+	}
+	return task, err
+}
+
+// SwitchLink restarts only a verified running task using the owner's
+// default client.link. It never starts an unrelated or stopped task.
+func SwitchLink(ctx context.Context, mgr *autostart.Manager) error {
+	state, err := live()
+	if err != nil {
+		return err
+	}
+	task, err := DashboardTask(ctx, mgr)
+	if err != nil {
+		return err
+	}
+	if task != nil {
+		path, err := mgr.DefaultLinkFilePath()
+		if err != nil {
+			return err
+		}
+		if !strings.EqualFold(filepath.Clean(task.LinkFile), filepath.Clean(path)) {
+			return errors.New("the login task uses an external link file, change its registration before switching")
+		}
+	}
+	if state.PID == 0 {
+		return nil
+	}
+	running, err := Running(ctx, mgr)
+	if err != nil {
+		return err
+	}
+	if task == nil || running == nil || running.state != state || running.task.Fingerprint != task.Fingerprint {
+		return errors.New("stop the separately managed client before switching servers")
+	}
+	return running.Restart()
+}
+
 func matches(task *autostart.LoginTask, st adminapi.RuntimeState) bool {
 	return task != nil && st.PID > 0 && st.Token != "" && st.AdminScheme == "https" && st.ClientIdentity != "" && st.CertPin != "" &&
 		adminapi.ValidateLoopbackAdminConfig(st.AdminAddr) == nil && st.ExecID == adminapi.ExecutableID(task.Application) &&
@@ -174,7 +218,7 @@ func (r *RunningTask) pause(ctx context.Context) error {
 	}
 }
 
-// Restart is called only after a confirmed, successful in-app binary swap.
+// Restart follows a confirmed binary update or saved-server change.
 func (r *RunningTask) Restart() error {
 	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
 	defer cancel()
@@ -183,7 +227,7 @@ func (r *RunningTask) Restart() error {
 		return err
 	}
 	if current == nil || current.state != r.state || current.task.Fingerprint != r.task.Fingerprint {
-		return errors.New("the login task changed during the update, check the dashboard")
+		return errors.New("the login task changed, check the dashboard")
 	}
 	if err := r.pause(ctx); err != nil {
 		return err
