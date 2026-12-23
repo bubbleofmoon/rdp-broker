@@ -1,0 +1,38 @@
+name: Mac client
+on:
+  push:
+    branches: [codex/mac-client]
+  pull_request:
+    paths:
+      - mobile/**
+      - contrib/install/install-client.sh
+      - internal/autostart/**
+      - internal/updater/**
+      - scripts/*mac*
+      - .github/workflows/mac.yml
+
+permissions:
+  contents: read
+
+jobs:
+  terminal:
+    concurrency: mac-terminal-${{ github.ref }}
+    runs-on: macos-15
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache-dependency-path: go.sum
+      - name: Verify both Mac architectures, new shells and clean uninstall
+        run: bash scripts/test_mac_terminal.sh
+      - name: Check release evidence, CLI, startup and updates on Darwin
+        run: go test -count=1 ./cmd/rdp-broker ./internal/securefile ./internal/releaseverify ./internal/autostart ./internal/updater
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: mac-terminal-development
+          path: bin/mac/rdp-broker-terminal-mac.zip
+          if-no-files-found: error

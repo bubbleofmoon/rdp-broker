@@ -52,7 +52,7 @@ func run(args []string, signals <-chan os.Signal) (int, error) {
 			return 0, nil
 		}
 	}
-	// The Windows installer only needs a read-only signature check. Its
+	// The Mac and Windows installers need a read-only signature check. Their
 	// pinned verifier must not touch the installation or any user state.
 	if len(args) == 0 || args[0] != "-verify-release" {
 		updater.CleanupOldBinary("")

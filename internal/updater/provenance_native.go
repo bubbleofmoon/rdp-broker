@@ -1,3 +1,5 @@
+//go:build windows || darwin
+
 package updater
 
 import (
@@ -10,8 +12,8 @@ func (u *Updater) verifyManifest(ctx context.Context, parent, tag, socksAddr str
 	if u.opts.Role != RoleBroker {
 		return u.verifyWithCLI(ctx, parent, tag, socksAddr, manifest, bundle)
 	}
-	// All published Windows dashboards, CLI updates and services update
-	// the unified executable. Never retry a failed verification via PATH.
+	// Unified Windows and Mac installations verify offline. Never retry a
+	// failed verification via PATH.
 	if err := ctx.Err(); err != nil {
 		return err
 	}

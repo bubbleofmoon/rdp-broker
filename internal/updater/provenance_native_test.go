@@ -1,3 +1,5 @@
+//go:build windows || darwin
+
 package updater
 
 import (
@@ -7,6 +9,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sync/atomic"
 	"testing"
 
@@ -16,9 +19,14 @@ import (
 // Reproduce a desktop launched after the system GitHub CLI disappeared.
 // Use an actual signed release and stop at a deliberately mismatched asset,
 // so no fixture can bypass verification or execute downloaded bytes.
-func TestWindowsBrokerUpdateWithoutGitHubCLI(t *testing.T) {
+func TestBrokerUpdateWithoutGitHubCLI(t *testing.T) {
 	dir := testutil.ExecutableDir(t)
-	old := compileTestVersionBinary(t, filepath.Join(dir, "source.exe"), "rdp-broker v0.6.1 (commit test, built 2026-12-19)", 0)
+	suffix := ""
+	if runtime.GOOS == "windows" {
+		suffix = ".exe"
+	}
+	asset := "rdp-broker-" + runtime.GOOS + "-amd64" + suffix
+	old := compileTestVersionBinary(t, filepath.Join(dir, "source"+suffix), "rdp-broker v0.6.1 (commit test, built 2026-12-19)", 0)
 	read := func(name string) []byte {
 		b, err := os.ReadFile(filepath.Join("..", "releaseverify", "testdata", "v0.6.2", name))
 		if err != nil {
@@ -30,7 +38,7 @@ func TestWindowsBrokerUpdateWithoutGitHubCLI(t *testing.T) {
 	t.Setenv("PATH", t.TempDir())
 	for _, scenario := range []string{"signed", "changed", "missing", "invalid", "wrong-tag", "wrong-repository"} {
 		t.Run(scenario, func(t *testing.T) {
-			target := filepath.Join(testutil.ExecutableDir(t), "rdp-broker.exe")
+			target := filepath.Join(testutil.ExecutableDir(t), "rdp-broker"+suffix)
 			writeTestTargetBinary(t, target, old)
 			var downloads, proofs atomic.Int32
 			tag := "v0.6.2"
@@ -56,7 +64,7 @@ func TestWindowsBrokerUpdateWithoutGitHubCLI(t *testing.T) {
 					default:
 						_, _ = w.Write(bundle)
 					}
-				case "rdp-broker-windows-amd64.exe":
+				case asset:
 					downloads.Add(1)
 					_, _ = w.Write([]byte("not the signed executable"))
 				default:

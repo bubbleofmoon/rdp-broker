@@ -4,6 +4,10 @@ set -eu
 REPO="bubbleofmoon/rdp-broker"
 VERSION="latest"
 BOOTSTRAP_GH=""
+MAC_REPOSITORY='@@DARWIN_REPOSITORY@@'
+MAC_TAG='@@DARWIN_TAG@@'
+MAC_ARM64='@@DARWIN_ARM64@@'
+MAC_AMD64='@@DARWIN_AMD64@@'
 INSTALL_DIR=""
 LINK_FILE=""
 EXPLICIT_LINK_FILE=0
@@ -519,7 +523,7 @@ bootstrap_verifier() {
       return
     fi
   fi
-  [ "${GOOS:-linux}" = linux ] || die "install GitHub CLI with attestation support on macOS"
+  [ "${GOOS:-linux}" = linux ] || die "unsupported verifier platform"
   case "${GOARCH:-${ARCH:-}}" in
     amd64) verifier_arch=amd64; verifier_hash=09e70fd99387e52be0194131aafbac111d3404970ccc0a936f77654bba5f691e ;;
     arm64) verifier_arch=arm64; verifier_hash=46bb1b078dc84ce817b6a14dc1eeb3e1d7c7e6c16f61a84b73ed8a2f4466df02 ;;
@@ -565,6 +569,39 @@ remove_verifier() {
     rmdir "$tools_dir" 2>/dev/null || :
   fi
   rm -f "$marker"
+}
+
+# Trust the release installer first. Never execute a candidate based on
+# its own manifest alone. For an explicit different version, authenticate
+# its manifest with the pinned version before downloading that candidate.
+fetch_mac_release() {
+  mac_output="$1"
+  [ "$REPO" = "$MAC_REPOSITORY" ] || die "use the published installer for this repository or --binary with a verified file"
+  validate_release_tag "$MAC_TAG"
+  case "$GOARCH" in
+    arm64) mac_pin="$MAC_ARM64" ;;
+    amd64) mac_pin="$MAC_AMD64" ;;
+    *) die "unsupported Mac architecture" ;;
+  esac
+  case "$mac_pin" in *[!a-f0-9]*|'') die "missing Mac installer pin" ;; esac
+  [ "${#mac_pin}" = 64 ] || die "invalid Mac installer pin"
+  mac_verifier="$TMP_DIR/mac-verifier"
+  fetch_url "https://github.com/$MAC_REPOSITORY/releases/download/$MAC_TAG/$ASSET" "$mac_verifier" 134217728 300
+  [ "$(sha256_file "$mac_verifier")" = "$mac_pin" ] || die "Mac bootstrap digest mismatch"
+  chmod 0700 "$mac_verifier"
+  fetch_url "$BASE_URL/SHA256SUMS.txt" "$TMP_DIR/SHA256SUMS.txt" 1048576 60
+  fetch_url "$BASE_URL/SHA256SUMS.txt.sigstore.json" "$TMP_DIR/SHA256SUMS.txt.sigstore.json" 1048576 60
+  (
+    unset RDP_BROKER_LINK RDP_BROKER_PSK RDP_BROKER_ADMIN_TOKEN
+    cd -P "$TMP_DIR" || exit 1
+    "$mac_verifier" -verify-release "$REPO" "$TAG" </dev/null
+  ) || die "Mac release verification failed for $TAG"
+  if [ "$TAG" = "$MAC_TAG" ]; then
+    mv "$mac_verifier" "$mac_output"
+  else
+    fetch_url "$BASE_URL/$ASSET" "$mac_output" 134217728 300
+  fi
+  verify_checksum "$TMP_DIR/SHA256SUMS.txt" "$ASSET" "$mac_output"
 }
 
 fetch_verified_release() {
@@ -634,6 +671,10 @@ detect_platform() {
     arm64|aarch64) GOARCH="arm64" ;;
     *) die "unsupported architecture: $raw_arch (supported: amd64, arm64)" ;;
   esac
+  if [ "$GOOS" = darwin ] && [ "$GOARCH" = amd64 ] &&
+      [ "$(sysctl -in sysctl.proc_translated 2>/dev/null || :)" = 1 ]; then
+    GOARCH=arm64
+  fi
 }
 
 default_install_dir() {
@@ -641,7 +682,10 @@ default_install_dir() {
     printf /usr/local/bin
     return
   fi
-  if [ "$GOOS" = "darwin" ]; then
+  # Reuse a previous marked installation, but keep new Macs per-user.
+  if [ "$GOOS" = "darwin" ] && [ -f /usr/local/bin/.rdp-broker.install ] &&
+      [ ! -L /usr/local/bin/.rdp-broker.install ] &&
+      [ "$(cat /usr/local/bin/.rdp-broker.install)" = rdp-broker-v1 ]; then
     if check_unix_dir_safety / 0 0 &&
       check_unix_dir_safety /usr 0 0 &&
       check_unix_dir_safety /usr/local 0 0 &&
@@ -1067,7 +1111,17 @@ add_shell_path() {
   select_shell_path || return 0
   case "${SHELL:-}" in
     */zsh) rc="$HOME/.zshrc" ;;
-    */bash) rc="$HOME/.bashrc" ;;
+    */bash)
+      rc="$HOME/.bashrc"
+      if [ "$GOOS" = darwin ]; then
+        # Terminal opens a login shell. Use the first existing login file
+        # so creating .bash_profile cannot mask the user's .profile.
+        rc="$HOME/.bash_profile"
+        for login in "$rc" "$HOME/.bash_login" "$HOME/.profile"; do
+          if [ -e "$login" ] || [ -L "$login" ]; then rc="$login"; break; fi
+        done
+      fi
+      ;;
     *) rc="$HOME/.profile" ;;
   esac
   check_safe_unix_dir "$HOME" 1 0
@@ -1082,7 +1136,9 @@ add_shell_path() {
 remove_shell_path() {
   select_shell_path || return 0
   check_safe_unix_dir "$HOME" 1 0
-  for rc in "$HOME/.bashrc" "$HOME/.zshrc" "$HOME/.profile"; do
+  set -- "$HOME/.bashrc" "$HOME/.zshrc" "$HOME/.profile"
+  if [ "$GOOS" = darwin ]; then set -- "$@" "$HOME/.bash_profile" "$HOME/.bash_login"; fi
+  for rc do
     [ ! -L "$rc" ] && [ -f "$rc" ] && [ -w "$rc" ] || continue
     grep -Fqx "$path_entry" "$rc" || continue
     tmp_rc="$(umask 077 && mktemp "$HOME/.rdp-broker-path.XXXXXX")"
@@ -1207,6 +1263,9 @@ if [ -n "$LOCAL_BIN" ]; then
   cp "$LOCAL_BIN" "$TMP_DIR/rdp-broker"
 else
   TAG="$VERSION"
+  if [ "$GOOS" = darwin ] && [ "$TAG" = latest ]; then
+    TAG="$MAC_TAG"
+  fi
   if [ "$TAG" = "latest" ]; then
     log "Resolving latest release from github.com/$REPO..."
     TAG="$(resolve_latest_tag)"
@@ -1215,14 +1274,15 @@ else
   ASSET="rdp-broker-${GOOS}-${GOARCH}"
   BASE_URL="https://github.com/$REPO/releases/download/$TAG"
   log "Downloading $ASSET ($TAG)..."
-  bootstrap_verifier
-  fetch_verified_release "$TMP_DIR/rdp-broker"
+  if [ "$GOOS" = darwin ]; then
+    fetch_mac_release "$TMP_DIR/rdp-broker"
+  else
+    bootstrap_verifier
+    fetch_verified_release "$TMP_DIR/rdp-broker"
+  fi
 fi
 
 chmod 0755 "$TMP_DIR/rdp-broker"
-if [ "$GOOS" = "darwin" ] && has_cmd xattr; then
-  xattr -d com.apple.quarantine "$TMP_DIR/rdp-broker" >/dev/null 2>&1 || true
-fi
 ver_out="$("$TMP_DIR/rdp-broker" -version)"
 ver_cleaned="$(printf '%s' "$ver_out" | tr -d '\r\n')"
 [ "$ver_cleaned" = "$ver_out" ] || die "unexpected multi-line -version output"
