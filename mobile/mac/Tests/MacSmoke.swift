@@ -111,7 +111,8 @@ enum MacSmoke {
               !candidate.matchesPackage(Data(package.replacingOccurrences(of: ".mac.pkg", with: ".other.pkg").utf8)),
               !candidate.matchesPackage(Data(package.replacingOccurrences(of: "1.10.0", with: "1.9.0").utf8))
         else { exit(41) }
-        for bad in [try manifest("v1.11.0/other", digest: sha), try manifest("v1.11.0", digest: "invalid"),
+        for bad in [Data("{".utf8), Data(#"{"message":"unavailable"}"#.utf8),
+                    try manifest("v1.11.0/other", digest: sha), try manifest("v1.11.0", digest: "invalid"),
                     try manifest("v1.11.0", size: 1 << 28, digest: sha)] {
             do {
                 _ = try InstallerUpdate.parse(bad, installed: "1.0.0")

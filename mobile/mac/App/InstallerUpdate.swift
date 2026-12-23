@@ -19,7 +19,7 @@ struct InstallerUpdate: Identifiable, Sendable {
     }
 
     static func parse(_ data: Data, installed: String) throws -> Self? {
-        let release = try JSONDecoder().decode(Release.self, from: data)
+        guard let release = try? JSONDecoder().decode(Release.self, from: data) else { throw MacIssue.update }
         let tag = release.tag_name
         guard !release.draft, !release.prerelease, tag.utf8.count <= 40,
               tag.wholeMatch(of: #/v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)/#) != nil else {
