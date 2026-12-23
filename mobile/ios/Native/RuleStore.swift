@@ -22,19 +22,28 @@ struct RuleHit: Decodable {
 
 final class RuleStore: @unchecked Sendable {
     private let engine: BridgeRules
+    #if os(macOS)
+    static var macFolder: URL? {
+        FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first?
+            .appendingPathComponent(Identity.base, isDirectory: true)
+    }
+    #endif
     init() throws {
         let files = FileManager.default
-        #if targetEnvironment(simulator)
+        #if os(macOS)
+        let parent = Self.macFolder
+        #elseif targetEnvironment(simulator)
         let parent = files.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
         #else
         let parent = files.containerURL(forSecurityApplicationGroupIdentifier: Identity.group)
         #endif
         guard let parent else { throw ProfileIssue.access }
         var dir = parent.appendingPathComponent("RuleStorage", isDirectory: true)
-        try files.createDirectory(at: dir, withIntermediateDirectories: true, attributes: [
-            .protectionKey: FileProtectionType.completeUntilFirstUserAuthentication,
-            .posixPermissions: 0o700
-        ])
+        var permissions: [FileAttributeKey: Any] = [.posixPermissions: 0o700]
+        #if os(iOS)
+        permissions[.protectionKey] = FileProtectionType.completeUntilFirstUserAuthentication
+        #endif
+        try files.createDirectory(at: dir, withIntermediateDirectories: true, attributes: permissions)
         var flags = URLResourceValues()
         flags.isExcludedFromBackup = true
         try dir.setResourceValues(flags)

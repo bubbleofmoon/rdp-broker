@@ -15,28 +15,52 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     private var recovering = false
     private var retryDelay: Double = 1
     private var startCompletion: ((Error?) -> Void)?
+    #if os(macOS)
+    private var automatic = false
+    // Explicit stop invalidates the generation on the control queue.
+    private var paused: Bool { false }
+    #else
+    private var automatic: Bool { Identity.automatic }
+    private var paused: Bool { Identity.paused }
+    #endif
 
     override func startTunnel(options: [String: NSObject]? = nil, completionHandler: @escaping (Error?) -> Void) {
         control.async {
-            guard self.tunnel == nil, self.startCompletion == nil, Identity.saved, !Identity.paused else {
+            guard self.tunnel == nil, self.startCompletion == nil else {
+                completionHandler(ProfileIssue.busy)
+                return
+            }
+            #if os(macOS)
+            guard let request = try? TunnelStart.read(options) else {
                 completionHandler(ProfileIssue.missing)
                 return
             }
+            self.automatic = request.recover
+            #else
+            guard Identity.saved, !self.paused else {
+                completionHandler(ProfileIssue.missing)
+                return
+            }
+            #endif
             self.generation &+= 1
             let id = self.generation
             self.startCompletion = completionHandler
             Identity.refreshControls()
             self.work.async {
                 do {
+                    #if !os(macOS)
                     let storage = try RuleStore()
                     _ = storage.refresh()
                     let policy = try storage.snapshot()
-                    let raw = try ProfileKeychain.read()
+                    let request = TunnelStart(link: try ProfileKeychain.read(), routes: policy.routes ?? [],
+                                              revision: policy.routeID, recover: Identity.automatic)
+                    #endif
+                    let raw = request.link
                     guard let next = RBSession(raw), let endpoint = RBPreview(raw) else {
                         throw ProfileIssue.unavailable
                     }
                     self.control.async {
-                        guard self.generation == id, !Identity.paused else {
+                        guard self.generation == id, !self.paused else {
                             next.close()
                             if self.generation == id { self.fail(.busy) }
                             return
@@ -46,17 +70,17 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                             let ok = RBDial(next, false)
                             self.control.async {
                                 guard self.generation == id else { return }
-                                let result = ConnectionState.result(paused: Identity.paused, authenticated: ok,
+                                let result = ConnectionState.result(paused: self.paused, authenticated: ok,
                                                                     tcpOnly: next.state() == "tcp_only")
                                 switch result {
                                 case .paused:
-                                    Identity.shared.removeObject(forKey: "failure")
+                                    Identity.publishFromTunnel(nil, forKey: "failure")
                                     self.fail(.busy)
                                 case .unreachable, .updateServer:
-                                    Identity.shared.set(result == .updateServer ? "old" : "unreachable", forKey: "failure")
+                                    Identity.publishFromTunnel(result == .updateServer ? "old" : "unreachable", forKey: "failure")
                                     self.fail(.unavailable)
                                 case .ready:
-                                    self.configure(id, endpoint: endpoint, policy: policy, session: next)
+                                    self.configure(id, endpoint: endpoint, routes: request.routes, revision: request.revision, session: next)
                                 }
                             }
                         }
@@ -71,8 +95,8 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         }
     }
 
-    private func configure(_ id: UInt, endpoint: String, policy: RouteState, session: BridgeSession) {
-        guard let routes = policy.routes, !routes.isEmpty else { fail(.access); return }
+    private func configure(_ id: UInt, endpoint: String, routes: [String], revision: String, session: BridgeSession) {
+        guard !routes.isEmpty else { fail(.access); return }
         let server = URLComponents(string: "https://" + endpoint)?.host ?? "RDP Broker"
         let settings = NEPacketTunnelNetworkSettings(tunnelRemoteAddress: server)
         let v4 = NEIPv4Settings(addresses: ["198.18.0.10"], subnetMasks: ["255.255.255.255"])
@@ -80,9 +104,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         var ipv4: [NEIPv4Route] = []
         var ipv6: [NEIPv6Route] = []
         for route in routes {
-            let parts = route.split(separator: "/")
-            guard parts.count == 2, let count = Int(parts[1]) else { fail(.access); return }
-            let host = String(parts[0])
+            guard let (host, count) = TunnelStart.prefix(route) else { fail(.access); return }
             if host.contains(":"), (0...128).contains(count) {
                 ipv6.append(NEIPv6Route(destinationAddress: host, networkPrefixLength: NSNumber(value: count)))
             } else if !host.contains(":"), (0...32).contains(count) {
@@ -102,9 +124,9 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         setTunnelNetworkSettings(settings) { error in
             self.control.async {
                 guard id == self.generation else { return }
-                guard error == nil, !Identity.paused else { self.fail(.permissions); return }
-                Identity.shared.removeObject(forKey: "failure")
-                Identity.shared.set(policy.routeID, forKey: "activeRevision")
+                guard error == nil, !self.paused else { self.fail(.permissions); return }
+                Identity.publishFromTunnel(nil, forKey: "failure")
+                Identity.publishFromTunnel(revision, forKey: "activeRevision")
                 self.readPackets(id, session: session)
                 self.writePackets(id, session: session)
                 self.monitorPath(id)
@@ -155,7 +177,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                 current.usesInterfaceType(.cellular) ? "mobile" : "other"
             let prev = self.pathID
             self.pathID = key
-            if let prev, key != prev, key != "offline", Identity.automatic {
+            if let prev, key != prev, key != "offline", self.automatic {
                 self.reconnect(id, networkChanged: true)
             }
         }
@@ -165,7 +187,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     private func check(_ id: UInt) {
         control.asyncAfter(deadline: .now() + 2) { [weak self] in
             guard let self, self.generation == id, let session = self.tunnel else { return }
-            if Identity.paused { self.fail(.busy); return }
+            if self.paused { self.fail(.busy); return }
             if !self.recovering && session.state() != "connected" {
                 self.reconnect(id, networkChanged: false)
             }
@@ -175,7 +197,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
 
     private func reconnect(_ id: UInt, networkChanged: Bool) {
         guard !recovering, let session = tunnel else { return }
-        guard Identity.automatic, !Identity.paused else { fail(.unavailable); return }
+        guard automatic, !paused else { fail(.unavailable); return }
         recovering = true
         reasserting = true
         Identity.refreshControls()
@@ -183,12 +205,12 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             let ok = RBDial(session, networkChanged)
             self.control.async {
                 guard self.generation == id else { return }
-                if ok && !Identity.paused {
+                if ok && !self.paused {
                     self.reasserting = false
                     Identity.refreshControls()
                     self.recovering = false
                     self.retryDelay = 1
-                } else if session.state() == "tcp_only" || !Identity.automatic || Identity.paused {
+                } else if session.state() == "tcp_only" || !self.automatic || self.paused {
                     self.fail(.unavailable)
                 } else {
                     let wait = self.retryDelay
@@ -211,7 +233,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         recovering = false
         reasserting = false
         retryDelay = 1
-        Identity.shared.removeObject(forKey: "activeRevision")
+        Identity.publishFromTunnel(nil, forKey: "activeRevision")
         let current = tunnel
         tunnel = nil
         current?.close()
@@ -229,8 +251,8 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     override func stopTunnel(with reason: NEProviderStopReason, completionHandler: @escaping () -> Void) {
         control.async {
             if reason == .userInitiated || reason == .configurationRemoved {
-                Identity.shared.set(true, forKey: "paused")
-                Identity.shared.removeObject(forKey: "failure")
+                Identity.publishFromTunnel(true, forKey: "paused")
+                Identity.publishFromTunnel(nil, forKey: "failure")
             }
             let done = self.startCompletion
             self.startCompletion = nil
@@ -244,7 +266,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
 
     override func wake() {
         control.async {
-            guard Identity.automatic, !Identity.paused, let session = self.tunnel,
+            guard self.automatic, !self.paused, let session = self.tunnel,
                   self.startCompletion == nil, session.state() != "connected" else { return }
             self.reconnect(self.generation, networkChanged: false)
         }

@@ -3,14 +3,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 test -f build/Bridge.xcframework/Info.plist || sh scripts/bind.sh ios
-url=https://github.com/yonaskolb/XcodeGen/releases/download/2.49.1/xcodegen.zip
-sha=85a9fc411a8d0c1679093b9cd56f6cc4d6b360758eb8a0819cc730e10730f63b
-if [ ! -x build/xcodegen/bin/xcodegen ]; then
-    curl --proto '=https' --retry 3 -fsSL "$url" -o build/generator.zip
-    printf '%s  %s\n' "$sha" build/generator.zip | shasum -a 256 -c -
-    unzip -qo build/generator.zip -d build
-fi
-build/xcodegen/bin/xcodegen generate --spec ios/project.yml
+bash scripts/apple-project.sh ios
 if [[ ${1:-} == project ]]; then exit 0; fi
 for plist in ios/Plists/*; do plutil -lint "$plist"; done
 xcodebuild -version

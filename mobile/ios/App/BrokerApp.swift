@@ -1,7 +1,8 @@
-import AppIntents
-import BackgroundTasks
 import NetworkExtension
 import SwiftUI
+#if os(iOS)
+import AppIntents
+import BackgroundTasks
 import WidgetKit
 
 @main
@@ -43,6 +44,8 @@ enum RefreshSchedule {
         }
     }
 }
+
+#endif
 
 @MainActor
 final class Dashboard: ObservableObject {
@@ -90,12 +93,18 @@ final class Dashboard: ObservableObject {
         manager = current
         status = current?.connection.status ?? .disconnected
         automatic = Identity.automatic
+        #if os(macOS)
+        endpoint = MacExtension.available ? (try? ProfileKeychain.read()).flatMap { RBPreview($0) } : nil
+        #else
         endpoint = (try? ProfileKeychain.read()).flatMap { RBPreview($0) }
+        #endif
         if let store {
             let state = await Task.detached { try? store.snapshot() }.value
             guard version == id else { return }
             routing = state
+            #if os(iOS)
             if let state { RefreshSchedule.plan(state) }
+            #endif
         }
         Identity.refreshControls()
     }
@@ -106,7 +115,14 @@ final class Dashboard: ObservableObject {
         Task {
             defer { busy = false }
             do { try await job() }
-            catch { message = (error as? ProfileIssue)?.errorDescription ?? "操作未完成，请检查系统设置。" }
+            catch {
+                #if os(macOS)
+                message = (error as? MacIssue)?.errorDescription ?? (error as? ProfileIssue)?.errorDescription
+                    ?? "操作未完成，请检查系统设置。"
+                #else
+                message = (error as? ProfileIssue)?.errorDescription ?? "操作未完成，请检查系统设置。"
+                #endif
+            }
             await reload()
         }
     }
@@ -141,6 +157,9 @@ final class Dashboard: ObservableObject {
         guard canEdit, let link = pendingImport else { discard(); return }
         discard()
         perform {
+            #if os(macOS)
+            guard MacExtension.available else { throw MacIssue.development }
+            #endif
             if let current = try await VPNControl.profile() {
                 guard !VPNControl.active(current.connection.status), current.connection.status != .disconnecting else {
                     throw ProfileIssue.busy

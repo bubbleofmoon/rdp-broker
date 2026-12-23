@@ -1,0 +1,81 @@
+name: BrokerMac
+options:
+  bundleIdPrefix: io.github.bubbleofmoon
+  deploymentTarget:
+    macOS: "14.0"
+settings:
+  base:
+    SWIFT_VERSION: "5.0"
+    CURRENT_PROJECT_VERSION: 1
+    MARKETING_VERSION: 0.1.0
+    BROKER_BASE: io.github.bubbleofmoon.rdpbroker.mac.preview
+    BROKER_NAME: RDP Broker Preview
+    BROKER_TEAM: UNSIGNED00
+    BROKER_GROUP: $(BROKER_TEAM).$(BROKER_BASE).ipc
+    ENABLE_HARDENED_RUNTIME: YES
+    ENABLE_USER_SCRIPT_SANDBOXING: YES
+    SWIFT_OBJC_BRIDGING_HEADER: ../ios/Native/BrokerNative.h
+    OTHER_LDFLAGS: "$(inherited) -lresolv"
+targets:
+  BrokerMac:
+    type: application
+    platform: macOS
+    productName: RDP Broker Preview
+    sources:
+      - App
+      - ../ios/Shared
+      - ../ios/Native
+      - ../ios/Actions/VPNControl.swift
+      - ../ios/App/BrokerApp.swift
+      - ../ios/App/RuleEditor.swift
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: $(BROKER_BASE)
+        PRODUCT_NAME: $(BROKER_NAME)
+        PRODUCT_MODULE_NAME: BrokerMac
+        INFOPLIST_FILE: Plists/App.plist
+        CODE_SIGN_ENTITLEMENTS: Plists/App.entitlements
+    dependencies:
+      - framework: ../build/mac/Bridge.xcframework
+        embed: false
+      - sdk: NetworkExtension.framework
+      - sdk: SystemExtensions.framework
+      - sdk: Security.framework
+      - sdk: ServiceManagement.framework
+      - target: BrokerMacTunnel
+        link: false
+        embed: true
+        codeSign: false
+        copy:
+          destination: wrapper
+          subpath: Contents/Library/SystemExtensions
+  BrokerMacTunnel:
+    type: system-extension
+    platform: macOS
+    productName: io.github.bubbleofmoon.rdpbroker.mac.preview.tunnel
+    sources:
+      - SystemExtension
+      - ../ios/Tunnel
+      - ../ios/Shared/ConnectionState.swift
+      - ../ios/Shared/Identity.swift
+      - ../ios/Shared/TunnelStart.swift
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: $(BROKER_BASE).tunnel
+        PRODUCT_NAME: $(BROKER_BASE).tunnel
+        PRODUCT_MODULE_NAME: BrokerMacTunnel
+        INFOPLIST_FILE: Plists/SystemExtension.plist
+        CODE_SIGN_ENTITLEMENTS: Plists/SystemExtension.entitlements
+        SKIP_INSTALL: YES
+        APPLICATION_EXTENSION_API_ONLY: YES
+    dependencies:
+      - framework: ../build/mac/Bridge.xcframework
+        embed: false
+      - sdk: NetworkExtension.framework
+      - sdk: Security.framework
+schemes:
+  BrokerMac:
+    build:
+      targets:
+        BrokerMac: all
+        BrokerMacTunnel: all

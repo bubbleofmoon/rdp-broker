@@ -8,7 +8,10 @@ enum ProfileKeychain {
             kSecAttrAccount as String: "active",
             kSecAttrService as String: Identity.base + ".profile"
         ]
-        #if !targetEnvironment(simulator)
+        #if os(macOS)
+        q[kSecUseDataProtectionKeychain as String] = true
+        q[kSecAttrSynchronizable as String] = false
+        #elseif !targetEnvironment(simulator)
         q[kSecAttrAccessGroup as String] = Bundle.main.object(forInfoDictionaryKey: "BrokerKeychain") as? String
         #endif
         return q

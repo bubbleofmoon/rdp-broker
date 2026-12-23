@@ -35,7 +35,10 @@ struct RuleEditor: View {
                     }
                     Section("验证一条规则") {
                         TextField("域名或 IP", text: $probe)
-                            .autocorrectionDisabled().textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                            #if os(iOS)
+                            .textInputAutocapitalization(.never)
+                            #endif
                         Button("测试匹配") {
                             do {
                                 let hit = try store.query(probe)
@@ -62,7 +65,10 @@ struct RuleEditor: View {
                         }.pickerStyle(.segmented)
                         if fromURL {
                             SecureField("https://…", text: $source)
-                                .keyboardType(.URL).textInputAutocapitalization(.never).autocorrectionDisabled()
+                                .privacySensitive().autocorrectionDisabled()
+                                #if os(iOS)
+                                .keyboardType(.URL).textInputAutocapitalization(.never)
+                                #endif
                             Stepper("每 \(hours) 小时检查", value: $hours, in: 1...168)
                             if let current, !current.source.isEmpty, source.isEmpty {
                                 Button("仅调整现有订阅间隔") {
@@ -76,7 +82,10 @@ struct RuleEditor: View {
                             }
                         } else {
                             TextEditor(text: $input).font(.system(.body,design:.monospaced))
-                                .frame(minHeight:135).autocorrectionDisabled().textInputAutocapitalization(.never)
+                                .frame(minHeight:135).autocorrectionDisabled().privacySensitive()
+                                #if os(iOS)
+                                .textInputAutocapitalization(.never)
+                                #endif
                             Text("示例\nIP-CIDR,10.0.0.0/8,DIRECT\nFINAL,PROXY")
                                 .font(.system(.caption, design:.monospaced)).foregroundStyle(.secondary)
                         }
@@ -95,7 +104,12 @@ struct RuleEditor: View {
             }
             .disabled(busy)
             .navigationTitle("规则管理")
+            #if os(iOS)
             .navigationBarTitleDisplayMode(.inline)
+            #else
+            .formStyle(.grouped)
+            .frame(minWidth: 490, minHeight: 520)
+            #endif
             .toolbar { ToolbarItem(placement:.cancellationAction) { Button("取消") { dismiss() } } }
             .alert("清除所有规则并恢复全局模式？", isPresented: $removing) {
                 Button("取消",role:.cancel) {}
@@ -105,7 +119,7 @@ struct RuleEditor: View {
                 }
             }
         }
-        .onAppear { hours = Int(current?.hours ?? 24) }
+        .onAppear { hours = min(168, max(1, Int(current?.hours ?? 24))) }
         .onDisappear { cancelPreview() }
     }
 

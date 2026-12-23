@@ -18,5 +18,11 @@ case "${1:-}" in
     -o build/Bridge.xcframework ./bridge
   test -f build/Bridge.xcframework/Info.plist
   ;;
- *) echo 'Usage: sh scripts/bind.sh android|ios' >&2;exit 2 ;;
+ mac)
+  mkdir -p build/mac
+  gomobile bind -target=macos -macosversion=14.0 -trimpath -ldflags="-s -w" \
+    -o build/mac/Bridge.xcframework ./bridge
+  test -f build/mac/Bridge.xcframework/Info.plist
+  ;;
+ *) echo 'Usage: sh scripts/bind.sh android|ios|mac' >&2;exit 2 ;;
 esac

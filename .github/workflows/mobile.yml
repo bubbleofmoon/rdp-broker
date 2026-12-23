@@ -1,7 +1,10 @@
 name: Mobile VPN
 on:
   push:
-    branches: [codex/mobile-vpn]
+    branches: [codex/mobile-vpn, codex/mac-client]
+    paths:
+      - mobile/**
+      - .github/workflows/mobile.yml
   pull_request:
     paths:
       - mobile/**
@@ -34,6 +37,7 @@ jobs:
           go test -run '^$' -bench BenchmarkIndex -benchtime=150ms -benchmem ./policy
           git diff --exit-code -- go.mod go.sum
   android:
+    if: github.ref != 'refs/heads/codex/mac-client'
     concurrency: mobile-android-${{ github.ref }}
     runs-on: ubuntu-24.04
     timeout-minutes: 30
