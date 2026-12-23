@@ -22,6 +22,14 @@ def stamp(directory: Path, repo: str, tag: str):
             raise ValueError(f"missing or invalid Darwin binary for {arch}")
         with path.open("rb") as src:
             values[arch.upper()] = hashlib.file_digest(src, "sha256").hexdigest()
+        key = arch.upper() + "_GZIP"
+        values[key] = ""
+        archive = directory / (path.name + ".gz")
+        if archive.exists():
+            if archive.is_symlink() or not 0 < archive.stat().st_size <= 128 << 20:
+                raise ValueError(f"invalid archive for {arch}")
+            with archive.open("rb") as src:
+                values[key] = hashlib.file_digest(src, "sha256").hexdigest()
     for key, value in values.items():
         marker = f"@@DARWIN_{key}@@".encode()
         if script.count(marker) != 1:

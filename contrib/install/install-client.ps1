@@ -1266,6 +1266,17 @@ function Assert-AllowedGitHubDownloadUri {
     }
 }
 
+function Get-ReleaseMirrorUri {
+    param([string]$Uri)
+    if ($env:RDP_BROKER_NO_MIRROR -and $env:RDP_BROKER_NO_MIRROR -ne "0") { return }
+    # Only use the original public URI. Redirect URLs can contain a signed query.
+    if ($Uri -cmatch '^https://github\.com/bubbleofmoon/rdp-broker/releases/download/v[0-9]+\.[0-9]+\.[0-9]+/([A-Za-z0-9_.-]+)\z' -and
+        $Matches[1] -cin @("rdp-broker-windows-amd64.exe","rdp-broker-windows-amd64.exe.gz",
+            "rdp-broker-background-windows-amd64.exe","SHA256SUMS.txt","SHA256SUMS.txt.sigstore.json")) {
+        return "https://gh-proxy.com/$Uri"
+    }
+}
+
 function Invoke-SafeGitHubDownload {
     param(
         [string]$Uri,
@@ -1274,8 +1285,39 @@ function Invoke-SafeGitHubDownload {
         [int64]$MaxBytes = 134217728,
         [int]$TotalTimeoutSeconds = 300
     )
+    $alternate = Get-ReleaseMirrorUri $Uri
+    $clock = [Diagnostics.Stopwatch]::StartNew()
+    try {
+        Invoke-ReleaseTransfer $Uri $OutFile $MaxRedirects $MaxBytes $TotalTimeoutSeconds -DetectSlow:([bool]$alternate)
+    } catch [Net.WebException] {
+        if (-not $alternate -or $_.Exception.Status.ToString() -notin @(
+            "NameResolutionFailure","ConnectFailure","ReceiveFailure","ConnectionClosed","Timeout","KeepAliveFailure"
+        )) { throw }
+        $remaining = $TotalTimeoutSeconds - [int][Math]::Ceiling($clock.Elapsed.TotalSeconds)
+        if ($remaining -le 0) { throw }
+        Write-Host "[rdp-broker] GitHub transfer interrupted. Trying gh-proxy.com for the public file."
+        Invoke-ReleaseTransfer $Uri $OutFile 0 $MaxBytes $remaining -Mirror
+    }
+}
+
+function Invoke-ReleaseTransfer {
+    param(
+        [string]$Uri,
+        [string]$OutFile,
+        [int]$MaxRedirects = 10,
+        [int64]$MaxBytes = 134217728,
+        [int]$TotalTimeoutSeconds = 300,
+        [switch]$Mirror,
+        [switch]$DetectSlow
+    )
     $currentUri = [Uri]$Uri
     Assert-AllowedGitHubDownloadUri -TargetUri $currentUri
+    if ($Mirror) {
+        $approved = Get-ReleaseMirrorUri $Uri
+        if (-not $approved) { throw "Unsupported mirror request" }
+        $currentUri = [Uri]$approved
+    }
+    $hopTimeout = if ($DetectSlow) { 12000 } else { 60000 }
     $sw = [System.Diagnostics.Stopwatch]::StartNew()
     for ($hop = 0; $hop -le $MaxRedirects; $hop++) {
         $remainingMs = [int](($TotalTimeoutSeconds * 1000) - $sw.ElapsedMilliseconds)
@@ -1286,8 +1328,9 @@ function Invoke-SafeGitHubDownload {
         $req.Method = "GET"
         $req.AllowAutoRedirect = $false
         $req.UserAgent = "rdp-broker-install/1.0"
-        $req.Timeout = [Math]::Min(60000, $remainingMs)
-        $req.ReadWriteTimeout = [Math]::Min(60000, $remainingMs)
+        $req.UseDefaultCredentials = $false
+        $req.Timeout = [Math]::Min($hopTimeout, $remainingMs)
+        $req.ReadWriteTimeout = [Math]::Min($hopTimeout, $remainingMs)
         $resp = $null
         try {
             try {
@@ -1301,6 +1344,7 @@ function Invoke-SafeGitHubDownload {
             }
             $status = [int]$resp.StatusCode
             if ($status -in @(301, 302, 303, 307, 308)) {
+                if ($Mirror) { throw "Release mirror redirects are not allowed" }
                 if ($hop -ge $MaxRedirects) {
                     throw "Exceeded maximum redirect hops ($MaxRedirects) downloading $Uri"
                 }
@@ -1316,8 +1360,11 @@ function Invoke-SafeGitHubDownload {
                 $currentUri = $nextUri
                 continue
             }
-            if ($status -lt 200 -or $status -ge 300) {
-                throw "HTTP $status downloading $currentUri"
+            if ($status -in @(408, 429) -or ($status -ge 500 -and $status -le 599)) {
+                throw [Net.WebException]::new("HTTP $status downloading public release", [Net.WebExceptionStatus]::ReceiveFailure)
+            }
+            if ($status -ne 200) {
+                throw "Unexpected HTTP $status downloading the release"
             }
             if ($resp.ContentLength -gt $MaxBytes) {
                 throw "Download exceeds maximum allowed size ($($resp.ContentLength) > $MaxBytes bytes): $currentUri"
@@ -1335,9 +1382,13 @@ function Invoke-SafeGitHubDownload {
                             throw "Download timed out after $TotalTimeoutSeconds seconds: $currentUri"
                         }
                         if ($respStream.CanTimeout) {
-                            $respStream.ReadTimeout = [Math]::Max(1, [Math]::Min(30000, $remReadMs))
+                            $respStream.ReadTimeout = [Math]::Max(1, [Math]::Min($hopTimeout, $remReadMs))
                         }
-                        $n = $respStream.Read($buf, 0, $buf.Length)
+                        try {
+                            $n = $respStream.Read($buf, 0, $buf.Length)
+                        } catch [IO.IOException] {
+                            throw [Net.WebException]::new("Incomplete response", [Net.WebExceptionStatus]::ReceiveFailure)
+                        }
                         if ($n -le 0) { break }
                         if ($sw.Elapsed.TotalSeconds -gt $TotalTimeoutSeconds) {
                             throw "Download timed out after $TotalTimeoutSeconds seconds: $currentUri"
@@ -1346,7 +1397,14 @@ function Invoke-SafeGitHubDownload {
                         if ($totalRead -gt $MaxBytes) {
                             throw "Download exceeded maximum allowed size ($MaxBytes bytes): $currentUri"
                         }
+                        if ($DetectSlow -and $sw.Elapsed.TotalSeconds -ge 12 -and
+                            $totalRead -lt 65536 * $sw.Elapsed.TotalSeconds -and $totalRead -ne $resp.ContentLength) {
+                            throw [Net.WebException]::new("Slow GitHub transfer", [Net.WebExceptionStatus]::Timeout)
+                        }
                         $fsOut.Write($buf, 0, $n)
+                    }
+                    if ($resp.ContentLength -ge 0 -and $totalRead -ne $resp.ContentLength) {
+                        throw [Net.WebException]::new("Truncated release", [Net.WebExceptionStatus]::ReceiveFailure)
                     }
                     $fsOut.Flush()
                 }
@@ -1376,6 +1434,7 @@ function Get-ReleasePin {
         Repo = '@@BROKER_REPOSITORY@@'
         Tag = '@@BROKER_TAG@@'
         Hash = '@@BROKER_SHA256@@'
+        PackedHash = '@@BROKER_GZIP_SHA256@@'
     }
     if ($pin.Hash -cnotmatch '^[a-f0-9]{64}\z') {
         throw "This source template has no pinned verifier. Use install.ps1 from a published release or supply -Binary."
@@ -1496,6 +1555,31 @@ function Write-InstallRecord {
     }
 }
 
+function Expand-ReleaseImage {
+    param([string]$Archive, [string]$Destination, [string]$Expected, [int64]$Limit = 134217728)
+    $inputFile = [IO.File]::OpenRead((ConvertTo-WinLongPath -Path $Archive))
+    try {
+        if ((Get-FileHash -InputStream $inputFile -Algorithm SHA256).Hash -ine $Expected) {
+            throw "Pinned archive SHA-256 mismatch"
+        }
+        $inputFile.Position = 0
+        $gzip = [IO.Compression.GZipStream]::new($inputFile, [IO.Compression.CompressionMode]::Decompress)
+        try {
+            $outputFile = [IO.File]::Open((ConvertTo-WinLongPath -Path $Destination), [IO.FileMode]::CreateNew, [IO.FileAccess]::Write)
+            try {
+                $buf = New-Object byte[] 65536
+                [int64]$total = 0
+                while (($read = $gzip.Read($buf, 0, $buf.Length)) -gt 0) {
+                    $total += $read
+                    if ($total -gt $Limit) { throw "Expanded application exceeds size limit" }
+                    $outputFile.Write($buf, 0, $read)
+                }
+                if ($total -eq 0) { throw "Empty application archive" }
+            } finally { $outputFile.Dispose() }
+        } finally { $gzip.Dispose() }
+    } finally { $inputFile.Dispose() }
+}
+
 function Invoke-ReleaseVerification {
     param(
         [string]$RepoSlug,
@@ -1503,7 +1587,8 @@ function Invoke-ReleaseVerification {
         [string]$StageDir,
         [string]$VerifierPath,
         [string]$CurrentUserSid,
-        [string]$PinnedHash
+        [string]$PinnedHash,
+        [string]$LauncherOutput
     )
     # Keep the verified file open without write or delete sharing across
     # process creation. Only the two validated names enter the argument list.
@@ -1517,6 +1602,10 @@ function Invoke-ReleaseVerification {
         $start.FileName = $VerifierPath
         $start.WorkingDirectory = $StageDir
         $start.Arguments = "-verify-release $RepoSlug $TagVersion"
+        if ($LauncherOutput) {
+            $start.Arguments += " -emit-launcher"
+            $start.RedirectStandardOutput = $true
+        }
         $start.UseShellExecute = $false
         $start.CreateNoWindow = $true
         $start.RedirectStandardInput = $true
@@ -1524,19 +1613,29 @@ function Invoke-ReleaseVerification {
         foreach ($key in @($start.EnvironmentVariables.Keys)) {
             if ($key -like "RDP_BROKER_*") { $start.EnvironmentVariables.Remove($key) }
         }
-        $verifier = [Diagnostics.Process]::Start($start)
+        $launcherStream = $null
+        $verifier = $null
         try {
+            if ($LauncherOutput) {
+                $launcherStream = [IO.File]::Open((ConvertTo-WinLongPath -Path $LauncherOutput), [IO.FileMode]::CreateNew, [IO.FileAccess]::Write)
+            }
+            $verifier = [Diagnostics.Process]::Start($start)
             $verifier.StandardInput.Close()
             $diagnostic = $verifier.StandardError.ReadToEndAsync()
+            if ($launcherStream) {
+                $transfer = $verifier.StandardOutput.BaseStream.CopyToAsync($launcherStream)
+            }
             if (-not $verifier.WaitForExit(60000)) {
                 $verifier.Kill()
                 throw "Release attestation verification timed out"
             }
+            if ($launcherStream -and -not $transfer.Wait(10000)) { throw "Launcher extraction timed out" }
             if ($verifier.ExitCode -ne 0) {
                 throw "Release attestation verification failed for $RepoSlug $TagVersion. $($diagnostic.Result.Trim())"
             }
         } finally {
-            $verifier.Dispose()
+            if ($verifier) { $verifier.Dispose() }
+            if ($launcherStream) { $launcherStream.Dispose() }
         }
     } finally {
         $file.Dispose()
@@ -1569,14 +1668,26 @@ function Get-VerifiedClientRelease {
     $verifierPath = if ($sameRelease) { $OutFile } else { Join-Path $StageDir "verifier.exe" }
     $verifierUrl = "https://github.com/$($pin.Repo)/releases/download/$($pin.Tag)/$asset"
     Write-Host "[rdp-broker] Downloading and verifying $asset..."
-    Invoke-SafeGitHubDownload -Uri $verifierUrl -OutFile $verifierPath -MaxBytes 134217728 -TotalTimeoutSeconds 300
+    $packed = $pin.PackedHash -cmatch '^[a-f0-9]{64}\z'
+    $emit = ""
+    if ($packed) {
+        $archive = Join-Path $StageDir "app.gz"
+        Invoke-SafeGitHubDownload -Uri "$verifierUrl.gz" -OutFile $archive -MaxBytes 134217728 -TotalTimeoutSeconds 300
+        Expand-ReleaseImage -Archive $archive -Destination $verifierPath -Expected $pin.PackedHash
+        if ($sameRelease) { $emit = $LauncherFile }
+    } else {
+        Invoke-SafeGitHubDownload -Uri $verifierUrl -OutFile $verifierPath -MaxBytes 134217728 -TotalTimeoutSeconds 300
+    }
 
     # The parser must see exactly the bytes authenticated by the verifier.
     $manifest = [IO.File]::OpenRead($sumsPath)
     try {
-        Invoke-ReleaseVerification -RepoSlug $RepoSlug -TagVersion $TagVersion -StageDir $StageDir -VerifierPath $verifierPath -CurrentUserSid $CurrentUserSid -PinnedHash $pin.Hash
+        Invoke-ReleaseVerification -RepoSlug $RepoSlug -TagVersion $TagVersion -StageDir $StageDir -VerifierPath $verifierPath -CurrentUserSid $CurrentUserSid -PinnedHash $pin.Hash -LauncherOutput $emit
         $digest = Get-ReleaseDigest -Asset $asset -Manifest $sumsPath
         $launcherDigest = Get-ReleaseDigest -Asset $launcher -Manifest $sumsPath
+        if ($emit -and (Get-ReleaseDigest -Asset "$asset.gz" -Manifest $sumsPath) -cne $pin.PackedHash) {
+            throw "Signed manifest disagrees with the pinned Windows archive"
+        }
     } finally {
         $manifest.Dispose()
     }
@@ -1585,7 +1696,11 @@ function Get-VerifiedClientRelease {
     } else {
         Get-CheckedAsset -Asset $asset -Expected $digest -BaseUrl $baseUrl -Destination $OutFile
     }
-    Get-CheckedAsset -Asset $launcher -Expected $launcherDigest -BaseUrl $baseUrl -Destination $LauncherFile
+    if ($emit) {
+        if ((Get-WinFileDigest -Path $LauncherFile) -cne $launcherDigest) { throw "Bundled launcher SHA-256 mismatch" }
+    } else {
+        Get-CheckedAsset -Asset $launcher -Expected $launcherDigest -BaseUrl $baseUrl -Destination $LauncherFile
+    }
     return @{ App = $digest; Launcher = $launcherDigest }
 }
 
@@ -1798,8 +1913,12 @@ try {
         }
     } else {
         if ($tag -ceq "latest") {
-            Write-Host "[rdp-broker] Resolving latest release from github.com/$Repo..."
-            $tag = Resolve-LatestTag -RepoSlug $Repo
+            $published = Get-ReleasePin
+            if ($published.Repo -ceq $Repo -and -not $PSBoundParameters.ContainsKey("Version")) {
+                $tag = $published.Tag
+            } else {
+                $tag = Resolve-LatestTag -RepoSlug $Repo
+            }
         }
         $digests = Get-VerifiedClientRelease -RepoSlug $Repo -TagVersion $tag -StageDir $tmpDir -OutFile $tmpExe -CurrentUserSid $currentSid -LauncherFile $tmpLauncher
     }
@@ -1849,6 +1968,15 @@ try {
         throw "Target binary path is a directory: $targetExe"
     }
 
+    # A per-user directory may have been removed while an owned service
+    # remains installed. Check it independently of the previous marker.
+    $serviceImage = Join-Path ([Environment]::GetFolderPath("ProgramFiles")) "rdp-broker\rdp-broker.exe"
+    $managedDefault = $InstallDir -ieq (Join-Path ([Environment]::GetFolderPath("LocalApplicationData")) "rdp-broker")
+    $serviceOwner = Get-ItemPropertyValue -LiteralPath 'HKLM:\SOFTWARE\rdp-broker' -Name 'OwnerSID' -ErrorAction SilentlyContinue
+    $refreshService = $managedDefault -and $serviceOwner -eq $currentSid -and $InstallDir -ieq (Join-Path $baseTemp 'rdp-broker') -and
+        $launcherVersion -cnotmatch '^v0\.(?:[0-5]\.|6\.[0-3]$)' -and
+        (Test-Path -LiteralPath $serviceImage -PathType Leaf) -and -not (Test-IsReparsePoint -Path $serviceImage) -and
+        (Get-WinFileDigest -Path $serviceImage) -ine $digests.App
     if ([System.IO.File]::Exists($winTargetExe)) {
         Assert-SafeWindowsExecutable -ExePath $targetExe -CurrentUserSid $currentSid -Purpose "existing installed executable"
         $sameApp = (Get-WinFileDigest -Path $targetExe) -ieq $digests.App
@@ -1856,11 +1984,6 @@ try {
             -not (Test-IsReparsePoint -Path $launcherExe) -and (Get-WinFileDigest -Path $launcherExe) -ieq $digests.Launcher
         # A repair of identical files leaves the existing client online.
         # Only a verified image can authorize an application-owned reconnect.
-        $serviceImage = Join-Path $env:ProgramFiles "rdp-broker\rdp-broker.exe"
-        $serviceOwner = Get-ItemPropertyValue -LiteralPath 'HKLM:\SOFTWARE\rdp-broker' -Name 'OwnerSID' -ErrorAction SilentlyContinue
-        $refreshService = $serviceOwner -eq $currentSid -and $InstallDir -ieq (Join-Path $baseTemp 'rdp-broker') -and
-            (Test-Path -LiteralPath $serviceImage -PathType Leaf) -and -not (Test-IsReparsePoint -Path $serviceImage) -and
-            (Get-WinFileDigest -Path $serviceImage) -ine $digests.App
         if ((-not $sameApp -or -not $sameLauncher -or $refreshService) -and (Test-Path -LiteralPath $installMarker -PathType Leaf) -and
             $launcherVersion -cnotmatch '^v0\.(?:[0-5]\.|6\.[0-3]$)') {
             Write-Host "[rdp-broker] Checking the existing background client. A running client may briefly reconnect."
@@ -1909,7 +2032,7 @@ try {
     }
     Write-InstallRecord -Path $installMarker
     $installedPair = $true
-    if ($priorClient -ceq "service") {
+    if ($refreshService -and $priorClient -cin @("inactive","service")) {
         Write-Host "[rdp-broker] Windows service update requires administrator approval."
         & $targetExe -windows-refresh-service
         if ($LASTEXITCODE -ne 0) { throw "The app was updated. Rerun the installer to update the Windows service." }

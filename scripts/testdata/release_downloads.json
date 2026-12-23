@@ -1,0 +1,89 @@
+[
+  {
+    "name": "primary",
+    "failure": "none",
+    "route": "official"
+  },
+  {
+    "name": "timeout",
+    "failure": "timeout",
+    "route": "mirror"
+  },
+  {
+    "name": "rate-limit",
+    "failure": "429",
+    "route": "mirror"
+  },
+  {
+    "name": "unavailable",
+    "failure": "503",
+    "route": "mirror"
+  },
+  {
+    "name": "interrupted",
+    "failure": "interrupted",
+    "route": "mirror"
+  },
+  {
+    "name": "opt-out",
+    "failure": "timeout",
+    "disabled": true,
+    "route": "stop"
+  },
+  {
+    "name": "custom-repository",
+    "failure": "timeout",
+    "repo": "other/repo",
+    "route": "stop"
+  },
+  {
+    "name": "latest-alias",
+    "failure": "timeout",
+    "tag": "latest",
+    "route": "stop"
+  },
+  {
+    "name": "script",
+    "failure": "timeout",
+    "asset": "install.sh",
+    "route": "stop"
+  },
+  {
+    "name": "query",
+    "failure": "timeout",
+    "asset": "SHA256SUMS.txt?download=1",
+    "route": "stop"
+  },
+  {
+    "name": "unsigned-path",
+    "failure": "timeout",
+    "asset": "other.bin",
+    "route": "stop"
+  },
+  {
+    "name": "not-found",
+    "failure": "404",
+    "route": "stop"
+  },
+  {
+    "name": "untrusted-redirect",
+    "failure": "redirect",
+    "route": "stop"
+  },
+  {
+    "name": "bad-certificate",
+    "failure": "certificate",
+    "route": "stop"
+  },
+  {
+    "name": "oversize",
+    "failure": "oversize",
+    "route": "stop"
+  },
+  {
+    "name": "mirror-redirect",
+    "failure": "timeout",
+    "badMirror": true,
+    "route": "stop-after-mirror"
+  }
+]

@@ -19,6 +19,13 @@ if not 0 < binary.stat().st_size <= 128 << 20:
     raise SystemExit("Invalid Windows release size")
 with binary.open("rb") as f:
     digest = hashlib.file_digest(f, "sha256").hexdigest()
+archive = binary.with_suffix(".exe.gz")
+packed = ""
+if archive.exists():
+    if archive.is_symlink() or not 0 < archive.stat().st_size <= 128 << 20:
+        raise SystemExit("Invalid Windows archive")
+    with archive.open("rb") as f:
+        packed = hashlib.file_digest(f, "sha256").hexdigest()
 
 source = Path(__file__).resolve().parents[1] / "contrib/install/install-client.ps1"
 script = source.read_bytes()
@@ -26,6 +33,7 @@ for marker, value in (
     (b"@@BROKER_REPOSITORY@@", repo),
     (b"@@BROKER_TAG@@", tag),
     (b"@@BROKER_SHA256@@", digest),
+    (b"@@BROKER_GZIP_SHA256@@", packed),
 ):
     if script.count(marker) != 1:
         raise SystemExit(f"Expected one {marker!r} placeholder")

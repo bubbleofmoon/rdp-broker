@@ -3,6 +3,7 @@ set -eu
 
 REPO="bubbleofmoon/rdp-broker"
 VERSION="latest"
+SERVER_RELEASE_TAG='@@SERVER_RELEASE_TAG@@'
 BOOTSTRAP_GH=""
 LISTEN=":3389"
 PUBLIC_HOST=""
@@ -305,7 +306,11 @@ run_http_hop() {
       hhr_limit=$((max_bytes + 1))
       hhr_rc_file="$(mktemp "${TMP_DIR:-/tmp}/.http.rc.XXXXXX")"
       {
-        if curl -q --proto =https -fsS --connect-timeout 15 --max-time "$hhr_max_time" --max-filesize "$max_bytes" -D "$hdr_file" -o - "$url"; then
+        set --
+        if [ -n "${download_mirror:-}" ] && [ "$url" != "$download_mirror" ]; then
+          set -- --speed-time 12 --speed-limit 65536
+        fi
+        if curl -q --proto =https -fsS "$@" --connect-timeout 12 --max-time "$hhr_max_time" --max-filesize "$max_bytes" -D "$hdr_file" -o - "$url"; then
           hhr_sub_rc=0
         else
           hhr_sub_rc=$?
@@ -324,6 +329,9 @@ run_http_hop() {
     fi
     if [ "$HOP_RC" -ne 0 ]; then
       status="$(parse_http_status "$hdr_file")"
+      if [ "$method" = GET ] && [ -n "${download_mirror:-}" ] && retryable_download "$HOP_RC" "$status"; then
+        return 0
+      fi
       rm -f "$hdr_file" "$dest"
       die "HTTP request failed for $url (curl exit $HOP_RC${status:+, HTTP $status})"
     fi
@@ -361,7 +369,55 @@ run_http_hop() {
   fi
 }
 
+# BEGIN shared release downloads
+# Only original, fixed public asset URLs may leave GitHub. Never pass a
+# redirect (which may contain a signed query), a custom repo or a script.
+release_mirror() {
+  [ "${RDP_BROKER_NO_MIRROR:-0}" = 0 ] && has_cmd curl || return 0
+  case "$1" in *[!A-Za-z0-9_./:-]*) return 0 ;; esac
+  if printf '%s\n' "$1" | LC_ALL=C grep -Eq '^https://github\.com/(bubbleofmoon/rdp-broker/releases/download/v[0-9]+\.[0-9]+\.[0-9]+/(rdp-broker-(darwin|linux)-(amd64|arm64)(\.gz)?|SHA256SUMS\.txt(\.sigstore\.json)?)|cli/cli/releases/download/v2\.108\.0/gh_2\.108\.0_linux_(amd64|arm64)\.tar\.gz)$'; then
+    printf 'https://gh-proxy.com/%s' "$1"
+  fi
+}
+
+retryable_download() {
+  case "$1:$2" in
+    6:*|7:*|18:*|28:*|52:*|55:*|56:*|92:*|22:408|22:429|22:5??) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+# Decompress only authenticated archives, and limit both output and disk
+# usage. Keep the decompressor's exit status even on a non-pipefail shell.
+expand_release_image() {
+  eri_result="$(mktemp "$TMP_DIR/gzip-status.XXXXXX")"
+  {
+    eri_code=0
+    gzip -dc < "$1" || eri_code=$?
+    printf '%s\n' "$eri_code" > "$eri_result"
+  } | head -c 134217729 > "$2"
+  eri_size="$(wc -c < "$2" | tr -d '[:space:]')"
+  if [ "$(cat "$eri_result")" != 0 ] || [ "$eri_size" -le 0 ] || [ "$eri_size" -gt 134217728 ]; then
+    rm -f "$2"
+    die "invalid or oversized compressed release"
+  fi
+  rm -f "$eri_result"
+}
+
+fetch_signed_image() {
+  if has_cmd gzip && awk -v name="$ASSET.gz" '{f=$2;sub(/^\*/, "", f);sub(/^\.\//, "", f);if(f==name) found=1} END{exit !found}' "$TMP_DIR/SHA256SUMS.txt"; then
+    fetch_url "$BASE_URL/$ASSET.gz" "$TMP_DIR/image.gz" 134217728 300
+    verify_checksum "$TMP_DIR/SHA256SUMS.txt" "$ASSET.gz" "$TMP_DIR/image.gz"
+    expand_release_image "$TMP_DIR/image.gz" "$1"
+  else
+    fetch_url "$BASE_URL/$ASSET" "$1" 134217728 300
+  fi
+  verify_checksum "$TMP_DIR/SHA256SUMS.txt" "$ASSET" "$1"
+}
+# END shared release downloads
+
 fetch_url() {
+  download_mirror="$(release_mirror "$1")"
   cur_url="$1"
   dest="$2"
   max_bytes="${3:-134217728}"
@@ -375,6 +431,20 @@ fetch_url() {
     [ "$rem" -gt 0 ] || die "download deadline exceeded for $cur_url"
     hdr_file="$(mktemp "${TMP_DIR:-/tmp}/rdp-broker-hdr.XXXXXX")"
     run_http_hop "GET" "$cur_url" "$dest" "$hdr_file" "$max_bytes" "$rem"
+    if [ "$HOP_RC" -ne 0 ] && [ -n "$download_mirror" ]; then
+      rm -f "$dest" "$hdr_file"
+      rem=$(( fetch_deadline - $(date +%s) ))
+      [ "$rem" -gt 0 ] || die "download deadline exceeded"
+      log "GitHub transfer interrupted. Trying gh-proxy.com for the public file."
+      run_http_hop "GET" "$download_mirror" "$dest" "$hdr_file" "$max_bytes" "$rem"
+      status="$(parse_http_status "$hdr_file")"
+      rm -f "$hdr_file"
+      if [ "$HOP_RC" -eq 0 ] && [ "$status" = 200 ]; then
+        return 0
+      fi
+      rm -f "$dest"
+      die "failed to download $1"
+    fi
     status="$(parse_http_status "$hdr_file")"
     loc="$(parse_http_location "$hdr_file")"
     rm -f "$hdr_file"
@@ -553,8 +623,7 @@ fetch_verified_release() {
       --signer-workflow "$REPO/.github/workflows/release.yml" \
       --source-ref "refs/tags/$TAG" --deny-self-hosted-runners </dev/null
   ) || die "release attestation verification failed for $REPO $TAG (check the signature and gh version)"
-  fetch_url "$BASE_URL/$ASSET" "$1" 134217728 300
-  verify_checksum "$TMP_DIR/SHA256SUMS.txt" "$ASSET" "$1"
+  fetch_signed_image "$1"
 }
 
 verify_checksum() {
@@ -1467,6 +1536,9 @@ if [ -n "$LOCAL_BIN" ]; then
   cp "$LOCAL_BIN" "$TMP_DIR/rdp-broker"
 else
   TAG="$VERSION"
+  if [ "$TAG" = latest ] && [ "$REPO" = bubbleofmoon/rdp-broker ]; then
+    case "$SERVER_RELEASE_TAG" in v[0-9]*) TAG="$SERVER_RELEASE_TAG" ;; esac
+  fi
   if [ "$TAG" = "latest" ]; then
     log "Resolving latest release from github.com/$REPO..."
     TAG="$(resolve_latest_tag)"

@@ -4,6 +4,7 @@ set -eu
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
 root="$(cd "$(dirname "$0")/.." && pwd)"
+python3 -I "$root/scripts/test_release_routes.py"
 # The pin is an input to the signed manifest, never derived from it.
 printf 'windows application' > "$work/rdp-broker-windows-amd64.exe"
 python3 "$root/scripts/stamp_windows_installer.py" "$work" example/project v1.2.3

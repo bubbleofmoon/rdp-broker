@@ -10,7 +10,9 @@ Create a private connection link on a server you control. Import it on another d
 irm https://github.com/bubbleofmoon/rdp-broker/releases/latest/download/install.ps1 | iex
 ```
 
-If an older Windows dashboard asks for `gh.exe`, rerun the command above once. From v0.6.3, press **u** to update without GitHub CLI.
+Or [download the Windows EXE](https://github.com/bubbleofmoon/rdp-broker/releases/latest/download/rdp-broker-windows-amd64.exe) and double-click it. Choose **Install and open** to add `rdp-broker` to your user PATH, or **Run once**. The download includes its matching launcher. Opening it again reuses the installed app.
+
+If **u** says an older service is current, rerun the command above once and approve the service update. From v0.7.3, **u** can sync an older service to the installed app even while offline.
 
 **macOS and Linux** · Terminal
 
@@ -18,7 +20,7 @@ If an older Windows dashboard asks for `gh.exe`, rerun the command above once. F
 curl -fsSL https://github.com/bubbleofmoon/rdp-broker/releases/latest/download/install.sh | bash
 ```
 
-These commands trust the downloaded installer. It verifies the release and file hashes. [Read the verification guide](REFERENCE.md#verified-installation) to check the script first or install offline.
+These commands trust the official installer. It downloads compressed files and verifies the release before installation. If GitHub is slow, the installer can retry through a third-party mirror that sees your IP and the public filename. [Verification, mirror details and opt-out](REFERENCE.md#verified-installation).
 
 Open a new terminal if the installer updated PATH. On Intel and Apple silicon Macs, v0.7.2 and later install and update without Homebrew or GitHub CLI. If an older installer reported a Cellar permissions error, rerun the command above once. Leave Homebrew permissions unchanged. [Upgrading from v0.5 or earlier?](REFERENCE.md#upgrade-from-the-split-executables)
 
@@ -49,7 +51,7 @@ Press an arrow key or click **Actions**. Type to filter, then press **Enter** to
 | `,` | Edit the link, host, port or [network settings](REFERENCE.md#connection-performance) |
 | `s` / `Shift+S` | Test speed / compare uploads (+5 MB) |
 | `h` / `e` | Manage [private client history](REFERENCE.md#diagnostic-history) / export diagnostics |
-| `u` | Check for an update and confirm installation |
+| `u` | Sync an older Windows service or check for a verified update |
 | `q` | Detach from a background service or stop a foreground session |
 | `?` | Show shortcuts |
 

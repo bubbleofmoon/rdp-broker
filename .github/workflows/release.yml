@@ -16,6 +16,11 @@ env:
     rdp-broker-darwin-amd64
     rdp-broker-linux-amd64
     rdp-broker-linux-arm64
+    rdp-broker-windows-amd64.exe.gz
+    rdp-broker-darwin-arm64.gz
+    rdp-broker-darwin-amd64.gz
+    rdp-broker-linux-amd64.gz
+    rdp-broker-linux-arm64.gz
     rdp-broker-background-windows-amd64.exe
     rdp-broker-openwrt-24.10-x86_64-ipk.tar.gz
     rdp-broker-openwrt-25.12-x86_64-apk.tar.gz
@@ -73,9 +78,9 @@ jobs:
             CGO_ENABLED=0 GOOS="$goos" GOARCH="$goarch" go build -trimpath -ldflags="$LDFLAGS" \
               -o "dist/rdp-broker-${goos}-${goarch}" ./cmd/rdp-broker
           done
+          python3 scripts/pack_release.py dist "$VERSION"
           python3 scripts/stamp_mac_installer.py dist "$GITHUB_REPOSITORY" "$VERSION"
           python3 scripts/stamp_windows_installer.py dist "$GITHUB_REPOSITORY" "$VERSION"
-          cp contrib/install/install-server.sh dist/install-server.sh
           mapfile -t release_assets <<< "$RELEASE_ASSETS"
           (cd dist && sha256sum "${release_assets[@]}" > SHA256SUMS.txt)
           ls -la dist

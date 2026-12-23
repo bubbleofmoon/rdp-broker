@@ -16,7 +16,7 @@ $downloader = $tree.Find({
 if (-not $downloader) { throw "Installer download function not found" }
 $expectedUrl = "https://github.com/$RepoSlug/releases/download/$Tag"
 $remainingFiles = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
-foreach ($assetName in @('rdp-broker-windows-amd64.exe', 'rdp-broker-background-windows-amd64.exe', 'SHA256SUMS.txt', 'SHA256SUMS.txt.sigstore.json')) {
+foreach ($assetName in @('rdp-broker-windows-amd64.exe.gz', 'SHA256SUMS.txt', 'SHA256SUMS.txt.sigstore.json')) {
     $null = $remainingFiles.Add($assetName)
 }
 $fixture = $source.Replace($downloader.Extent.Text, @'

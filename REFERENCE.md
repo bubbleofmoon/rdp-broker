@@ -214,7 +214,7 @@ When attached to an interactive terminal (or forced with `-tui=on`, or attached 
 | `h` | View or manage [diagnostic history](#diagnostic-history) |
 | `e` | Export a redacted **diagnostic bundle** JSON to `./rdp-broker-diag-<UTC>.json` (`0600`, respecting privacy mode) |
 | `b` | Toggle start on boot (registers/removes macOS `launchd`, Linux `systemd --user`, or Windows Task Scheduler login service; prompts `y/N` to save `0600` `client.link` if needed) |
-| `u` | Check for a verified update over the active client route. A managed Windows update asks before reconnecting. Follow the restart prompt for other daemons. Reopen a foreground client to use the new version. |
+| `u` | If the Windows service is behind, confirm a local sync first. Otherwise check for a verified update over the active client connection. Reopen a foreground client to use the new version. |
 | `/` | Filter live logs (`Enter` applies filter, `Esc` clears) |
 | `p` | Pause / resume log scroll (`Up` / `Down` / `PgUp` / `PgDn` scroll while paused) |
 | `x` | Toggle privacy screenshot redaction (masks server host, **cert pin**, and stream target hosts on screen and in subsequent `e` exports) |
@@ -246,6 +246,18 @@ Running `rdp-broker server` in an interactive terminal opens the server dashboar
 The short commands on the [project page](README.md) execute an installer downloaded over HTTPS. This trusts the installer at that URL. For a reviewable installation, download the installer, `SHA256SUMS.txt` and `SHA256SUMS.txt.sigstore.json` from the **same** [tagged release](https://github.com/bubbleofmoon/rdp-broker/releases). Verify the installer before running it.
 
 Online installation and updates require an attested manifest for the selected tag, a matching binary digest and a matching version. Missing or invalid evidence stops installation.
+
+**Release downloads from v0.7.3.** The published installers default to the release they shipped with. Use the one-line command to fetch the latest installer. The installers prefer the compressed program when available and check both the archive and the unpacked executable. Raw executables remain available for direct use and older updaters. Windows extracts its matched launcher from the verified program and checks the launcher's own entry in the manifest.
+
+The first script comes directly from GitHub. For supported public downloads, the PowerShell and curl installers can retry a stalled or interrupted transfer through [GH-Proxy](https://gh-proxy.com/). The mirror sees your download IP, public repository, version and filename. It does not receive your connection link, GitHub credentials, custom repository URLs or GitHub's temporary redirect query. The fallback is restricted to fixed release files, including the separately pinned Linux verifier. Mirror redirects are rejected. A failed signature, hash or size check stops installation. This fallback does not change the dashboard's update route.
+
+To require GitHub only, set `$env:RDP_BROKER_NO_MIRROR = '1'` in PowerShell or `export RDP_BROKER_NO_MIRROR=1` in a shell before running the installation command. The initial script must still be reachable on GitHub. If it is unavailable, transfer a verified Windows EXE from a trusted machine for offline setup.
+
+**Windows direct launch.** The official EXE can install offline for the current user. **Install and open** adds the command to the user PATH once. **Run once** skips installation. Opening the program alone does not opt you into background startup. Saving a new connection offers the normal Windows service setup. The same or an older downloaded version opens the installed dashboard. A newer download offers an update. Repeated interactive launches in the same Windows session leave the first dashboard running.
+
+**Different Windows versions.** The dashboard title identifies the running client. `rdp-broker version` identifies the command you launched. In a newer dashboard attached to an older Windows service, press **u** and confirm the short reconnect. `rdp-broker update` offers the same local repair. It rechecks both versions before requesting approval, leaves settings unchanged and checks the replacement's actual version. Press **u** again to check for a newer release. If you are still using v0.7.2 or earlier, run the current installer once.
+
+**Server name lookup failures.** If Windows starts before DNS is ready, the dashboard shows **SERVER DNS**. While no session is available the client schedules up to five retries after 1, 2, 4, 8 and 15 seconds, using the configured server name and system resolver. Press **r** to retry now or **d** to check the connection. Repeated DNS errors need a working system resolver and a correct saved name. Reinstalling cannot repair a missing DNS record.
 
 **Windows from v0.6.3.** The published `install.ps1` contains the SHA-256 of the application built for that release. PowerShell checks the file with `Get-FileHash` before running it in verification mode. The application checks the Sigstore bundle offline against its embedded public trust roots, the GitHub Actions issuer, the repository, the release workflow, the exact tag and a GitHub-hosted runner. The installer then checks the application and background launcher against the signed manifest and probes both versions. A saved script targeting a different release downloads its own pinned application for verification first. The source template supports offline installation and removal.
 

@@ -6,6 +6,7 @@ the actual application and signed bundle passed in --release-dir.
 """
 
 import argparse
+import gzip
 import hashlib
 from pathlib import Path
 import platform
@@ -40,7 +41,7 @@ case "$1" in
 esac
 name=${1##*/}
 case "$name" in
-    rdp-broker-darwin-amd64|rdp-broker-darwin-arm64|SHA256SUMS.txt|SHA256SUMS.txt.sigstore.json) ;;
+    rdp-broker-darwin-amd64|rdp-broker-darwin-arm64|rdp-broker-darwin-*.gz|SHA256SUMS.txt|SHA256SUMS.txt.sigstore.json) ;;
     *) exit 91 ;;
 esac
 echo "$name" >> "$FIX_REQUESTS"
@@ -184,6 +185,27 @@ class TerminalInstall(unittest.TestCase):
                 )
                 self.assertFalse((h.home / "registration").exists())
                 self.assertFalse((h.executable.parent / ".rdp-broker-tools").exists())
+
+    def test_compressed_pins_and_replacement(self):
+        h = self.context()
+        name = "rdp-broker-darwin-arm64"
+        archive = h.files / (name + ".gz")
+        data = (h.files / name).read_bytes()
+        archive.write_bytes(gzip.compress(data))
+        manifest = h.files / "SHA256SUMS.txt"
+        with manifest.open("a") as f:
+            f.write(f"{hashlib.sha256(archive.read_bytes()).hexdigest()}  {archive.name}\n")
+        h.stamp()
+        h.run()
+        self.assertEqual(h.executable.read_bytes(), data)
+        self.assertEqual(h.calls(), ["verified"])
+        archive.write_bytes(gzip.compress(data + b"changed"))
+        h.run(ok=False)
+        self.assertEqual(h.calls(), ["verified"])
+        h.stamp()
+        h.run(ok=False)
+        self.assertEqual(h.calls(), ["verified"])
+        self.assertEqual(h.executable.read_bytes(), data)
 
     def test_untrusted_first_executable_never_runs(self):
         h = self.context()
@@ -407,12 +429,16 @@ def real_signed_install(release, tag, repo):
             "SHA256SUMS.txt",
             "SHA256SUMS.txt.sigstore.json",
             f"rdp-broker-darwin-{arch}",
+            f"rdp-broker-darwin-{arch}.gz",
         ):
             shutil.copyfile(release / name, h.files / name)
         (h.tools / "gh").unlink()
         if shutil.which("gh", path=h.env["PATH"]):
             raise RuntimeError("test environment must not provide GitHub CLI")
         h.run()
+        requests = Path(h.env["FIX_REQUESTS"]).read_text().splitlines()
+        if sorted(requests) != sorted(["SHA256SUMS.txt", "SHA256SUMS.txt.sigstore.json", f"rdp-broker-darwin-{arch}.gz"]):
+            raise RuntimeError("expected just the compressed Mac executable and release metadata")
         expected = (h.files / f"rdp-broker-darwin-{arch}").read_bytes()
         if h.executable.read_bytes() != expected:
             raise RuntimeError("installed program differs from signed release")

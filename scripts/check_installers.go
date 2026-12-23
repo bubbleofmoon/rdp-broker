@@ -641,6 +641,7 @@ func parseReleaseAssets(yamlSrc string) (map[string]struct{}, error) {
 			name += ".exe"
 		}
 		expected[name] = struct{}{}
+		expected[name+".gz"] = struct{}{}
 	}
 
 	norm := strings.ReplaceAll(yamlSrc, "\r\n", "\n")
@@ -837,6 +838,8 @@ env:
   RELEASE_ASSETS: |-
     rdp-broker-windows-amd64.exe
     rdp-broker-linux-amd64
+    rdp-broker-windows-amd64.exe.gz
+    rdp-broker-linux-amd64.gz
     rdp-broker-background-windows-amd64.exe
     rdp-broker-openwrt-24.10-x86_64-ipk.tar.gz
     rdp-broker-openwrt-25.12-x86_64-apk.tar.gz
@@ -872,6 +875,7 @@ steps:
 		src  string
 	}{
 		{"missing_launcher", strings.Replace(wfYAML, "    rdp-broker-background-windows-amd64.exe\n", "", 1)},
+		{"missing_archive", strings.Replace(wfYAML, "    rdp-broker-windows-amd64.exe.gz\n", "", 1)},
 		{"missing_ipk", strings.Replace(wfYAML, "    rdp-broker-openwrt-24.10-x86_64-ipk.tar.gz\n", "", 1)},
 		{"wrong_apk", strings.Replace(wfYAML, "25.12-x86_64-apk", "25.12-x86_64-ipk", 1)},
 		{"extra_asset", strings.Replace(wfYAML, "    install.sh", "    rdp-broker-client-linux-amd64\n    install.sh", 1)},

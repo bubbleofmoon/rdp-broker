@@ -8,6 +8,8 @@ MAC_REPOSITORY='@@DARWIN_REPOSITORY@@'
 MAC_TAG='@@DARWIN_TAG@@'
 MAC_ARM64='@@DARWIN_ARM64@@'
 MAC_AMD64='@@DARWIN_AMD64@@'
+MAC_ARM64_GZIP='@@DARWIN_ARM64_GZIP@@'
+MAC_AMD64_GZIP='@@DARWIN_AMD64_GZIP@@'
 INSTALL_DIR=""
 LINK_FILE=""
 EXPLICIT_LINK_FILE=0
@@ -301,7 +303,11 @@ http_hop_request() {
       hhr_limit=$((hhr_max_bytes + 1))
       hhr_rc_file="$(mktemp "${TMP_DIR:-/tmp}/.http.rc.XXXXXX")"
       {
-        if curl -q --proto =https -fsS --connect-timeout 15 --max-time "$hhr_max_time" --max-filesize "$hhr_max_bytes" -D "$hhr_hdr" -o - "$hhr_url"; then
+        set --
+        if [ -n "${download_mirror:-}" ] && [ "$hhr_url" != "$download_mirror" ]; then
+          set -- --speed-time 12 --speed-limit 65536
+        fi
+        if curl -q --proto =https -fsS "$@" --connect-timeout 12 --max-time "$hhr_max_time" --max-filesize "$hhr_max_bytes" -D "$hhr_hdr" -o - "$hhr_url"; then
           hhr_sub_rc=0
         else
           hhr_sub_rc=$?
@@ -379,7 +385,55 @@ http_hop_request() {
   fi
 }
 
+# BEGIN shared release downloads
+# Only original, fixed public asset URLs may leave GitHub. Never pass a
+# redirect (which may contain a signed query), a custom repo or a script.
+release_mirror() {
+  [ "${RDP_BROKER_NO_MIRROR:-0}" = 0 ] && has_cmd curl || return 0
+  case "$1" in *[!A-Za-z0-9_./:-]*) return 0 ;; esac
+  if printf '%s\n' "$1" | LC_ALL=C grep -Eq '^https://github\.com/(bubbleofmoon/rdp-broker/releases/download/v[0-9]+\.[0-9]+\.[0-9]+/(rdp-broker-(darwin|linux)-(amd64|arm64)(\.gz)?|SHA256SUMS\.txt(\.sigstore\.json)?)|cli/cli/releases/download/v2\.108\.0/gh_2\.108\.0_linux_(amd64|arm64)\.tar\.gz)$'; then
+    printf 'https://gh-proxy.com/%s' "$1"
+  fi
+}
+
+retryable_download() {
+  case "$1:$2" in
+    6:*|7:*|18:*|28:*|52:*|55:*|56:*|92:*|22:408|22:429|22:5??) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+# Decompress only authenticated archives, and limit both output and disk
+# usage. Keep the decompressor's exit status even on a non-pipefail shell.
+expand_release_image() {
+  eri_result="$(mktemp "$TMP_DIR/gzip-status.XXXXXX")"
+  {
+    eri_code=0
+    gzip -dc < "$1" || eri_code=$?
+    printf '%s\n' "$eri_code" > "$eri_result"
+  } | head -c 134217729 > "$2"
+  eri_size="$(wc -c < "$2" | tr -d '[:space:]')"
+  if [ "$(cat "$eri_result")" != 0 ] || [ "$eri_size" -le 0 ] || [ "$eri_size" -gt 134217728 ]; then
+    rm -f "$2"
+    die "invalid or oversized compressed release"
+  fi
+  rm -f "$eri_result"
+}
+
+fetch_signed_image() {
+  if has_cmd gzip && awk -v name="$ASSET.gz" '{f=$2;sub(/^\*/, "", f);sub(/^\.\//, "", f);if(f==name) found=1} END{exit !found}' "$TMP_DIR/SHA256SUMS.txt"; then
+    fetch_url "$BASE_URL/$ASSET.gz" "$TMP_DIR/image.gz" 134217728 300
+    verify_checksum "$TMP_DIR/SHA256SUMS.txt" "$ASSET.gz" "$TMP_DIR/image.gz"
+    expand_release_image "$TMP_DIR/image.gz" "$1"
+  else
+    fetch_url "$BASE_URL/$ASSET" "$1" 134217728 300
+  fi
+  verify_checksum "$TMP_DIR/SHA256SUMS.txt" "$ASSET" "$1"
+}
+# END shared release downloads
+
 fetch_url() {
+  download_mirror="$(release_mirror "$1")"
   url="$1"
   dest="$2"
   max_bytes="${3:-134217728}"
@@ -401,7 +455,16 @@ fetch_url() {
     fi
     if ! http_hop_request "get" "$cur_url" "$dest" "$hdr_file" "$max_bytes" "$rem"; then
       rm -f "$dest" "$hdr_file"
-      die "failed to download $cur_url"
+      rem=$(( fetch_deadline - $(date +%s) ))
+      if [ -n "$download_mirror" ] && [ "$rem" -gt 0 ] && retryable_download "$hhr_rc" "$HTTP_HOP_STATUS"; then
+        log "GitHub transfer interrupted. Trying gh-proxy.com for the public file."
+        if http_hop_request "get" "$download_mirror" "$dest" "$hdr_file" "$max_bytes" "$rem" && [ "$HTTP_HOP_STATUS" = 200 ]; then
+          rm -f "$hdr_file"
+          return 0
+        fi
+        rm -f "$dest" "$hdr_file"
+      fi
+      die "failed to download $url"
     fi
     case "$HTTP_HOP_STATUS" in
       200|201|202|203|204|206)
@@ -583,14 +646,21 @@ fetch_mac_release() {
   [ "$REPO" = "$MAC_REPOSITORY" ] || die "use the published installer for this repository or --binary with a verified file"
   validate_release_tag "$MAC_TAG"
   case "$GOARCH" in
-    arm64) mac_pin="$MAC_ARM64" ;;
-    amd64) mac_pin="$MAC_AMD64" ;;
+    arm64) mac_pin="$MAC_ARM64"; mac_packed="$MAC_ARM64_GZIP" ;;
+    amd64) mac_pin="$MAC_AMD64"; mac_packed="$MAC_AMD64_GZIP" ;;
     *) die "unsupported Mac architecture" ;;
   esac
   case "$mac_pin" in *[!a-f0-9]*|'') die "missing Mac installer pin" ;; esac
   [ "${#mac_pin}" = 64 ] || die "invalid Mac installer pin"
   mac_verifier="$TMP_DIR/mac-verifier"
-  fetch_url "https://github.com/$MAC_REPOSITORY/releases/download/$MAC_TAG/$ASSET" "$mac_verifier" 134217728 300
+  mac_url="https://github.com/$MAC_REPOSITORY/releases/download/$MAC_TAG/$ASSET"
+  if [ -n "$mac_packed" ] && has_cmd gzip; then
+    fetch_url "$mac_url.gz" "$TMP_DIR/verifier.gz" 134217728 300
+    [ "$(sha256_file "$TMP_DIR/verifier.gz")" = "$mac_packed" ] || die "Mac archive digest mismatch"
+    expand_release_image "$TMP_DIR/verifier.gz" "$mac_verifier"
+  else
+    fetch_url "$mac_url" "$mac_verifier" 134217728 300
+  fi
   [ "$(sha256_file "$mac_verifier")" = "$mac_pin" ] || die "Mac bootstrap digest mismatch"
   chmod 0700 "$mac_verifier"
   fetch_url "$BASE_URL/SHA256SUMS.txt" "$TMP_DIR/SHA256SUMS.txt" 1048576 60
@@ -601,11 +671,14 @@ fetch_mac_release() {
     "$mac_verifier" -verify-release "$REPO" "$TAG" </dev/null
   ) || die "Mac release verification failed for $TAG"
   if [ "$TAG" = "$MAC_TAG" ]; then
+    if [ -f "$TMP_DIR/verifier.gz" ]; then
+      verify_checksum "$TMP_DIR/SHA256SUMS.txt" "$ASSET.gz" "$TMP_DIR/verifier.gz"
+    fi
     mv "$mac_verifier" "$mac_output"
+    verify_checksum "$TMP_DIR/SHA256SUMS.txt" "$ASSET" "$mac_output"
   else
-    fetch_url "$BASE_URL/$ASSET" "$mac_output" 134217728 300
+    fetch_signed_image "$mac_output"
   fi
-  verify_checksum "$TMP_DIR/SHA256SUMS.txt" "$ASSET" "$mac_output"
 }
 
 fetch_verified_release() {
@@ -633,8 +706,7 @@ fetch_verified_release() {
       --signer-workflow "$REPO/.github/workflows/release.yml" \
       --source-ref "refs/tags/$TAG" --deny-self-hosted-runners </dev/null
   ) || die "release attestation verification failed for $REPO $TAG (check the signature and gh version)"
-  fetch_url "$BASE_URL/$ASSET" "$1" 134217728 300
-  verify_checksum "$TMP_DIR/SHA256SUMS.txt" "$ASSET" "$1"
+  fetch_signed_image "$1"
 }
 
 verify_checksum() {
@@ -1358,7 +1430,7 @@ if [ -n "$LOCAL_BIN" ]; then
   cp "$LOCAL_BIN" "$TMP_DIR/rdp-broker"
 else
   TAG="$VERSION"
-  if [ "$GOOS" = darwin ] && [ "$TAG" = latest ]; then
+  if [ "$REPO" = "$MAC_REPOSITORY" ] && [ "$TAG" = latest ]; then
     TAG="$MAC_TAG"
   fi
   if [ "$TAG" = "latest" ]; then

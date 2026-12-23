@@ -86,3 +86,20 @@ if ($before -cne [Convert]::ToBase64String((Get-ItemPropertyValue -LiteralPath $
 }
 Assert-DesktopPair
 Write-Host "PASS real v0.6.4 service, CLI cancellation, dashboard sync, version check and unchanged settings"
+
+# Reinstall when the user copy is missing and only the service survives.
+& $old -windows-admin update $owner
+if ($LASTEXITCODE -or (Get-TestImageHash $old) -ne (Get-TestImageHash $serviceExe)) { throw "Could not restore test service" }
+$installer = Join-Path $PSScriptRoot "..\contrib\install\install-client.ps1"
+Copy-Item -LiteralPath $launcher -Destination (Join-Path $work "rdp-broker-background.exe")
+Rename-Item -LiteralPath $target -NewName "initial.exe"
+& $installer -Binary $download
+Assert-DesktopPair
+if ((Get-TestImageHash $target) -ne (Get-TestImageHash $serviceExe)) { throw "Service still stale after reinstall" }
+$running = Get-TestServiceProcess
+& $installer -Binary $download
+if (!$running -or (Get-TestServiceProcess) -ne $running) { throw "Repeat install restarted a matching service" }
+if ($before -cne [Convert]::ToBase64String((Get-ItemPropertyValue -LiteralPath $conf -Name Data))) {
+    throw "Reinstall changed service settings"
+}
+Write-Host "PASS missing user EXE repaired without configuration loss, matching service left running"
