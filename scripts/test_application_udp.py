@@ -117,7 +117,7 @@ def exercise(client, expect_udp):
 
 
 def main():
-    if len(sys.argv) != 3 and not (len(sys.argv)==4 and sys.argv[3]=="--previous-has-udp"):
+    if len(sys.argv) != 3 and not (len(sys.argv) == 4 and sys.argv[3] == "--previous-has-udp"):
         raise SystemExit("usage: test_application_udp.py OLD CANDIDATE [--previous-has-udp]")
     old, new = [str(Path(arg).resolve(strict=True)) for arg in sys.argv[1:3]]
     previous_has_udp = len(sys.argv) == 4

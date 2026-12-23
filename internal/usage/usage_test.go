@@ -322,3 +322,47 @@ func TestBadRecordPreservedAndRecovery(t *testing.T) {
 		t.Fatalf("recovery failed: %v", err)
 	}
 }
+
+func TestTrafficStoragePaths(t *testing.T) {
+	t.Run("one lock for one target", func(t *testing.T) {
+		file := filepath.Join(testutil.ExecutableDir(t), "usage.json")
+		m := usage.New(file+" ", nil)
+		if err := m.Flush(); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := os.Stat(file + ".lock"); err != nil {
+			t.Fatal("counter path and lock used different whitespace handling")
+		}
+	})
+	t.Run("reject aliased lock", func(t *testing.T) {
+		file := filepath.Join(testutil.ExecutableDir(t), "usage.json")
+		m := usage.New(file, nil)
+		if err := m.Flush(); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Remove(file + ".lock"); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Link(file, file+".lock"); err != nil {
+			t.Skip("hard links unavailable")
+		}
+		if err := m.SetResetDay(14); err == nil || !m.Snapshot().StorageError {
+			t.Fatal("accepted the traffic record as its own lock")
+		}
+	})
+	if runtime.GOOS != "windows" {
+		t.Run("check directory before creating files", func(t *testing.T) {
+			dir := testutil.ExecutableDir(t)
+			if err := os.Chmod(dir, 0777); err != nil {
+				t.Fatal(err)
+			}
+			m := usage.New(filepath.Join(dir, "usage.json"), nil)
+			if err := m.Flush(); err == nil {
+				t.Fatal("accepted unsafe storage")
+			}
+			if entries, err := os.ReadDir(dir); err != nil || len(entries) != 0 {
+				t.Fatal("left a lock or temporary file in a rejected directory")
+			}
+		})
+	}
+}

@@ -272,7 +272,7 @@ func parseServerCLI(args []string, errOut io.Writer) (serverCLIOptions, error) {
 		return serverCLIOptions{}, err
 	}
 	if !visited["traffic-file"] && strings.TrimSpace(*replayFile) != "" {
-		*trafficFile = *replayFile + ".traffic.json"
+		*trafficFile = strings.TrimSpace(*replayFile) + ".traffic.json"
 	}
 	cfg := server.Config{
 		ListenAddr:   *listenAddr,

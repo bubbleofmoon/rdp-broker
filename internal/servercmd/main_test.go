@@ -290,6 +290,10 @@ func TestServerCLIReplayFileFlagAndStartupErrors(t *testing.T) {
 		if cfg2.TrafficFile != custom+".traffic.json" {
 			t.Fatal("expected per-installation traffic storage")
 		}
+		spaced, err := parseServerArgs([]string{"-psk", "traffic-test", "-replay-file", " " + custom + " "}, io.Discard)
+		if err != nil || spaced.TrafficFile != cfg2.TrafficFile {
+			t.Fatal("replay path whitespace changed the traffic store")
+		}
 		for _, override := range []string{"", custom + ".stats"} {
 			withOption, err := parseServerArgs([]string{"-psk", "traffic-test", "-replay-file", custom, "-traffic-file", override}, io.Discard)
 			if err != nil || withOption.TrafficFile != override {
@@ -303,6 +307,9 @@ func TestServerCLIReplayFileFlagAndStartupErrors(t *testing.T) {
 		}
 		if cfgEmpty.ReplayFile != "" {
 			t.Fatalf("ReplayFile = %q, want empty", cfgEmpty.ReplayFile)
+		}
+		if cfgEmpty.TrafficFile != "" {
+			t.Fatal("explicitly disabled persistence still selected a traffic file")
 		}
 	})
 

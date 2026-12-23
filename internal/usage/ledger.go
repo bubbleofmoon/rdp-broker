@@ -187,11 +187,19 @@ func (m *Meter) checkpoint(day *int) (err error) {
 	var before record
 	var existed bool
 	if l.path != "" {
+		if _, err = securefile.ValidateExistingSafeDir(securefile.RawParentDir(l.path)); err != nil {
+			return err
+		}
 		lock, lockErr := securefile.AcquireFileLockWait(l.path+".lock", time.Second, 10*time.Millisecond, nil)
 		if lockErr != nil {
 			return lockErr
 		}
 		defer lock.ReleaseWithoutRemove()
+		if same, checkErr := lock.SameTarget(l.path); checkErr != nil {
+			return checkErr
+		} else if same {
+			return errors.New("traffic record aliases its lock file")
+		}
 		before, existed, err = loadRecord(l.path)
 		if err != nil {
 			return err

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"math"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 
@@ -96,7 +97,7 @@ func New(file string, clock func() time.Time) *Meter {
 	}
 	now := clock()
 	return &Meter{clock: clock, rows: make(map[[16]byte]*Client),
-		ledger: ledger{path: file, base: record{Schema: 1, Since: now.UTC(), Changed: now.UTC(), Day: 1}}}
+		ledger: ledger{path: strings.TrimSpace(file), base: record{Schema: 1, Since: now.UTC(), Changed: now.UTC(), Day: 1}}}
 }
 
 // Session starts unclassified so a legacy peer can always deliver traffic.
