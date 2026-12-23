@@ -37,6 +37,21 @@ mkdir "$work/unpacked"
 ditto -x -k bin/mac/rdp-broker-terminal-mac.zip "$work/unpacked"
 package="$work/unpacked/RDP Broker Terminal"
 
+if [[ ${GITHUB_ACTIONS:-} == true && ${RUNNER_ENVIRONMENT:-} == github-hosted ]]; then
+    archive="$work/archive"
+    mkdir "$archive"
+    arch=arm64
+    if [ "$(uname -m)" = x86_64 ]; then arch=amd64; fi
+    for asset in install.sh SHA256SUMS.txt SHA256SUMS.txt.sigstore.json "rdp-broker-darwin-$arch"; do
+        curl --proto '=https' --proto-redir '=https' --max-filesize 134217728 --max-time 100 --retry 3 -fsSL \
+            "https://github.com/bubbleofmoon/rdp-broker/releases/download/v0.7.1/$asset" -o "$archive/$asset"
+    done
+    python3 -I scripts/test_mac_install.py --archived "$work" "$archive"
+    mkdir "$work/launch"
+    bash "$package/install.sh" --install-dir "$work/launch/bin" --binary "$package/rdp-broker"
+    python3 -I scripts/test_dashboard.py "$work/launch/bin/rdp-broker" "$work/launch"
+fi
+
 (
     cd internal/releaseverify/testdata/v0.6.2
     "$package/rdp-broker" -verify-release bubbleofmoon/rdp-broker v0.6.2
@@ -62,10 +77,32 @@ for shell in zsh bash; do
     test -x "$program"
     "$SHELL" -lic 'test "$(command -v rdp-broker)" = "$HOME/.local/bin/rdp-broker" && rdp-broker version' </dev/null
     "$program" -autostart=status | grep -i disabled
+    personal="$HOME/.config/rdp-broker"
+    mkdir -p "$personal/server" "$HOME/Library/Logs" "$HOME/Library/Caches/rdp-broker"
+    printf "local fixture" > "$personal/client.link"
+    printf "unrelated" > "$personal/my-notes"
+    printf "unrelated" > "$personal/server/my-cert"
+    touch "$personal/server/psk" "$personal/settings.json" "$personal/diagnostic-history.json"
+    touch "$HOME/Library/Logs/rdp-broker-client.err.log" "$HOME/Library/Caches/rdp-broker/update-check.json"
+    ln -s "$personal/my-notes" "$HOME/Library/Logs/rdp-broker-client.out.log"
     printf 'n\n' | "$program" uninstall
     test -x "$program"
-    printf 'y\n' | "$program" uninstall
+    test -f "$personal/client.link"
+    if [ "$shell" = bash ]; then
+        /bin/bash "$package/install.sh" --uninstall
+    else
+        printf 'y\n' | "$program" uninstall
+    fi
     test ! -f "$program"
+    test ! -e "$personal/client.link"
+    test ! -e "$personal/server/psk"
+    test ! -e "$personal/diagnostic-history.json"
+    test ! -e "$personal/settings.json"
+    test ! -e "$HOME/Library/Caches/rdp-broker/update-check.json"
+    test ! -e "$HOME/Library/Logs/rdp-broker-client.err.log"
+    test -L "$HOME/Library/Logs/rdp-broker-client.out.log"
+    grep -q unrelated "$personal/my-notes"
+    grep -q unrelated "$personal/server/my-cert"
     grep -q '# personal settings' "$profile"
     if grep -q '# rdp-broker install' "$profile"; then exit 1; fi
 done

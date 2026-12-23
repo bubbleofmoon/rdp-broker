@@ -1,4 +1,4 @@
-"""Linux PTY smoke test for the actual first-run and attached dashboards."""
+"""PTY smoke tests for the first-run and attached dashboards."""
 
 import base64
 import fcntl
@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import pty
+import plistlib
 import select
 import signal
 import shutil
@@ -18,7 +19,7 @@ import time
 
 
 binary, root = sys.argv[1], Path(sys.argv[2])
-config = Path(os.environ["XDG_CONFIG_HOME"]) / "rdp-broker"
+config = (Path.home() / ".config" if sys.platform == "darwin" else Path(os.environ["XDG_CONFIG_HOME"])) / "rdp-broker"
 secret = "ui-test-secret-237"
 
 
@@ -128,6 +129,55 @@ def roundtrip(port):
                 assert recv(local, 9) == b"roundtrip"
                 local.sendall(b"response")
                 assert recv(peer, 8) == b"response"
+
+
+def exercise_mac():
+    # This intentionally uses real launchd only in a fresh hosted Mac.
+    # Do not replace an existing plist, job or profile.
+    if os.environ.get("GITHUB_ACTIONS") != "true" or os.environ.get("RUNNER_ENVIRONMENT") != "github-hosted":
+        raise RuntimeError("requires a disposable GitHub-hosted Mac")
+    label = "com.bubbleofmoon.rdp-broker-client"
+    domain = f"gui/{os.getuid()}"
+    job = domain + "/" + label
+    plist = Path.home() / "Library/LaunchAgents" / (label + ".plist")
+    runtime = Path.home() / "Library/Application Support/rdp-broker/client-daemon.json"
+
+    def ctl(*args):
+        return subprocess.run(["/bin/launchctl", *args], stdout=subprocess.DEVNULL,
+                              stderr=subprocess.DEVNULL, timeout=8).returncode
+
+    if any(p.exists() or p.is_symlink() for p in (plist, config, runtime.parent)):
+        raise RuntimeError("existing profile")
+    if ctl("print", domain) != 0 or ctl("print", job) not in (3, 113):
+        raise RuntimeError("requires a clean GUI domain")
+    try:
+        assert b"disabled" in subprocess.check_output([binary, "-autostart=status"])
+        subprocess.run([binary, "-autostart=on", "-socks", address(port), "-pool", "8"],
+                       env=dict(os.environ, RDP_BROKER_LINK=link), stdout=subprocess.DEVNULL,
+                       check=True, timeout=15)
+        agent = plistlib.loads(plist.read_bytes())
+        assert agent["Label"] == label and agent["ProgramArguments"][0] == binary
+        assert "8" in agent["ProgramArguments"] and secret.encode() not in plist.read_bytes()
+        assert not runtime.exists(), "registering login must not start a second process"
+        assert b"enabled" in subprocess.check_output([binary, "-autostart=status"])
+        subprocess.run([binary, "-autostart=start", "-socks", address(port), "-pool", "8"],
+                       stdout=subprocess.DEVNULL, check=True, timeout=15)
+        wait_for(runtime)
+        pid = json.loads(runtime.read_bytes())["pid"]
+        assert ctl("print", job) == 0
+        with Dashboard() as ui:
+            ui.wait(b"[,] settings")
+            roundtrip(port)
+        assert json.loads(runtime.read_bytes())["pid"] == pid, "q must only detach"
+        roundtrip(port)
+        subprocess.run([binary, "uninstall", "--yes"], check=True, timeout=30)
+        assert not runtime.exists() and not plist.exists() and not Path(binary).exists()
+        assert not (config / "client.link").exists()
+        assert ctl("print", job) in (3, 113)
+        print("PASS Mac login opt-in, real launchd, attach, detach, data transfer and removal")
+    finally:
+        if plist.exists() and plistlib.loads(plist.read_bytes())["ProgramArguments"][0] == binary:
+            ctl("bootout", job)
 
 
 def exercise():
@@ -274,8 +324,11 @@ with subprocess.Popen(server + ["-tui=off", "-fallback=", "-allow-private",
         wait_for(state)
         port = free_port()
         next_port = free_port()
-        exercise()
-        create_and_reopen()
+        if sys.platform == "darwin":
+            exercise_mac()
+        else:
+            exercise()
+            create_and_reopen()
     finally:
         proc.terminate()
         proc.wait(timeout=10)

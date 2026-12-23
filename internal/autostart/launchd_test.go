@@ -73,6 +73,10 @@ func TestLaunchAgentOwnershipAndSystemState(t *testing.T) {
 	if len(r.calls) != 0 {
 		t.Fatal("touched launchd before checking ownership")
 	}
+	r.calls = nil
+	if err := first.RemoveLoginAgent(ctx); err == nil || len(r.calls) != 1 || r.calls[0].args[0] != "print" {
+		t.Fatalf("must not unload a job without proof of ownership: %v", r.calls)
+	}
 	denied = "disable"
 	if _, err := first.Disable(ctx); err == nil {
 		t.Fatal("ignored disable failure")
@@ -81,7 +85,13 @@ func TestLaunchAgentOwnershipAndSystemState(t *testing.T) {
 		t.Fatal("lost registration after failed disable")
 	}
 	denied = ""
-	if _, err := first.Disable(ctx); err != nil {
+	r.handler = func(_ string, args []string) autostart.CommandResult {
+		if args[0] == "print" {
+			return autostart.CommandResult{ExitCode: 113}
+		}
+		return autostart.CommandResult{}
+	}
+	if err := first.RemoveLoginAgent(ctx); err != nil {
 		t.Fatal(err)
 	}
 }

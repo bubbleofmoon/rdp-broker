@@ -1151,10 +1151,28 @@ remove_shell_path() {
 # Begin installer entry point. Parse the entire body before making changes,
 # including when the script is piped from curl.
 main() {
+# The installed Mac program has checked its marker, stopped its own agent
+# and purged only known data files. Finish with the same PATH policy used
+# at install time, without calling the program recursively.
+if [ "$#" -eq 2 ] && [ "$1" = --finish-mac-uninstall ]; then
+  detect_platform
+  [ "$GOOS" = darwin ] || die "Mac installation required"
+  INSTALL_DIR="$(validate_existing_safe_dir "$2")"
+  marker="$INSTALL_DIR/.rdp-broker.install"
+  [ ! -L "$marker" ] && [ -f "$marker" ] && [ "$(cat "$marker")" = rdp-broker-v1 ] ||
+    die "missing installation record"
+  validate_safe_unix_executable "$INSTALL_DIR/rdp-broker" "installed client binary"
+  remove_shell_path
+  rm -f "$INSTALL_DIR/rdp-broker"
+  remove_verifier "$INSTALL_DIR"
+  log "Removed $INSTALL_DIR/rdp-broker and personal settings"
+  return 0
+fi
 # A system installation was already removed. Do not discover, validate
 # or stop a different per-user installation during this pass.
 if [ "$#" -eq 1 ] && [ "$1" = --uninstall-user-data ]; then
   detect_platform
+  [ "$GOOS" = linux ] || die "use rdp-broker uninstall on this platform"
   CONF_DIR="$(default_config_dir)"
   validate_user_data
   remove_user_data
@@ -1222,6 +1240,18 @@ if [ "$UNINSTALL" -eq 1 ]; then
   if [ -e "$INSTALL_DIR" ] || [ -L "$INSTALL_DIR" ]; then
     INSTALL_DIR="$(validate_existing_safe_dir "$INSTALL_DIR")"
     BIN_PATH="$INSTALL_DIR/rdp-broker"
+  fi
+  if [ "$GOOS" = darwin ]; then
+    if [ ! -e "$BIN_PATH" ] && [ ! -L "$BIN_PATH" ]; then
+      log "No installed Mac client in $INSTALL_DIR"
+      return 0
+    fi
+    marker="$INSTALL_DIR/.rdp-broker.install"
+    [ -f "$marker" ] && [ ! -L "$marker" ] && [ "$(cat "$marker")" = rdp-broker-v1 ] ||
+      die "refusing to run an unregistered program"
+    validate_safe_unix_executable "$BIN_PATH" "installed client binary"
+    "$BIN_PATH" uninstall --yes
+    return 0
   fi
   if [ -f "$BIN_PATH" ]; then PURGE=1; fi
   if [ "$PURGE" -eq 1 ]; then validate_user_data; fi

@@ -1,13 +1,11 @@
-//go:build !windows
+//go:build !windows && !darwin
 
 package main
 
 import (
 	"os"
 	"os/exec"
-	"strings"
 
-	"github.com/bubbleofmoon/rdp-broker/contrib/install"
 	"github.com/bubbleofmoon/rdp-broker/internal/profile"
 )
 
@@ -39,13 +37,4 @@ func removeInstall(dir string, purge bool) error {
 		args = append(args, "--purge")
 	}
 	return removeUserFiles(args...)
-}
-
-// Use the same uninstall policy as the standalone installer and keep
-// per-user cleanup in the caller's original account.
-func removeUserFiles(args ...string) error {
-	cmd := exec.Command("/bin/sh", append([]string{"-s", "--"}, args...)...)
-	cmd.Stdin = strings.NewReader(install.User)
-	cmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr
-	return cmd.Run()
 }

@@ -196,9 +196,72 @@ func (b *launchdBackend) start(ctx context.Context, st Status) error {
 		}
 	}
 	domain := fmt.Sprintf("gui/%s", b.cfg.resolveUID())
-	_ = b.cfg.runner.Run(ctx, "launchctl", "bootout", b.launchdDomainTarget())
+	if err := b.bootout(ctx, plistPath); err != nil {
+		return err
+	}
 	if res := b.cfg.runner.Run(ctx, "launchctl", "bootstrap", domain, plistPath); res.Err != nil || res.ExitCode != 0 {
 		return formatCmdErr("launchctl bootstrap", res)
+	}
+	return nil
+}
+
+// RemoveLoginAgent unloads only the current Mac installation. Disabling
+// future startup from the TUI is separate and leaves a live client alone.
+func (m *Manager) RemoveLoginAgent(ctx context.Context) error {
+	b, ok := m.backend.(*launchdBackend)
+	if !ok {
+		return ErrUnsupported
+	}
+	plist, data, err := b.readRegistration()
+	if err != nil || data == nil {
+		return err
+	}
+	if err := b.bootout(ctx, plist); err != nil {
+		return err
+	}
+	_, err = b.disable(ctx)
+	return err
+}
+
+func (b *launchdBackend) bootout(ctx context.Context, file string) error {
+	target := b.launchdDomainTarget()
+	res := b.cfg.runner.Run(ctx, "launchctl", "print", target)
+	// ESRCH and launchd's service-not-found code both mean that no job
+	// is loaded. Other failures must not be mistaken for a stopped job.
+	if res.ExitCode == 113 || res.ExitCode == 3 {
+		return nil
+	}
+	if res.Err != nil || res.ExitCode != 0 {
+		return errors.New("could not inspect the loaded login agent")
+	}
+	// A user may have loaded a different job with the same label, or
+	// replaced a plist on disk. Do not stop the job on the label alone.
+	var path, program string
+	for line := range strings.SplitSeq(string(res.Output), "\n") {
+		key, value, ok := strings.Cut(strings.TrimSpace(line), " = ")
+		if !ok {
+			continue
+		}
+		switch key {
+		case "program":
+			if program == "" {
+				program = value
+			}
+		case "path":
+			if path == "" {
+				path = value
+			}
+		}
+	}
+	exe, err := b.resolveExecutable()
+	if err != nil {
+		return err
+	}
+	if program != exe || path != file {
+		return fmt.Errorf("%w: loaded login agent does not match this installation", ErrInvalidConfig)
+	}
+	if res := b.cfg.runner.Run(ctx, "launchctl", "bootout", target); res.Err != nil || res.ExitCode != 0 {
+		return formatCmdErr("launchctl bootout", res)
 	}
 	return nil
 }

@@ -28,6 +28,8 @@ jobs:
           go-version-file: go.mod
           cache-dependency-path: go.sum
       - name: Verify both Mac architectures, new shells and clean uninstall
+        env:
+          RUNNER_ENVIRONMENT: ${{ runner.environment }}
         run: bash scripts/test_mac_terminal.sh
       - name: Check release evidence, CLI, startup and updates on Darwin
         run: go test -count=1 ./cmd/rdp-broker ./internal/securefile ./internal/releaseverify ./internal/autostart ./internal/updater

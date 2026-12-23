@@ -30,6 +30,11 @@ while [ "$#" -gt 1 ]; do
     shift
 done
 case "$1" in
+    "https://github.com/$FIX_REPO/releases/download/v0.0.0/rdp-broker-darwin-"*)
+        test -n "${FIX_BOOTSTRAP:-}"
+        printf 'HTTP/1.1 200 OK\r\n\r\n' > "$hdr"
+        cat "$FIX_BOOTSTRAP/${1##*/}"
+        exit 0 ;;
     "https://github.com/$FIX_REPO/releases/download/$FIX_TAG/"*) ;;
     *) exit 90 ;;
 esac
@@ -53,7 +58,7 @@ case "$1" in
    test -f SHA256SUMS.txt.sigstore.json
    grep -Fxq synthetic-proof SHA256SUMS.txt.sigstore.json
    echo verified >> "$FIX_CALLS" ;;
- -autostart=off|-stop) exit 0 ;;
+ uninstall) test "$2" = --yes; echo "uninstall" >> "$FIX_CALLS" ;;
  *) exit 24 ;;
 esac
 """
@@ -95,6 +100,18 @@ class Home:
         f = self.tools / name
         f.write_text(text)
         f.chmod(0o700)
+
+    def homebrew(self):
+        cellar = self.home.parent / "opt/homebrew/Cellar"
+        cellar.mkdir(parents=True)
+        cellar.chmod(0o775)
+        path = cellar / "gh/2.108.0/bin"
+        path.mkdir(parents=True)
+        external = path / "gh"
+        command = self.tools / "gh"
+        command.rename(external)
+        command.symlink_to(external)
+        return cellar
 
     def run(self, *args, ok=True):
         data = self.script.read_bytes()
@@ -175,7 +192,40 @@ class TerminalInstall(unittest.TestCase):
         self.assertEqual(h.calls(), [])
         self.assertFalse(h.executable.exists())
 
-    def test_reinstall_and_remove_preserve_shell_settings(self):
+    def test_group_writable_homebrew_cellar_is_irrelevant_to_mac_verification(self):
+        h = self.context()
+        cellar = h.homebrew()
+        h.run()
+        h.run("--version", h.env["FIX_TAG"])
+        self.assertEqual(h.calls(), ["verified", "verified"])
+        self.assertEqual(stat.S_IMODE(cellar.stat().st_mode), 0o775)
+        self.assertTrue((h.tools / "gh").is_symlink())
+        before = h.executable.read_bytes()
+        # The app itself, its staging area and --binary sources must
+        # continue to reject a group-writable ancestor.
+        h.run("--install-dir", str(cellar / "fixture/bin"), ok=False)
+        h.run("--binary", str((h.tools / "gh").resolve()), ok=False)
+        h.env["TMPDIR"] = str(cellar)
+        h.run(ok=False)
+        self.assertNotIn("unwanted-gh", h.calls())
+        self.assertEqual(h.executable.read_bytes(), before)
+
+    def test_mac_staging_requires_a_verified_version(self):
+        h = self.context()
+        name = "rdp-broker-darwin-arm64"
+        executable = h.files / name
+        executable.write_bytes(
+            executable.read_bytes().replace(b"rdp-broker $FIX_TAG ", b"rdp-broker v0.0.3 ")
+        )
+        (h.files / "SHA256SUMS.txt").write_text(
+            f"{hashlib.sha256(executable.read_bytes()).hexdigest()}  {name}\n"
+        )
+        h.stamp()
+        h.run(ok=False)
+        self.assertEqual(h.calls(), ["verified"])
+        self.assertFalse(h.executable.exists())
+
+    def test_reinstall_and_dispatch_removal_to_registered_program(self):
         for shell, profile in (("bash", ".bash_profile"), ("zsh", ".zshrc")):
             with self.subTest(shell=shell):
                 h = self.context()
@@ -186,8 +236,10 @@ class TerminalInstall(unittest.TestCase):
                 h.run()
                 self.assertEqual(rc.read_text().count("# rdp-broker install"), 1)
                 h.run("--uninstall")
-                self.assertFalse(h.executable.exists())
-                self.assertNotIn("# rdp-broker install", rc.read_text())
+                self.assertEqual(h.calls(), ["verified", "verified", "uninstall"])
+                (h.executable.parent / ".rdp-broker.install").unlink()
+                h.run("--uninstall", ok=False)
+                self.assertEqual(h.calls().count("uninstall"), 1)
                 self.assertIn("# personal settings", rc.read_text())
                 self.assertFalse((h.home / ".bashrc").exists())
 
@@ -237,6 +289,55 @@ class TerminalInstall(unittest.TestCase):
                 self.assertNotIn("unwanted-gh", h.calls())
 
 
+def archived_install(bootstrap, release):
+    """Use a freshly built verifier for the signed historical release."""
+    if platform.system() != "Darwin":
+        raise RuntimeError("requires macOS")
+    tag = "v0.7.1"
+    arch = "arm64" if platform.machine() == "arm64" else "amd64"
+    with tempfile.TemporaryDirectory() as tmp:
+        h = Home(Path(tmp).resolve(), tag, arch)
+        cellar = h.homebrew()
+        for name in (
+            "install.sh",
+            "SHA256SUMS.txt",
+            "SHA256SUMS.txt.sigstore.json",
+            f"rdp-broker-darwin-{arch}",
+        ):
+            shutil.copyfile(release / name, h.files / name)
+        if (
+            hashlib.sha256(h.script.read_bytes()).hexdigest()
+            != "c2c77ac175ac78b0f0a2f534810a65aa80c9be194894724041faa9a5720faec6"
+        ):
+            raise RuntimeError("unexpected legacy test fixture")
+        failed = h.run("--version", tag, ok=False)
+        if (
+            b"group/world-writable directory without sticky bit" not in failed.stderr
+            or b"Cellar" not in failed.stderr
+        ):
+            raise RuntimeError("did not reproduce the reported Homebrew failure")
+        h.env["FIX_BOOTSTRAP"] = str(bootstrap)
+        subprocess.run([sys.executable, "-I", STAMP, bootstrap, REPO, "v0.0.0"], check=True)
+        shutil.copyfile(bootstrap / "install.sh", h.script)
+        h.run("--version", tag)
+        original = h.executable.read_bytes()
+        if original != (h.files / f"rdp-broker-darwin-{arch}").read_bytes():
+            raise RuntimeError("signed archived install failed")
+        (h.files / "SHA256SUMS.txt.sigstore.json").write_bytes(b"{}")
+        h.run("--version", tag, ok=False)
+        if (
+            h.executable.read_bytes() != original
+            or h.calls()
+            or stat.S_IMODE(cellar.stat().st_mode) != 0o775
+        ):
+            raise RuntimeError("changed the existing install or touched Homebrew")
+        h.run("--binary", str(bootstrap / f"rdp-broker-darwin-{arch}"))
+        if h.executable.read_bytes() != (bootstrap / f"rdp-broker-darwin-{arch}").read_bytes():
+            raise RuntimeError("could not upgrade archived installation")
+        h.run("--uninstall")
+        print("PASS legacy Cellar reproduction, authenticated Mac install, fail closed and upgrade")
+
+
 def real_signed_install(release, tag, repo):
     if platform.system() != "Darwin":
         raise RuntimeError("requires macOS")
@@ -268,7 +369,9 @@ def real_signed_install(release, tag, repo):
 
 
 if __name__ == "__main__":
-    if "--release-dir" in sys.argv:
+    if "--archived" in sys.argv:
+        archived_install(Path(sys.argv[2]).resolve(), Path(sys.argv[3]).resolve())
+    elif "--release-dir" in sys.argv:
         args = argparse.ArgumentParser()
         args.add_argument("--release-dir", type=Path, required=True)
         args.add_argument("--tag", required=True)
