@@ -93,21 +93,27 @@ func management(st adminapi.RuntimeState) (*adminapi.Client, error) {
 }
 
 func ready(ctx context.Context, st adminapi.RuntimeState) error {
+	_, err := backgroundVersion(ctx, st)
+	return err
+}
+
+func backgroundVersion(ctx context.Context, st adminapi.RuntimeState) (string, error) {
 	api, err := management(st)
 	if err != nil {
-		return err
+		return "", err
 	}
 	defer api.Close()
 	var status struct {
 		Address string `json:"socks_addr"`
+		Version string `json:"version"`
 	}
 	if err := api.DoJSON(ctx, http.MethodGet, "/api/v1/status", nil, &status); err != nil {
-		return errors.New("the background client is not ready")
+		return "", errors.New("the background client is not ready")
 	}
 	if status.Address != st.SOCKSAddr {
-		return errors.New("the background client changed its local address")
+		return "", errors.New("the background client changed its local address")
 	}
-	return nil
+	return status.Version, nil
 }
 
 // Running requires the protected live lease, the exact installed image

@@ -181,6 +181,10 @@ func (m Model) renderBanner(snap client.ClientStatusSnapshot, redactor *obs.Reda
 			icon = "◐"
 			label = "CONNECTING"
 			reason = snap.StateReason
+			if snap.LastErrorCategory == proto.ErrCatServerDNS {
+				reason = "Retrying after a server DNS lookup failure."
+				remediation = "Check system DNS or press [r] to reconnect."
+			}
 			accent = colorBrand
 		case client.StateError:
 			icon = "✖"
@@ -190,6 +194,14 @@ func (m Model) renderBanner(snap client.ClientStatusSnapshot, redactor *obs.Reda
 				reason = snap.LastError
 			}
 			remediation = proto.Remediation(snap.LastErrorCategory)
+			if snap.LastErrorCategory == proto.ErrCatServerDNS {
+				label = "SERVER DNS"
+				reason = "Could not resolve the server name."
+				if !snap.DNSRetryAt.IsZero() {
+					reason += " Automatic retry pending."
+				}
+				remediation += " Press [r] to retry now."
+			}
 			accent = colorDanger
 		default:
 			icon = "○"

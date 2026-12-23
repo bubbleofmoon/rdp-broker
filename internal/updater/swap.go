@@ -142,6 +142,33 @@ func (u *Updater) verifyStagedBinary(ctx context.Context, tmpPath, expectedVersi
 	return verifyBinaryVersion(string(out), wantBin, expectedVersion)
 }
 
+// CheckInstalledVersion rechecks the installed app before applying its
+// current image to a service. The open dashboard may have been replaced.
+func (u *Updater) CheckInstalledVersion(ctx context.Context, expected string) error {
+	v, err := u.InstalledVersion(ctx)
+	if err != nil || v != expected {
+		return errors.New("installed version changed or unavailable, reopen the installed app")
+	}
+	return nil
+}
+
+// InstalledVersion checks the on-disk target without contacting a release
+// provider. Callers supply the same trusted target used for updates.
+func (u *Updater) InstalledVersion(ctx context.Context) (string, error) {
+	path, err := u.resolveTargetPath()
+	if err != nil {
+		return "", err
+	}
+	if err := validateInstalledTarget(path); err != nil {
+		return "", err
+	}
+	v, exists, err := u.probeTargetVersion(ctx, path)
+	if err != nil || !exists {
+		return "", errors.New("cannot identify installed app version")
+	}
+	return v, nil
+}
+
 func (u *Updater) probeTargetVersion(ctx context.Context, targetPath string) (string, bool, error) {
 	info, exists, err := securefile.StatRegularFileNoFollow(targetPath)
 	if err != nil {

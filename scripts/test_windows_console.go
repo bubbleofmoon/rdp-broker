@@ -1,7 +1,7 @@
 //go:build ignore
 
-// Exercise the shipped Windows command with real console handles. The only
-// input after startup is q, sent once the expected screen is visible.
+// Exercise the shipped Windows command with real console handles. Install
+// and service operations require an isolated GitHub-hosted test account.
 package main
 
 import (
@@ -40,29 +40,49 @@ func main() {
 		return
 	}
 	if len(os.Args) < 3 || len(os.Args) > 4 {
-		panic("expected test executable, screen marker and optional setup")
+		panic("expected test executable, screen marker and optional scenario")
 	}
 	app, err := filepath.Abs(os.Args[1])
 	must(err)
 	args := []string{"--child", app}
+	var steps []consoleStep
 	if len(os.Args) == 4 {
-		if os.Args[3] != "setup" {
-			panic("only setup can be selected")
+		switch os.Args[3] {
+		case "setup":
+			args = append(args, "setup")
+		case "sync-service", "install", "once", "cancel":
+			if os.Getenv("GITHUB_ACTIONS") != "true" || os.Getenv("RUNNER_ENVIRONMENT") != "github-hosted" || os.Getenv("RDP_BROKER_TEST_SERVICE") != "1" {
+				panic("requires the disposable hosted Windows fixture")
+			}
+			switch os.Args[3] {
+			case "sync-service":
+				steps = []consoleStep{{"Client (v0.6.4)", "u"}, {"Sync service v0.6.4 to local v0.7.3", "y"}}
+			case "install":
+				steps = []consoleStep{{"Install and open", "i"}}
+			case "once":
+				steps = []consoleStep{{"Run once", "o"}}
+			case "cancel":
+				steps = []consoleStep{{"Install and open", "\x1b"}}
+				os.Args[2] = ""
+			}
+		default:
+			panic("unknown console scenario")
 		}
-		args = append(args, "setup")
 	}
 	for _, key := range []string{"RDP_BROKER_LINK", "RDP_BROKER_PSK", "RDP_BROKER_ADMIN_TOKEN"} {
 		must(os.Unsetenv(key))
 	}
 	must(os.Setenv("TERM", "xterm-256color"))
 	must(os.Setenv("COLORFGBG", "15;0"))
-	if err := runConsole(args, os.Args[2]); err != nil {
+	if err := runConsole(args, steps, os.Args[2]); err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}
 }
 
-func runConsole(args []string, marker string) error {
+type consoleStep struct{ wait, input string }
+
+func runConsole(args []string, steps []consoleStep, marker string) error {
 	in, keys, err := os.Pipe()
 	must(err)
 	defer keys.Close()
@@ -92,7 +112,15 @@ func runConsole(args []string, marker string) error {
 				_, _ = keys.WriteString("\x1b[1;1R")
 			}
 			screen += chunk
-			if strings.Contains(strip.ReplaceAllString(screen, ""), marker) {
+			plain := strip.ReplaceAllString(screen, "")
+			if len(steps) > 0 {
+				if strings.Contains(plain, steps[0].wait) {
+					fmt.Println("Verified dashboard step", steps[0].wait)
+					_, _ = keys.WriteString(steps[0].input)
+					steps, screen = steps[1:], ""
+				}
+			}
+			if len(steps) == 0 && (marker == "" || strings.Contains(plain, marker)) {
 				close(seen)
 				_, _ = io.Copy(io.Discard, output)
 				return
@@ -129,11 +157,13 @@ func runConsole(args []string, marker string) error {
 	defer windows.CloseHandle(child.Thread)
 	select {
 	case <-seen:
-	case <-time.After(35 * time.Second):
+	case <-time.After(90 * time.Second):
 		return fmt.Errorf("did not see %q on the Windows dashboard", marker)
 	}
-	if _, err = keys.WriteString("q"); err != nil {
-		return err
+	if marker != "" {
+		if _, err = keys.WriteString("q"); err != nil {
+			return err
+		}
 	}
 	state, err := windows.WaitForSingleObject(child.Process, 10000)
 	if err != nil || state != windows.WAIT_OBJECT_0 {

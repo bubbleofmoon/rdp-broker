@@ -21,6 +21,12 @@ type UpdateService interface {
 	Update(ctx context.Context, socksAddr, expectedVersion string) (updater.UpdateResult, error)
 }
 
+// Only the owner of an installed Windows service can apply a local
+// version change. This operation does not contact a release server.
+type serviceSynchronizer interface {
+	SyncService(ctx context.Context, running, installed string) error
+}
+
 type updatePhase int
 
 const (
@@ -51,6 +57,8 @@ type updateState struct {
 	noUpdateCheck    bool
 	loginTaskUpdate  bool
 	serviceUpdate    bool
+	serviceVersion   string
+	syncFrom         string
 	unified          bool
 	service          UpdateService
 	startupAttempted *atomic.Bool
@@ -96,6 +104,23 @@ func (u updateState) canRestartDaemon() bool {
 	return u.canRestartFn != nil && u.canRestartFn()
 }
 
+func (u *updateState) observeService(v string) {
+	if u.serviceUpdate && u.role == updater.RoleClient {
+		u.serviceVersion = strings.TrimSpace(v)
+	}
+}
+
+func (u updateState) needsServiceSync() bool {
+	return updater.StableUpgrade(u.serviceVersion, u.currentVersion)
+}
+
+func (u updateState) currentToast() toastUpdate {
+	if u.serviceVersion != "" && normalizeVersionTag(u.serviceVersion) != normalizeVersionTag(u.currentVersion) {
+		return toastUpdate{action: toastSet, kind: toastError, msg: "App and service versions differ. Reopen the installed app."}
+	}
+	return toastUpdate{action: toastSet, kind: toastInfo, msg: fmt.Sprintf("Already up to date (%s)", u.displayVersion())}
+}
+
 func normalizeVersionTag(raw string) string {
 	s := strings.TrimSpace(raw)
 	for strings.HasPrefix(s, "v") || strings.HasPrefix(s, "V") {
@@ -119,7 +144,7 @@ func (u updateState) displayVersion() string {
 }
 
 func (u updateState) shouldAutoCheck() bool {
-	if u.noUpdateCheck || version.IsDev(u.currentVersion) {
+	if u.noUpdateCheck || version.IsDev(u.currentVersion) || u.needsServiceSync() {
 		return false
 	}
 	return true
@@ -150,6 +175,9 @@ func (u updateState) startupCheckCmd(ctx context.Context, socksAddr string) tea.
 }
 
 func (u updateState) headerBadge() string {
+	if u.needsServiceSync() && u.phase != updateSucceeded {
+		return badgeUpdateStyle.Render("app " + u.displayVersion() + " · sync service [u]")
+	}
 	if u.retryCheck && u.phase == updateIdle {
 		return badgeUpdateStyle.Render("retry update [u]")
 	}
@@ -162,7 +190,13 @@ func (u updateState) headerBadge() string {
 func (u updateState) managedRestart() bool { return u.serviceUpdate || u.loginTaskUpdate }
 
 func (u updateState) confirmPrompt() string {
-	if u.phase != updateConfirming || u.latestVersion == "" {
+	if u.phase != updateConfirming {
+		return ""
+	}
+	if u.syncFrom != "" {
+		return fmt.Sprintf("Sync service %s to local %s? Brief reconnect. [y/N]", u.syncFrom, u.displayVersion())
+	}
+	if u.latestVersion == "" {
 		return ""
 	}
 	if u.loginTaskUpdate {
@@ -222,6 +256,9 @@ func (u updateState) renderBanner(innerW, spinFrame int, now time.Time) string {
 	case updateInstalling:
 		badgeText := spinnerGlyph(spinFrame) + " UPDATING"
 		elapsed := formatWaitElapsed(u.phaseStartedAt, now)
+		if u.syncFrom != "" {
+			return renderStatusBanner(badgeText, "Syncing Windows service. Check for administrator approval."+elapsed, colorBrand, innerW)
+		}
 		body := fmt.Sprintf("Updating (downloading & verifying)...%s", elapsed)
 		if u.latestVersion != "" {
 			body = fmt.Sprintf("Updating to %s (downloading & verifying)...%s", obs.SanitizeTerminal(u.latestVersion), elapsed)
@@ -250,6 +287,14 @@ func (u *updateState) trigger(ctx context.Context, socksAddr string) (toastUpdat
 		return toastUpdate{}, nil
 	}
 
+	if u.needsServiceSync() {
+		if _, ok := u.service.(serviceSynchronizer); !ok {
+			return toastUpdate{action: toastSet, kind: toastError, msg: "Windows service is older. Rerun the installed app's installer."}, nil
+		}
+		u.syncFrom = u.serviceVersion
+		u.phase = updateConfirming
+		return toastUpdate{action: toastClear}, nil
+	}
 	if u.role == updater.RoleClient && socksAddr == "" {
 		return unavailableUpdateRoute(), nil
 	}
@@ -298,8 +343,21 @@ func (u *updateState) handleConfirmKey(msg tea.KeyMsg, ctx context.Context, sock
 	switch {
 	case msg.Type == tea.KeyEsc || strings.EqualFold(msg.String(), "n"):
 		u.phase = updateIdle
+		u.syncFrom = ""
 		return true, toastUpdate{action: toastSet, kind: toastInfo, msg: "Update cancelled"}, nil
 	case strings.EqualFold(msg.String(), "y"):
+		if u.syncFrom != "" {
+			svc, ok := u.service.(serviceSynchronizer)
+			if !ok || u.syncFrom != u.serviceVersion || !u.needsServiceSync() {
+				u.phase, u.syncFrom = updateIdle, ""
+				return true, toastUpdate{action: toastSet, kind: toastError, msg: "Service version changed. Check again."}, nil
+			}
+			u.phase, u.phaseStartedAt = updateInstalling, now
+			from, to := u.syncFrom, u.currentVersion
+			return true, toastUpdate{action: toastClear}, func() tea.Msg {
+				return updateInstallResultMsg{err: svc.SyncService(ctx, from, to)}
+			}
+		}
 		if u.role == updater.RoleClient && (socksAddr == "" || u.checkedRoute != "" && socksAddr != u.checkedRoute) {
 			u.phase = updateIdle
 			u.latestVersion = ""
@@ -342,7 +400,7 @@ func (u *updateState) handleMsg(msg tea.Msg) (bool, toastUpdate) {
 			norm := normalizeVersionTag(m.res.LatestVersion)
 			if !m.res.UpdateAvailable || norm == "" {
 				u.latestVersion = ""
-				return true, toastUpdate{action: toastSet, kind: toastInfo, msg: fmt.Sprintf("Already up to date (%s)", u.displayVersion())}
+				return true, u.currentToast()
 			}
 			u.latestVersion = norm
 			u.checkedRoute = m.route
@@ -365,6 +423,13 @@ func (u *updateState) handleMsg(msg tea.Msg) (bool, toastUpdate) {
 		if u.phase != updateInstalling {
 			return true, toastUpdate{}
 		}
+		if u.syncFrom != "" {
+			u.phase, u.syncFrom, u.latestVersion = updateIdle, "", ""
+			if m.err != nil {
+				return true, toastUpdate{action: toastSet, kind: toastError, msg: fmt.Sprintf("Service sync failed: %v (u to retry)", m.err)}
+			}
+			return true, toastUpdate{action: toastSet, kind: toastInfo, msg: "Windows service verified. Reattaching…"}
+		}
 		if m.err != nil {
 			u.phase = updateIdle
 			u.latestVersion = ""
@@ -373,7 +438,7 @@ func (u *updateState) handleMsg(msg tea.Msg) (bool, toastUpdate) {
 		if !m.res.Updated {
 			u.phase = updateIdle
 			u.latestVersion = ""
-			return true, toastUpdate{action: toastSet, kind: toastInfo, msg: fmt.Sprintf("Already up to date (%s)", u.displayVersion())}
+			return true, u.currentToast()
 		}
 		if norm := normalizeVersionTag(m.res.LatestVersion); norm != "" {
 			u.latestVersion = norm

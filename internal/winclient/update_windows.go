@@ -41,28 +41,71 @@ func (u *TaskUpdater) Update(ctx context.Context, socks, expected string) (updat
 	return result, nil
 }
 
-// RefreshService leaves a stopped service stopped. A running service
-// must publish a fresh protected endpoint after administrator approval.
-func RefreshService() error {
-	before, err := winservice.LiveState()
+// RunningServiceVersion reads the authenticated service status. Querying
+// the version must not start a service the operator stopped.
+func RunningServiceVersion(ctx context.Context) (string, error) {
+	st, err := winservice.LiveState()
+	if errors.Is(err, adminapi.ErrNoRuntimeState) {
+		return "", nil
+	}
+	if err != nil {
+		return "", err
+	}
+	v, err := backgroundVersion(ctx, st)
+	if err == nil && v == "" {
+		return "", errors.New("the Windows service did not report its version")
+	}
+	return v, err
+}
+
+// RefreshService leaves a stopped service stopped. A local repair passes
+// the version the operator reviewed. Recheck it before requesting approval.
+func RefreshService(ctx context.Context, from, target string) error {
+	return refreshService(ctx, from, target, winservice.LiveState, winservice.Request)
+}
+
+func refreshService(ctx context.Context, from, target string, live func() (adminapi.RuntimeState, error), request func(string) error) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	before, err := live()
 	wasRunning := err == nil
 	if err != nil && !errors.Is(err, adminapi.ErrNoRuntimeState) {
 		return err
 	}
-	if err := winservice.Request("update"); err != nil {
+	if from != "" {
+		if !wasRunning || !updater.StableUpgrade(from, target) {
+			return errors.New("the Windows service changed, check its version again")
+		}
+		running, err := backgroundVersion(ctx, before)
+		if err != nil {
+			return err
+		}
+		if running != from {
+			return errors.New("the Windows service version changed, check again")
+		}
+	}
+	if err := request("update"); err != nil {
 		return err
 	}
 	if !wasRunning {
 		return nil
 	}
-	current, err := winservice.LiveState()
+	current, err := live()
 	if err != nil {
 		return err
 	}
-	if current.ClientIdentity == before.ClientIdentity {
+	if current.ClientIdentity == "" || current.ClientIdentity == before.ClientIdentity {
 		return errors.New("the previous Windows service is still running")
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	check, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	return ready(ctx, current)
+	got, err := backgroundVersion(check, current)
+	if err != nil {
+		return err
+	}
+	if got == "" || got != target {
+		return errors.New("the Windows service did not start the requested version")
+	}
+	return nil
 }

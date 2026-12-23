@@ -33,6 +33,45 @@ func TestMain(m *testing.M) {
 	testutil.RunWithTestCLI(m)
 }
 
+func TestInstalledAppVersionBeforeServiceSync(t *testing.T) {
+	dir := testutil.ExecutableDir(t)
+	target := filepath.Join(dir, "rdp-broker")
+	if runtime.GOOS == "windows" {
+		target += ".exe"
+	}
+	u := New(Options{Role: RoleBroker, TargetPath: target})
+	if u.CheckInstalledVersion(t.Context(), "v0.7.2") == nil {
+		t.Fatal("missing installation accepted")
+	}
+	bin := compileTestVersionBinary(t, target+".source", "rdp-broker v0.7.2 (commit test, built 2026-12-23)", 0)
+	writeTestTargetBinary(t, target, bin)
+	if err := u.CheckInstalledVersion(t.Context(), "v0.7.2"); err != nil {
+		t.Fatal(err)
+	}
+	if u.CheckInstalledVersion(t.Context(), "v0.6.4") == nil {
+		t.Fatal("a different installed version was accepted")
+	}
+}
+
+func TestStableUpgrade(t *testing.T) {
+	for _, tc := range []struct {
+		from, to string
+		want     bool
+	}{
+		{"v0.6.4", "v0.7.2", true},
+		{"0.7.2", "v0.7.10", true},
+		{"v0.7.10", "v0.7.2", false},
+		{"0.7.2", "v0.7.2", false},
+		{"dev", "v0.7.2", false},
+		{"", "v0.7.2", false},
+		{"v0.6.4", "v0.7.2-rc1", false},
+	} {
+		if got := StableUpgrade(tc.from, tc.to); got != tc.want {
+			t.Errorf("StableUpgrade(%q, %q)=%v", tc.from, tc.to, got)
+		}
+	}
+}
+
 func writeTestTargetBinary(t *testing.T, path string, data []byte) {
 	t.Helper()
 	if err := os.WriteFile(path, data, 0o755); err != nil {

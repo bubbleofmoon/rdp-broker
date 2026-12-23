@@ -153,6 +153,20 @@ func applyKey(t *testing.T, m Model, msg tea.KeyMsg) Model {
 	return model
 }
 
+func TestServerDNSFailureVisibleDuringRetry(t *testing.T) {
+	for _, state := range []client.ConnectionState{client.StateError, client.StateConnecting} {
+		snap := client.ClientStatusSnapshot{
+			State: state, ServerAddr: "private.invalid:3389", LastErrorCategory: "server_dns",
+			LastError: "dial tcp: lookup private.invalid: no such host",
+		}
+		m := NewModel(newFakeAttachClient(snap), Options{Unified: true, NoUpdateCheck: true})
+		m = applyKey(t, m, setupKey("x"))
+		if view := m.View(); !strings.Contains(view, "DNS") || !strings.Contains(view, "[r]") || strings.Contains(view, "private.invalid") {
+			t.Fatalf("state %s: missing DNS guidance or exposed name in privacy mode", state)
+		}
+	}
+}
+
 func TestModeParseAndShouldEnableTUI(t *testing.T) {
 	t.Parallel()
 

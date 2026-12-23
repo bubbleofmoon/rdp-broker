@@ -20,7 +20,7 @@ On a trusted computer, verify the [release](https://github.com/bubbleofmoon/rdp-
 
 ```sh
 repo=bubbleofmoon/rdp-broker
-tag=v0.7.2
+tag=v0.7.3
 bundle=rdp-broker-openwrt-24.10-x86_64-ipk.tar.gz
 gh release download "$tag" -R "$repo" -p "$bundle" -p SHA256SUMS.txt -p SHA256SUMS.txt.sigstore.json
 gh attestation verify SHA256SUMS.txt --bundle SHA256SUMS.txt.sigstore.json --repo "$repo" \

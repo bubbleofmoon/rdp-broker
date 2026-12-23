@@ -40,6 +40,120 @@ func withPoolClock(t *testing.T, run func(*testing.T)) {
 	}
 }
 
+func TestInitialServerLookupRecovery(t *testing.T) {
+	withPoolClock(t, func(t *testing.T) {
+		var attempts atomic.Int32
+		session := newTestPipeClientSession(t, 123)
+		tun := NewTunnel(TunnelOptions{
+			ServerAddr: "server.invalid:3389", PoolSize: 1,
+			Logger: slog.New(slog.DiscardHandler),
+			DialSession: func(context.Context) (*ClientSession, proto.ErrorCategory, error) {
+				if attempts.Add(1) == 1 {
+					err := &net.DNSError{Err: "no such host", Name: "server.invalid", IsNotFound: true}
+					return nil, proto.ErrCatTCPDial, &net.OpError{Op: "dial", Net: "tcp", Err: err}
+				}
+				return session, "", nil
+			},
+		})
+		defer tun.Close()
+		tun.StartInitialDial()
+		synctest.Wait()
+		st := tun.Status()
+		if st.LastErrorCategory != proto.ErrCatServerDNS || st.DNSRetryAt.Sub(time.Now()) != time.Second {
+			t.Errorf("lookup failure classified as %q, next retry %v", st.LastErrorCategory, st.DNSRetryAt)
+		}
+		time.Sleep(time.Second)
+		synctest.Wait()
+		st = tun.Status()
+		if !st.Connected || attempts.Load() != 2 || st.LastErrorCategory != "" || !st.DNSRetryAt.IsZero() {
+			t.Fatalf("server DNS restored, no new traffic: attempts=%d connected=%v", attempts.Load(), tun.Status().Connected)
+		}
+	})
+}
+
+func TestServerLookupRetryBounds(t *testing.T) {
+	for _, scenario := range []string{"bounded", "close", "manual", "demand", "other_failure", "cancelled"} {
+		t.Run(scenario, func(t *testing.T) {
+			withPoolClock(t, func(t *testing.T) {
+				var attempts atomic.Int32
+				resume := make(chan struct{})
+				tun := NewTunnel(TunnelOptions{
+					Logger: slog.New(slog.DiscardHandler),
+					DialSession: func(ctx context.Context) (*ClientSession, proto.ErrorCategory, error) {
+						n := attempts.Add(1)
+						if scenario == "cancelled" {
+							return nil, proto.ErrCatTCPDial, context.Canceled
+						}
+						if n == 2 {
+							if scenario == "demand" {
+								select {
+								case <-resume:
+								case <-ctx.Done():
+									return nil, proto.ErrCatTCPDial, ctx.Err()
+								}
+							}
+							if scenario != "bounded" {
+								return nil, proto.ErrCatTCPDial, errors.New("connection refused")
+							}
+						}
+						return nil, proto.ErrCatTCPDial, &net.DNSError{Name: "server.invalid", IsTimeout: true}
+					},
+				})
+				defer tun.Close()
+				tun.StartInitialDial()
+				synctest.Wait()
+				want := int32(2)
+				switch scenario {
+				case "bounded":
+					for i, seconds := range []int{1, 2, 4, 8, 15} {
+						delay := time.Duration(seconds) * time.Second
+						if attempts.Load() != int32(i+1) || tun.Status().DNSRetryAt.Sub(time.Now()) != delay {
+							t.Fatalf("unexpected retry schedule at step %d", i)
+						}
+						time.Sleep(delay)
+						synctest.Wait()
+					}
+					want = 6
+				case "close":
+					tun.Close()
+					want = 1
+				case "cancelled":
+					want = 1
+				case "manual":
+					if err := tun.Reconnect(); err != nil {
+						t.Fatal(err)
+					}
+					synctest.Wait()
+					if attempts.Load() != 2 {
+						t.Fatal("manual reconnect was delayed")
+					}
+				case "demand":
+					done := make(chan error, 1)
+					go func() {
+						_, err := tun.OpenProxyStream(t.Context(), poolTestAddr)
+						done <- err
+					}()
+					synctest.Wait()
+					time.Sleep(2 * time.Second)
+					synctest.Wait()
+					if attempts.Load() != 2 {
+						t.Fatal("an automatic retry overlapped the active request")
+					}
+					close(resume)
+					if err := <-done; !errors.Is(err, ErrTunnelUnavailable) {
+						t.Fatalf("expected a failed dial, got %v", err)
+					}
+				}
+				time.Sleep(2 * time.Minute)
+				synctest.Wait()
+				if attempts.Load() != want || !tun.Status().DNSRetryAt.IsZero() {
+					t.Fatalf("unexpected pending retry after %d attempts, want %d", attempts.Load(), want)
+				}
+			})
+		})
+	}
+}
+
 func TestPoolBurstAndIdleCollection(t *testing.T) {
 	if extraSessionIdle != 5*time.Minute || DefaultPoolSize != 8 || MaxPoolSize != 16 {
 		t.Fatal("unexpected pool defaults")

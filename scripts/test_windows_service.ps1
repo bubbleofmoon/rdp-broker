@@ -25,6 +25,9 @@ go test -count=1 -v -run "^Test(WindowsTaskRegistration|LoginTaskResumePreserves
 if ($LASTEXITCODE -ne 0) { throw "Windows task import failed" }
 & (Join-Path $PSScriptRoot "test_windows_task_repair.ps1")
 if ($LASTEXITCODE -ne 0) { throw "Windows login task repair failed" }
+$env:RDP_BROKER_TEST_SERVICE = "1"
+$desktopTest = Join-Path $PSScriptRoot "test_windows_desktop.ps1"
+& $desktopTest -Scenario Install
 & $exe -windows-admin install $identity.User.Value
 if ($LASTEXITCODE -ne 0) { throw "Windows service installation failed" }
 try {
@@ -33,7 +36,6 @@ try {
         throw "Service registration must use the low-privilege automatic service account"
     }
     if ($service.PathName -match 'rdpbroker://|test-key') { throw "Secret found in service command" }
-    $env:RDP_BROKER_TEST_SERVICE = "1"
     go test -count=1 -run "^TestInstalledServiceLifecycle$" ./internal/winservice
     if ($LASTEXITCODE -ne 0) { throw "Windows service lifecycle failed" }
     & $exe -windows-admin update $identity.User.Value
@@ -47,6 +49,7 @@ try {
     $service = Get-CimInstance Win32_Service -Filter "Name='rdp-broker'"
     $process = Get-Process -Id $service.ProcessId
     if ($process.SessionId -ne 0 -or $process.MainWindowHandle -ne [IntPtr]::Zero) { throw "Background process must run outside the desktop" }
+    & $desktopTest -Scenario Repair
 } finally {
     & $exe -windows-admin remove $identity.User.Value
     if ($LASTEXITCODE -ne 0) { throw "Windows service removal failed" }

@@ -108,6 +108,7 @@ type ClientStatusSnapshot struct {
 	LastError             string                 `json:"last_error,omitempty"`
 	LastErrorCategory     proto.ErrorCategory    `json:"last_error_category,omitempty"`
 	LastErrorAt           time.Time              `json:"last_error_at,omitempty"`
+	DNSRetryAt            time.Time              `json:"dns_retry_at,omitzero"`
 }
 
 // Redacted returns a copy of the snapshot with registered secrets stripped and,
@@ -129,7 +130,7 @@ func (s ClientStatusSnapshot) Redacted(r *obs.Redactor, privacy bool) ClientStat
 		out.State = "unknown"
 	}
 	switch out.LastErrorCategory {
-	case "", proto.ErrCatConfig, proto.ErrCatTCPDial, proto.ErrCatX224, proto.ErrCatCertPin,
+	case "", proto.ErrCatConfig, proto.ErrCatServerDNS, proto.ErrCatTCPDial, proto.ErrCatX224, proto.ErrCatCertPin,
 		proto.ErrCatTLS, proto.ErrCatSessionGrant, proto.ErrCatTransport,
 		proto.ErrCatSOCKS5Handshake, proto.ErrCatTargetUnreachable:
 	default:
@@ -271,6 +272,7 @@ func (c *Client) Snapshot() ClientStatusSnapshot {
 		LastError:         st.LastError,
 		LastErrorCategory: st.LastErrorCategory,
 		LastErrorAt:       st.LastErrorAt,
+		DNSRetryAt:        st.DNSRetryAt,
 	}
 
 	if st.Connected {

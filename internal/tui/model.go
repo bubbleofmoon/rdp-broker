@@ -150,6 +150,7 @@ func NewModel(c Client, opts Options) Model {
 	}
 	snap := c.Snapshot()
 	upd := newUpdateState(updater.RoleClient, c.AttachMode(), c.CanRestartDaemon, opts)
+	upd.observeService(snap.Version)
 	shell := newDashboardShell(opts.TickInterval, upd)
 	shell.settings = opts.Settings
 	if opts.Settings != nil {
@@ -281,6 +282,7 @@ func (m *Model) redactor() *obs.Redactor {
 func (m *Model) refreshAll() {
 	snap := m.client.Snapshot()
 	m.snap = snap
+	m.update.observeService(snap.Version)
 	m.autostart.syncLiveSnapshot(snap)
 	m.recordSample(snap)
 	m.refreshLogs(m.client.LogStore())

@@ -184,6 +184,7 @@ type TunnelStatus struct {
 	LastError            string
 	LastErrorCategory    proto.ErrorCategory
 	LastErrorAt          time.Time
+	DNSRetryAt           time.Time
 }
 
 type dialOrigin uint8
@@ -193,6 +194,7 @@ const (
 	dialOriginInitial
 	dialOriginReconnect
 	dialOriginScale
+	dialOriginDNSRetry
 )
 
 // The result becomes immutable when done closes. A caller may be waiting
@@ -233,6 +235,7 @@ type Tunnel struct {
 	lastError      string
 	lastErrorCat   proto.ErrorCategory
 	lastErrorAt    time.Time
+	lookup         lookupRecovery
 }
 
 // NewTunnel constructs a Tunnel ready for initial dialing or on-demand stream opening.
@@ -374,6 +377,7 @@ func (t *Tunnel) Reconnect() error {
 		return net.ErrClosed
 	}
 	stale := t.drainSlotsLocked()
+	t.resetLookupLocked()
 	t.rrCursor = 0
 	t.scaleRetryAt = time.Time{}
 	t.reconnectCount++
@@ -422,6 +426,7 @@ func (t *Tunnel) Status() TunnelStatus {
 	lastErr := t.lastError
 	lastErrCat := t.lastErrorCat
 	lastErrAt := t.lastErrorAt
+	dnsRetryAt := t.lookup.next
 	t.mu.Unlock()
 
 	st := TunnelStatus{
@@ -433,6 +438,7 @@ func (t *Tunnel) Status() TunnelStatus {
 		LastError:         lastErr,
 		LastErrorCategory: lastErrCat,
 		LastErrorAt:       lastErrAt,
+		DNSRetryAt:        dnsRetryAt,
 	}
 	if sess != nil && !sess.IsClosed() {
 		st.Connected = true
@@ -450,6 +456,7 @@ func (t *Tunnel) Close() {
 	t.mu.Lock()
 	t.closed = true
 	t.connecting = false
+	t.resetLookupLocked()
 	stale := t.drainSlotsLocked()
 	t.mu.Unlock()
 	t.cancel()
@@ -549,6 +556,9 @@ func (t *Tunnel) runDialAttempt(attempt *dialAttempt, attemptCtx context.Context
 		dial = t.opts.DialSession
 	}
 	s, errCat, err := dial(attemptCtx)
+	if err != nil && errCat == proto.ErrCatTCPDial {
+		errCat = ClassifyServerDialError(err)
+	}
 
 	t.mu.Lock()
 	slot := t.slots[attempt.slotIdx]
@@ -587,6 +597,11 @@ func (t *Tunnel) runDialAttempt(attempt *dialAttempt, attemptCtx context.Context
 			t.lastError = msg
 			t.lastErrorCat = errCat
 			t.lastErrorAt = time.Now()
+			if errCat == proto.ErrCatServerDNS && !t.hasHealthySlotLocked() {
+				t.scheduleLookupLocked()
+			} else {
+				t.resetLookupLocked()
+			}
 		}
 		if current {
 			t.notifyPoolLocked(err, attempt.ctxCanceled)
@@ -602,7 +617,9 @@ func (t *Tunnel) runDialAttempt(attempt *dialAttempt, attemptCtx context.Context
 		if !closed && !errors.Is(err, net.ErrClosed) && !errors.Is(err, context.Canceled) {
 			switch attempt.origin {
 			case dialOriginInitial:
-				t.slog.Warn(fmt.Sprintf("[client] initial connect failed (will retry on traffic): %v", err))
+				t.slog.Warn(fmt.Sprintf("[client] initial connect failed: %v", err))
+			case dialOriginDNSRetry:
+				t.slog.Debug("server lookup retry failed", "category", errCat)
 			case dialOriginReconnect:
 				t.slog.Warn(fmt.Sprintf("[client] reconnect failed: %v", err))
 			case dialOriginScale:
@@ -614,6 +631,7 @@ func (t *Tunnel) runDialAttempt(attempt *dialAttempt, attemptCtx context.Context
 	slot.session = s
 	slot.connectedAt = time.Now()
 	slot.idleSince = slot.connectedAt
+	t.resetLookupLocked()
 	t.lastError = ""
 	t.lastErrorCat = ""
 	t.lastErrorAt = time.Time{}

@@ -69,6 +69,14 @@ func compareSemver(a, b semver) int {
 	return 0
 }
 
+// StableUpgrade requires two known release versions. Unlike an online
+// update check, a local service repair must not guess for development builds.
+func StableUpgrade(from, to string) bool {
+	current, currentOK := parseStableSemver(from)
+	target, targetOK := parseStableSemver(to)
+	return currentOK && targetOK && compareSemver(current, target) < 0
+}
+
 func parseComparableSemver(raw string) (core semver, hasPre, ok bool) {
 	s := strings.TrimSpace(raw)
 	s = strings.TrimPrefix(s, "v")

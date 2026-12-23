@@ -219,7 +219,7 @@ func RunPreflight(ctx context.Context, cfg Config, opts PreflightOptions) Prefli
 				tcpDialFailed = true
 				report.Stages[0].Status = PreflightFail
 				report.Stages[0].Detail = fmt.Sprintf("TCP dial to %s failed: %v", cfg.ServerAddr, derr)
-				report.Stages[0].Remediation = proto.Remediation(proto.ErrCatTCPDial)
+				report.Stages[0].Remediation = proto.Remediation(transport.ClassifyServerDialError(derr))
 				return
 			}
 			report.Stages[0].Status = PreflightPass

@@ -356,7 +356,7 @@ func TestClientControlHandshakeStageHooksAndRemediation(t *testing.T) {
 
 	t.Run("remediation_covers_all_categories", func(t *testing.T) {
 		cats := []ErrorCategory{
-			ErrCatConfig, ErrCatTCPDial, ErrCatX224, ErrCatCertPin,
+			ErrCatConfig, ErrCatServerDNS, ErrCatTCPDial, ErrCatX224, ErrCatCertPin,
 			ErrCatTLS, ErrCatSessionGrant, ErrCatTransport,
 			ErrCatSOCKS5Handshake, ErrCatTargetUnreachable, ErrorCategory("unknown"),
 		}

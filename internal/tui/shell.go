@@ -219,6 +219,7 @@ func (s *dashboardShell) triggerWithToast(fn func() (toastUpdate, tea.Cmd)) tea.
 }
 
 func (s *dashboardShell) triggerUpdate(ctx context.Context, socksAddr string) tea.Cmd {
+	s.confirm = confirmation{}
 	return s.triggerWithToast(func() (toastUpdate, tea.Cmd) {
 		return s.update.trigger(ctx, socksAddr)
 	})

@@ -19,17 +19,38 @@ import (
 	"github.com/bubbleofmoon/rdp-broker/internal/version"
 	"github.com/bubbleofmoon/rdp-broker/internal/winclient"
 	"github.com/bubbleofmoon/rdp-broker/internal/winservice"
+	"github.com/mattn/go-isatty"
 )
 
 func installedSettings() profile.Settings { return profile.Settings{} }
 func windowsClientInstalled() bool        { return winservice.Installed() }
 
 func platformCommand(args []string, signals <-chan os.Signal) (int, bool, error) {
+	if (len(args) == 0 || len(args) == 1 && args[0] == "setup") &&
+		isatty.IsTerminal(os.Stdin.Fd()) && tui.ShouldEnableTUI(tui.ModeAuto, os.Stdout, os.Stderr) {
+		code, err := windowsDashboard(len(args) == 1, signals)
+		return code, true, err
+	}
 	if len(args) > 0 && args[0] == "-verify-release" {
-		if len(args) != 3 {
+		emitLauncher := len(args) == 4 && args[3] == "-emit-launcher"
+		if len(args) != 3 && !emitLauncher {
 			return 1, true, errors.New("usage: -verify-release owner/repository vMAJOR.MINOR.PATCH")
 		}
-		return 0, true, releaseverify.VerifyFiles(args[1], args[2])
+		if err := releaseverify.VerifyFiles(args[1], args[2]); err != nil {
+			return 1, true, err
+		}
+		if emitLauncher {
+			if version.Version != args[2] || isatty.IsTerminal(os.Stdout.Fd()) {
+				return 1, true, errors.New("the installer needs a matching release and a redirected output stream")
+			}
+			body, err := launcherImage()
+			if err != nil {
+				return 1, true, err
+			}
+			_, err = os.Stdout.Write(body)
+			return 0, true, err
+		}
+		return 0, true, nil
 	}
 	if len(args) == 3 && args[0] == "-windows-installer-task" {
 		ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
@@ -44,7 +65,7 @@ func platformCommand(args []string, signals <-chan os.Signal) (int, bool, error)
 		if !winservice.Installed() || !isInstalled() {
 			return 1, true, errors.New("no matching Windows service")
 		}
-		return 0, true, winclient.RefreshService()
+		return 0, true, winclient.RefreshService(context.Background(), "", version.Version)
 	}
 	if len(args) == 3 && args[0] == "-windows-admin" {
 		return 0, true, winservice.Admin(args[1], args[2])
@@ -73,8 +94,25 @@ func platformCommand(args []string, signals <-chan os.Signal) (int, bool, error)
 	case "update", "-update", "--update":
 		ctx, cancel := cli.SignalContext(signals)
 		defer cancel()
+		u := newWindowsUpdater()
+		running, err := winclient.RunningServiceVersion(ctx)
+		if err != nil {
+			return 1, true, err
+		}
+		if updater.StableUpgrade(running, version.Version) {
+			fmt.Printf("Sync Windows service %s to the installed app %s? Active connections will briefly drop. [y/N] ", running, version.Version)
+			var reply string
+			if _, err := fmt.Scanln(&reply); err != nil || !strings.EqualFold(reply, "y") {
+				fmt.Println("Service sync cancelled.")
+				return 0, true, nil
+			}
+			if err := u.SyncService(ctx, running, version.Version); err != nil {
+				return 1, true, err
+			}
+			fmt.Printf("Windows service verified at %s. Run update again to check for a newer release.\n", version.Version)
+			return 0, true, nil
+		}
 		return 0, true, clientcmd.WithUpdateRoute(ctx, "", nil, func(addr string) error {
-			u := newWindowsUpdater()
 			if addr != "" {
 				fmt.Println("Using the local client connection for this update.")
 			}
@@ -83,7 +121,10 @@ func platformCommand(args []string, signals <-chan os.Signal) (int, bool, error)
 				return err
 			}
 			if !check.UpdateAvailable {
-				fmt.Println("Already up to date.")
+				if running != "" && running != version.Version {
+					return errors.New("app and Windows service versions differ, reopen the installed app")
+				}
+				fmt.Println("The app is up to date.")
 				return nil
 			}
 			fmt.Printf("Install %s and refresh the Windows service? Active connections will briefly drop. [y/N] ", check.LatestVersion)
@@ -111,12 +152,44 @@ func newWindowsUpdater() windowsUpdater {
 	return windowsUpdater{updater.New(updater.Options{Role: updater.RoleBroker, CurrentVersion: version.Version})}
 }
 
+func (u windowsUpdater) SyncService(ctx context.Context, running, installed string) error {
+	if !winservice.Installed() || !isInstalled() || installed != version.Version || !updater.StableUpgrade(running, installed) {
+		return errors.New("use the newer installed app to sync your Windows service")
+	}
+	if err := u.CheckInstalledVersion(ctx, installed); err != nil {
+		return err
+	}
+	return winclient.RefreshService(ctx, running, installed)
+}
+
 func (u windowsUpdater) Update(ctx context.Context, socks, expected string) (updater.UpdateResult, error) {
 	result, err := u.Updater.Update(ctx, socks, expected)
-	if err != nil || !result.Updated {
+	if err != nil {
 		return result, err
 	}
-	if err := winclient.RefreshService(); err != nil {
+	// A previous update may have installed the app but failed at UAC.
+	// In that case the updater finds the new image already on disk.
+	if !result.Updated {
+		if result.TargetPath == "" || result.CurrentVersion != expected {
+			return result, nil
+		}
+		running, err := winclient.RunningServiceVersion(ctx)
+		if err != nil {
+			return result, err
+		}
+		if !updater.StableUpgrade(running, expected) {
+			return result, nil
+		}
+		if err := u.CheckInstalledVersion(ctx, expected); err != nil {
+			return result, err
+		}
+		if err := winclient.RefreshService(ctx, running, expected); err != nil {
+			return result, err
+		}
+		result.Updated = true
+		return result, nil
+	}
+	if err := winclient.RefreshService(ctx, "", result.LatestVersion); err != nil {
 		return result, fmt.Errorf("app updated, Windows service did not finish updating: %w", err)
 	}
 	return result, nil

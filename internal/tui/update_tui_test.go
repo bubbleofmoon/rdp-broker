@@ -699,6 +699,85 @@ func TestClientUpdateRefusesRouteLossDuringConfirmation(t *testing.T) {
 	}
 }
 
+type serviceFixture struct {
+	fakeUpdateService
+	from, to string
+	calls    int
+	err      error
+}
+
+func (f *serviceFixture) SyncService(_ context.Context, from, to string) error {
+	f.calls++
+	f.from, f.to = from, to
+	return f.err
+}
+
+func TestAttachedWindowsServiceVersionMismatch(t *testing.T) {
+	for _, state := range []client.ConnectionState{client.StateConnected, client.StateError} {
+		t.Run(string(state), func(t *testing.T) {
+			service := &serviceFixture{}
+			service.checkRes = updater.CheckResult{CurrentVersion: "v0.7.2", LatestVersion: "v0.7.2"}
+			snap := client.ClientStatusSnapshot{Version: "v0.6.4", State: state, SOCKSAddr: "127.0.0.1:1080"}
+			c := newFakeAttachClient(snap)
+			m := NewModel(c, Options{Version: "v0.7.2", Unified: true, ServiceUpdate: true, Updater: service, NoUpdateCheck: true})
+			m = applyKey(t, m, setupKey("u"))
+			view := m.View()
+			if strings.Contains(view, "Already up to date") || !strings.Contains(view, "v0.6.4") || !strings.Contains(view, "v0.7.2") || !strings.Contains(view, "Sync") {
+				t.Fatalf("attached v0.6.4, local v0.7.2, u reported %q", footerToastLine(view))
+			}
+			m = applyKey(t, m, tea.KeyMsg{Type: tea.KeyRunes, Paste: true, Runes: []rune{'y'}})
+			m = applyKey(t, m, tea.KeyMsg{Type: tea.KeyEnter})
+			if service.calls != 0 || !strings.Contains(m.View(), "cancelled") {
+				t.Fatal("sync needs explicit confirmation and defaults to cancel")
+			}
+			service.err = errors.New("administrator declined")
+			m = applyKey(t, m, setupKey("u"))
+			m = applyKey(t, m, setupKey("y"))
+			if service.calls != 1 || !strings.Contains(m.View(), "declined") {
+				t.Fatal("a failed service sync needs a visible retry")
+			}
+			service.err = nil
+			m = applyKey(t, m, setupKey("u"))
+			m = applyKey(t, m, tea.KeyMsg{Type: tea.KeyRight})
+			m = applyKey(t, m, tea.KeyMsg{Type: tea.KeyEnter})
+			if service.calls != 2 || service.from != "v0.6.4" || service.to != "v0.7.2" ||
+				service.checkCount() != 0 || service.updateCount() != 0 || c.shutdownCalls != 0 {
+				t.Fatal("local sync should only activate the installed release once per confirmation")
+			}
+			snap.Version = "v0.7.2"
+			c.setSnapshot(snap)
+			next, _ := m.Update(remoteSyncMsg{})
+			m = next.(Model)
+			if strings.Contains(m.View(), "v0.6.4") || !strings.Contains(m.View(), "v0.7.2") {
+				t.Fatal("dashboard did not follow the new service version")
+			}
+			if state == client.StateConnected {
+				m = applyKey(t, m, setupKey("u"))
+				if !strings.Contains(m.View(), "Already up to date (v0.7.2)") || service.checkCount() != 1 {
+					t.Fatal("regular release checks did not resume")
+				}
+			}
+		})
+	}
+}
+
+func TestWindowsSyncRefusesChangedOrNewerService(t *testing.T) {
+	f := &serviceFixture{}
+	f.checkRes = updater.CheckResult{CurrentVersion: "v0.7.2", LatestVersion: "v0.7.2"}
+	snap := client.ClientStatusSnapshot{Version: "v0.6.4", State: client.StateConnected, SOCKSAddr: "127.0.0.1:1080"}
+	c := newFakeAttachClient(snap)
+	m := NewModel(c, Options{Version: "v0.7.2", Unified: true, ServiceUpdate: true, Updater: f, NoUpdateCheck: true})
+	m = applyKey(t, m, setupKey("u"))
+	snap.Version = "v0.7.10"
+	c.setSnapshot(snap)
+	next, _ := m.Update(remoteSyncMsg{})
+	m = applyKey(t, next.(Model), setupKey("y"))
+	m = applyKey(t, m, setupKey("u"))
+	if f.calls != 0 || strings.Contains(m.View(), "Sync service") || strings.Contains(m.View(), "Already up to date") {
+		t.Fatal("a newer service must not be downgraded or reported as matching")
+	}
+}
+
 func TestLoginTaskUpdateRequiresConsentAndAvoidsDoubleRestart(t *testing.T) {
 	service := &fakeUpdateService{
 		checkRes:  updater.CheckResult{CurrentVersion: "v0.6.3", LatestVersion: "v0.6.4", UpdateAvailable: true},

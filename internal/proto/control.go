@@ -21,6 +21,7 @@ type ErrorCategory string
 
 const (
 	ErrCatConfig            ErrorCategory = "config"
+	ErrCatServerDNS         ErrorCategory = "server_dns"
 	ErrCatTCPDial           ErrorCategory = "tcp_dial"
 	ErrCatX224              ErrorCategory = "x224"
 	ErrCatCertPin           ErrorCategory = "cert_pin"
@@ -63,6 +64,8 @@ func Remediation(cat ErrorCategory) string {
 	switch cat {
 	case ErrCatConfig:
 		return "Fix the invalid client configuration flags (e.g. provide -pin or -insecure and non-empty PSK)."
+	case ErrCatServerDNS:
+		return "Check the saved server name and your system DNS settings."
 	case ErrCatTCPDial:
 		return "Verify -server host/port, host or network firewalls, and that rdp-broker-server is listening on TCP."
 	case ErrCatX224:
