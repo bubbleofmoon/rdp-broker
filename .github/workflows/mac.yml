@@ -95,10 +95,13 @@ jobs:
         with:
           name: RDP-Broker-Preview.pkg
           path: bin/mac
+          skip-decompress: true
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: rdp-broker-terminal-mac.zip
           path: bin/mac
+          # Test the ZIP exactly as downloaded, including executable bits.
+          skip-decompress: true
       - name: Verify and launch the delivered Universal 2 files on Apple silicon
         env:
           RUNNER_ENVIRONMENT: ${{ runner.environment }}
