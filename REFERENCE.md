@@ -270,7 +270,7 @@ The first command uses curl's download meter. The installer shows the source, fi
 
 **Automatic mode** starts on GitHub. A stalled or interrupted transfer can retry on [GH-Proxy](https://gh-proxy.com/). A successful switch carries over to the rest of the installation. The retry shares the file's remaining budget. Signature, size and hash errors stop installation. The installer never forwards a temporary redirect query, connection link or GitHub credential to the mirror. GH-Proxy sees the public file paths and your download IP address.
 
-**Mirror only** is available under **Use the mirror from the first download** in the README. It skips the GitHub attempt even for the script. For a trusted local copy of the new installers, use `-MirrorOnly` in PowerShell or `--mirror-only` in either shell installer. This mode requires the official repository. It stops if the mirror fails.
+**[Mirror only](README.md#mirror-only)** is available separately for both platforms. It skips the GitHub attempt even for the script. For a trusted local copy of the new installers, use `-MirrorOnly` in PowerShell or `--mirror-only` in either shell installer. This mode requires the official repository. It stops if the mirror fails.
 
 **GitHub only** is available by setting `$env:RDP_BROKER_NO_MIRROR = '1'` in PowerShell or `export RDP_BROKER_NO_MIRROR=1` in a shell before using the automatic command. This setting conflicts with mirror-only mode. Installation does not change the dashboard update route or timers.
 
