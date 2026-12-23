@@ -85,6 +85,24 @@ class Dashboard:
                 assert secret.encode() not in self.seen, "link visible on terminal"
         raise AssertionError(f"missing dashboard text {marker!r}")
 
+    def wait_for_reattach(self, endpoint):
+        # Quitting the chooser can repaint the old ATTACH header. Only
+        # inspect the next dashboard, after the supervisor has restarted.
+        self.wait(b"\x1b[?1006l")
+        self.wait(b"\x1b[?1006h", timeout=30)
+        try:
+            self.wait(b"ATTACH")
+        except AssertionError:
+            # Keep raw terminal contents, including links, out of CI logs.
+            for message in (b"separately managed client", b"could not restart",
+                            b"did not start", b"cannot verify", b"FOREGROUND",
+                            b"could not open", b"failed to connect"):
+                if message in self.seen:
+                    raise AssertionError(f"reattach failed: {message!r}") from None
+            raise
+        self.wait(("server=" + endpoint).encode())
+        self.wait(b"[c] servers")
+
     def __exit__(self, error, *_):
         try:
             if not error:
@@ -223,9 +241,7 @@ def exercise_mac():
                 ui.send(b"\r")
                 ui.wait(b"Switch to")
                 ui.send(b"y")
-                # launchd may throttle a process that was just started.
-                ui.wait(b"ATTACH", timeout=30)
-                ui.wait(("server=" + endpoint).encode())
+                ui.wait_for_reattach(endpoint)
                 roundtrip(port)
             assert plist.read_bytes() == registration
             assert json.loads(runtime.read_bytes())["pid"] != pid
@@ -456,9 +472,7 @@ def exercise_attached_switch(expected_addr):
             daemon = subprocess.Popen(command, env=daemon_env, stderr=subprocess.DEVNULL)
             pidfile.write_text(str(daemon.pid))
             wait_for(runtime)
-            ui.wait(b"ATTACH")
-            ui.wait(("server=" + expected_addr).encode())
-            ui.wait(b"[c] servers")
+            ui.wait_for_reattach(expected_addr)
             roundtrip(next_port)
         assert daemon.poll() is None, "detaching stopped the selected server"
         assert os.path.samestat(before, unit.stat()), "switch replaced the service registration"
