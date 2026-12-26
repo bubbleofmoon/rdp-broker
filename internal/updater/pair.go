@@ -67,55 +67,22 @@ func snapshotPair(app, launcher string) (*windowsPair, error) {
 	}
 	p := &windowsPair{app: app, launcher: launcher}
 	var err error
-	p.oldApp, err = snapshotImage(app)
+	p.oldApp, err = securefile.SnapshotRegularFile(app)
 	if err != nil {
 		return nil, err
 	}
-	p.oldLauncher, err = snapshotImage(launcher)
+	p.oldLauncher, err = securefile.SnapshotRegularFile(launcher)
 	return p, err
-}
-
-func snapshotImage(path string) (os.FileInfo, error) {
-	info, exists, err := securefile.StatRegularFileNoFollow(path)
-	if err != nil || !exists {
-		return nil, err
-	}
-	// Windows Lstat can defer fetching the file ID. Capture the ID from
-	// an open handle now, before a different file can occupy the path.
-	f, err := os.Open(path)
-	if err != nil {
-		return nil, err
-	}
-	defer f.Close()
-	current, err := f.Stat()
-	if err != nil || !os.SameFile(info, current) {
-		return nil, errors.New("the Windows installation changed, check again")
-	}
-	return current, nil
-}
-
-func unchangedImage(path string, before os.FileInfo) error {
-	after, present, err := securefile.StatRegularFileNoFollow(path)
-	if err != nil {
-		return err
-	}
-	if before == nil && !present {
-		return nil
-	}
-	if before == nil || !present || !os.SameFile(before, after) || before.Size() != after.Size() || !before.ModTime().Equal(after.ModTime()) {
-		return errors.New("the Windows installation changed, check again")
-	}
-	return nil
 }
 
 func (p *windowsPair) unchanged() error {
 	if current, err := installedLauncherPath(p.app); err != nil || current != p.launcher {
 		return errors.New("the Windows installation changed, reopen the installed app")
 	}
-	if err := unchangedImage(p.app, p.oldApp); err != nil {
+	if err := securefile.CheckRegularFileSnapshot(p.app, p.oldApp); err != nil {
 		return err
 	}
-	return unchangedImage(p.launcher, p.oldLauncher)
+	return securefile.CheckRegularFileSnapshot(p.launcher, p.oldLauncher)
 }
 
 func (u *Updater) pairDigests(release *verifiedRelease) (string, string, error) {
@@ -287,7 +254,7 @@ func (u *Updater) swapPair(ctx context.Context, release *verifiedRelease, tag st
 		if staged == "" {
 			return "", nil
 		}
-		if err := unchangedImage(pair.app, pair.oldApp); err != nil {
+		if err := securefile.CheckRegularFileSnapshot(pair.app, pair.oldApp); err != nil {
 			return "", err
 		}
 		return swapBinary(staged, pair.app, true)

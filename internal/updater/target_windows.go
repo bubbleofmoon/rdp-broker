@@ -49,7 +49,7 @@ func (u *Updater) SyncWindowsPair(ctx context.Context, expected string, image []
 		return err
 	}
 	if _, err := pair.installLauncher(ctx, image, expected, func() (string, error) {
-		if err := unchangedImage(target, pair.oldApp); err != nil {
+		if err := securefile.CheckRegularFileSnapshot(target, pair.oldApp); err != nil {
 			return "", err
 		}
 		return "", u.CheckInstalledVersion(ctx, expected)

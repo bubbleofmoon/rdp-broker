@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strings"
 	"syscall"
+	"time"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
@@ -253,22 +254,69 @@ func updateServiceImage(s *mgr.Service, target string, stoppedOnly bool) error {
 		if exit != windows.WAIT_OBJECT_0 {
 			return errors.New("the previous Windows service has not exited, retry the update")
 		}
-		current, err = s.Query()
-		if err != nil {
-			return err
-		}
-		if current.State != svc.Stopped {
-			return errors.New("the Windows service restarted while updating, check again")
-		}
 	}
-	swapErr := securefile.ReplaceFileDurable(stage, target)
-	if !wasRunning {
+	canRestart, swapErr := replaceStoppedImage(stage, target, s.Query)
+	if !wasRunning || !canRestart {
 		return swapErr
 	}
 	if err := s.Start(); err != nil {
 		return errors.Join(swapErr, err)
 	}
 	return errors.Join(swapErr, waitState(s, svc.Running))
+}
+
+// A service that was already stopped has no process handle to wait on.
+// Its image may still be busy beyond the normal MoveFileEx retry window.
+// Restart only a committed image or the unchanged original on swap failure.
+func replaceStoppedImage(stage, target string, query func() (svc.Status, error)) (canRestart bool, err error) {
+	before, err := securefile.SnapshotRegularFile(target)
+	if err != nil {
+		return false, fmt.Errorf("inspect installed service image: %w", err)
+	}
+	candidate, err := securefile.SnapshotRegularFile(stage)
+	if err != nil {
+		return false, fmt.Errorf("inspect staged service image: %w", err)
+	}
+	if before == nil || candidate == nil {
+		return false, errors.New("missing service image, check the installation")
+	}
+	const maxAttempts = 10
+	var last error
+	var retry bool
+	for attempt := 0; ; attempt++ {
+		state, err := query()
+		if err != nil {
+			return false, err
+		}
+		if state.State != svc.Stopped {
+			return false, errors.New("the Windows service restarted while updating, check again")
+		}
+		if err := securefile.CheckRegularFileSnapshot(target, before); err != nil {
+			return false, err
+		}
+		if err := securefile.CheckRegularFileSnapshot(stage, candidate); err != nil {
+			return false, err
+		}
+		if last != nil {
+			if _, err := securefile.ValidateExecutablePathNoFollow(target); err != nil {
+				return false, err
+			}
+			if _, err := securefile.ValidateExecutablePathNoFollow(stage); err != nil {
+				return false, err
+			}
+			if !retry {
+				return true, fmt.Errorf("replace Windows service image: %w", last)
+			}
+		}
+		last = securefile.ReplaceFileDurable(stage, target)
+		if last == nil {
+			return true, nil
+		}
+		retry = attempt+1 < maxAttempts && (errors.Is(last, windows.ERROR_ACCESS_DENIED) || errors.Is(last, windows.ERROR_SHARING_VIOLATION))
+		if retry {
+			time.Sleep(100 * time.Millisecond)
+		}
+	}
 }
 
 // Request asks Windows to show the normal UAC dialog and waits for its
