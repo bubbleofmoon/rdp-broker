@@ -190,42 +190,7 @@ func Admin(action, sid string) error {
 		return errors.New("refusing to modify an unrelated Windows service")
 	}
 	if action == "update" || action == UpdateStopped {
-		status, err := s.Query()
-		if err != nil {
-			return err
-		}
-		if status.State != svc.Running && status.State != svc.Stopped {
-			return errors.New("service is changing state, retry after it settles")
-		}
-		wasRunning := status.State == svc.Running
-		if action == UpdateStopped && wasRunning {
-			return errors.New("the Windows service started, check for updates again")
-		}
-		stage, err := stageImage(target)
-		if err != nil {
-			return err
-		}
-		defer os.Remove(stage)
-		current, err := s.Query()
-		if err != nil {
-			return err
-		}
-		if current.State != status.State || current.ProcessId != status.ProcessId {
-			return errors.New("the Windows service changed during staging, check for updates again")
-		}
-		if wasRunning {
-			if err := stop(s); err != nil {
-				return err
-			}
-		}
-		swapErr := securefile.ReplaceFileDurable(stage, target)
-		if !wasRunning {
-			return swapErr
-		}
-		if err := s.Start(); err != nil {
-			return errors.Join(swapErr, err)
-		}
-		return errors.Join(swapErr, waitState(s, svc.Running))
+		return updateServiceImage(s, target, action == UpdateStopped)
 	}
 	if err := stop(s); err != nil {
 		return err
@@ -241,6 +206,69 @@ func Admin(action, sid string) error {
 	}
 	// Never recursively remove unexpected files in Program Files.
 	return os.Remove(filepath.Dir(target))
+}
+
+func updateServiceImage(s *mgr.Service, target string, stoppedOnly bool) error {
+	status, err := s.Query()
+	if err != nil {
+		return err
+	}
+	if status.State != svc.Running && status.State != svc.Stopped {
+		return errors.New("service is changing state, retry after it settles")
+	}
+	wasRunning := status.State == svc.Running
+	if stoppedOnly && wasRunning {
+		return errors.New("the Windows service started, check for updates again")
+	}
+	// The SCM can report Stopped before the process has released
+	// its executable. Take a wait-only handle while its PID is valid.
+	var process windows.Handle
+	if wasRunning {
+		process, err = windows.OpenProcess(windows.SYNCHRONIZE, false, status.ProcessId)
+		if err != nil {
+			return fmt.Errorf("monitor the previous Windows service: %w", err)
+		}
+		defer windows.CloseHandle(process)
+	}
+	stage, err := stageImage(target)
+	if err != nil {
+		return err
+	}
+	defer os.Remove(stage)
+	current, err := s.Query()
+	if err != nil {
+		return err
+	}
+	if current.State != status.State || wasRunning && current.ProcessId != status.ProcessId {
+		return errors.New("the Windows service changed during staging, check for updates again")
+	}
+	if wasRunning {
+		if err := stop(s); err != nil {
+			return err
+		}
+		exit, err := windows.WaitForSingleObject(process, 10000)
+		if err != nil {
+			return fmt.Errorf("wait for the previous Windows service: %w", err)
+		}
+		if exit != windows.WAIT_OBJECT_0 {
+			return errors.New("the previous Windows service has not exited, retry the update")
+		}
+		current, err = s.Query()
+		if err != nil {
+			return err
+		}
+		if current.State != svc.Stopped {
+			return errors.New("the Windows service restarted while updating, check again")
+		}
+	}
+	swapErr := securefile.ReplaceFileDurable(stage, target)
+	if !wasRunning {
+		return swapErr
+	}
+	if err := s.Start(); err != nil {
+		return errors.Join(swapErr, err)
+	}
+	return errors.Join(swapErr, waitState(s, svc.Running))
 }
 
 // Request asks Windows to show the normal UAC dialog and waits for its

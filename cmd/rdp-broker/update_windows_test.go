@@ -16,6 +16,7 @@ import (
 	"github.com/bubbleofmoon/rdp-broker/internal/version"
 	"github.com/bubbleofmoon/rdp-broker/internal/winclient"
 	"github.com/bubbleofmoon/rdp-broker/internal/winservice"
+	"golang.org/x/sys/windows"
 )
 
 // The hosted test runs from the installation path so that the service
@@ -84,10 +85,19 @@ func TestInstalledWindowsServiceUpdate(t *testing.T) {
 	}
 	t.Log("PASS stopped-service consent preserved the newly started instance")
 	// The next, explicitly approved live update can reuse the verified pair.
+	previous, err := windows.OpenProcess(windows.SYNCHRONIZE, false, uint32(started.PID))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer windows.CloseHandle(previous)
 	result, err = u.Update(ctx, "", "v0.7.5")
 	if err != nil || !result.Updated || result.LauncherOnly {
 		t.Fatalf("service update failed: %v", err)
 	}
+	if state, err := windows.WaitForSingleObject(previous, 0); err != nil || state != windows.WAIT_OBJECT_0 {
+		t.Fatal("the previous service process still holds the old application")
+	}
+	t.Log("PASS previous service process exited before update success")
 	before, err := winservice.LiveState()
 	if err != nil {
 		t.Fatal(err)

@@ -17,6 +17,23 @@ function Get-TestImageHash([string]$Path) {
 function Get-TestServiceProcess {
     return (Get-CimInstance Win32_Service -Filter "Name='rdp-broker'").ProcessId
 }
+function Stop-TestServiceProcess {
+    # Only use the historical updater against a stopped fixture. The old
+    # updater cannot wait for the original process to release its image.
+    $process = Get-Process -Id (Get-TestServiceProcess)
+    try {
+        if ($process.WaitForExit(0)) { throw "Test service was not running" }
+        Stop-Service -Name "rdp-broker"
+        (Get-Service -Name "rdp-broker").WaitForStatus("Stopped", [TimeSpan]::FromSeconds(20))
+        if (!$process.WaitForExit(10000)) { throw "Test service process failed to exit" }
+    } finally {
+        $process.Dispose()
+    }
+}
+function Start-TestServiceProcess {
+    Start-Service -Name "rdp-broker"
+    (Get-Service -Name "rdp-broker").WaitForStatus("Running", [TimeSpan]::FromSeconds(20))
+}
 function Assert-DesktopPair {
     if ((Get-TestImageHash $target) -ne (Get-TestImageHash $download) -or
         (Get-TestImageHash $launcher) -ne (Get-TestImageHash (Join-Path $work "rdp-broker-background-windows-amd64.exe"))) {
@@ -68,8 +85,10 @@ if ($LASTEXITCODE -or (Get-TestImageHash $old) -ne "ecbf27aaf01334d4b4d8953976ce
 $owner = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
 $conf = "HKLM:\SOFTWARE\rdp-broker\Configuration"
 $before = [Convert]::ToBase64String((Get-ItemPropertyValue -LiteralPath $conf -Name Data))
+Stop-TestServiceProcess
 & $old -windows-admin update $owner
 if ($LASTEXITCODE -or (Get-TestImageHash $old) -ne (Get-TestImageHash $serviceExe)) { throw "Could not stage v0.6.4 service" }
+Start-TestServiceProcess
 $running = Get-TestServiceProcess
 # Simulate an update that replaced the app but left the old launcher
 # behind. Never execute an unverified launcher to identify its version.
@@ -94,8 +113,7 @@ Write-Host "PASS real v0.6.4 service and stale launcher, CLI cancellation, dashb
 
 # A stopped service has no management endpoint. Updating its fixed image
 # must not start it or require an active client connection.
-Stop-Service -Name "rdp-broker"
-(Get-Service -Name "rdp-broker").WaitForStatus("Stopped", [TimeSpan]::FromSeconds(20))
+Stop-TestServiceProcess
 & $old -windows-admin update $owner
 if ($LASTEXITCODE) { throw "Could not stage a stopped service" }
 Remove-Item -LiteralPath $launcher
@@ -103,13 +121,12 @@ Remove-Item -LiteralPath $launcher
 if ($LASTEXITCODE -or (Get-Service -Name "rdp-broker").Status -ne "Stopped" -or
     (Get-TestImageHash $target) -ne (Get-TestImageHash $serviceExe)) { throw "Stopped service repair failed" }
 Assert-DesktopPair
-Start-Service -Name "rdp-broker"
-(Get-Service -Name "rdp-broker").WaitForStatus("Running", [TimeSpan]::FromSeconds(20))
 Write-Host "PASS stopped service and missing launcher repaired without starting the service"
 
 # Reinstall when the user copy is missing and only the service survives.
 & $old -windows-admin update $owner
 if ($LASTEXITCODE -or (Get-TestImageHash $old) -ne (Get-TestImageHash $serviceExe)) { throw "Could not restore test service" }
+Start-TestServiceProcess
 $installer = Join-Path $PSScriptRoot "..\contrib\install\install-client.ps1"
 Copy-Item -LiteralPath $launcher -Destination (Join-Path $work "rdp-broker-background.exe")
 Rename-Item -LiteralPath $target -NewName "initial.exe"
