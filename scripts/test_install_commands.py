@@ -19,9 +19,11 @@ case "$1" in --bootstrap|--mirror-only) printf '%s\\n' "$1" > "$HOME/ran";; *) e
 CURL = r"""#!/bin/sh
 set -eu
 [ "$1" = -q ] || exit 91
+write_status=0
 while [ "$#" -gt 1 ]; do
     case "$1" in
         -m) timeout=$2; shift ;;
+        -w) test "$2" = '%{http_code}'; write_status=1; shift ;;
         -L|--location) exit 92 ;;
     esac
     shift
@@ -32,8 +34,12 @@ case "$1" in
         test "$timeout" = 5
         case "$CASE" in
            timeout) printf incomplete; exit 28 ;;
+           408|429|500|503|599|401|403|404)
+               if [ "$write_status" = 1 ]; then printf '%s' "$CASE"; fi
+               exit 22 ;;
            tls) exit 60 ;;
-           changed) printf 'touch "$HOME/wrong"'; exit ;;
+           redirect) cat "$HOME/payload"; printf 302; exit ;;
+           changed) printf 'touch "$HOME/wrong"'; printf 200; exit ;;
         esac ;;
     https://gh-proxy.com/https://raw.githubusercontent.com/*)
         test "$timeout" = 12 ;;
@@ -41,9 +47,12 @@ case "$1" in
 esac
 case "$CASE" in
     mismatch) printf 'touch "$HOME/wrong"' ;;
-    interrupted) cat "$HOME/payload"; exit 18 ;;
+    interrupted) cat "$HOME/payload"; printf 200; exit 18 ;;
+    unavailable) printf 503; exit 22 ;;
+    redirect) cat "$HOME/payload"; printf 302; exit ;;
     *) cat "$HOME/payload" ;;
 esac
+if [ "$write_status" = 1 ]; then printf 200; fi
 """
 
 
@@ -62,12 +71,18 @@ def run():
             ("normal", False, [original], "--bootstrap"),
             ("timeout", False, [original, mirror], "--mirror-only"),
             ("timeout", True, [original], None),
+            *[(code, False, [original, mirror], "--mirror-only") for code in ("503", "408", "429", "500", "599")],
+            *[(code, False, [original], None) for code in ("401", "403", "404")],
+            ("503", True, [original], None),
             ("tls", False, [original], None),
+            ("redirect", False, [original], None),
             ("changed", False, [original], None),
             ("interrupted", False, [original, mirror], None),
         ] if mode == "auto" else [
             ("normal", False, [mirror], "--mirror-only"),
             ("mismatch", False, [mirror], None),
+            ("redirect", False, [mirror], None),
+            ("unavailable", False, [mirror], None),
             ("normal", True, [], None),
             ("interrupted", False, [mirror], None),
         ]
@@ -85,7 +100,7 @@ def run():
                 ran = (root / "ran").read_text().strip() if (root / "ran").exists() else None
                 if actual != calls or ran != expected or (root / "wrong").exists() or bool(p.returncode) != (expected is None):
                     raise RuntimeError((mode, scenario, p.returncode, actual, ran, p.stderr[-240:]))
-    print("PASS Unix first script, direct, idle fallback, mirror only, opt-out and content checks")
+    print("PASS Unix first script, HTTP status, idle fallback, mirror only, opt-out and content checks")
 
 
 if __name__ == "__main__":

@@ -268,7 +268,7 @@ The [README commands](README.md#install) install **v0.7.5** using verified insta
 
 The first command uses curl's download meter. The installer shows the source, file, received bytes, average speed and elapsed time. When the server supplies a length, it also shows the percentage. A long transfer can continue while bytes arrive. Subsequent stages report checksum verification, unpacking, release verification, version checks and installation.
 
-**Automatic mode** starts on GitHub. A stalled or interrupted transfer can retry on [GH-Proxy](https://gh-proxy.com/). A successful switch carries over to the rest of the installation. The retry shares the file's remaining budget. Signature, size and hash errors stop installation. The installer never forwards a temporary redirect query, connection link or GitHub credential to the mirror. GH-Proxy sees the public file paths and your download IP address.
+**Automatic mode** starts on GitHub. The README command and installer can retry a stalled or interrupted transfer or an HTTP 408, 429 or 5xx response on [GH-Proxy](https://gh-proxy.com/). A successful switch carries over to the rest of the installation. The retry shares the file's remaining budget. Signature, size and hash errors stop installation. The installer never forwards a temporary redirect query, connection link or GitHub credential to the mirror. GH-Proxy sees the public file paths and your download IP address.
 
 **[Mirror only](README.md#mirror-only)** is available separately for both platforms. It skips the GitHub attempt even for the script. For a trusted local copy of the new installers, use `-MirrorOnly` in PowerShell or `--mirror-only` in either shell installer. This mode requires the official repository. It stops if the mirror fails.
 

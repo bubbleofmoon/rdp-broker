@@ -17,7 +17,7 @@ README = ROOT / "README.md"
 
 
 def windows(url, digest, mirror):
-    get = "curl.exe -q -f --max-filesize 131072 -m"
+    get = "curl.exe -q -f --max-filesize 131072 -w '%{http_code}' -m"
     start = f"$u='{url}';"
     optout = "$env:RDP_BROKER_NO_MIRROR -and $env:RDP_BROKER_NO_MIRROR -ne '0'"
     via = f''' 'Installer | gh-proxy.com';$s={get} 12 "https://gh-proxy.com/$u"'''
@@ -26,13 +26,16 @@ def windows(url, digest, mirror):
         mode = "-MirrorOnly"
     else:
         route = (f"'Installer | GitHub';$s={get} 5 $u;"
-                 f"$m=$LASTEXITCODE -in 6,7,18,28,52,55,56,92 -and !({optout});"
+                 "$m=($LASTEXITCODE -in 6,7,18,28,52,55,56,92 -or "
+                 '($LASTEXITCODE -eq 22 -and "$s" -match "^(408|429|5[0-9]{2})$"))'
+                 f" -and !({optout});"
                  f"if($m){{{via}}};")
         mode = "-Bootstrap -MirrorOnly:$m"
     # PowerShell collects native stdout as lines. The exact LF-terminated
     # string hashed below is the string passed to the parser.
-    verify = ('if($LASTEXITCODE){throw "Installer download failed"};'
-              '$s=($s -join "`n")+"`n";'
+    # The source always has a final LF, so the trailer is a separate line.
+    verify = ('if($LASTEXITCODE -or $s[-1] -cne "200"){throw "Installer download failed"};'
+              '$s=($s[0..($s.Count-2)] -join "`n")+"`n";'
               '$b=[IO.MemoryStream]::new([Text.Encoding]::UTF8.GetBytes($s));'
               f"if((Get-FileHash -InputStream $b -Algorithm SHA256).Hash -ne '{digest}')"
               "{throw 'Installer hash mismatch'};")
@@ -40,18 +43,20 @@ def windows(url, digest, mirror):
 
 
 def unix(url, digest, mirror):
-    get = "curl -q -f --max-filesize 131072 -m"
+    get = "curl -q -f --max-filesize 131072 -w '%{http_code}' -m"
     enabled = '[ "${RDP_BROKER_NO_MIRROR:-0}" = 0 ]'
     via = f'''echo 'Installer | gh-proxy.com'; m=--mirror-only; s=$({get} 12 "https://gh-proxy.com/$u") || exit 1'''
     if mirror:
         route = enabled + " || { echo 'Mirror disabled' >&2; exit 1; }; " + via + "; "
     else:
         route = (f'''echo 'Installer | GitHub'; m=--bootstrap; s=$({get} 5 "$u") || {{ '''
-                 'case $? in 6|7|18|28|52|55|56|92) ;; *) exit 1;; esac; '
+                 'case "$?:$s" in 6:*|7:*|18:*|28:*|52:*|55:*|56:*|92:*|22:408|22:429|22:5[0-9][0-9]) ;; *) exit 1;; esac; '
                  f'{enabled} || exit 1; {via}; }}; ')
-    verify = ('''h=$(printf '%s\\n' "$s" | (/usr/bin/shasum -a 256 2>/dev/null || sha256sum)) && '''
+    # The status trailer preserves the final newline in command substitution.
+    verify = ('''case "$s" in *200) s=${s%200};; *) exit 1;; esac; '''
+              '''h=$(printf '%s' "$s" | (/usr/bin/shasum -a 256 2>/dev/null || sha256sum)) && '''
               f'''[ "${{h%% *}}" = {digest} ] || {{ echo 'Installer hash mismatch' >&2; exit 1; }}; ''')
-    return f'(u={url}; ' + route + verify + '''printf '%s\\n' "$s" | bash -s -- "$m")'''
+    return f'(u={url}; ' + route + verify + '''printf '%s' "$s" | bash -s -- "$m")'''
 
 
 def script_info(platform, revision, check_commit=False):
