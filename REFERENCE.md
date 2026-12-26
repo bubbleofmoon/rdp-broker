@@ -258,7 +258,7 @@ Running `rdp-broker server` in an interactive terminal opens the server dashboar
 
 ### Verified installation
 
-The [README commands](README.md#install) install **v0.7.4** using a newer installer from a specific source commit. Copy the entire line from the official README. That line contains the SHA-256 of the script. The shell first downloads the full script, then checks the content it will run. A mismatch stops installation. The files already published with [v0.7.4](https://github.com/bubbleofmoon/rdp-broker/releases/tag/v0.7.4) retain their original signatures and timeouts.
+The [README commands](README.md#install) install **v0.7.5** using verified installers from a specific source commit. Copy the entire line from the official README. That line contains the SHA-256 of the script. The shell first downloads the full script, then checks the content it will run. A mismatch stops installation. The files already published with [v0.7.4](https://github.com/bubbleofmoon/rdp-broker/releases/tag/v0.7.4) retain their original signatures and timeouts.
 
 | Stage | Direct GitHub | GH-Proxy | Total budget per file |
 |---|---|---|---|

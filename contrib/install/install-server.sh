@@ -1548,7 +1548,7 @@ while [ "$#" -gt 0 ]; do
 done
 validate_download_mode
 if [ "$README_BOOTSTRAP" = 1 ]; then
-  case "$SERVER_RELEASE_TAG" in @@*) SERVER_RELEASE_TAG=v0.7.4 ;; esac
+  case "$SERVER_RELEASE_TAG" in @@*) SERVER_RELEASE_TAG=v0.7.5 ;; esac
 fi
 
 need_root

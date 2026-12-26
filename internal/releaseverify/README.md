@@ -2,7 +2,7 @@
 
 The [published installers](../../REFERENCE.md#verified-installation) are the first trust decision. The release build stamps the raw and gzip digests for the Windows application in `install.ps1` and both Mac architectures in `install.sh` before signing the manifest. Each script checks the archive before decompression and the executable before launching it in verification mode. The Windows verifier can return its embedded login launcher on a pipe after successful verification for its own release. The installer checks that file against its own manifest entry and version before replacing any files. Later updates authenticate the manifest with the already installed program.
 
-The separate [README bootstrap](../../README.md#install) pins an exact script revision and SHA-256 before execution. The official README is the initial trust decision for this path. The new scripts can install the existing v0.7.4 release using explicit bootstrap pins. Published, stamped scripts always use their own version and digests.
+The separate [README bootstrap](../../README.md#install) pins an exact script revision and SHA-256 before execution. The official README is the initial trust decision for this path. The source scripts use explicit bootstrap pins for v0.7.5. Published, stamped scripts always use their own version and digests.
 
 Only the original fixed public release URLs and the exact README installer URL may reach the mirror. Signed redirect queries, credentials, custom repositories and update checks are excluded. The program checks are the same regardless of the download host. A directly launched Windows download is itself the initial trust decision, so use the official EXE or verify its digest against the authenticated manifest before opening it.
 

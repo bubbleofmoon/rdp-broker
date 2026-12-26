@@ -1512,9 +1512,9 @@ function Get-ReleasePin {
     if (($Bootstrap -or $MirrorOnly) -and $pin.Tag.StartsWith('@@') -and $pin.Hash.StartsWith('@@')) {
         $pin = @{
             Repo = 'bubbleofmoon/rdp-broker'
-            Tag = 'v0.7.4'
-            Hash = '8d76020d5cf207869daa7e631c37d4f0194f972ab16927f85d7f3a9fbe1a3163'
-            PackedHash = '1337083653ea164a72f17da6d17c4e7cf16e1d241e079452ceb1418a6c38b1c6'
+            Tag = 'v0.7.5'
+            Hash = '06f6580f60bec989ddff2d6de95f8677b62bc801ed30943ed8e99f8984ab45ce'
+            PackedHash = 'b31220211642621c9d2770b6815988de549637a302638e026f91cf89e646ca74'
         }
     }
     if ($pin.Hash -cnotmatch '^[a-f0-9]{64}\z') {
