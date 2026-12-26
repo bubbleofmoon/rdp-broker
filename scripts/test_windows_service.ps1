@@ -20,6 +20,22 @@ foreach ($item in @(@{ Path=$exe; Subsystem=3 },@{ Path=$launcher; Subsystem=2 }
     $pe = [BitConverter]::ToInt32($bytes,0x3c)
     if ([BitConverter]::ToUInt16($bytes,$pe + 24 + 68) -ne $item.Subsystem) { throw "Unexpected executable subsystem: $($item.Path)" }
 }
+# Pin the public application before running the same-version repair fixture.
+# The production updater also verifies its signed manifest before extracting
+# the launcher. Use local copies during each isolated update.
+$fixture = Join-Path $env:RUNNER_TEMP ("pair-" + [guid]::NewGuid().ToString("N"))
+$null = New-Item -ItemType Directory -Path $fixture
+foreach ($file in "SHA256SUMS.txt", "SHA256SUMS.txt.sigstore.json", "rdp-broker-windows-amd64.exe") {
+    curl.exe -q --proto "=https" --proto-redir "=https" --max-time 180 --retry 3 --max-filesize 33554432 -fsSL `
+        "https://github.com/bubbleofmoon/rdp-broker/releases/download/v0.7.5/$file" -o (Join-Path $fixture $file)
+    if ($LASTEXITCODE) { throw "Missing historical release fixture $file" }
+}
+if ((Get-FileHash -LiteralPath (Join-Path $fixture "rdp-broker-windows-amd64.exe")).Hash -ine "06f6580f60bec989ddff2d6de95f8677b62bc801ed30943ed8e99f8984ab45ce") {
+    throw "Unexpected historical release image"
+}
+$env:RDP_BROKER_PAIR_FIXTURE = $fixture
+go test -count=1 -v -timeout=240s -run "^TestWindowsSignedPair" ./internal/updater ./internal/e2e ./internal/winclient
+if ($LASTEXITCODE) { throw "Signed Windows pair update failed" }
 $env:RDP_BROKER_TEST_SCHTASKS = "1"
 go test -count=1 -v -run "^Test(WindowsTaskRegistration|LoginTaskResumePreservesRegistration)$" ./internal/autostart
 if ($LASTEXITCODE -ne 0) { throw "Windows task import failed" }

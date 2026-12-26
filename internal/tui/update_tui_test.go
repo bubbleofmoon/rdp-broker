@@ -807,3 +807,31 @@ func TestLoginTaskUpdateRequiresConsentAndAvoidsDoubleRestart(t *testing.T) {
 		t.Fatal("unexpected duplicate task restart")
 	}
 }
+
+func TestSameVersionLauncherRepair(t *testing.T) {
+	const v = "v0.7.5"
+	svc := &serviceFixture{}
+	svc.checkRes = updater.CheckResult{CurrentVersion: v, LatestVersion: v, LauncherRepair: true, UpdateAvailable: true}
+	svc.updateRes = updater.UpdateResult{CurrentVersion: v, LatestVersion: v, Updated: true, LauncherOnly: true}
+	c := newFakeAttachClient(client.ClientStatusSnapshot{Version: v, State: client.StateConnected, SOCKSAddr: "127.0.0.1:1080"})
+	m := NewModel(c, Options{Version: v, Unified: true, ServiceUpdate: true, Updater: svc, NoUpdateCheck: true})
+	m = applyKey(t, m, setupKey("u"))
+	if view := m.View(); !strings.Contains(view, "Repair Windows launcher") || strings.Contains(view, "restart the Windows service") {
+		t.Fatalf("missing launcher-only prompt: %s", footerToastLine(view))
+	}
+	m = applyKey(t, m, tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'y'}, Paste: true})
+	m = applyKey(t, m, tea.KeyMsg{Type: tea.KeyEnter})
+	if svc.updateCount() != 0 || svc.calls != 0 {
+		t.Fatal("repair must default to cancel")
+	}
+	m = applyKey(t, m, setupKey("u"))
+	m = applyKey(t, m, setupKey("y"))
+	if view := m.View(); !strings.Contains(view, "Windows launcher repaired") || svc.calls != 0 || svc.updateCount() != 1 || c.shutdownCalls != 0 {
+		t.Fatalf("repair should leave the service alone: %s", footerToastLine(view))
+	}
+	svc.checkRes = updater.CheckResult{CurrentVersion: v, LatestVersion: v}
+	m = applyKey(t, m, setupKey("u"))
+	if !strings.Contains(m.View(), "Already up to date") || svc.updateCount() != 1 {
+		t.Fatal("next manual check should see a current pair")
+	}
+}

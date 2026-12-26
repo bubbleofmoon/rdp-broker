@@ -71,8 +71,13 @@ $before = [Convert]::ToBase64String((Get-ItemPropertyValue -LiteralPath $conf -N
 & $old -windows-admin update $owner
 if ($LASTEXITCODE -or (Get-TestImageHash $old) -ne (Get-TestImageHash $serviceExe)) { throw "Could not stage v0.6.4 service" }
 $running = Get-TestServiceProcess
+# Simulate an update that replaced the app but left the old launcher
+# behind. Never execute an unverified launcher to identify its version.
+[IO.File]::WriteAllText($launcher, "stale fixture")
+$stale = Get-TestImageHash $launcher
 $cancelled = "n" | & $target update
-if ($LASTEXITCODE -or ($cancelled -join " ") -notmatch "Service sync cancelled" -or (Get-TestServiceProcess) -ne $running) {
+if ($LASTEXITCODE -or ($cancelled -join " ") -notmatch "Service sync cancelled" -or (Get-TestServiceProcess) -ne $running -or
+    (Get-TestImageHash $launcher) -ne $stale) {
     throw "CLI cancellation disturbed the running service"
 }
 & $console $download "Windows service verified" "sync-service"
@@ -85,7 +90,22 @@ if ($before -cne [Convert]::ToBase64String((Get-ItemPropertyValue -LiteralPath $
     throw "Service repair changed the connection settings"
 }
 Assert-DesktopPair
-Write-Host "PASS real v0.6.4 service, CLI cancellation, dashboard sync, version check and unchanged settings"
+Write-Host "PASS real v0.6.4 service and stale launcher, CLI cancellation, dashboard sync, version check and unchanged settings"
+
+# A stopped service has no management endpoint. Updating its fixed image
+# must not start it or require an active client connection.
+Stop-Service -Name "rdp-broker"
+(Get-Service -Name "rdp-broker").WaitForStatus("Stopped", [TimeSpan]::FromSeconds(20))
+& $old -windows-admin update $owner
+if ($LASTEXITCODE) { throw "Could not stage a stopped service" }
+Remove-Item -LiteralPath $launcher
+"y" | & $target update
+if ($LASTEXITCODE -or (Get-Service -Name "rdp-broker").Status -ne "Stopped" -or
+    (Get-TestImageHash $target) -ne (Get-TestImageHash $serviceExe)) { throw "Stopped service repair failed" }
+Assert-DesktopPair
+Start-Service -Name "rdp-broker"
+(Get-Service -Name "rdp-broker").WaitForStatus("Running", [TimeSpan]::FromSeconds(20))
+Write-Host "PASS stopped service and missing launcher repaired without starting the service"
 
 # Reinstall when the user copy is missing and only the service survives.
 & $old -windows-admin update $owner
@@ -103,3 +123,18 @@ if ($before -cne [Convert]::ToBase64String((Get-ItemPropertyValue -LiteralPath $
     throw "Reinstall changed service settings"
 }
 Write-Host "PASS missing user EXE repaired without configuration loss, matching service left running"
+
+# Run the same managed updater as the dashboard from the installed path.
+# The signed application replaces the running test executable in place.
+$flags = "-s -w -X github.com/bubbleofmoon/rdp-broker/internal/version.Version=v0.7.4"
+go test -c -ldflags $flags -o $target ./cmd/rdp-broker
+if ($LASTEXITCODE) { throw "Cannot build service update fixture" }
+& $target "-test.run=^TestInstalledWindowsServiceUpdate$" "-test.timeout=120s" "-test.v"
+if ($LASTEXITCODE -or (Get-TestServiceProcess) -eq $running -or
+    (Get-TestImageHash $target) -ne (Get-TestImageHash (Join-Path $env:RDP_BROKER_PAIR_FIXTURE "rdp-broker-windows-amd64.exe")) -or
+    (Get-TestImageHash $target) -ne (Get-TestImageHash $serviceExe) -or
+    (Get-TestImageHash $launcher) -ine "aab9c90d7deed9b0228c63833b3cf743985a65467ace0e84f4f7d5dc80ae2a8e" -or
+    $before -cne [Convert]::ToBase64String((Get-ItemPropertyValue -LiteralPath $conf -Name Data))) {
+    throw "Managed update failed to synchronize the application, service and launcher"
+}
+Write-Host "PASS signed update, identical app and running service, launcher-only repair and preserved settings"

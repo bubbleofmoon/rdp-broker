@@ -66,6 +66,10 @@ func RunUpdate(ctx context.Context, opts updater.Options, stdout io.Writer, rest
 	if err != nil {
 		return err
 	}
+	if res.LauncherOnly {
+		fmt.Fprintf(stdout, "Windows launcher repaired for %s.\n", res.LatestVersion)
+		return nil
+	}
 	if !res.Updated {
 		if res.LatestVersion != "" {
 			fmt.Fprintf(stdout, "%s %s is already up to date (latest: %s).\n", binName, res.CurrentVersion, res.LatestVersion)

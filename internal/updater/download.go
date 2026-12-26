@@ -54,23 +54,34 @@ func (u *Updater) fetchReleaseMetadata(ctx context.Context, client *http.Client,
 	return raw, nil
 }
 
-func (u *Updater) verifiedChecksum(ctx context.Context, client *http.Client, release CheckResult, dir, assetName, socksAddr string) (string, error) {
+// Keep the exact authenticated bytes for the Windows application's
+// read-only launcher export. Both digests come from this one manifest.
+type verifiedRelease struct {
+	manifest, bundle []byte
+	sums             map[string]string
+}
+
+func (u *Updater) verifyRelease(ctx context.Context, client *http.Client, release CheckResult, dir, socksAddr string) (*verifiedRelease, error) {
 	raw, err := u.fetchReleaseMetadata(ctx, client, release, manifestName)
 	if err != nil {
-		return "", err
+		return nil, err
 	}
 	bundle, err := u.fetchReleaseMetadata(ctx, client, release, bundleName)
 	if err != nil {
-		return "", fmt.Errorf("release provenance required: %w", err)
+		return nil, fmt.Errorf("release provenance required: %w", err)
 	}
 	if err := u.verifyManifest(ctx, dir, release.LatestVersion, socksAddr, raw, bundle); err != nil {
-		return "", fmt.Errorf("verify release provenance: %w", err)
+		return nil, fmt.Errorf("verify release provenance: %w", err)
 	}
 	sums, err := parseSHA256SUMS(bytes.NewReader(raw))
 	if err != nil {
-		return "", err
+		return nil, err
 	}
-	expected, ok := sums[assetName]
+	return &verifiedRelease{manifest: raw, bundle: bundle, sums: sums}, nil
+}
+
+func (release *verifiedRelease) digest(assetName string) (string, error) {
+	expected, ok := release.sums[assetName]
 	if !ok {
 		return "", fmt.Errorf("SHA256SUMS.txt does not contain %s", assetName)
 	}

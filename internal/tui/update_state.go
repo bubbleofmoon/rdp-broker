@@ -68,6 +68,7 @@ type updateState struct {
 	latestVersion  string
 	checkedRoute   string
 	retryCheck     bool
+	launcherRepair bool
 }
 
 func newUpdateState(role updater.BinaryRole, attachMode bool, canRestartFn func() bool, opts Options) updateState {
@@ -187,6 +188,9 @@ func (u updateState) headerBadge() string {
 	if u.latestVersion == "" || u.phase == updateSucceeded {
 		return ""
 	}
+	if u.launcherRepair {
+		return badgeUpdateStyle.Render("repair launcher [u]")
+	}
 	return badgeUpdateStyle.Render(fmt.Sprintf("update %s [u]", obs.SanitizeTerminal(u.latestVersion)))
 }
 
@@ -197,17 +201,20 @@ func (u updateState) confirmPrompt() string {
 		return ""
 	}
 	if u.syncFrom != "" {
-		return fmt.Sprintf("Sync service %s to local %s? Brief reconnect. [y/N]", u.syncFrom, u.displayVersion())
+		return fmt.Sprintf("Sync service %s to local %s and check the launcher? Brief reconnect. [y/N]", u.syncFrom, u.displayVersion())
 	}
 	if u.latestVersion == "" {
 		return ""
 	}
+	if u.launcherRepair {
+		return fmt.Sprintf("Repair Windows launcher for %s? [y/N]", u.latestVersion)
+	}
 	if u.loginTaskUpdate {
-		return fmt.Sprintf("Install %s and restart your login task? Connections will briefly drop. [y/N]", u.latestVersion)
+		return fmt.Sprintf("Install %s with its launcher and restart your login task? Brief reconnect. [y/N]", u.latestVersion)
 	}
 	if u.serviceUpdate {
 		if u.role == updater.RoleClient {
-			return fmt.Sprintf("Update to %s and restart the Windows service? Connections will briefly drop. [y/N]", u.latestVersion)
+			return fmt.Sprintf("Update app, launcher and Windows service to %s? Brief reconnect. [y/N]", u.latestVersion)
 		}
 		return fmt.Sprintf("Hot-update the running service to %s? [y/N]", u.latestVersion)
 	}
@@ -262,6 +269,9 @@ func (u updateState) renderBanner(innerW, spinFrame int, now time.Time) string {
 		if u.syncFrom != "" {
 			return renderStatusBanner(badgeText, "Syncing Windows service. Check for administrator approval."+elapsed, colorBrand, innerW)
 		}
+		if u.launcherRepair {
+			return renderStatusBanner(badgeText, "Verifying and repairing the Windows launcher..."+elapsed, colorBrand, innerW)
+		}
 		body := fmt.Sprintf("Updating (downloading & verifying)...%s", elapsed)
 		if u.latestVersion != "" {
 			body = fmt.Sprintf("Updating to %s (downloading & verifying)...%s", obs.SanitizeTerminal(u.latestVersion), elapsed)
@@ -304,6 +314,7 @@ func (u *updateState) trigger(ctx context.Context, socksAddr string) (toastUpdat
 	if u.checkedRoute != "" && u.checkedRoute != socksAddr {
 		u.latestVersion = ""
 		u.checkedRoute = ""
+		u.launcherRepair = false
 	}
 	if u.latestVersion != "" {
 		u.phase = updateConfirming
@@ -396,6 +407,7 @@ func (u *updateState) handleMsg(msg tea.Msg) (bool, toastUpdate) {
 			if u.phase == updateChecking {
 				u.phase = updateIdle
 			}
+			u.launcherRepair = false
 			if m.err != nil {
 				u.retryCheck = u.role == updater.RoleClient
 				return true, toastUpdate{action: toastSet, kind: toastError, msg: fmt.Sprintf("Update check failed: %v (u to retry)", m.err)}
@@ -406,6 +418,7 @@ func (u *updateState) handleMsg(msg tea.Msg) (bool, toastUpdate) {
 				return true, u.currentToast()
 			}
 			u.latestVersion = norm
+			u.launcherRepair = m.res.LauncherRepair
 			u.checkedRoute = m.route
 			u.phase = updateConfirming
 			return true, toastUpdate{action: toastClear}
@@ -417,6 +430,7 @@ func (u *updateState) handleMsg(msg tea.Msg) (bool, toastUpdate) {
 		if m.err == nil && m.res.UpdateAvailable {
 			if norm := normalizeVersionTag(m.res.LatestVersion); norm != "" && u.phase == updateIdle {
 				u.latestVersion = norm
+				u.launcherRepair = m.res.LauncherRepair
 				u.checkedRoute = m.route
 			}
 		}
@@ -426,6 +440,7 @@ func (u *updateState) handleMsg(msg tea.Msg) (bool, toastUpdate) {
 		if u.phase != updateInstalling {
 			return true, toastUpdate{}
 		}
+		u.launcherRepair = false
 		if u.syncFrom != "" {
 			u.phase, u.syncFrom, u.latestVersion = updateIdle, "", ""
 			if m.err != nil {
@@ -442,6 +457,10 @@ func (u *updateState) handleMsg(msg tea.Msg) (bool, toastUpdate) {
 			u.phase = updateIdle
 			u.latestVersion = ""
 			return true, u.currentToast()
+		}
+		if m.res.LauncherOnly {
+			u.phase, u.latestVersion, u.checkedRoute = updateIdle, "", ""
+			return true, toastUpdate{action: toastSet, kind: toastInfo, msg: "Windows launcher repaired. Existing connections kept."}
 		}
 		if norm := normalizeVersionTag(m.res.LatestVersion); norm != "" {
 			u.latestVersion = norm

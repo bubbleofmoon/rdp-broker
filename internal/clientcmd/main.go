@@ -615,13 +615,19 @@ func runClientUpdate(opts clientCLIOptions, stdout, stderr io.Writer, sigCh <-ch
 					fmt.Fprintln(stdout, "Already up to date.")
 					return nil
 				}
-				fmt.Fprintf(stdout, "Install %s and restart your login task? Connections will briefly drop. [y/N] ", check.LatestVersion)
+				if check.LauncherRepair {
+					fmt.Fprintf(stdout, "Repair Windows launcher for %s? [y/N] ", check.LatestVersion)
+				} else {
+					fmt.Fprintf(stdout, "Install %s and restart your login task? Connections will briefly drop. [y/N] ", check.LatestVersion)
+				}
 				var reply string
 				if _, err := fmt.Scanln(&reply); err != nil || !strings.EqualFold(reply, "y") {
 					return nil
 				}
 				result, err := managed.Update(ctx, addr, check.LatestVersion)
-				if err == nil && result.Updated {
+				if err == nil && result.LauncherOnly {
+					fmt.Fprintln(stdout, "Windows launcher repaired.")
+				} else if err == nil && result.Updated {
 					fmt.Fprintf(stdout, "Updated to %s. Login task is ready.\n", result.LatestVersion)
 				}
 				return err

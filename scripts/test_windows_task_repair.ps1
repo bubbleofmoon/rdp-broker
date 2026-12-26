@@ -131,6 +131,17 @@ try {
         throw "A second dashboard failed to reuse the running task"
     }
     Write-Host "Running task restored, stopped task preserved, two dashboard opens reused one process"
+    if ($env:RDP_BROKER_PAIR_FIXTURE) {
+        go test -count=1 -timeout=120s -v -run "^TestInstalledTaskPairUpdate$" ./internal/winclient
+        if ($LASTEXITCODE) { throw "Signed update of the running task failed" }
+        $updated = Wait-TestLoginClient $running
+        if (!$updated -or (Get-ScheduledTask -TaskName $taskName -TaskPath "\").Actions.Arguments -cne $original -or
+            (Get-FileHash -LiteralPath $target).Hash -ne (Get-FileHash -LiteralPath (Join-Path $env:RDP_BROKER_PAIR_FIXTURE 'rdp-broker-windows-amd64.exe')).Hash -or
+            (Get-FileHash -LiteralPath $expected).Hash -ine "aab9c90d7deed9b0228c63833b3cf743985a65467ace0e84f4f7d5dc80ae2a8e") {
+            throw "Wrong login task, application or launcher after updating"
+        }
+        Write-Host "PASS active task now runs the matching signed release with its original settings"
+    }
 } finally {
     Remove-Item Env:RDP_BROKER_LINK -ErrorAction SilentlyContinue
     if (Test-Path -LiteralPath $target -PathType Leaf) {

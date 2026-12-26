@@ -42,17 +42,24 @@ func cleanupOldBinaryForOS(execPath, goos string) {
 		return
 	}
 	execPath = filepath.Join(dir, filepath.Base(execPath))
-	lockPath := execPath + ".update.lock"
-	lock, err := securefile.AcquireFileLock(lockPath)
+	launcher, err := installedLauncherPath(execPath)
+	if err != nil {
+		return
+	}
+	lock, err := acquireUpdateLock(execPath, launcher)
 	if err != nil {
 		return
 	}
 	defer func() { _ = lock.Release() }()
-	if aliased, serr := lock.SameTarget(execPath); serr != nil || aliased {
-		_ = lock.ReleaseWithoutRemove()
-		return
-	}
 	base := filepath.Base(execPath)
+	// A running login task may have held its previous launcher open
+	// until after the swap. Only clean numbered backups of a present,
+	// managed launcher. Keep a possible recovery copy if it is missing.
+	cleanLauncher := false
+	if launcher != "" {
+		_, present, inspectErr := securefile.StatRegularFileNoFollow(launcher)
+		cleanLauncher = present && inspectErr == nil
+	}
 	entries, err := os.ReadDir(dir)
 	if err != nil {
 		return
@@ -61,7 +68,8 @@ func cleanupOldBinaryForOS(execPath, goos string) {
 		if entry.IsDir() || entry.Type()&os.ModeSymlink != 0 {
 			continue
 		}
-		if isMatchingBackupNameForOS(entry.Name(), base, goos) {
+		if isMatchingBackupNameForOS(entry.Name(), base, goos) ||
+			(cleanLauncher && !strings.EqualFold(entry.Name(), backgroundName+".old") && isMatchingBackupNameForOS(entry.Name(), backgroundName, goos)) {
 			candidate := filepath.Join(dir, entry.Name())
 			if _, exists, rerr := securefile.StatRegularFileNoFollow(candidate); rerr == nil && exists {
 				_ = os.Remove(candidate)
@@ -119,6 +127,10 @@ func filterNonBrokerEnv() []string {
 }
 
 func (u *Updater) verifyStagedBinary(ctx context.Context, tmpPath, expectedVersion string) error {
+	return checkImageVersion(ctx, tmpPath, u.opts.Role.BinaryName(), expectedVersion)
+}
+
+func checkImageVersion(ctx context.Context, tmpPath, wantBin, expectedVersion string) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -138,8 +150,46 @@ func (u *Updater) verifyStagedBinary(ctx context.Context, tmpPath, expectedVersi
 		}
 		return fmt.Errorf("%w: %v (%s)", ErrSanityCheckFailed, err, detail)
 	}
-	wantBin := u.opts.Role.BinaryName()
 	return verifyBinaryVersion(string(out), wantBin, expectedVersion)
+}
+
+func acquireUpdateLock(targetPath, launcher string) (*securefile.FileLock, error) {
+	if launcher != "" {
+		if err := validateInstalledTarget(launcher); err != nil {
+			return nil, err
+		}
+	}
+	path := targetPath + ".update.lock"
+	lock, err := securefile.AcquireFileLock(path)
+	if err != nil {
+		if errors.Is(err, securefile.ErrLockContention) {
+			return nil, fmt.Errorf("%w for %s: %w", ErrUpdateInProgress, targetPath, err)
+		}
+		if errors.Is(err, os.ErrPermission) {
+			dir := filepath.Dir(targetPath)
+			return nil, fmt.Errorf("cannot acquire update lock in %s (permission denied; run with write permissions to %s): %w", dir, dir, err)
+		}
+		return nil, err
+	}
+	for _, target := range []string{targetPath, launcher} {
+		if target == "" {
+			continue
+		}
+		if aliased, err := lock.SameTarget(target); err != nil || aliased {
+			_ = lock.ReleaseWithoutRemove()
+			if err != nil {
+				return nil, fmt.Errorf("verify update lock %q vs target %q: %w", path, target, err)
+			}
+			return nil, fmt.Errorf("update lock %q aliases target binary %q", path, target)
+		}
+	}
+	if launcher != "" {
+		if current, err := installedLauncherPath(targetPath); err != nil || current != launcher {
+			_ = lock.Release()
+			return nil, errors.New("the Windows installation changed, reopen the installed app")
+		}
+	}
+	return lock, nil
 }
 
 // CheckInstalledVersion rechecks the installed app before applying its

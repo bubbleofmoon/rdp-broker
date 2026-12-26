@@ -94,11 +94,13 @@ type CheckResult struct {
 	LatestVersion   string
 	ReleaseURL      string
 	UpdateAvailable bool
+	LauncherRepair  bool
 	IsDev           bool
 	FromCache       bool
 	UsedFallback    bool
 
 	assetURLs map[string]string
+	verified  *verifiedRelease
 }
 
 // UpdateResult summarizes the outcome of an Update run.
@@ -106,6 +108,7 @@ type UpdateResult struct {
 	CurrentVersion string
 	LatestVersion  string
 	Updated        bool
+	LauncherOnly   bool
 	TargetPath     string
 	BackupPath     string
 	UsedFallback   bool
@@ -179,6 +182,17 @@ type githubAsset struct {
 // Check queries GitHub Releases (respecting the 1-hour ETag cache unless force is true).
 // When socksAddr is non-empty, it overrides Options.SOCKSAddr for this call.
 func (u *Updater) Check(ctx context.Context, socksAddr string, force bool) (CheckResult, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	res, err := u.checkLatest(ctx, socksAddr, force)
+	if err == nil && force && !res.UpdateAvailable && res.LatestVersion != "" && res.CurrentVersion == res.LatestVersion {
+		err = u.checkLauncher(ctx, socksAddr, &res)
+	}
+	return res, err
+}
+
+func (u *Updater) checkLatest(ctx context.Context, socksAddr string, force bool) (CheckResult, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -383,6 +397,10 @@ func parseReleaseTagFromRepoPath(p, owner, repo string) (string, bool) {
 // it overrides Options.SOCKSAddr for this call. When expectedVersion is
 // non-empty, Update refuses to install a different version than confirmed.
 func (u *Updater) Update(ctx context.Context, socksAddr, expectedVersion string) (UpdateResult, error) {
+	return u.update(ctx, socksAddr, expectedVersion, nil)
+}
+
+func (u *Updater) update(ctx context.Context, socksAddr, expectedVersion string, finish func(*UpdateResult) error) (UpdateResult, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -408,7 +426,10 @@ func (u *Updater) Update(ctx context.Context, socksAddr, expectedVersion string)
 	if hasExpected && checkRes.LatestVersion != wantVer.canonical() {
 		return res, fmt.Errorf("selected update version %s does not match latest release %s", wantVer.canonical(), checkRes.LatestVersion)
 	}
-	if !checkRes.UpdateAvailable {
+	// Explicit activation may be retrying an interrupted restart after
+	// reopening the updated app. Only a verified installed pair qualifies.
+	retryActivation := finish != nil && checkRes.CurrentVersion == checkRes.LatestVersion
+	if !checkRes.UpdateAvailable && !retryActivation {
 		return res, nil
 	}
 
@@ -417,32 +438,38 @@ func (u *Updater) Update(ctx context.Context, socksAddr, expectedVersion string)
 		return res, err
 	}
 	res.TargetPath = targetPath
-
-	targetDir := filepath.Dir(targetPath)
-	lockPath := targetPath + ".update.lock"
-	lock, err := securefile.AcquireFileLock(lockPath)
+	launcher, err := u.launcherPath(targetPath)
 	if err != nil {
-		if errors.Is(err, securefile.ErrLockContention) {
-			return res, fmt.Errorf("%w for %s: %w", ErrUpdateInProgress, targetPath, err)
-		}
-		if errors.Is(err, os.ErrPermission) {
-			return res, fmt.Errorf("cannot acquire update lock in %s (permission denied; run with write permissions to %s): %w", targetDir, targetDir, err)
-		}
 		return res, err
 	}
-	defer func() { _ = lock.Release() }()
-	if aliased, serr := lock.SameTarget(targetPath); serr != nil || aliased {
-		_ = lock.ReleaseWithoutRemove()
-		if serr != nil {
-			return res, fmt.Errorf("verify update lock %q vs target %q: %w", lockPath, targetPath, serr)
-		}
-		return res, fmt.Errorf("update lock %q aliases target binary %q", lockPath, targetPath)
+	if launcher == "" && (checkRes.verified != nil || finish != nil) {
+		return res, errors.New("cannot verify this Windows installation, reopen the installed app")
 	}
+	lock, err := acquireUpdateLock(targetPath, launcher)
+	if err != nil {
+		return res, err
+	}
+	defer lock.Release()
 
+	res, err = u.installLocked(ctx, socksAddr, checkRes, res, launcher)
+	if err == nil && finish != nil && (res.Updated || res.CurrentVersion == res.LatestVersion) {
+		err = finish(&res)
+	}
+	return res, err
+}
+
+func (u *Updater) installLocked(ctx context.Context, socksAddr string, checkRes CheckResult, res UpdateResult, launcher string) (UpdateResult, error) {
+	targetPath := res.TargetPath
+	targetDir := filepath.Dir(targetPath)
 	if err := validateInstalledTarget(targetPath); err != nil {
 		return res, err
 	}
-
+	if checkRes.verified != nil {
+		// This is a same-version Windows repair. Recheck the exact
+		// signed digest under the lock instead of executing the local
+		// image to rediscover its version before re-authenticating it.
+		return u.repairLauncher(ctx, socksAddr, checkRes, res, launcher)
+	}
 	if latestVer, ok := parseStableSemver(checkRes.LatestVersion); ok {
 		installedVer, hasInstalled, err := u.probeTargetVersion(ctx, targetPath)
 		if err != nil {
@@ -451,11 +478,12 @@ func (u *Updater) Update(ctx context.Context, socksAddr, expectedVersion string)
 			}
 		} else if hasInstalled && !isNewerStable(installedVer, latestVer) {
 			res.CurrentVersion = installedVer
-			res.Updated = false
+			if launcher != "" && installedVer == checkRes.LatestVersion {
+				return u.repairLauncher(ctx, socksAddr, checkRes, res, launcher)
+			}
 			return res, nil
 		}
 	}
-
 	assetName, err := u.assetName()
 	if err != nil {
 		return res, err
@@ -490,7 +518,11 @@ func (u *Updater) Update(ctx context.Context, socksAddr, expectedVersion string)
 	}
 	defer client.CloseIdleConnections()
 
-	expectedHash, err := u.verifiedChecksum(ctx, client, checkRes, targetDir, assetName, socksAddr)
+	release, err := u.verifyRelease(ctx, client, checkRes, targetDir, socksAddr)
+	if err != nil {
+		return res, err
+	}
+	expectedHash, err := release.digest(assetName)
 	if err != nil {
 		return res, err
 	}
@@ -541,6 +573,8 @@ func (u *Updater) Update(ctx context.Context, socksAddr, expectedVersion string)
 			return res, errors.New("live activation requires a Linux server")
 		}
 		err = swapAndActivate(tmpPath, targetPath, u.opts.Activate)
+	} else if launcher != "" {
+		backupPath, err = u.swapPair(ctx, release, checkRes.LatestVersion, targetPath, tmpPath, launcher)
 	} else {
 		backupPath, err = swapBinary(tmpPath, targetPath, runtime.GOOS == "windows")
 	}

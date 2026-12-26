@@ -3,6 +3,7 @@
 package updater
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"os"
@@ -11,6 +12,45 @@ import (
 	"github.com/bubbleofmoon/rdp-broker/internal/securefile"
 	"golang.org/x/sys/windows"
 )
+
+// UpdateWindows keeps the app lock until the owner has checked the
+// background client. A failed activation is retryable with the new pair.
+func (u *Updater) UpdateWindows(ctx context.Context, socks, expected string, finish func(*UpdateResult) error) (UpdateResult, error) {
+	if expected == "" || finish == nil || u.opts.Role != RoleBroker {
+		return UpdateResult{}, errors.New("confirm the Windows release before updating")
+	}
+	return u.update(ctx, socks, expected, finish)
+}
+
+// SyncWindowsPair is the offline service repair path. The caller supplies
+// only its own embedded launcher, never a neighboring executable.
+func (u *Updater) SyncWindowsPair(ctx context.Context, expected string, image []byte, activate func() error) error {
+	if expected != u.opts.CurrentVersion || activate == nil {
+		return errors.New("the installed app changed, reopen it")
+	}
+	target, err := u.resolveTargetPath()
+	if err != nil {
+		return err
+	}
+	launcher, err := u.launcherPath(target)
+	if err != nil || launcher == "" {
+		return errors.New("cannot verify the Windows installation")
+	}
+	lock, err := acquireUpdateLock(target, launcher)
+	if err != nil {
+		return err
+	}
+	defer lock.Release()
+	if err := u.CheckInstalledVersion(ctx, expected); err != nil {
+		return err
+	}
+	if _, err := installLauncher(ctx, launcher, image, expected, func() (string, error) {
+		return "", u.CheckInstalledVersion(ctx, expected)
+	}); err != nil {
+		return err
+	}
+	return activate()
+}
 
 func validateInstalledTarget(targetPath string) error {
 	return securefile.ValidateSafeTargetFile(targetPath)

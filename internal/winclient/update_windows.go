@@ -30,38 +30,96 @@ func ActiveUpdater(ctx context.Context) (*TaskUpdater, error) {
 	return &TaskUpdater{updater.New(updater.Options{Role: updater.RoleBroker, CurrentVersion: version.Version}), running}, nil
 }
 
-func (u *TaskUpdater) Update(ctx context.Context, socks, expected string) (updater.UpdateResult, error) {
-	result, err := u.Updater.Update(ctx, socks, expected)
-	if err != nil || !result.Updated {
-		return result, err
+func (u *TaskUpdater) needsRestart(ctx context.Context, expected string) (bool, error) {
+	running, err := backgroundVersion(ctx, u.running.state)
+	if err != nil {
+		return false, err
 	}
-	if err := u.running.Restart(); err != nil {
-		return result, fmt.Errorf("app updated, check the login task before reconnecting: %w", err)
+	if running != "" && running == expected {
+		return false, nil
 	}
-	return result, nil
+	if running != "" && (version.IsDev(running) || updater.StableUpgrade(running, expected)) {
+		return true, nil
+	}
+	return false, errors.New("login task version changed, reopen the installed app")
 }
 
-// RunningServiceVersion reads the authenticated service status. Querying
-// the version must not start a service the operator stopped.
-func RunningServiceVersion(ctx context.Context) (string, error) {
+// Reopening the updated app after a failed restart can leave the old
+// task running. Offer an explicit reconnect even if both files match.
+func (u *TaskUpdater) Check(ctx context.Context, socks string, force bool) (updater.CheckResult, error) {
+	check, err := u.Updater.Check(ctx, socks, force)
+	if err != nil || !force || check.CurrentVersion != check.LatestVersion {
+		return check, err
+	}
+	restart, err := u.needsRestart(ctx, check.LatestVersion)
+	if err != nil || !restart {
+		return check, err
+	}
+	check.UpdateAvailable, check.LauncherRepair = true, false
+	return check, nil
+}
+
+func (u *TaskUpdater) Update(ctx context.Context, socks, expected string) (updater.UpdateResult, error) {
+	result, err := u.Updater.UpdateWindows(ctx, socks, expected, func(result *updater.UpdateResult) error {
+		restart, err := u.needsRestart(ctx, expected)
+		if err != nil || !restart {
+			return err
+		}
+		if err := u.running.Restart(); err != nil {
+			return fmt.Errorf("app and launcher updated, check the login task before reconnecting: %w", err)
+		}
+		state, err := live()
+		if err != nil || !matches(u.running.task, state) || state.ClientIdentity == u.running.state.ClientIdentity {
+			return errors.New("could not verify the replacement login task")
+		}
+		if got, err := backgroundVersion(ctx, state); err != nil || got != expected {
+			return errors.New("the login task did not start the requested version")
+		}
+		result.Updated, result.LauncherOnly = true, false
+		return nil
+	})
+	if err == nil && result.Updated && !result.LauncherOnly {
+		// The previous task can hold its old launcher open until it exits.
+		updater.CleanupOldBinary(result.TargetPath)
+	}
+	return result, err
+}
+
+// ServiceVersion uses authenticated status for a live service and checks
+// the installed executable for a stopped one without starting the service.
+func ServiceVersion(ctx context.Context) (string, bool, error) {
 	st, err := winservice.LiveState()
 	if errors.Is(err, adminapi.ErrNoRuntimeState) {
-		return "", nil
+		path, err := winservice.InstalledImage()
+		if err != nil {
+			return "", false, err
+		}
+		v, err := updater.New(updater.Options{TargetPath: path, Role: updater.RoleBroker}).InstalledVersion(ctx)
+		return v, false, err
 	}
 	if err != nil {
-		return "", err
+		return "", false, err
 	}
 	v, err := backgroundVersion(ctx, st)
 	if err == nil && v == "" {
-		return "", errors.New("the Windows service did not report its version")
+		return "", true, errors.New("the Windows service did not report its version")
 	}
-	return v, err
+	return v, true, err
 }
 
 // RefreshService leaves a stopped service stopped. A local repair passes
 // the version the operator reviewed. Recheck it before requesting approval.
 func RefreshService(ctx context.Context, from, target string) error {
-	return refreshService(ctx, from, target, winservice.LiveState, winservice.Request)
+	if err := refreshService(ctx, from, target, winservice.LiveState, winservice.Request); err != nil {
+		return err
+	}
+	// A stopped service has no live status. Verify the fixed copy on disk
+	// as well, without treating a successful elevation as proof of a swap.
+	path, err := winservice.InstalledImage()
+	if err != nil {
+		return err
+	}
+	return updater.New(updater.Options{TargetPath: path, Role: updater.RoleBroker}).CheckInstalledVersion(ctx, target)
 }
 
 func refreshService(ctx context.Context, from, target string, live func() (adminapi.RuntimeState, error), request func(string) error) error {

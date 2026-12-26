@@ -39,6 +39,19 @@ func servicePath() (string, error) {
 	return filepath.Join(parent, "rdp-broker", "rdp-broker.exe"), nil
 }
 
+// InstalledImage identifies the fixed, protected service copy even when
+// the service is stopped. Never run a path supplied by a configuration.
+func InstalledImage() (string, error) {
+	if !Installed() {
+		return "", errors.New("the Windows service belongs to another account")
+	}
+	path, err := servicePath()
+	if err != nil {
+		return "", err
+	}
+	return securefile.ValidateExecutablePathNoFollow(path)
+}
+
 func currentImage() (string, error) {
 	exe, err := os.Executable()
 	if err != nil {
