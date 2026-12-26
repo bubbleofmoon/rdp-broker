@@ -50,7 +50,12 @@ jobs:
           sudo unshare --net env RDP_BROKER_TEST_PARENT_NETNS="$(readlink /proc/self/ns/net)" \
             "$RUNNER_TEMP/switch.test" -test.run '^TestClientNetworkSwitch$' -test.v -test.timeout=90s
       - name: Check OpenWrt package scripts, LuCI and installation matrix
-        run: sh scripts/check_openwrt.sh
+        run: |
+          if [[ "$GITHUB_REF_NAME" =~ ^codex/release-([0-9]+\.[0-9]+\.[0-9]+)$ ]]; then
+            sh scripts/check_openwrt.sh "v${BASH_REMATCH[1]}"
+          else
+            sh scripts/check_openwrt.sh
+          fi
       - name: Check formatting
         run: |
           unformatted=$(gofmt -l .)
