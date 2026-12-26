@@ -99,7 +99,7 @@ Stop-Service -Name "rdp-broker"
 & $old -windows-admin update $owner
 if ($LASTEXITCODE) { throw "Could not stage a stopped service" }
 Remove-Item -LiteralPath $launcher
-"y" | & $target update
+& $console $target "Windows service verified at v0.7.4" "sync-stopped"
 if ($LASTEXITCODE -or (Get-Service -Name "rdp-broker").Status -ne "Stopped" -or
     (Get-TestImageHash $target) -ne (Get-TestImageHash $serviceExe)) { throw "Stopped service repair failed" }
 Assert-DesktopPair

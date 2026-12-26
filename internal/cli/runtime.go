@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"bufio"
 	"context"
 	"fmt"
 	"io"
@@ -54,6 +55,17 @@ func NewLogStore(levelStr string, plainWriter io.Writer) (*obs.LogStore, error) 
 		LevelString: levelStr,
 		PlainWriter: plainWriter,
 	}), nil
+}
+
+// ConfirmUpdate accepts one explicit y or Y. A PowerShell pipeline can
+// prefix its first line with a UTF-8 byte-order mark.
+func ConfirmUpdate(input io.Reader) bool {
+	line, err := bufio.NewReaderSize(input, 128).ReadSlice('\n')
+	if err != nil && err != io.EOF {
+		return false
+	}
+	reply := strings.TrimSpace(strings.TrimPrefix(string(line), "\ufeff"))
+	return reply == "y" || reply == "Y"
 }
 
 // RunUpdate executes a self-update check/download/swap using opts, prints status

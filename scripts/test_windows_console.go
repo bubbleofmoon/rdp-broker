@@ -50,13 +50,16 @@ func main() {
 		switch os.Args[3] {
 		case "setup":
 			args = append(args, "setup")
-		case "sync-service", "install", "once", "cancel":
+		case "sync-service", "sync-stopped", "install", "once", "cancel":
 			if os.Getenv("GITHUB_ACTIONS") != "true" || os.Getenv("RUNNER_ENVIRONMENT") != "github-hosted" || os.Getenv("RDP_BROKER_TEST_SERVICE") != "1" {
 				panic("requires the disposable hosted Windows fixture")
 			}
 			switch os.Args[3] {
 			case "sync-service":
 				steps = []consoleStep{{"Client (v0.6.4)", "u"}, {"Sync service v0.6.4 to local v0.7.4", "y"}}
+			case "sync-stopped":
+				args = append(args, "update")
+				steps = []consoleStep{{"Sync Windows service v0.6.4", "y\r"}}
 			case "install":
 				steps = []consoleStep{{"Install and open", "i"}}
 			case "once":
@@ -160,14 +163,14 @@ func runConsole(args []string, steps []consoleStep, marker string) error {
 	case <-time.After(90 * time.Second):
 		return fmt.Errorf("did not see %q on the Windows dashboard", marker)
 	}
-	if marker != "" {
+	if marker != "" && args[len(args)-1] != "update" {
 		if _, err = keys.WriteString("q"); err != nil {
 			return err
 		}
 	}
 	state, err := windows.WaitForSingleObject(child.Process, 10000)
 	if err != nil || state != windows.WAIT_OBJECT_0 {
-		return fmt.Errorf("dashboard did not exit after q")
+		return fmt.Errorf("command did not exit")
 	}
 	var code uint32
 	if err := windows.GetExitCodeProcess(child.Process, &code); err != nil {

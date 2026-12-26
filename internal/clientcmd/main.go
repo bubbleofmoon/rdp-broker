@@ -620,8 +620,7 @@ func runClientUpdate(opts clientCLIOptions, stdout, stderr io.Writer, sigCh <-ch
 				} else {
 					fmt.Fprintf(stdout, "Install %s and restart your login task? Connections will briefly drop. [y/N] ", check.LatestVersion)
 				}
-				var reply string
-				if _, err := fmt.Scanln(&reply); err != nil || !strings.EqualFold(reply, "y") {
+				if !cli.ConfirmUpdate(os.Stdin) {
 					return nil
 				}
 				result, err := managed.Update(ctx, addr, check.LatestVersion)

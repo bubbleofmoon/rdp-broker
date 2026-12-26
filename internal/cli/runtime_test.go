@@ -13,6 +13,19 @@ import (
 	"github.com/bubbleofmoon/rdp-broker/internal/updater"
 )
 
+func TestUpdateConfirmation(t *testing.T) {
+	for _, reply := range []string{"y\r\n", "Y\n", " y ", "\ufeffy\r\n", "\ufeffY\n"} {
+		if !ConfirmUpdate(strings.NewReader(reply)) {
+			t.Errorf("rejected explicit confirmation %q", reply)
+		}
+	}
+	for _, reply := range []string{"", "\r\n", "\ufeff\r\n", "n\ny\n", "yes\n", "y n\n", "\ufeff\ufeffy\n", "y\x00\n", "y" + strings.Repeat(" ", 128)} {
+		if ConfirmUpdate(strings.NewReader(reply)) {
+			t.Errorf("accepted ambiguous confirmation %q", reply)
+		}
+	}
+}
+
 func TestSignalContext(t *testing.T) {
 	t.Parallel()
 

@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"strings"
 	"time"
 
 	"github.com/bubbleofmoon/rdp-broker/internal/adminapi"
@@ -99,10 +98,13 @@ func platformCommand(args []string, signals <-chan os.Signal) (int, bool, error)
 		if err != nil {
 			return 1, true, err
 		}
+		impact := "The service will stay stopped."
+		if active {
+			impact = "Active connections will briefly drop."
+		}
 		if updater.StableUpgrade(running, version.Version) {
-			fmt.Printf("Sync Windows service %s and launcher to the installed app %s? Active connections will briefly drop. [y/N] ", running, version.Version)
-			var reply string
-			if _, err := fmt.Scanln(&reply); err != nil || !strings.EqualFold(reply, "y") {
+			fmt.Printf("Sync Windows service %s and launcher to the installed app %s? %s [y/N] ", running, version.Version, impact)
+			if !cli.ConfirmUpdate(os.Stdin) {
 				fmt.Println("Service sync cancelled.")
 				return 0, true, nil
 			}
@@ -130,10 +132,9 @@ func platformCommand(args []string, signals <-chan os.Signal) (int, bool, error)
 			if check.LauncherRepair {
 				fmt.Printf("Repair Windows launcher for %s? [y/N] ", check.LatestVersion)
 			} else {
-				fmt.Printf("Install app, launcher and Windows service %s? Active connections will briefly drop. [y/N] ", check.LatestVersion)
+				fmt.Printf("Install app, launcher and Windows service %s? %s [y/N] ", check.LatestVersion, impact)
 			}
-			var reply string
-			if _, err := fmt.Scanln(&reply); err != nil || !strings.EqualFold(reply, "y") {
+			if !cli.ConfirmUpdate(os.Stdin) {
 				return nil
 			}
 			result, err := u.Update(ctx, addr, check.LatestVersion)
