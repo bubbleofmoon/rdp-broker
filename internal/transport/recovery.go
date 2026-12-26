@@ -23,11 +23,11 @@ func ClassifyServerDialError(err error) proto.ErrorCategory {
 // releases callers waiting for the next TCP dial. Its identity also guards
 // against a timer that fired just before a manual reconnect or shutdown.
 type dialRecovery struct {
-	kind        proto.ErrorCategory
-	count       int
-	next        time.Time
-	wake        chan struct{}
-	lostSession bool
+	kind       proto.ErrorCategory
+	count      int
+	next       time.Time
+	wake       chan struct{}
+	hadSession bool
 }
 
 func (r *dialRecovery) stopTimer() {
@@ -70,9 +70,15 @@ func retryDelay(kind proto.ErrorCategory, err error, count int) time.Duration {
 func (t *Tunnel) scheduleRecoveryLocked(kind proto.ErrorCategory, err error) {
 	t.cancelPathWatchLocked()
 	r := &t.recovery
-	if t.hasHealthySlotLocked() || errors.Is(err, context.Canceled) || errors.Is(err, net.ErrClosed) ||
-		(kind != proto.ErrCatServerDNS && kind != proto.ErrCatTCPDial) {
+	if t.hasHealthySlotLocked() || errors.Is(err, context.Canceled) || errors.Is(err, net.ErrClosed) {
 		r.reset()
+		return
+	}
+	if kind != proto.ErrCatServerDNS && kind != proto.ErrCatTCPDial {
+		// The last good session is gone. A parallel timeout must not
+		// mask a handshake failure or schedule another automatic dial.
+		r.reset()
+		t.cancelScaleDialsLocked()
 		return
 	}
 	// Parallel scale-up attempts can be the only connections left after
@@ -104,6 +110,15 @@ func (t *Tunnel) hasDialLocked() bool {
 		}
 	}
 	return false
+}
+
+func (t *Tunnel) cancelScaleDialsLocked() {
+	for i, slot := range t.slots {
+		if slot != nil && slot.dial != nil && slot.dial.origin == dialOriginScale {
+			slot.dial.cancel()
+			t.slots[i] = nil
+		}
+	}
 }
 
 func (t *Tunnel) waitForRetry(wake <-chan struct{}, next time.Time) {
@@ -157,7 +172,7 @@ func (t *Tunnel) NetworkChanged() {
 				slot.dial.cancel()
 			}
 		}
-	} else if t.recovery.lostSession || t.recovery.kind != "" {
+	} else if t.recovery.hadSession || t.recovery.kind != "" {
 		t.recovery.reset()
 		t.startDialLocked(0, dialOriginRetry)
 	}

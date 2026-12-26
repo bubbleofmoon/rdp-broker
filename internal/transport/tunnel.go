@@ -510,11 +510,6 @@ func (t *Tunnel) evictClosedLocked() []*ClientSession {
 			t.slots[i] = nil
 		}
 	}
-	// Maintenance may remove the last dead socket before the OS reports
-	// a new route. Retain that fact until the next dial result or reset.
-	if len(stale) != 0 && !t.closed && !t.hasHealthySlotLocked() && !t.hasDialLocked() {
-		t.recovery.lostSession = true
-	}
 	return stale
 }
 
@@ -668,6 +663,9 @@ func (t *Tunnel) runDialAttempt(attempt *dialAttempt, attemptCtx context.Context
 	slot.idleSince = slot.connectedAt
 	t.cancelPathWatchLocked()
 	t.recovery.reset()
+	// Maintenance may have removed all sockets before the next network
+	// notification. Only a dial result can grant or revoke this eligibility.
+	t.recovery.hadSession = true
 	t.lastError = ""
 	t.lastErrorCat = ""
 	t.lastErrorAt = time.Time{}

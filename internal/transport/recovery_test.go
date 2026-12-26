@@ -476,6 +476,76 @@ func TestTCPRetryStopsAtAuthenticationFailure(t *testing.T) {
 	})
 }
 
+func TestScaleFailureSurvivesLateSessionCleanup(t *testing.T) {
+	for _, parallel := range []bool{false, true} {
+		name := "single"
+		if parallel {
+			name = "concurrent"
+		}
+		t.Run(name, func(t *testing.T) {
+			withPoolClock(t, func(t *testing.T) {
+				var calls atomic.Int32
+				reject := make(chan struct{})
+				timeout := make(chan struct{})
+				original := newTestEchoPipeSession(t, 1, nil).cs
+				tun := NewTunnel(TunnelOptions{Logger: slog.New(slog.DiscardHandler),
+					DialSession: func(ctx context.Context) (*ClientSession, proto.ErrorCategory, error) {
+						switch calls.Add(1) {
+						case 1:
+							return original, "", nil
+						case 2:
+							<-reject
+							return nil, proto.ErrCatCertPin, &proto.CertPinMismatchError{}
+						default:
+							select {
+							case <-ctx.Done():
+								return nil, proto.ErrCatTCPDial, ctx.Err()
+							case <-timeout:
+								return nil, proto.ErrCatTCPDial, tcpTimeout()
+							}
+						}
+					},
+				})
+				defer tun.Close()
+				held, err := tun.OpenProxyStream(context.Background(), poolTestAddr)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer held.Close()
+				count := 1
+				if parallel {
+					count++
+				}
+				done := make(chan error, count)
+				for range count {
+					go func() {
+						_, err := tun.OpenProxyStream(context.Background(), poolTestAddr)
+						done <- err
+					}()
+				}
+				synctest.Wait()
+				original.Close()
+				close(reject)
+				synctest.Wait()
+				close(timeout)
+				for range count {
+					if err := <-done; err == nil {
+						t.Fatal("expected scale-up failure")
+					}
+				}
+				synctest.Wait()
+				tun.NetworkChanged()
+				time.Sleep(6 * time.Minute)
+				tun.NetworkChanged()
+				synctest.Wait()
+				if st := tun.Status(); calls.Load() != int32(1+count) || !st.TCPRetryAt.IsZero() || st.LastErrorCategory != proto.ErrCatCertPin {
+					t.Fatalf("stale slot or parallel timeout overrode a pin failure: dials=%d category=%s", calls.Load(), st.LastErrorCategory)
+				}
+			})
+		})
+	}
+}
+
 func TestTCPRetryExcludesOtherFailures(t *testing.T) {
 	for _, tt := range []struct {
 		kind proto.ErrorCategory
