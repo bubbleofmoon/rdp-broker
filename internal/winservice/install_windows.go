@@ -140,6 +140,9 @@ func install(m *mgr.Mgr, target, sid string) (err error) {
 	return createStore(sid, serviceSID.String())
 }
 
+// UpdateStopped replaces a service image without permission to restart it.
+const UpdateStopped = "update-stopped"
+
 // Admin handles only fixed service operations and paths. The caller never
 // supplies a program, command line, file destination or connection secret.
 func Admin(action, sid string) error {
@@ -165,7 +168,7 @@ func Admin(action, sid string) error {
 	if action == "install" {
 		return install(m, target, sid)
 	}
-	if action != "remove" && action != "update" {
+	if action != "remove" && action != "update" && action != UpdateStopped {
 		return errors.New("unknown service action")
 	}
 	if registered, err := owner(); err != nil || registered != sid {
@@ -186,7 +189,7 @@ func Admin(action, sid string) error {
 	if !strings.EqualFold(cfg.BinaryPathName, syscall.EscapeArg(target)+" "+serviceArg) || !strings.EqualFold(cfg.ServiceStartName, serviceAccount) {
 		return errors.New("refusing to modify an unrelated Windows service")
 	}
-	if action == "update" {
+	if action == "update" || action == UpdateStopped {
 		status, err := s.Query()
 		if err != nil {
 			return err
@@ -195,11 +198,21 @@ func Admin(action, sid string) error {
 			return errors.New("service is changing state, retry after it settles")
 		}
 		wasRunning := status.State == svc.Running
+		if action == UpdateStopped && wasRunning {
+			return errors.New("the Windows service started, check for updates again")
+		}
 		stage, err := stageImage(target)
 		if err != nil {
 			return err
 		}
 		defer os.Remove(stage)
+		current, err := s.Query()
+		if err != nil {
+			return err
+		}
+		if current.State != status.State || current.ProcessId != status.ProcessId {
+			return errors.New("the Windows service changed during staging, check for updates again")
+		}
 		if wasRunning {
 			if err := stop(s); err != nil {
 				return err
@@ -233,7 +246,7 @@ func Admin(action, sid string) error {
 // Request asks Windows to show the normal UAC dialog and waits for its
 // result. The elevated action needs only a non-secret SID and operation.
 func Request(action string) error {
-	if action != "install" && action != "remove" && action != "update" {
+	if action != "install" && action != "remove" && action != "update" && action != UpdateStopped {
 		return errors.New("unknown service action")
 	}
 	u, err := user.Current()

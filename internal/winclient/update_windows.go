@@ -85,31 +85,38 @@ func (u *TaskUpdater) Update(ctx context.Context, socks, expected string) (updat
 	return result, err
 }
 
-// ServiceVersion uses authenticated status for a live service and checks
+// ServiceState records what the user agreed to update. A zero value
+// identifies the installer, which has no earlier dashboard prompt.
+type ServiceState struct {
+	Version string
+	Running bool
+}
+
+// InspectService uses authenticated status for a live service and checks
 // the installed executable for a stopped one without starting the service.
-func ServiceVersion(ctx context.Context) (string, bool, error) {
+func InspectService(ctx context.Context) (ServiceState, error) {
 	st, err := winservice.LiveState()
 	if errors.Is(err, adminapi.ErrNoRuntimeState) {
 		path, err := winservice.InstalledImage()
 		if err != nil {
-			return "", false, err
+			return ServiceState{}, err
 		}
 		v, err := updater.New(updater.Options{TargetPath: path, Role: updater.RoleBroker}).InstalledVersion(ctx)
-		return v, false, err
+		return ServiceState{Version: v}, err
 	}
 	if err != nil {
-		return "", false, err
+		return ServiceState{}, err
 	}
 	v, err := backgroundVersion(ctx, st)
 	if err == nil && v == "" {
-		return "", true, errors.New("the Windows service did not report its version")
+		return ServiceState{}, errors.New("the Windows service did not report its version")
 	}
-	return v, true, err
+	return ServiceState{Version: v, Running: true}, err
 }
 
 // RefreshService leaves a stopped service stopped. A local repair passes
 // the version the operator reviewed. Recheck it before requesting approval.
-func RefreshService(ctx context.Context, from, target string) error {
+func RefreshService(ctx context.Context, from ServiceState, target string) error {
 	if err := refreshService(ctx, from, target, winservice.LiveState, winservice.Request); err != nil {
 		return err
 	}
@@ -122,7 +129,7 @@ func RefreshService(ctx context.Context, from, target string) error {
 	return updater.New(updater.Options{TargetPath: path, Role: updater.RoleBroker}).CheckInstalledVersion(ctx, target)
 }
 
-func refreshService(ctx context.Context, from, target string, live func() (adminapi.RuntimeState, error), request func(string) error) error {
+func refreshService(ctx context.Context, from ServiceState, target string, live func() (adminapi.RuntimeState, error), request func(string) error) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -131,7 +138,7 @@ func refreshService(ctx context.Context, from, target string, live func() (admin
 	if err != nil && !errors.Is(err, adminapi.ErrNoRuntimeState) {
 		return err
 	}
-	if target == "" || from != "" && (!wasRunning || !updater.StableUpgrade(from, target)) {
+	if target == "" || from.Version != "" && (wasRunning != from.Running || !updater.StableUpgrade(from.Version, target)) {
 		return errors.New("the Windows service changed, check its version again")
 	}
 	if wasRunning {
@@ -142,18 +149,20 @@ func refreshService(ctx context.Context, from, target string, live func() (admin
 		if updater.StableUpgrade(target, running) {
 			return errors.New("the running Windows service is newer, reopen the latest app")
 		}
-		if running == "" || from != "" && running != from {
+		if running == "" || from.Version != "" && running != from.Version {
 			return errors.New("the Windows service version changed, check again")
 		}
 	}
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	if !wasRunning {
+		// Preserve this restriction across the UAC prompt. The elevated
+		// process must never stop a service started while waiting.
+		return request(winservice.UpdateStopped)
+	}
 	if err := request("update"); err != nil {
 		return err
-	}
-	if !wasRunning {
-		return nil
 	}
 	current, err := live()
 	if err != nil {

@@ -64,7 +64,7 @@ func platformCommand(args []string, signals <-chan os.Signal) (int, bool, error)
 		if !winservice.Installed() || !isInstalled() {
 			return 1, true, errors.New("no matching Windows service")
 		}
-		return 0, true, winclient.RefreshService(context.Background(), "", version.Version)
+		return 0, true, winclient.RefreshService(context.Background(), winclient.ServiceState{}, version.Version)
 	}
 	if len(args) == 3 && args[0] == "-windows-admin" {
 		return 0, true, winservice.Admin(args[1], args[2])
@@ -94,21 +94,21 @@ func platformCommand(args []string, signals <-chan os.Signal) (int, bool, error)
 		ctx, cancel := cli.SignalContext(signals)
 		defer cancel()
 		u := newWindowsUpdater()
-		running, active, err := winclient.ServiceVersion(ctx)
+		service, err := winclient.InspectService(ctx)
 		if err != nil {
 			return 1, true, err
 		}
 		impact := "The service will stay stopped."
-		if active {
+		if service.Running {
 			impact = "Active connections will briefly drop."
 		}
-		if updater.StableUpgrade(running, version.Version) {
-			fmt.Printf("Sync Windows service %s and launcher to the installed app %s? %s [y/N] ", running, version.Version, impact)
+		if updater.StableUpgrade(service.Version, version.Version) {
+			fmt.Printf("Sync Windows service %s and launcher to the installed app %s? %s [y/N] ", service.Version, version.Version, impact)
 			if !cli.ConfirmUpdate(os.Stdin) {
 				fmt.Println("Service sync cancelled.")
 				return 0, true, nil
 			}
-			if err := u.syncService(ctx, running, version.Version, active); err != nil {
+			if err := u.syncService(ctx, service, version.Version); err != nil {
 				return 1, true, err
 			}
 			fmt.Printf("Windows service verified at %s. Run update again to check for a newer release.\n", version.Version)
@@ -123,7 +123,7 @@ func platformCommand(args []string, signals <-chan os.Signal) (int, bool, error)
 				return err
 			}
 			if !check.UpdateAvailable {
-				if running != "" && running != version.Version {
+				if service.Version != version.Version {
 					return errors.New("app and Windows service versions differ, reopen the installed app")
 				}
 				fmt.Println("The app is up to date.")
@@ -137,7 +137,7 @@ func platformCommand(args []string, signals <-chan os.Signal) (int, bool, error)
 			if !cli.ConfirmUpdate(os.Stdin) {
 				return nil
 			}
-			result, err := u.Update(ctx, addr, check.LatestVersion)
+			result, err := u.update(ctx, addr, check.LatestVersion, service)
 			if err == nil && result.Updated {
 				fmt.Printf("Windows installation verified at %s.\n", result.LatestVersion)
 			}
@@ -161,11 +161,11 @@ func newWindowsUpdater() windowsUpdater {
 }
 
 func (u windowsUpdater) SyncService(ctx context.Context, running, installed string) error {
-	return u.syncService(ctx, running, installed, true)
+	return u.syncService(ctx, winclient.ServiceState{Version: running, Running: true}, installed)
 }
 
-func (u windowsUpdater) syncService(ctx context.Context, from, installed string, wasRunning bool) error {
-	if !winservice.Installed() || !installedDashboard() || installed != version.Version || !updater.StableUpgrade(from, installed) {
+func (u windowsUpdater) syncService(ctx context.Context, from winclient.ServiceState, installed string) error {
+	if !winservice.Installed() || !installedDashboard() || installed != version.Version || !updater.StableUpgrade(from.Version, installed) {
 		return errors.New("use the newer installed app to sync your Windows service")
 	}
 	launcher, err := launcherImage()
@@ -173,41 +173,47 @@ func (u windowsUpdater) syncService(ctx context.Context, from, installed string,
 		return err
 	}
 	return u.SyncWindowsPair(ctx, installed, launcher, func() error {
-		v, active, err := winclient.ServiceVersion(ctx)
-		if err != nil || active != wasRunning || v != from {
+		current, err := winclient.InspectService(ctx)
+		if err != nil || current != from {
 			return errors.New("Windows service changed, check again")
-		}
-		if !active {
-			from = ""
 		}
 		return winclient.RefreshService(ctx, from, installed)
 	})
 }
 
 func (u windowsUpdater) Update(ctx context.Context, socks, expected string) (updater.UpdateResult, error) {
+	// The attached service dashboard only offers a running-service update.
+	service, err := winclient.InspectService(ctx)
+	if err != nil || !service.Running {
+		return updater.UpdateResult{}, errors.New("Windows service changed, reopen the installed app and check again")
+	}
+	return u.update(ctx, socks, expected, service)
+}
+
+func (u windowsUpdater) update(ctx context.Context, socks, expected string, approved winclient.ServiceState) (updater.UpdateResult, error) {
 	if !winservice.Installed() || !installedDashboard() {
 		return updater.UpdateResult{}, errors.New("reopen the installed app to update the Windows service")
 	}
 	return u.Updater.UpdateWindows(ctx, socks, expected, func(result *updater.UpdateResult) error {
-		v, active, err := winclient.ServiceVersion(ctx)
+		current, err := winclient.InspectService(ctx)
 		if err != nil {
 			return err
 		}
-		if v == expected {
+		if current != approved {
+			return errors.New("Windows service changed since confirmation, reopen the installed app and check again")
+		}
+		if current.Version == expected {
 			return nil
 		}
 		// A repair prompt never authorizes a service restart. The service
 		// may have changed while waiting for confirmation.
-		if expected == version.Version || !updater.StableUpgrade(v, expected) {
+		if expected == version.Version || !updater.StableUpgrade(current.Version, expected) {
 			return errors.New("Windows service changed, reopen the installed app and check again")
 		}
 		if err := u.CheckInstalledVersion(ctx, expected); err != nil {
 			return err
 		}
-		if !active {
-			v = ""
-		}
-		if err := winclient.RefreshService(ctx, v, expected); err != nil {
+		if err := winclient.RefreshService(ctx, approved, expected); err != nil {
 			return fmt.Errorf("app and launcher updated, reopen the app and press u to retry service sync: %w", err)
 		}
 		result.LauncherOnly = false

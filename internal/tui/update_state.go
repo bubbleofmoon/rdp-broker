@@ -290,6 +290,10 @@ func (u updateState) renderBanner(innerW, spinFrame int, now time.Time) string {
 	}
 }
 
+func (u *updateState) clearOffer() {
+	u.latestVersion, u.checkedRoute, u.launcherRepair = "", "", false
+}
+
 func (u *updateState) trigger(ctx context.Context, socksAddr string) (toastUpdate, tea.Cmd) {
 	switch u.phase {
 	case updateChecking, updateInstalling:
@@ -312,9 +316,7 @@ func (u *updateState) trigger(ctx context.Context, socksAddr string) (toastUpdat
 		return unavailableUpdateRoute(), nil
 	}
 	if u.checkedRoute != "" && u.checkedRoute != socksAddr {
-		u.latestVersion = ""
-		u.checkedRoute = ""
-		u.launcherRepair = false
+		u.clearOffer()
 	}
 	if u.latestVersion != "" {
 		u.phase = updateConfirming
@@ -374,8 +376,7 @@ func (u *updateState) handleConfirmKey(msg tea.KeyMsg, ctx context.Context, sock
 		}
 		if u.role == updater.RoleClient && (socksAddr == "" || u.checkedRoute != "" && socksAddr != u.checkedRoute) {
 			u.phase = updateIdle
-			u.latestVersion = ""
-			u.checkedRoute = ""
+			u.clearOffer()
 			return true, unavailableUpdateRoute(), nil
 		}
 		if u.service == nil {
@@ -407,14 +408,13 @@ func (u *updateState) handleMsg(msg tea.Msg) (bool, toastUpdate) {
 			if u.phase == updateChecking {
 				u.phase = updateIdle
 			}
-			u.launcherRepair = false
+			u.clearOffer()
 			if m.err != nil {
 				u.retryCheck = u.role == updater.RoleClient
 				return true, toastUpdate{action: toastSet, kind: toastError, msg: fmt.Sprintf("Update check failed: %v (u to retry)", m.err)}
 			}
 			norm := normalizeVersionTag(m.res.LatestVersion)
 			if !m.res.UpdateAvailable || norm == "" {
-				u.latestVersion = ""
 				return true, u.currentToast()
 			}
 			u.latestVersion = norm
@@ -440,9 +440,10 @@ func (u *updateState) handleMsg(msg tea.Msg) (bool, toastUpdate) {
 		if u.phase != updateInstalling {
 			return true, toastUpdate{}
 		}
-		u.launcherRepair = false
+		confirmed := u.latestVersion
+		u.clearOffer()
 		if u.syncFrom != "" {
-			u.phase, u.syncFrom, u.latestVersion = updateIdle, "", ""
+			u.phase, u.syncFrom = updateIdle, ""
 			if m.err != nil {
 				return true, toastUpdate{action: toastSet, kind: toastError, msg: fmt.Sprintf("Service sync failed: %v (u to retry)", m.err)}
 			}
@@ -450,20 +451,20 @@ func (u *updateState) handleMsg(msg tea.Msg) (bool, toastUpdate) {
 		}
 		if m.err != nil {
 			u.phase = updateIdle
-			u.latestVersion = ""
 			return true, toastUpdate{action: toastSet, kind: toastError, msg: fmt.Sprintf("Update failed: %v (u to retry)", m.err)}
 		}
 		if !m.res.Updated {
 			u.phase = updateIdle
-			u.latestVersion = ""
 			return true, u.currentToast()
 		}
 		if m.res.LauncherOnly {
-			u.phase, u.latestVersion, u.checkedRoute = updateIdle, "", ""
+			u.phase = updateIdle
 			return true, toastUpdate{action: toastSet, kind: toastInfo, msg: "Windows launcher repaired. Existing connections kept."}
 		}
 		if norm := normalizeVersionTag(m.res.LatestVersion); norm != "" {
 			u.latestVersion = norm
+		} else {
+			u.latestVersion = confirmed
 		}
 		u.phase = updateSucceeded
 		return true, toastUpdate{action: toastClear}

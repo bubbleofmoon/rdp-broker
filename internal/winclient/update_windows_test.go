@@ -41,14 +41,16 @@ func TestVersionedServiceRefresh(t *testing.T) {
 	old, next := versionEndpoint(t, "v0.6.4"), versionEndpoint(t, "v0.7.2")
 	unchanged := versionEndpoint(t, "v0.6.4")
 	for _, tc := range []struct {
-		name, from, target string
-		after              adminapi.RuntimeState
-		stopped, decline   bool
-		wantCall, wantOK   bool
+		name, from, target                string
+		after                             adminapi.RuntimeState
+		stopped, decline, reviewedStopped bool
+		wantCall, wantOK                  bool
 	}{
 		{name: "local", from: "v0.6.4", target: "v0.7.2", after: next, wantCall: true, wantOK: true},
 		{name: "installer", target: "v0.7.2", after: next, wantCall: true, wantOK: true},
 		{name: "stopped_installer", target: "v0.7.2", stopped: true, wantCall: true, wantOK: true},
+		{name: "started_after_stopped_prompt", target: "v0.7.2", reviewedStopped: true, after: next},
+		{name: "confirmed_stopped", target: "v0.7.2", reviewedStopped: true, stopped: true, wantCall: true, wantOK: true},
 		{name: "stopped_after_prompt", from: "v0.6.4", target: "v0.7.2", stopped: true},
 		{name: "declined", from: "v0.6.4", target: "v0.7.2", decline: true, wantCall: true},
 		{name: "changed_after_prompt", from: "v0.6.3", target: "v0.7.2"},
@@ -69,7 +71,11 @@ func TestVersionedServiceRefresh(t *testing.T) {
 				return old, nil
 			}
 			request := func(action string) error {
-				if called || action != "update" {
+				expected := "update"
+				if tc.stopped {
+					expected = "update-stopped"
+				}
+				if called || action != expected {
 					t.Fatal("unexpected service operation")
 				}
 				called = true
@@ -78,7 +84,11 @@ func TestVersionedServiceRefresh(t *testing.T) {
 				}
 				return nil
 			}
-			err := refreshService(t.Context(), tc.from, tc.target, live, request)
+			from := ServiceState{Version: tc.from, Running: tc.from != ""}
+			if tc.reviewedStopped {
+				from = ServiceState{Version: "v0.6.4"}
+			}
+			err := refreshService(t.Context(), from, tc.target, live, request)
 			if called != tc.wantCall || (err == nil) != tc.wantOK || (tc.decline && !errors.Is(err, winservice.ErrDeclined)) {
 				t.Fatalf("service update called=%t, error=%v", called, err)
 			}

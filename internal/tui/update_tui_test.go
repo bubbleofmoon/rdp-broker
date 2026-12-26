@@ -684,6 +684,9 @@ func TestModelUpdateSOCKSAddrRejectsNonLoopback(t *testing.T) {
 func TestClientUpdateRefusesRouteLossDuringConfirmation(t *testing.T) {
 	for _, endpoint := range []string{"", "127.0.0.1:21080"} {
 		fu := &fakeUpdateService{checkRes: updater.CheckResult{LatestVersion: "v2.0.0", UpdateAvailable: true}}
+		if endpoint != "" {
+			fu.checkRes.LatestVersion, fu.checkRes.LauncherRepair = "v1.0.0", true
+		}
 		fc := newFakeClient(client.ClientStatusSnapshot{State: client.StateConnected, SOCKSAddr: "127.0.0.1:1080"})
 		m := NewModel(fc, Options{Version: "v1.0.0", Updater: fu, NoUpdateCheck: true})
 		next, cmd := m.Update(setupKey("u"))
@@ -695,6 +698,13 @@ func TestClientUpdateRefusesRouteLossDuringConfirmation(t *testing.T) {
 		next, cmd = next.Update(setupKey("y"))
 		if cmd != nil || fu.updateCount() != 0 || !strings.Contains(next.View(), "retry") {
 			t.Fatal("installed after losing the checked endpoint")
+		}
+		if endpoint != "" {
+			fu.checkRes = updater.CheckResult{LatestVersion: "v2.0.0", UpdateAvailable: true}
+			retry := applyKey(t, next.(Model), setupKey("u"))
+			if !strings.Contains(retry.View(), "Update to v2.0.0") || strings.Contains(retry.View(), "Repair Windows launcher") {
+				t.Fatal("the previous route's launcher repair leaked into a new offer")
+			}
 		}
 	}
 }

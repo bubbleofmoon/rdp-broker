@@ -6,9 +6,11 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
+	"github.com/bubbleofmoon/rdp-broker/internal/adminapi"
 	"github.com/bubbleofmoon/rdp-broker/internal/e2e/testutil"
 	"github.com/bubbleofmoon/rdp-broker/internal/updater"
 	"github.com/bubbleofmoon/rdp-broker/internal/version"
@@ -42,15 +44,47 @@ func TestInstalledWindowsServiceUpdate(t *testing.T) {
 	}
 	ctx, cancel := context.WithTimeout(t.Context(), 90*time.Second)
 	defer cancel()
-	if v, active, err := winclient.ServiceVersion(ctx); err != nil || !active || v != version.Version {
+	if service, err := winclient.InspectService(ctx); err != nil || !service.Running || service.Version != version.Version {
 		t.Fatal("expected a running service matching the test app")
 	}
+	if err := winservice.Stop(); err != nil {
+		t.Fatal(err)
+	}
+	approved, err := winclient.InspectService(ctx)
+	if err != nil || approved.Running || approved.Version != version.Version {
+		t.Fatal("expected a stopped service at confirmation")
+	}
+	var started adminapi.RuntimeState
+	var start sync.Once
 	opts := updater.Options{
 		Role: updater.RoleBroker, CurrentVersion: version.Version, CachePath: filepath.Join(t.TempDir(), "cache"),
-		TransportFunc: func(string) http.RoundTripper { return testutil.SignedWindowsFixture(files) },
+		TransportFunc: func(string) http.RoundTripper {
+			// Simulate an independent start after consent, as the
+			// updater opens the release route.
+			start.Do(func() {
+				var err error
+				started, err = winservice.Start()
+				if err != nil {
+					t.Fatal(err)
+				}
+			})
+			return testutil.SignedWindowsFixture(files)
+		},
 	}
 	u := windowsUpdater{updater.New(opts)}
-	result, err := u.Update(ctx, "", "v0.7.5")
+	result, err := u.update(ctx, "", "v0.7.5", approved)
+	if err == nil || !result.Updated || started.PID == 0 {
+		t.Fatal("stopped-service confirmation should not authorize a live restart")
+	}
+	if err := winservice.Request(winservice.UpdateStopped); err == nil {
+		t.Fatal("elevated operation accepted a newly running service")
+	}
+	if current, err := winservice.LiveState(); err != nil || current != started {
+		t.Fatal("the new service instance was interrupted")
+	}
+	t.Log("PASS stopped-service consent preserved the newly started instance")
+	// The next, explicitly approved live update can reuse the verified pair.
+	result, err = u.Update(ctx, "", "v0.7.5")
 	if err != nil || !result.Updated || result.LauncherOnly {
 		t.Fatalf("service update failed: %v", err)
 	}
