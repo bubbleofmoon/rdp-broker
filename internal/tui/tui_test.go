@@ -167,6 +167,30 @@ func TestServerDNSFailureVisibleDuringRetry(t *testing.T) {
 	}
 }
 
+func TestServerTCPRetryVisibleAndPrivate(t *testing.T) {
+	now := time.Now()
+	for _, tc := range []struct {
+		state client.ConnectionState
+		next  time.Time
+		want  string
+	}{
+		{client.StateError, now.Add(8 * time.Second), "Retry in 8s"},
+		{client.StateConnecting, time.Time{}, "Retrying the server connection"},
+		{client.StateError, time.Time{}, "ERROR / BLOCKED"},
+	} {
+		snap := client.ClientStatusSnapshot{
+			State: tc.state, Timestamp: now, TCPRetryAt: tc.next, LastErrorCategory: "tcp_dial",
+			ServerAddr: "private.invalid:3389", LastError: "dial tcp private.invalid:3389: i/o timeout",
+		}
+		m := NewModel(newFakeAttachClient(snap), Options{Unified: true, NoUpdateCheck: true})
+		m = applyKey(t, m, setupKey("x"))
+		view := m.View()
+		if !strings.Contains(view, tc.want) || strings.Contains(view, "private.invalid") || strings.Contains(view, "SERVER DNS") {
+			t.Fatalf("want %q in private TCP failure banner, got %s", tc.want, view)
+		}
+	}
+}
+
 func TestModeParseAndShouldEnableTUI(t *testing.T) {
 	t.Parallel()
 

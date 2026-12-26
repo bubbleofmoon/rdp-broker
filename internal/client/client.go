@@ -19,6 +19,7 @@ import (
 
 	"github.com/bubbleofmoon/rdp-broker/internal/adminapi"
 	"github.com/bubbleofmoon/rdp-broker/internal/history"
+	"github.com/bubbleofmoon/rdp-broker/internal/netchange"
 	"github.com/bubbleofmoon/rdp-broker/internal/obs"
 	"github.com/bubbleofmoon/rdp-broker/internal/proto"
 	"github.com/bubbleofmoon/rdp-broker/internal/transport"
@@ -423,6 +424,13 @@ func (c *Client) Start() error {
 	// Eagerly establish the tunnel; mark connecting synchronously before Start
 	// returns so immediate Snapshot()/TUI Init() callers see StateConnecting.
 	c.tunnel.StartInitialDial()
+	c.wg.Add(1)
+	go func() {
+		defer c.wg.Done()
+		if err := netchange.Watch(c.closed, c.tunnel.NetworkChanged); err != nil && !c.isClosed() {
+			c.slog.Warn("Network change notifications unavailable. Timed retries remain active.", "err", err)
+		}
+	}()
 	return nil
 }
 

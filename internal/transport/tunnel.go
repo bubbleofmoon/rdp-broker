@@ -186,6 +186,7 @@ type TunnelStatus struct {
 	LastErrorCategory    proto.ErrorCategory
 	LastErrorAt          time.Time
 	DNSRetryAt           time.Time
+	TCPRetryAt           time.Time
 }
 
 type dialOrigin uint8
@@ -195,7 +196,7 @@ const (
 	dialOriginInitial
 	dialOriginReconnect
 	dialOriginScale
-	dialOriginDNSRetry
+	dialOriginRetry
 )
 
 // The result becomes immutable when done closes. A caller may be waiting
@@ -208,9 +209,11 @@ type dialResult struct {
 
 type dialAttempt struct {
 	dialResult
-	origin  dialOrigin
-	slotIdx int
-	cancel  context.CancelFunc
+	origin   dialOrigin
+	slotIdx  int
+	cancel   context.CancelFunc
+	tcpReady bool // guarded by Tunnel.mu
+	restart  bool // a route change superseded the outstanding TCP dial
 }
 
 // Tunnel coalesces cold starts, owns a bounded pool of TCP sessions, and
@@ -236,7 +239,8 @@ type Tunnel struct {
 	lastError      string
 	lastErrorCat   proto.ErrorCategory
 	lastErrorAt    time.Time
-	lookup         lookupRecovery
+	recovery       dialRecovery
+	stopPathWatch  context.CancelFunc
 }
 
 // NewTunnel constructs a Tunnel ready for initial dialing or on-demand stream opening.
@@ -268,7 +272,7 @@ func NewTunnel(opts TunnelOptions) *Tunnel {
 func (t *Tunnel) StartInitialDial() {
 	t.mu.Lock()
 	stale := t.evictClosedLocked()
-	if !t.closed && !t.hasHealthySlotLocked() && t.inspectPoolLocked(time.Now(), nil, proto.StreamTypeProxy).dialing == 0 {
+	if !t.closed && !t.hasHealthySlotLocked() && !t.hasDialLocked() && t.recovery.tcpWait() == nil {
 		t.startDialLocked(0, dialOriginInitial)
 	}
 	t.mu.Unlock()
@@ -378,7 +382,7 @@ func (t *Tunnel) Reconnect() error {
 		return net.ErrClosed
 	}
 	stale := t.drainSlotsLocked()
-	t.resetLookupLocked()
+	t.recovery.reset()
 	t.rrCursor = 0
 	t.scaleRetryAt = time.Time{}
 	t.reconnectCount++
@@ -427,7 +431,13 @@ func (t *Tunnel) Status() TunnelStatus {
 	lastErr := t.lastError
 	lastErrCat := t.lastErrorCat
 	lastErrAt := t.lastErrorAt
-	dnsRetryAt := t.lookup.next
+	var dnsRetryAt, tcpRetryAt time.Time
+	switch t.recovery.kind {
+	case proto.ErrCatServerDNS:
+		dnsRetryAt = t.recovery.next
+	case proto.ErrCatTCPDial:
+		tcpRetryAt = t.recovery.next
+	}
 	t.mu.Unlock()
 
 	st := TunnelStatus{
@@ -440,6 +450,7 @@ func (t *Tunnel) Status() TunnelStatus {
 		LastErrorCategory: lastErrCat,
 		LastErrorAt:       lastErrAt,
 		DNSRetryAt:        dnsRetryAt,
+		TCPRetryAt:        tcpRetryAt,
 	}
 	if sess != nil && !sess.IsClosed() {
 		st.Connected = true
@@ -457,7 +468,8 @@ func (t *Tunnel) Close() {
 	t.mu.Lock()
 	t.closed = true
 	t.connecting = false
-	t.resetLookupLocked()
+	t.cancelPathWatchLocked()
+	t.recovery.reset()
 	stale := t.drainSlotsLocked()
 	t.mu.Unlock()
 	t.cancel()
@@ -519,6 +531,9 @@ func (t *Tunnel) hasHealthySlotLocked() bool {
 }
 
 func (t *Tunnel) startDialLocked(slotIdx int, origin dialOrigin) *dialAttempt {
+	if origin != dialOriginScale {
+		t.cancelPathWatchLocked()
+	}
 	ctx, cancel := context.WithCancel(t.ctx)
 	attempt := &dialAttempt{
 		dialResult: dialResult{done: make(chan struct{})},
@@ -552,9 +567,11 @@ func (t *Tunnel) runDialAttempt(attempt *dialAttempt, attemptCtx context.Context
 	defer close(attempt.done)
 	defer attempt.cancel()
 
-	dial := t.dialDefault
-	if t.opts.DialSession != nil {
-		dial = t.opts.DialSession
+	dial := t.opts.DialSession
+	if dial == nil {
+		dial = func(ctx context.Context) (*ClientSession, proto.ErrorCategory, error) {
+			return t.dialDefault(ctx, attempt)
+		}
 	}
 	s, errCat, err := dial(attemptCtx)
 	if err != nil && errCat == proto.ErrCatTCPDial {
@@ -573,6 +590,22 @@ func (t *Tunnel) runDialAttempt(attempt *dialAttempt, attemptCtx context.Context
 	closed := t.closed
 	ctxErr := attemptCtx.Err()
 	canceled := ctxErr != nil
+	if current && !closed && attempt.restart {
+		// Only replace the socket after the old dial has returned. Wake its
+		// callers with no error so they join the replacement within their
+		// original deadlines. A manual reconnect still supersedes both.
+		t.slots[attempt.slotIdx] = nil
+		if !t.hasDialLocked() && !t.hasHealthySlotLocked() {
+			t.recovery.reset()
+			t.startDialLocked(0, dialOriginRetry)
+		}
+		t.notifyPoolLocked(nil, false)
+		t.mu.Unlock()
+		if s != nil {
+			_ = s.Close()
+		}
+		return
+	}
 	if err == nil && (s == nil || s.IsClosed()) {
 		err = net.ErrClosed
 	}
@@ -598,11 +631,7 @@ func (t *Tunnel) runDialAttempt(attempt *dialAttempt, attemptCtx context.Context
 			t.lastError = msg
 			t.lastErrorCat = errCat
 			t.lastErrorAt = time.Now()
-			if errCat == proto.ErrCatServerDNS && !t.hasHealthySlotLocked() {
-				t.scheduleLookupLocked()
-			} else {
-				t.resetLookupLocked()
-			}
+			t.scheduleRecoveryLocked(errCat, err)
 		}
 		if current {
 			t.notifyPoolLocked(err, attempt.ctxCanceled)
@@ -619,8 +648,8 @@ func (t *Tunnel) runDialAttempt(attempt *dialAttempt, attemptCtx context.Context
 			switch attempt.origin {
 			case dialOriginInitial:
 				t.slog.Warn(fmt.Sprintf("[client] initial connect failed: %v", err))
-			case dialOriginDNSRetry:
-				t.slog.Debug("server lookup retry failed", "category", errCat)
+			case dialOriginRetry:
+				t.slog.Debug("server connection retry failed", "category", errCat)
 			case dialOriginReconnect:
 				t.slog.Warn(fmt.Sprintf("[client] reconnect failed: %v", err))
 			case dialOriginScale:
@@ -632,7 +661,8 @@ func (t *Tunnel) runDialAttempt(attempt *dialAttempt, attemptCtx context.Context
 	slot.session = s
 	slot.connectedAt = time.Now()
 	slot.idleSince = slot.connectedAt
-	t.resetLookupLocked()
+	t.cancelPathWatchLocked()
+	t.recovery.reset()
 	t.lastError = ""
 	t.lastErrorCat = ""
 	t.lastErrorAt = time.Time{}
@@ -643,7 +673,7 @@ func (t *Tunnel) runDialAttempt(attempt *dialAttempt, attemptCtx context.Context
 	}
 }
 
-func (t *Tunnel) dialDefault(ctx context.Context) (*ClientSession, proto.ErrorCategory, error) {
+func (t *Tunnel) dialDefault(ctx context.Context, attempt *dialAttempt) (*ClientSession, proto.ErrorCategory, error) {
 	if t.opts.ValidateConfig != nil {
 		if err := t.opts.ValidateConfig(); err != nil {
 			return nil, proto.ErrCatConfig, err
@@ -658,6 +688,13 @@ func (t *Tunnel) dialDefault(ctx context.Context) (*ClientSession, proto.ErrorCa
 		Insecure:     t.opts.Insecure,
 		DialTimeout:  t.opts.DialTimeout,
 		StageTimeout: t.opts.StageTimeout,
+		OnTCPDial: func(_ time.Duration, err error) {
+			if err == nil {
+				t.mu.Lock()
+				attempt.tcpReady = true
+				t.mu.Unlock()
+			}
+		},
 	})
 	if err != nil {
 		return nil, cat, err

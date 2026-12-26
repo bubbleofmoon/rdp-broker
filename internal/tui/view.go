@@ -184,11 +184,14 @@ func (m Model) renderBanner(snap client.ClientStatusSnapshot, redactor *obs.Reda
 			if snap.LastErrorCategory == proto.ErrCatServerDNS {
 				reason = "Retrying after a server DNS lookup failure."
 				remediation = "Check system DNS or press [r] to reconnect."
+			} else if snap.LastErrorCategory == proto.ErrCatTCPDial {
+				reason = "Retrying the server connection."
 			}
 			accent = colorBrand
 		case client.StateError:
 			icon = "✖"
 			label = "ERROR / BLOCKED"
+			accent = colorDanger
 			reason = snap.StateReason
 			if reason == "" {
 				reason = snap.LastError
@@ -201,8 +204,17 @@ func (m Model) renderBanner(snap client.ClientStatusSnapshot, redactor *obs.Reda
 					reason += " Automatic retry pending."
 				}
 				remediation += " Press [r] to retry now."
+			} else if !snap.TCPRetryAt.IsZero() {
+				// Both timestamps are from the daemon's clock, including when
+				// viewing an attached service from another terminal.
+				delay := snap.TCPRetryAt.Sub(snap.Timestamp)
+				icon, label, accent = "◐", "TCP TIMEOUT", colorWarning
+				reason = "The server connection timed out."
+				remediation = "Retry pending. Press [r] to retry now."
+				if delay > 0 {
+					remediation = fmt.Sprintf("Retry in %ds or press [r] now.", (delay-1)/time.Second+1)
+				}
 			}
-			accent = colorDanger
 		default:
 			icon = "○"
 			label = "DISCONNECTED"

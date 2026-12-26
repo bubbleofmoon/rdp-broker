@@ -109,6 +109,7 @@ type ClientStatusSnapshot struct {
 	LastErrorCategory     proto.ErrorCategory    `json:"last_error_category,omitempty"`
 	LastErrorAt           time.Time              `json:"last_error_at,omitempty"`
 	DNSRetryAt            time.Time              `json:"dns_retry_at,omitzero"`
+	TCPRetryAt            time.Time              `json:"tcp_retry_at,omitzero"`
 }
 
 // Redacted returns a copy of the snapshot with registered secrets stripped and,
@@ -273,6 +274,7 @@ func (c *Client) Snapshot() ClientStatusSnapshot {
 		LastErrorCategory: st.LastErrorCategory,
 		LastErrorAt:       st.LastErrorAt,
 		DNSRetryAt:        st.DNSRetryAt,
+		TCPRetryAt:        st.TCPRetryAt,
 	}
 
 	if st.Connected {

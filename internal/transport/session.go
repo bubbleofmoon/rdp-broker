@@ -25,13 +25,14 @@ const (
 
 	streamHeaderReadTimeout        = 10 * time.Second
 	defaultProxyStreamSetupTimeout = 15 * time.Second
+	sessionKeepAliveTimeout        = 30 * time.Second
 )
 
 func newSmuxConfig() *smux.Config {
 	cfg := smux.DefaultConfig()
 	cfg.Version = 2
 	cfg.KeepAliveInterval = 10 * time.Second
-	cfg.KeepAliveTimeout = 30 * time.Second
+	cfg.KeepAliveTimeout = sessionKeepAliveTimeout
 	cfg.MaxReceiveBuffer = 16 * 1024 * 1024
 	cfg.MaxStreamBuffer = 4 * 1024 * 1024
 	return cfg
@@ -187,7 +188,7 @@ type ClientSession struct {
 	sessionID   uint32
 	supportsUDP bool
 	tcpRTT      time.Duration
-	connDead    *atomic.Bool
+	socket      *connDeathTracker
 	closeOnce   sync.Once
 	closed      chan struct{}
 	openCh      chan *openReq
@@ -199,7 +200,14 @@ type ClientSession struct {
 
 type connDeathTracker struct {
 	net.Conn
-	dead *atomic.Bool
+	dead atomic.Bool
+	done chan struct{}
+}
+
+func (d *connDeathTracker) markDead() {
+	if !d.dead.Swap(true) {
+		close(d.done)
+	}
 }
 
 func (d *connDeathTracker) markIfFatal(err error) {
@@ -210,7 +218,7 @@ func (d *connDeathTracker) markIfFatal(err error) {
 	if errors.As(err, &ne) && ne.Timeout() {
 		return
 	}
-	d.dead.Store(true)
+	d.markDead()
 }
 
 func (d *connDeathTracker) Read(p []byte) (int, error) {
@@ -256,8 +264,7 @@ func DialClientSession(controlConn net.Conn, grant proto.SessionGrant, opts Clie
 	if logger == nil {
 		logger = slog.Default()
 	}
-	connDead := &atomic.Bool{}
-	trackedConn := &connDeathTracker{Conn: controlConn, dead: connDead}
+	trackedConn := &connDeathTracker{Conn: controlConn, done: make(chan struct{})}
 	tcpMux, err := smux.Client(trackedConn, newSmuxConfig())
 	if err != nil {
 		return nil, err
@@ -272,7 +279,7 @@ func DialClientSession(controlConn net.Conn, grant proto.SessionGrant, opts Clie
 		sessionID:   grant.SessionID,
 		supportsUDP: grant.Flags&proto.GrantUDP != 0,
 		tcpRTT:      opts.TCPRTT,
-		connDead:    connDead,
+		socket:      trackedConn,
 		closed:      make(chan struct{}),
 		openCh:      make(chan *openReq),
 	}
@@ -289,8 +296,8 @@ func (c *ClientSession) openLoop() {
 			return
 		case req := <-c.openCh:
 			s, err := c.tcpMux.OpenStream()
-			if err != nil && c.connDead != nil {
-				c.connDead.Store(true)
+			if err != nil {
+				c.socket.markDead()
 			}
 			if req.state.CompareAndSwap(openReqPending, openReqSent) {
 				req.done <- openStreamResult{stream: s, err: err}
@@ -494,7 +501,7 @@ func (c *ClientSession) IsClosed() bool {
 	if c == nil || c.tcpMux == nil {
 		return true
 	}
-	if c.connDead != nil && c.connDead.Load() {
+	if c.socket != nil && c.socket.dead.Load() {
 		return true
 	}
 	return c.tcpMux.IsClosed()

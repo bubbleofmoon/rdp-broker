@@ -209,6 +209,16 @@ func (t *Tunnel) acquireSession(ctx, caller context.Context, allowScale bool, av
 					t.retireSessions(stale)
 					return nil, failed
 				}
+				if wake := t.recovery.tcpWait(); wake != nil {
+					t.mu.Unlock()
+					t.retireSessions(stale)
+					select {
+					case <-ctx.Done():
+						return nil, t.waitContextError(ctx, caller)
+					case <-wake:
+						continue
+					}
+				}
 				attempt = t.startDialLocked(0, dialOriginDemand)
 			}
 		} else {
