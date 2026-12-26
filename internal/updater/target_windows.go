@@ -41,10 +41,17 @@ func (u *Updater) SyncWindowsPair(ctx context.Context, expected string, image []
 		return err
 	}
 	defer lock.Release()
+	pair, err := snapshotPair(target, launcher)
+	if err != nil {
+		return err
+	}
 	if err := u.CheckInstalledVersion(ctx, expected); err != nil {
 		return err
 	}
-	if _, err := installLauncher(ctx, launcher, image, expected, func() (string, error) {
+	if _, err := pair.installLauncher(ctx, image, expected, func() (string, error) {
+		if err := unchangedImage(target, pair.oldApp); err != nil {
+			return "", err
+		}
 		return "", u.CheckInstalledVersion(ctx, expected)
 	}); err != nil {
 		return err

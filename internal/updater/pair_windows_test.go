@@ -43,9 +43,10 @@ func TestWindowsSignedPairUpdate(t *testing.T) {
 	}
 	older := compileTestVersionBinary(t, filepath.Join(testutil.ExecutableDir(t), "older.exe"), "rdp-broker v0.7.4 (commit test, built 2026-12-23)", 0)
 	oldLauncher := []byte("old launcher, must never run")
+	changed := []byte("concurrent installation")
 	t.Setenv("PATH", t.TempDir())
 	for _, scenario := range []string{"upgrade", "missing", "stale", "already-on-disk", "rollback", "rollback-missing",
-		"bad-app", "bad-proof", "portable", "unsafe-launcher", "same-bad-proof", "wrong-current", "activation-retry", "locked", "oversized"} {
+		"bad-app", "bad-proof", "portable", "unsafe-launcher", "same-bad-proof", "wrong-current", "activation-retry", "locked", "oversized", "app-changed", "launcher-changed"} {
 		t.Run(scenario, func(t *testing.T) {
 			dir := testutil.ExecutableDir(t)
 			target := filepath.Join(dir, "rdp-broker.exe")
@@ -92,6 +93,17 @@ func TestWindowsSignedPairUpdate(t *testing.T) {
 					}
 				case asset:
 					downloads.Add(1)
+					if scenario == "app-changed" || scenario == "launcher-changed" {
+						path := target
+						if scenario == "launcher-changed" {
+							path = background
+						}
+						if err := securefile.WriteOwnerOnlyFile(path, changed); err != nil {
+							t.Error(err)
+							http.Error(w, "fixture error", http.StatusInternalServerError)
+							return
+						}
+					}
 					if scenario == "bad-app" {
 						fmt.Fprint(w, "wrong image")
 					} else {
@@ -193,6 +205,17 @@ func TestWindowsSignedPairUpdate(t *testing.T) {
 			case "rollback-missing":
 				if err == nil || got.Updated || !bytes.Equal(installed, onDisk) || !errors.Is(herr, os.ErrNotExist) {
 					t.Fatal("failed swap left a new launcher behind")
+				}
+				return
+			case "app-changed", "launcher-changed":
+				wantApp, wantHelper := installed, oldLauncher
+				if scenario == "app-changed" {
+					wantApp = changed
+				} else {
+					wantHelper = changed
+				}
+				if err == nil || got.Updated || !bytes.Equal(onDisk, wantApp) || !bytes.Equal(helper, wantHelper) {
+					t.Fatal("overwrote a concurrent installation")
 				}
 				return
 			case "rollback", "bad-app", "bad-proof", "unsafe-launcher":

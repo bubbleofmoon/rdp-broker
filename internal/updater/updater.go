@@ -464,11 +464,15 @@ func (u *Updater) installLocked(ctx context.Context, socksAddr string, checkRes 
 	if err := validateInstalledTarget(targetPath); err != nil {
 		return res, err
 	}
+	pair, err := snapshotPair(targetPath, launcher)
+	if err != nil {
+		return res, err
+	}
 	if checkRes.verified != nil {
 		// This is a same-version Windows repair. Recheck the exact
 		// signed digest under the lock instead of executing the local
 		// image to rediscover its version before re-authenticating it.
-		return u.repairLauncher(ctx, socksAddr, checkRes, res, launcher)
+		return u.repairLauncher(ctx, socksAddr, checkRes, res, pair)
 	}
 	if latestVer, ok := parseStableSemver(checkRes.LatestVersion); ok {
 		installedVer, hasInstalled, err := u.probeTargetVersion(ctx, targetPath)
@@ -478,8 +482,8 @@ func (u *Updater) installLocked(ctx context.Context, socksAddr string, checkRes 
 			}
 		} else if hasInstalled && !isNewerStable(installedVer, latestVer) {
 			res.CurrentVersion = installedVer
-			if launcher != "" && installedVer == checkRes.LatestVersion {
-				return u.repairLauncher(ctx, socksAddr, checkRes, res, launcher)
+			if pair != nil && installedVer == checkRes.LatestVersion {
+				return u.repairLauncher(ctx, socksAddr, checkRes, res, pair)
 			}
 			return res, nil
 		}
@@ -573,8 +577,8 @@ func (u *Updater) installLocked(ctx context.Context, socksAddr string, checkRes 
 			return res, errors.New("live activation requires a Linux server")
 		}
 		err = swapAndActivate(tmpPath, targetPath, u.opts.Activate)
-	} else if launcher != "" {
-		backupPath, err = u.swapPair(ctx, release, checkRes.LatestVersion, targetPath, tmpPath, launcher)
+	} else if pair != nil {
+		backupPath, err = u.swapPair(ctx, release, checkRes.LatestVersion, pair, tmpPath)
 	} else {
 		backupPath, err = swapBinary(tmpPath, targetPath, runtime.GOOS == "windows")
 	}

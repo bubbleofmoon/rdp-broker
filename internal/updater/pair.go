@@ -53,6 +53,71 @@ func installedLauncherPath(target string) (string, error) {
 	return filepath.Join(dir, backgroundName), nil
 }
 
+// The PowerShell installer and manual file replacement do not necessarily
+// hold the dashboard update lock. Bind the pending operation to the files
+// it inspected, including the absence of a missing launcher.
+type windowsPair struct {
+	app, launcher       string
+	oldApp, oldLauncher os.FileInfo
+}
+
+func snapshotPair(app, launcher string) (*windowsPair, error) {
+	if launcher == "" {
+		return nil, nil
+	}
+	p := &windowsPair{app: app, launcher: launcher}
+	var err error
+	p.oldApp, err = snapshotImage(app)
+	if err != nil {
+		return nil, err
+	}
+	p.oldLauncher, err = snapshotImage(launcher)
+	return p, err
+}
+
+func snapshotImage(path string) (os.FileInfo, error) {
+	info, exists, err := securefile.StatRegularFileNoFollow(path)
+	if err != nil || !exists {
+		return nil, err
+	}
+	// Windows Lstat can defer fetching the file ID. Capture the ID from
+	// an open handle now, before a different file can occupy the path.
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	current, err := f.Stat()
+	if err != nil || !os.SameFile(info, current) {
+		return nil, errors.New("the Windows installation changed, check again")
+	}
+	return current, nil
+}
+
+func unchangedImage(path string, before os.FileInfo) error {
+	after, present, err := securefile.StatRegularFileNoFollow(path)
+	if err != nil {
+		return err
+	}
+	if before == nil && !present {
+		return nil
+	}
+	if before == nil || !present || !os.SameFile(before, after) || before.Size() != after.Size() || !before.ModTime().Equal(after.ModTime()) {
+		return errors.New("the Windows installation changed, check again")
+	}
+	return nil
+}
+
+func (p *windowsPair) unchanged() error {
+	if current, err := installedLauncherPath(p.app); err != nil || current != p.launcher {
+		return errors.New("the Windows installation changed, reopen the installed app")
+	}
+	if err := unchangedImage(p.app, p.oldApp); err != nil {
+		return err
+	}
+	return unchangedImage(p.launcher, p.oldLauncher)
+}
+
 func (u *Updater) pairDigests(release *verifiedRelease) (string, string, error) {
 	app, err := u.assetName()
 	if err != nil {
@@ -169,11 +234,14 @@ func (b *launcherBuffer) Write(p []byte) (int, error) {
 	return b.data.Write(p)
 }
 
-func (u *Updater) repairLauncher(ctx context.Context, socks string, check CheckResult, res UpdateResult, launcher string) (UpdateResult, error) {
-	if err := u.checkInstalledPair(ctx, socks, &check, res.TargetPath, launcher); err != nil || !check.LauncherRepair {
+func (u *Updater) repairLauncher(ctx context.Context, socks string, check CheckResult, res UpdateResult, pair *windowsPair) (UpdateResult, error) {
+	if err := u.checkInstalledPair(ctx, socks, &check, pair.app, pair.launcher); err != nil {
 		return res, err
 	}
-	_, err := u.swapPair(ctx, check.verified, check.LatestVersion, res.TargetPath, "", launcher)
+	if !check.LauncherRepair {
+		return res, pair.unchanged()
+	}
+	_, err := u.swapPair(ctx, check.verified, check.LatestVersion, pair, "")
 	if err == nil {
 		res.Updated, res.LauncherOnly = true, true
 	}
@@ -182,14 +250,14 @@ func (u *Updater) repairLauncher(ctx context.Context, socks string, check CheckR
 
 // An empty staged path means the signed app is already on disk. Check
 // the program again before export and before committing the pair.
-func (u *Updater) swapPair(ctx context.Context, release *verifiedRelease, tag, target, staged, launcher string) (string, error) {
+func (u *Updater) swapPair(ctx context.Context, release *verifiedRelease, tag string, pair *windowsPair, staged string) (string, error) {
 	appHash, helperHash, err := u.pairDigests(release)
 	if err != nil {
 		return "", err
 	}
 	source := staged
 	if source == "" {
-		source = target
+		source = pair.app
 	}
 	info, hash, err := hashAndInspectStagedFile(source, u.opts.maxAssetBytes)
 	if err != nil {
@@ -205,7 +273,7 @@ func (u *Updater) swapPair(ctx context.Context, release *verifiedRelease, tag, t
 	if fmt.Sprintf("%x", sha256.Sum256(data)) != helperHash {
 		return "", fmt.Errorf("%w: Windows launcher", ErrChecksumMismatch)
 	}
-	return installLauncher(ctx, launcher, data, tag, func() (string, error) {
+	return pair.installLauncher(ctx, data, tag, func() (string, error) {
 		if err := verifySameRegularFile(source, info, "before pair swap"); err != nil {
 			return "", err
 		}
@@ -219,16 +287,20 @@ func (u *Updater) swapPair(ctx context.Context, release *verifiedRelease, tag, t
 		if staged == "" {
 			return "", nil
 		}
-		return swapBinary(staged, target, true)
+		if err := unchangedImage(pair.app, pair.oldApp); err != nil {
+			return "", err
+		}
+		return swapBinary(staged, pair.app, true)
 	})
 }
 
 // Stage both files before committing either. The launcher is replaced
 // first, so a failed main application swap can restore the previous pair.
-func installLauncher(ctx context.Context, target string, data []byte, tag string, commit func() (string, error)) (string, error) {
+func (p *windowsPair) installLauncher(ctx context.Context, data []byte, tag string, commit func() (string, error)) (string, error) {
 	if len(data) == 0 || len(data) > maxLauncherBytes {
 		return "", errors.New("invalid Windows launcher size")
 	}
+	target := p.launcher
 	digest := fmt.Sprintf("%x", sha256.Sum256(data))
 	match, err := launcherMatches(target, digest)
 	if err != nil {
@@ -259,8 +331,8 @@ func installLauncher(ctx context.Context, target string, data []byte, tag string
 	if !os.SameFile(info, after) || got != digest {
 		return "", fmt.Errorf("%w: staged launcher changed during verification", ErrChecksumMismatch)
 	}
-	if installed, err := installedLauncherPath(filepath.Join(filepath.Dir(target), "rdp-broker.exe")); err != nil || installed != target {
-		return "", errors.New("the Windows installation changed, reopen the installed app")
+	if err := p.unchanged(); err != nil {
+		return "", err
 	}
 	if match {
 		// Check the embedded program even when no replacement is needed.
@@ -298,6 +370,9 @@ func installLauncher(ctx context.Context, target string, data []byte, tag string
 		appBackup, err = commit()
 	}
 	if err != nil {
+		if changed := verifySameRegularFile(target, after, "before launcher rollback"); changed != nil {
+			return "", fmt.Errorf("%w, cannot restore launcher: %v", err, changed)
+		}
 		var rollback error
 		if backup == "" {
 			rollback = os.Remove(target)
