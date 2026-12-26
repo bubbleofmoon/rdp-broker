@@ -510,6 +510,11 @@ func (t *Tunnel) evictClosedLocked() []*ClientSession {
 			t.slots[i] = nil
 		}
 	}
+	// Maintenance may remove the last dead socket before the OS reports
+	// a new route. Retain that fact until the next dial result or reset.
+	if len(stale) != 0 && !t.closed && !t.hasHealthySlotLocked() && !t.hasDialLocked() {
+		t.recovery.lostSession = true
+	}
 	return stale
 }
 

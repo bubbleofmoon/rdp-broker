@@ -387,6 +387,72 @@ func TestNetworkChangeJustBeforeSessionLoss(t *testing.T) {
 	})
 }
 
+func TestNetworkChangeAfterIdlePoolCleanup(t *testing.T) {
+	withPoolClock(t, func(t *testing.T) {
+		var calls atomic.Int32
+		tun := NewTunnel(TunnelOptions{Logger: slog.New(slog.DiscardHandler),
+			DialSession: func(context.Context) (*ClientSession, proto.ErrorCategory, error) {
+				id := calls.Add(1)
+				if id == 4 {
+					return nil, proto.ErrCatCertPin, &proto.CertPinMismatchError{}
+				}
+				return newTestEchoPipeSession(t, uint32(id), nil).cs, "", nil
+			},
+		})
+		defer tun.Close()
+		tun.NetworkChanged()
+		synctest.Wait()
+		if calls.Load() != 0 {
+			t.Fatal("network event dialed an unused client")
+		}
+		// Hold the first stream open so the second starts pool maintenance.
+		a, err := tun.OpenProxyStream(context.Background(), poolTestAddr)
+		if err != nil {
+			t.Fatal(err)
+		}
+		b, err := tun.OpenProxyStream(context.Background(), poolTestAddr)
+		if err != nil {
+			t.Fatal(err)
+		}
+		first, second := SessionForStream(a), SessionForStream(b)
+		if first == second || calls.Load() != 2 {
+			t.Fatal("fixture did not scale up")
+		}
+		a.Close()
+		b.Close()
+		first.Close()
+		second.Close()
+		time.Sleep(6 * time.Minute)
+		synctest.Wait()
+		if tun.Status().PoolActive != 0 || calls.Load() != 2 {
+			t.Fatal("unexpected idle connection before network change")
+		}
+		tun.NetworkChanged()
+		synctest.Wait()
+		if calls.Load() != 3 || !tun.Status().Connected || tun.Status().SessionID != 3 {
+			t.Fatalf("network change missed the cleaned-up pool: dials=%d", calls.Load())
+		}
+		c, err := tun.OpenProxyStream(context.Background(), poolTestAddr)
+		if err != nil {
+			t.Fatal(err)
+		}
+		replacement := SessionForStream(c)
+		c.Close()
+		replacement.Close()
+		time.Sleep(6 * time.Minute)
+		tun.NetworkChanged()
+		synctest.Wait()
+		if calls.Load() != 4 || tun.Status().LastErrorCategory != proto.ErrCatCertPin {
+			t.Fatal("expected the replacement network to report a pin failure")
+		}
+		tun.NetworkChanged()
+		time.Sleep(time.Minute)
+		if calls.Load() != 4 {
+			t.Fatal("eviction history overrode a later pin failure")
+		}
+	})
+}
+
 func TestTCPRetryStopsAtAuthenticationFailure(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		var calls atomic.Int32

@@ -23,10 +23,11 @@ func ClassifyServerDialError(err error) proto.ErrorCategory {
 // releases callers waiting for the next TCP dial. Its identity also guards
 // against a timer that fired just before a manual reconnect or shutdown.
 type dialRecovery struct {
-	kind  proto.ErrorCategory
-	count int
-	next  time.Time
-	wake  chan struct{}
+	kind        proto.ErrorCategory
+	count       int
+	next        time.Time
+	wake        chan struct{}
+	lostSession bool
 }
 
 func (r *dialRecovery) stopTimer() {
@@ -156,7 +157,7 @@ func (t *Tunnel) NetworkChanged() {
 				slot.dial.cancel()
 			}
 		}
-	} else if len(stale) != 0 || t.recovery.kind != "" {
+	} else if t.recovery.lostSession || t.recovery.kind != "" {
 		t.recovery.reset()
 		t.startDialLocked(0, dialOriginRetry)
 	}
