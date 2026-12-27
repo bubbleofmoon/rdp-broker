@@ -236,6 +236,12 @@ func updateServiceImage(s *mgr.Service, target string, stoppedOnly bool) error {
 		return err
 	}
 	defer os.Remove(stage)
+	// Failure to inspect either executable must not interrupt a running
+	// service. Bind both identities before sending the stop request.
+	swap, err := prepareServiceSwap(stage, target)
+	if err != nil {
+		return err
+	}
 	current, err := s.Query()
 	if err != nil {
 		return err
@@ -255,7 +261,7 @@ func updateServiceImage(s *mgr.Service, target string, stoppedOnly bool) error {
 			return errors.New("the previous Windows service has not exited, retry the update")
 		}
 	}
-	canRestart, swapErr := replaceStoppedImage(stage, target, s.Query)
+	canRestart, swapErr := swap.replaceStoppedImage(s.Query)
 	if !wasRunning || !canRestart {
 		return swapErr
 	}
@@ -265,21 +271,30 @@ func updateServiceImage(s *mgr.Service, target string, stoppedOnly bool) error {
 	return errors.Join(swapErr, waitState(s, svc.Running))
 }
 
-// A service that was already stopped has no process handle to wait on.
-// Its image may still be busy beyond the normal MoveFileEx retry window.
-// Restart only a committed image or the unchanged original on swap failure.
-func replaceStoppedImage(stage, target string, query func() (svc.Status, error)) (canRestart bool, err error) {
+type serviceImageSwap struct {
+	stage, target     string
+	candidate, before os.FileInfo
+}
+
+func prepareServiceSwap(stage, target string) (*serviceImageSwap, error) {
 	before, err := securefile.SnapshotRegularFile(target)
 	if err != nil {
-		return false, fmt.Errorf("inspect installed service image: %w", err)
+		return nil, fmt.Errorf("inspect installed service image: %w", err)
 	}
 	candidate, err := securefile.SnapshotRegularFile(stage)
 	if err != nil {
-		return false, fmt.Errorf("inspect staged service image: %w", err)
+		return nil, fmt.Errorf("inspect staged service image: %w", err)
 	}
 	if before == nil || candidate == nil {
-		return false, errors.New("missing service image, check the installation")
+		return nil, errors.New("missing service image, check the installation")
 	}
+	return &serviceImageSwap{stage: stage, target: target, candidate: candidate, before: before}, nil
+}
+
+// A service that was already stopped has no process handle to wait on.
+// Its image may still be busy beyond the normal MoveFileEx retry window.
+// Restart only a committed image or the unchanged original on swap failure.
+func (swap *serviceImageSwap) replaceStoppedImage(query func() (svc.Status, error)) (canRestart bool, err error) {
 	const maxAttempts = 10
 	var last error
 	var retry bool
@@ -291,24 +306,24 @@ func replaceStoppedImage(stage, target string, query func() (svc.Status, error))
 		if state.State != svc.Stopped {
 			return false, errors.New("the Windows service restarted while updating, check again")
 		}
-		if err := securefile.CheckRegularFileSnapshot(target, before); err != nil {
+		if err := securefile.CheckRegularFileSnapshot(swap.target, swap.before); err != nil {
 			return false, err
 		}
-		if err := securefile.CheckRegularFileSnapshot(stage, candidate); err != nil {
+		if err := securefile.CheckRegularFileSnapshot(swap.stage, swap.candidate); err != nil {
 			return false, err
 		}
 		if last != nil {
-			if _, err := securefile.ValidateExecutablePathNoFollow(target); err != nil {
+			if _, err := securefile.ValidateExecutablePathNoFollow(swap.target); err != nil {
 				return false, err
 			}
-			if _, err := securefile.ValidateExecutablePathNoFollow(stage); err != nil {
+			if _, err := securefile.ValidateExecutablePathNoFollow(swap.stage); err != nil {
 				return false, err
 			}
 			if !retry {
 				return true, fmt.Errorf("replace Windows service image: %w", last)
 			}
 		}
-		last = securefile.ReplaceFileDurable(stage, target)
+		last = securefile.ReplaceFileDurable(swap.stage, swap.target)
 		if last == nil {
 			return true, nil
 		}

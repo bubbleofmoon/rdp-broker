@@ -15,7 +15,7 @@ import (
 // Exercise a real Windows sharing conflict without changing the machine
 // service. Release the handle on the next SCM check, without a timer.
 func TestStoppedImageContention(t *testing.T) {
-	for _, scenario := range []string{"released", "restarted", "replaced", "staging-changed", "unavailable", "held"} {
+	for _, scenario := range []string{"released", "exclusive", "delete-access", "restarted", "replaced", "staging-changed", "unavailable", "held"} {
 		t.Run(scenario, func(t *testing.T) {
 			dir := testutil.ExecutableDir(t)
 			target := filepath.Join(dir, "rdp-broker.exe")
@@ -32,7 +32,14 @@ func TestStoppedImageContention(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			h, err := windows.CreateFile(name, windows.GENERIC_READ, windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE,
+			access, share := uint32(windows.GENERIC_READ), uint32(windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE)
+			if scenario == "exclusive" {
+				share = 0
+			}
+			if scenario == "delete-access" {
+				access |= windows.DELETE
+			}
+			h, err := windows.CreateFile(name, access, share,
 				nil, windows.OPEN_EXISTING, windows.FILE_ATTRIBUTE_NORMAL, 0)
 			if err != nil {
 				t.Fatal(err)
@@ -44,7 +51,11 @@ func TestStoppedImageContention(t *testing.T) {
 			}()
 			checks := 0
 			unavailable := errors.New("SCM unavailable")
-			canRestart, err := replaceStoppedImage(stage, target, func() (svc.Status, error) {
+			swap, err := prepareServiceSwap(stage, target)
+			if err != nil {
+				t.Fatal(err)
+			}
+			canRestart, err := swap.replaceStoppedImage(func() (svc.Status, error) {
 				checks++
 				if checks == 2 && scenario != "held" {
 					if err := windows.CloseHandle(h); err != nil {
@@ -67,12 +78,13 @@ func TestStoppedImageContention(t *testing.T) {
 			if checks < 2 || checks > 12 {
 				t.Fatalf("expected bounded retry with SCM recheck, got %d checks, err=%v", checks, err)
 			}
-			if canRestart != (scenario == "released" || scenario == "held") {
+			released := scenario == "released" || scenario == "exclusive" || scenario == "delete-access"
+			if canRestart != (released || scenario == "held") {
 				t.Fatalf("unsafe restart decision for %s", scenario)
 			}
 			want := "existing"
 			switch scenario {
-			case "released":
+			case "released", "exclusive", "delete-access":
 				want = "verified"
 			case "replaced":
 				want = "independent update"
@@ -86,7 +98,10 @@ func TestStoppedImageContention(t *testing.T) {
 				}
 			}
 			got, readErr := os.ReadFile(target)
-			if (err == nil) != (scenario == "released") || readErr != nil || string(got) != want {
+			if (scenario == "replaced" || scenario == "staging-changed") && !errors.Is(err, securefile.ErrFileIdentityChanged) {
+				t.Fatalf("lost the file identity error: %v", err)
+			}
+			if (err == nil) != released || readErr != nil || string(got) != want {
 				t.Fatalf("unsafe service image after %s: %v, %v", scenario, err, readErr)
 			}
 		})
