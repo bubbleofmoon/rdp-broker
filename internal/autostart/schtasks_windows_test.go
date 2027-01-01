@@ -63,7 +63,7 @@ func TestWindowsTaskRegistration(t *testing.T) {
 			})
 		}
 		if err != nil {
-			return autostart.CommandResult{ExitCode: 1, Err: fmt.Errorf("%w: %s", err, output)}
+			return autostart.CommandResult{Output: output, ExitCode: 1, Err: fmt.Errorf("%w: %s", err, output)}
 		}
 		return autostart.CommandResult{Output: output}
 	}}
