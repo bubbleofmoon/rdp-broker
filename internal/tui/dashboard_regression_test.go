@@ -15,10 +15,13 @@ import (
 	"github.com/bubbleofmoon/rdp-broker/internal/updater"
 )
 
+const filterSamplePrefix = "example-"
+const filterSample = filterSamplePrefix + "string"
+
 func dashboardFixture(role string, svc UpdateService) tea.Model {
 	opts := Options{Unified: true, NoUpdateCheck: true, Version: "v1.0.0", Updater: svc}
 	seed := func(store *obs.LogStore) {
-		store.Redactor().RegisterSecretString("fixture-secret")
+		store.Redactor().RegisterSecretString(filterSample)
 		log := store.Logger(role)
 		log.Info("older-entry")
 		log.Info("latest-entry")
@@ -99,7 +102,7 @@ func TestDashboardCaretAroundMaskedFilter(t *testing.T) {
 				t.Helper()
 				m = navigateUI(t, m, keys...)
 				requireDashboardText(t, m, want)
-				if strings.Contains(m.View(), "edge.example") || strings.Contains(m.View(), "fixture-secret") {
+				if strings.Contains(m.View(), "edge.example") || strings.Contains(m.View(), filterSample) {
 					t.Fatal("private filter displayed an unmasked value")
 				}
 			}
@@ -107,10 +110,10 @@ func TestDashboardCaretAroundMaskedFilter(t *testing.T) {
 			edit("/_k <redacted-host>:3389", tea.KeyDelete)
 			edit("/k_ <redacted-host>:3389", tea.KeyRight)
 			edit(":338_9", tea.KeyEnd, tea.KeyLeft)
-			edit("/_ok "+obs.RedactedPlaceholder, tea.KeyCtrlU, "ok fixture-secret", tea.KeyHome)
+			edit("/_ok "+obs.RedactedPlaceholder, tea.KeyCtrlU, "ok "+filterSample, tea.KeyHome)
 			edit("/_k "+obs.RedactedPlaceholder, tea.KeyDelete)
 			edit("*_*", tea.KeyEnd, tea.KeyLeft)
-			if strings.Contains(m.View(), "fixture-") {
+			if strings.Contains(m.View(), filterSamplePrefix) {
 				t.Fatal("moving inside a masked value exposed part of the filter")
 			}
 			edit(obs.RedactedPlaceholder+"_", tea.KeyEnd)
@@ -136,6 +139,15 @@ func TestDashboardPausedHelpNavigation(t *testing.T) {
 			requireDashboardText(t, m, "Keybindings", "1/", "latest-entry")
 			for _, key := range []tea.KeyType{tea.KeyLeft, tea.KeyRight} {
 				requireDashboardText(t, navigateUI(t, m, key), "Type to filter")
+			}
+			details := navigateUI(t, m, "i")
+			requireDashboardText(t, details, "Details")
+			for _, key := range []tea.KeyType{tea.KeyUp, tea.KeyDown} {
+				menu := navigateUI(t, details, key)
+				requireDashboardText(t, menu, "Type to filter")
+				back := navigateUI(t, menu, tea.KeyEsc)
+				requireDashboardText(t, back, "Details")
+				requireDashboardText(t, navigateUI(t, back, tea.KeyEsc), "[PAUSED]", "latest-entry")
 			}
 		})
 	}
@@ -167,8 +179,8 @@ func TestDashboardLongFilterEditing(t *testing.T) {
 				edit("_始", tea.KeyHome, "始", tea.KeyLeft)
 				edit("始_", tea.KeyRight)
 				edit("末_", tea.KeyEnd)
-				edit(obs.RedactedPlaceholder+"_", " fixture-secret")
-				if strings.Contains(m.View(), "fixture-secret") {
+				edit(obs.RedactedPlaceholder+"_", " "+filterSample)
+				if strings.Contains(m.View(), filterSample) {
 					t.Fatal("filter exposed a registered secret")
 				}
 				edit(":3389_", tea.KeyEsc, "x", "/", prefix, " edge.example:3389")
@@ -222,6 +234,12 @@ func TestDashboardDetailsPageOnRefresh(t *testing.T) {
 			requireDashboardText(t, m, "1/3", "pin=")
 			m = navigateUI(t, m, tea.KeyTab, tea.KeyTab)
 			requireDashboardText(t, m, "3/3")
+			wide := navigateUI(t, m, tea.WindowSizeMsg{Width: 120, Height: 40})
+			if strings.Contains(wide.View(), "[Tab]") {
+				t.Fatal("expected one page after enlarging the window")
+			}
+			restored := navigateUI(t, wide, tea.WindowSizeMsg{Width: 80, Height: 16})
+			requireDashboardText(t, restored, "1/3", "pin=")
 			m = navigateUI(t, m, tc.online)
 			requireDashboardText(t, m, "2/2")
 			requireDashboardText(t, navigateUI(t, m, tc.disconnected), "2/3")
