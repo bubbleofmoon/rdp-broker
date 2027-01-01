@@ -180,8 +180,16 @@ jobs:
             sh scripts/release_openwrt.sh --line 25.12 \
             --core-digest-out "$RUNNER_TEMP/openwrt-meta/core-25.12.sha256" \
             "v$version" "$RUNNER_TEMP/openwrt-dist"
-          grep -Eq '^[0-9a-f]{64}$' "$RUNNER_TEMP/openwrt-meta/core-24.10.sha256"
-          grep -Eq '^[0-9a-f]{64}$' "$RUNNER_TEMP/openwrt-meta/core-25.12.sha256"
+          check_digest() {
+            [ -f "$1" ] && [ ! -L "$1" ]
+            [ "$(wc -c < "$1" | tr -d '[:space:]')" -eq 65 ]
+            [ "$(wc -l < "$1" | tr -d '[:space:]')" -eq 1 ]
+            IFS= read -r d < "$1"
+            case "$d" in *[!0-9a-f]*) return 1 ;; esac
+            [ "${#d}" -eq 64 ]
+          }
+          check_digest "$RUNNER_TEMP/openwrt-meta/core-24.10.sha256"
+          check_digest "$RUNNER_TEMP/openwrt-meta/core-25.12.sha256"
           cmp "$RUNNER_TEMP/openwrt-meta/core-24.10.sha256" "$RUNNER_TEMP/openwrt-meta/core-25.12.sha256"
 
   test-windows:

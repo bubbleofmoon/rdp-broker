@@ -152,8 +152,10 @@ jobs:
           set -euo pipefail
           check_digest() {
             [ -f "$1" ] && [ ! -L "$1" ]
-            [ "$(wc -l < "$1")" -eq 1 ]
-            grep -Eq '^[0-9a-f]{64}$' "$1"
+            [ "$(wc -c < "$1" | tr -d '[:space:]')" -eq 65 ]
+            [ "$(wc -l < "$1" | tr -d '[:space:]')" -eq 1 ]
+            IFS= read -r d < "$1"
+            [[ "$d" =~ ^[0-9a-f]{64}$ ]]
           }
           check_digest stage/openwrt-24.10/meta/core-24.10.sha256
           check_digest stage/openwrt-25.12/meta/core-25.12.sha256

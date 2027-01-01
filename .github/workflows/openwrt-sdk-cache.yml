@@ -48,6 +48,9 @@ jobs:
           OPENWRT_SDK_CACHE_DIR: ${{ runner.temp }}/openwrt-sdk-cache-${{ matrix.line }}
         run: |
           sh scripts/release_openwrt.sh --download-only --line "${{ matrix.line }}"
+          cached="$OPENWRT_SDK_CACHE_DIR/${{ steps.pin.outputs.file }}"
+          [ -f "$cached" ] && [ ! -L "$cached" ]
+          printf '%s  %s\n' "${{ steps.pin.outputs.sha256 }}" "$cached" | sha256sum -c -
       - name: Save verified OpenWrt SDK archive cache
         if: steps.restore.outputs.cache-hit != 'true'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0

@@ -18,9 +18,13 @@ validate_line() {
 
 validate_digest_file() {
     [ -f "$1" ] && [ ! -L "$1" ] || { echo "Missing digest file: $1" >&2; exit 1; }
-    [ "$(wc -l < "$1")" -eq 1 ] || { echo "Invalid digest line count in $1" >&2; exit 1; }
-    val="$(cat "$1")"
-    printf '%s\n' "$val" | grep -Eq '^[0-9a-f]{64}$' || { echo "Invalid SHA-256 digest in $1" >&2; exit 1; }
+    [ "$(wc -c < "$1" | tr -d '[:space:]')" -eq 65 ] || { echo "Invalid digest size in $1" >&2; exit 1; }
+    [ "$(wc -l < "$1" | tr -d '[:space:]')" -eq 1 ] || { echo "Invalid digest line count in $1" >&2; exit 1; }
+    IFS= read -r val < "$1" || { echo "Could not read digest file: $1" >&2; exit 1; }
+    case "$val" in
+        *[!0-9a-f]*) echo "Invalid SHA-256 digest in $1" >&2; exit 1 ;;
+    esac
+    [ "${#val}" -eq 64 ] || { echo "Invalid SHA-256 digest length in $1" >&2; exit 1; }
 }
 
 resolve_abs_path() {
@@ -80,6 +84,17 @@ done
 cache_dir=""
 if [ "${OPENWRT_SDK_CACHE:-enabled}" != "disabled" ] && [ -n "${OPENWRT_SDK_CACHE_DIR:-}" ]; then
     cache_dir="$(resolve_abs_path "$OPENWRT_SDK_CACHE_DIR")"
+    if [ -L "$cache_dir" ]; then
+        echo "Refusing symlinked OpenWrt SDK cache directory: $cache_dir" >&2
+        exit 1
+    fi
+    if [ ! -e "$cache_dir" ]; then
+        (umask 077 && mkdir -p "$cache_dir")
+    fi
+    if [ ! -d "$cache_dir" ] || [ -L "$cache_dir" ]; then
+        echo "OpenWrt SDK cache path is not a directory: $cache_dir" >&2
+        exit 1
+    fi
 fi
 
 if [ -n "$print_pin_line" ]; then
@@ -256,18 +271,23 @@ build() (
     rm -f -- "$hdr"
     printf '%s  %s\n' "$digest" "$file" | sha256sum -c -
     if [ -n "$cache_dir" ] && [ "$cache_hit" -eq 0 ]; then
-        if [ -d "$cache_dir/$file" ]; then
+        if [ -d "$cache_dir/$file" ] && [ ! -L "$cache_dir/$file" ]; then
             echo "Warning: cannot update OpenWrt $release SDK cache entry because target is a directory" >&2
         else
             tmp_cache="$(mktemp "$cache_dir/.${file}.tmp.XXXXXXXX")"
             trap 'rm -f -- "$tmp_cache"' EXIT
             chmod 0600 "$tmp_cache"
             cp -- "$file" "$tmp_cache"
-            mv -fT "$tmp_cache" "$cache_dir/$file" 2>/dev/null || mv -f "$tmp_cache" "$cache_dir/$file"
+            mv -fT -- "$tmp_cache" "$cache_dir/$file"
             trap - EXIT
         fi
     fi
     if [ "$download_only" -eq 1 ]; then
+        [ -f "$cache_dir/$file" ] && [ ! -L "$cache_dir/$file" ] || {
+            echo "Download-only did not produce a cached regular file: $cache_dir/$file" >&2
+            exit 1
+        }
+        printf '%s  %s\n' "$digest" "$cache_dir/$file" | sha256sum -c -
         exit 0
     fi
     sdk="$work/sdk-$line"
