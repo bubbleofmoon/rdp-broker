@@ -23,6 +23,7 @@ func dashboardFixture(role string, svc UpdateService) tea.Model {
 	seed := func(store *obs.LogStore) {
 		store.Redactor().RegisterSecretString(filterSample)
 		log := store.Logger(role)
+		log.Info("first-entry")
 		log.Info("older-entry")
 		log.Info("latest-entry")
 	}
@@ -124,13 +125,18 @@ func TestDashboardCaretAroundMaskedFilter(t *testing.T) {
 func TestDashboardPausedHelpNavigation(t *testing.T) {
 	for _, role := range []string{"client", "server"} {
 		t.Run(role, func(t *testing.T) {
+			checkScrolled := func(screen tea.Model) {
+				t.Helper()
+				requireDashboardText(t, screen, "[PAUSED]", "older-entry")
+				if strings.Contains(screen.View(), "latest-entry") {
+					t.Fatal("paused logs should end at older-entry")
+				}
+			}
 			m := navigateUI(t, dashboardFixture(role, nil), tea.WindowSizeMsg{Width: 90, Height: 17}, "p", "?")
 			requireDashboardText(t, m, "Keybindings", "1/", "[PAUSED]", "latest-entry")
 			m = navigateUI(t, m, tea.KeyUp)
-			requireDashboardText(t, m, "Keybindings", "[PAUSED]", "older-entry")
-			if strings.Contains(m.View(), "latest-entry") {
-				t.Fatal("up did not scroll the latest entry out of view")
-			}
+			requireDashboardText(t, m, "Keybindings")
+			checkScrolled(m)
 			m = navigateUI(t, m, tea.KeyDown)
 			requireDashboardText(t, m, "Keybindings", "[PAUSED]", "latest-entry")
 			m = navigateUI(t, m, tea.KeyPgDown)
@@ -140,6 +146,8 @@ func TestDashboardPausedHelpNavigation(t *testing.T) {
 			for _, key := range []tea.KeyType{tea.KeyLeft, tea.KeyRight} {
 				requireDashboardText(t, navigateUI(t, m, key), "Type to filter")
 			}
+			m = navigateUI(t, m, tea.KeyUp)
+			checkScrolled(m)
 			details := navigateUI(t, m, "i")
 			requireDashboardText(t, details, "Details")
 			for _, key := range []tea.KeyType{tea.KeyUp, tea.KeyDown} {
@@ -147,7 +155,7 @@ func TestDashboardPausedHelpNavigation(t *testing.T) {
 				requireDashboardText(t, menu, "Type to filter")
 				back := navigateUI(t, menu, tea.KeyEsc)
 				requireDashboardText(t, back, "Details")
-				requireDashboardText(t, navigateUI(t, back, tea.KeyEsc), "[PAUSED]", "latest-entry")
+				checkScrolled(navigateUI(t, back, tea.KeyEsc))
 			}
 		})
 	}
