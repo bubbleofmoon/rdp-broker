@@ -29,7 +29,8 @@ build() (
     url="https://downloads.openwrt.org/releases/$release/targets/x86/64/$file"
     offset=0
     stalls=0
-    delay=5
+    resets=0
+    backoff=5
     start="$(date +%s)"
     deadline=$((start + 4500))
     while :; do
@@ -39,27 +40,59 @@ build() (
         if [ "$timeout" -gt 900 ]; then timeout=900; fi
         if http="$(curl -q -fsSL --proto '=https' --proto-redir '=https' --http1.1 \
             --connect-timeout 20 --speed-limit 1024 --speed-time 20 --max-time "$timeout" \
-            --continue-at - --write-out '%{http_code}' -o "$file" "$url")"; then
-            break
+            --max-filesize 536870912 --continue-at - --write-out '%{http_code}' -o "$file" "$url")"; then
+            if [ "$http" != 416 ]; then
+                break
+            fi
+            status=22
         else
             status=$?
         fi
         case "$status:$http" in
-            5:*|6:*|7:*|16:*|18:*|28:*|52:*|55:*|56:*|92:*|22:408|22:429|22:5??) ;;
+            22:416)
+                if [ -f "$file" ] && printf '%s  %s\n' "$digest" "$file" | sha256sum -c - >/dev/null 2>&1; then
+                    break
+                fi
+                rm -f -- "$file"
+                offset=0
+                stalls=0
+                delay=5
+                backoff=5
+                resets=$((resets + 1))
+                [ "$resets" -le 2 ] || exit "$status"
+                ;;
+            22:429)
+                delay=$backoff
+                backoff=$((backoff * 2))
+                if [ "$backoff" -gt 60 ]; then backoff=60; fi
+                previous=$offset
+                offset=0
+                if [ -f "$file" ]; then offset="$(wc -c < "$file")"; fi
+                if [ "$offset" -gt "$previous" ]; then
+                    stalls=0
+                else
+                    stalls=$((stalls + 1))
+                    [ "$stalls" -lt 5 ] || exit "$status"
+                fi
+                ;;
+            5:*|6:*|7:*|16:*|18:*|28:*|52:*|55:*|56:*|92:*|22:408|22:5??)
+                delay=5
+                backoff=5
+                previous=$offset
+                offset=0
+                if [ -f "$file" ]; then offset="$(wc -c < "$file")"; fi
+                if [ "$offset" -gt "$previous" ]; then
+                    stalls=0
+                else
+                    stalls=$((stalls + 1))
+                    [ "$stalls" -lt 5 ] || exit "$status"
+                fi
+                ;;
             *) exit "$status" ;;
         esac
-        previous=$offset
-        offset=0
-        if [ -f "$file" ]; then offset="$(wc -c < "$file")"; fi
-        if [ "$offset" -gt "$previous" ]; then
-            stalls=0
-        else
-            stalls=$((stalls + 1))
-            [ "$stalls" -lt 5 ] || exit "$status"
-        fi
         now="$(date +%s)"
         [ "$((deadline - now))" -gt "$delay" ] || exit 28
-        printf 'Retrying OpenWrt %s SDK at byte %s (curl %d)\n' "$release" "$offset" "$status" >&2
+        printf 'Retrying OpenWrt %s SDK at byte %s (curl %d, http %s, sleep %ds)\n' "$release" "$offset" "$status" "$http" "$delay" >&2
         sleep "$delay"
     done
     printf '%s  %s\n' "$digest" "$file" | sha256sum -c -

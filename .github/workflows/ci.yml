@@ -111,6 +111,7 @@ jobs:
   build-openwrt:
     if: github.event_name == 'push' && startsWith(github.ref_name, 'codex/release-')
     runs-on: ubuntu-latest
+    timeout-minutes: 180
     permissions:
       contents: read
     steps:
