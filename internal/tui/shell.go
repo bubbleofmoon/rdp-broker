@@ -438,6 +438,14 @@ func (s *dashboardShell) clearFilter() {
 	s.setToast(toastInfo, "Log filter cleared")
 }
 
+func cutsSecretSpan(redactor *obs.Redactor, s string, idx int) bool {
+	if idx <= 0 || idx >= len(s) {
+		return false
+	}
+	return strings.Count(redactor.StripSecrets(s[:idx]+"\x00"+s[idx:]), obs.RedactedPlaceholder) <
+		strings.Count(redactor.StripSecrets(s), obs.RedactedPlaceholder)
+}
+
 func redactionSpanBroken(redactor *obs.Redactor, prev, next string) bool {
 	if redactor == nil || prev == next {
 		return false
@@ -448,6 +456,17 @@ func redactionSpanBroken(redactor *obs.Redactor, prev, next string) bool {
 	}
 	nextRed := redactor.StripSecrets(next)
 	if strings.Count(nextRed, obs.RedactedPlaceholder) < strings.Count(prevRed, obs.RedactedPlaceholder) {
+		return true
+	}
+	p := 0
+	for p < len(prev) && p < len(next) && prev[p] == next[p] {
+		p++
+	}
+	s := 0
+	for s < len(prev)-p && s < len(next)-p && prev[len(prev)-1-s] == next[len(next)-1-s] {
+		s++
+	}
+	if cutsSecretSpan(redactor, prev, p) || cutsSecretSpan(redactor, prev, len(prev)-s) {
 		return true
 	}
 	return len(nextRed)-len(prevRed) != len(next)-len(prev)

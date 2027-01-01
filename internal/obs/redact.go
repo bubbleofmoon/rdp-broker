@@ -605,28 +605,38 @@ func (r *Redactor) PrivacyText(s string) string {
 		for right > left && (m[right-1] == ':' || m[right-1] == '.') {
 			right--
 		}
-		ls := []int{0}
-		if left > 0 {
-			if left >= 2 {
-				ls = append(ls, left-2)
+		type candidate struct{ l, r int }
+		cands := make([]candidate, 0, 7)
+		addCand := func(l, rEnd int) {
+			if (l == 0 && rEnd == len(m)) || rEnd <= l {
+				return
 			}
-			ls = append(ls, left)
+			cands = append(cands, candidate{l, rEnd})
 		}
-		rs := []int{len(m)}
 		if right < len(m) {
+			addCand(0, right)
 			if right+2 <= len(m) {
-				rs = append(rs, right+2)
+				addCand(0, right+2)
 			}
-			rs = append(rs, right)
 		}
-		for _, l := range ls {
-			for _, rEnd := range rs {
-				if (l == 0 && rEnd == len(m)) || rEnd <= l {
-					continue
+		if left > 0 {
+			addCand(left, len(m))
+			if right < len(m) {
+				addCand(left, right)
+				if right+2 <= len(m) {
+					addCand(left, right+2)
 				}
-				if _, err := netip.ParseAddr(m[l:rEnd]); err == nil {
-					return m[:l] + "<redacted-host>" + m[rEnd:]
+			}
+			if left > 2 {
+				addCand(left-2, len(m))
+				if right < len(m) {
+					addCand(left-2, right)
 				}
+			}
+		}
+		for _, c := range cands {
+			if _, err := netip.ParseAddr(m[c.l:c.r]); err == nil {
+				return m[:c.l] + "<redacted-host>" + m[c.r:]
 			}
 		}
 		return m

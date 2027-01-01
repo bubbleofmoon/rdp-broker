@@ -129,6 +129,7 @@ type Client struct {
 	lastState       RuntimeState
 	lastSeq         uint64
 	cursorGen       uint64
+	ingestMu        sync.Mutex
 	hasSyncedStatus bool
 	lastStartedAt   time.Time
 	disconnected    bool
@@ -906,27 +907,29 @@ func (c *Client) syncLogs(ctx context.Context, store *obs.LogStore) error {
 			c.markDisconnected(err)
 			return err
 		}
-		if page == 0 && restarted {
-			c.mu.Lock()
-			if c.cursorGen == startGen {
-				c.cursorGen++
-				startGen = c.cursorGen
-				c.lastSeq = 0
-			}
-			c.mu.Unlock()
+		c.ingestMu.Lock()
+		c.mu.Lock()
+		if page == 0 && restarted && c.cursorGen == startGen {
+			c.cursorGen++
+			startGen = c.cursorGen
+			c.lastSeq = 0
+		}
+		sameGen := c.cursorGen == startGen
+		committed := c.lastSeq
+		c.mu.Unlock()
+		if !sameGen {
+			c.ingestMu.Unlock()
+			break
 		}
 		prevSeq := sinceSeq
-		c.mu.RLock()
-		committed := c.lastSeq
-		sameGen := c.cursorGen == startGen
-		c.mu.RUnlock()
 		for _, entry := range entries {
 			if entry.Seq <= sinceSeq {
 				continue
 			}
 			sinceSeq = entry.Seq
-			if store != nil && (!sameGen || entry.Seq > committed) {
+			if store != nil && entry.Seq > committed {
 				store.IngestRemote(entry)
+				committed = entry.Seq
 			}
 		}
 		if sinceSeq > prevSeq {
@@ -936,6 +939,7 @@ func (c *Client) syncLogs(ctx context.Context, store *obs.LogStore) error {
 			}
 			c.mu.Unlock()
 		}
+		c.ingestMu.Unlock()
 		if len(entries) < limit || sinceSeq == 0 || sinceSeq == prevSeq {
 			break
 		}

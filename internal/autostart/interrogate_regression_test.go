@@ -45,6 +45,26 @@ func TestSchtasksDisableOwnershipAndDisabledOwnedTask(t *testing.T) {
 		return `<?xml version="1.0" encoding="UTF-16"?><Task><Settings><Enabled>` + enabled + `</Enabled></Settings><Actions><Exec><Command>` + cmd + `</Command></Exec></Actions></Task>`
 	}
 
+	t.Run("refuses_relative_command_task", func(t *testing.T) {
+		deleted := false
+		runner := &fakeRunner{handler: func(name string, args []string) autostart.CommandResult {
+			if name == "schtasks.exe" && args[0] == "/Query" {
+				return autostart.CommandResult{Output: []byte(makeXML("rdp-broker.exe", "true"))}
+			}
+			if name == "schtasks.exe" && args[0] == "/Delete" {
+				deleted = true
+			}
+			return autostart.CommandResult{}
+		}}
+		mgr := autostart.New(autostart.Options{OS: "windows", Runner: runner, ExecPath: ownExe, UID: testTaskSID})
+		if _, err := mgr.Disable(context.Background()); err == nil {
+			t.Fatal("expected error refusing relative command task")
+		}
+		if deleted {
+			t.Fatal("deleted task with relative command path")
+		}
+	})
+
 	t.Run("refuses_foreign_task", func(t *testing.T) {
 		deleted := false
 		runner := &fakeRunner{handler: func(name string, args []string) autostart.CommandResult {

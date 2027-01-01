@@ -45,8 +45,20 @@ type SavedServer struct {
 	pinHashes     []string
 }
 
+func normalizePin(p string) string {
+	return strings.TrimPrefix(strings.ToLower(strings.TrimSpace(p)), "sha256:")
+}
+
 func (s SavedServer) MatchesPins(pins []string) bool {
-	return len(s.pinHashes) > 0 && slices.Equal(s.pinHashes, pins)
+	if len(s.pinHashes) == 0 || len(s.pinHashes) != len(pins) {
+		return false
+	}
+	for i := range pins {
+		if normalizePin(s.pinHashes[i]) != normalizePin(pins[i]) {
+			return false
+		}
+	}
+	return true
 }
 
 type serverEntry struct {
@@ -188,7 +200,7 @@ func (s Store) Servers() ([]SavedServer, error) {
 	for i, entry := range b.entries {
 		pins := make([]string, len(b.links[i].CertPins))
 		for j, p := range b.links[i].CertPins {
-			pins[j] = p.Hex()
+			pins[j] = p.String()
 		}
 		list[i] = SavedServer{Name: entry.Name, Address: b.links[i].ServerAddr, Current: i == b.current, index: i, revision: b.revision, pinHashes: pins}
 	}

@@ -30,19 +30,18 @@ func TestResetInsidePendingBatchWithTimezoneChange(t *testing.T) {
 func TestPendingDeltaCompactionPreservesNonUTCMidnight(t *testing.T) {
 	loc := time.FixedZone("server", 8*3600)
 	reset := time.Date(2028, 6, 30, 16, 0, 0, 0, time.UTC)
-	now := reset.Add(-2050 * time.Second).In(loc)
+	now := reset.Add(-time.Second).In(loc)
 	m := usage.New("", func() time.Time { return now })
 	s := m.Open()
 	defer s.Close()
-	for i := range 2050 {
-		now = reset.Add(time.Duration(i-2050) * time.Second).In(loc)
+	s.Upload(100)
+	for i := 1; i <= 2048; i++ {
+		now = reset.Add(time.Duration(i) * time.Second).In(loc)
 		s.Upload(1)
 	}
-	now = reset.Add(time.Second).In(loc)
-	s.Upload(7)
 	snap := m.Snapshot()
-	if !snap.Since.Equal(reset) || snap.Period.Upload != 7 {
-		t.Fatalf("after compaction across non-UTC midnight: since=%v upload=%d, want since=%v upload=7", snap.Since.UTC(), snap.Period.Upload, reset)
+	if !snap.Since.Equal(reset) || snap.Period.Upload != 2048 {
+		t.Fatalf("after compaction across non-UTC midnight: since=%v upload=%d, want since=%v upload=2048", snap.Since.UTC(), snap.Period.Upload, reset)
 	}
 }
 

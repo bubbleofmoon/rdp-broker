@@ -27,6 +27,7 @@ const (
 type schtasksBackend struct {
 	cfg               adapterConfig
 	resolveExecutable func() (string, error)
+	useCOMQuery       bool
 }
 
 func (b *schtasksBackend) execPath() (string, error) {
@@ -136,8 +137,13 @@ func resolveComparablePath(p string) string {
 }
 
 func isOwnedSchtasksCommand(cmdPath, ownExe string) bool {
-	cmdClean := resolveComparablePath(cmdPath)
-	ownClean := resolveComparablePath(ownExe)
+	rawCmd := strings.TrimSpace(cmdPath)
+	rawOwn := strings.TrimSpace(ownExe)
+	if rawCmd == "" || rawOwn == "" || !filepath.IsAbs(rawCmd) || !filepath.IsAbs(rawOwn) {
+		return false
+	}
+	cmdClean := resolveComparablePath(rawCmd)
+	ownClean := resolveComparablePath(rawOwn)
 	if cmdClean == "" || ownClean == "" {
 		return false
 	}
@@ -173,6 +179,9 @@ func (b *schtasksBackend) checkOwnershipForEnable(ctx context.Context) error {
 }
 
 func (b *schtasksBackend) queryTaskXML(ctx context.Context) (exists bool, enabled bool, xmlText string, err error) {
+	if b.useCOMQuery {
+		return b.queryTaskXMLPlatform(ctx)
+	}
 	res := b.cfg.runner.Run(ctx, "schtasks.exe", "/Query", "/TN", WindowsTaskName, "/XML")
 	if ctx.Err() != nil {
 		return false, false, "", ctx.Err()

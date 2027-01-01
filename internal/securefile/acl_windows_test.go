@@ -49,7 +49,7 @@ func TestTruncateOpenFileRejectsReadOnlyReplacement(t *testing.T) {
 	if err := WriteOwnerOnlyFile(path, []byte("original")); err != nil {
 		t.Fatal(err)
 	}
-	h, _, winPath, err := openRegularFileNoReparse(path, windows.GENERIC_READ, "open")
+	h, _, winPath, err := openRegularFileNoReparse(path, windows.GENERIC_READ, "open", true)
 	if err != nil {
 		t.Fatal(err)
 	}

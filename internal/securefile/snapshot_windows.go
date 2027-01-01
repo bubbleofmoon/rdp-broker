@@ -10,7 +10,7 @@ import (
 // modes enabled. A nil snapshot with no error records an absent file.
 func SnapshotRegularFile(path string) (os.FileInfo, error) {
 	return retryWindowsDeletePending(func() (os.FileInfo, error) {
-		h, _, name, err := openRegularFileNoReparse(path, 0, "inspect")
+		h, _, name, err := openRegularFileNoReparse(path, 0, "inspect", true)
 		if errors.Is(err, os.ErrNotExist) {
 			return nil, nil
 		}

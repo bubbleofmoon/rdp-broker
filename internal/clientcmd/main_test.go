@@ -1492,7 +1492,7 @@ func (f *fakeAutostartRunner) Run(_ context.Context, name string, args ...string
 	switch {
 	case name == "schtasks.exe" && len(args) > 0 && args[0] == "/Query":
 		if !f.enabled {
-			return autostart.CommandResult{ExitCode: 1, Err: errors.New("not found")}
+			return autostart.CommandResult{ExitCode: 1, Err: errors.New("not found"), Output: []byte("ERROR: The system cannot find the file specified.")}
 		}
 		if f.lastTaskXML != "" {
 			return autostart.CommandResult{Output: []byte(f.lastTaskXML)}

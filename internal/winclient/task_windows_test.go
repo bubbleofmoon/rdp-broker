@@ -45,6 +45,11 @@ func (s *scheduler) Run(ctx context.Context, name string, args ...string) autost
 		s.t.Fatal("unexpected OS command")
 	}
 	switch args[0] {
+	case "/Query":
+		if len(s.xml) == 0 {
+			return autostart.CommandResult{ExitCode: 1, Output: []byte("ERROR: The system cannot find the file specified.")}
+		}
+		return autostart.CommandResult{Output: s.xml}
 	case "/Create":
 		if len(s.xml) != 0 {
 			s.t.Fatal("registration was rewritten")

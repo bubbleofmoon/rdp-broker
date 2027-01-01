@@ -321,7 +321,7 @@ func ValidateExecutablePathNoFollow(path string) (string, error) {
 	if _, err := ValidateRegistrationDir(dir); err != nil {
 		return "", err
 	}
-	h, _, winPath, err := openRegularFileNoReparse(path, windows.READ_CONTROL, "inspect")
+	h, _, winPath, err := openRegularFileNoReparse(path, windows.READ_CONTROL, "inspect", true)
 	if err != nil {
 		return "", err
 	}
@@ -858,7 +858,7 @@ func verifySafeExistingObjectACL(
 }
 
 func ensureOwnerOnlyFileOS(path string) error {
-	h, _, _, err := openRegularFileNoReparse(path, windows.READ_CONTROL, "secure")
+	h, _, _, err := openRegularFileNoReparse(path, windows.READ_CONTROL, "secure", true)
 	if err != nil {
 		return err
 	}
@@ -873,7 +873,7 @@ func ensureHandleOwnerOnlyDACL(h windows.Handle, path string) error {
 	}
 	// Give SetSecurityInfo read and write access to the security descriptor
 	// when it replaces the DACL and changes its inheritance protection.
-	daclH, _, _, err := openRegularFileNoReparse(path, windows.READ_CONTROL|windows.WRITE_DAC|windows.FILE_READ_ATTRIBUTES, "secure")
+	daclH, _, _, err := openRegularFileNoReparse(path, windows.READ_CONTROL|windows.WRITE_DAC|windows.FILE_READ_ATTRIBUTES, "secure", true)
 	if err != nil {
 		return err
 	}
@@ -1015,10 +1015,42 @@ func rejectTargetSymlink(path string) error {
 	return nil
 }
 
-func openRegularFileNoReparse(path string, desiredAccess uint32, op string) (windows.Handle, windows.ByHandleFileInformation, string, error) {
+func rejectReparseAncestors(dir string) error {
+	abs, err := filepath.Abs(stripWinExtendedPrefix(dir))
+	if err != nil {
+		return err
+	}
+	vol := filepath.VolumeName(abs)
+	rest := strings.TrimPrefix(abs, vol)
+	cur := vol
+	if strings.HasPrefix(rest, `\`) || strings.HasPrefix(rest, "/") {
+		cur += `\`
+	}
+	for _, seg := range splitRawWinSegments(rest) {
+		cur = joinWinSegment(cur, seg)
+		info, lerr := os.Lstat(cur)
+		if lerr != nil {
+			if errors.Is(lerr, os.ErrNotExist) {
+				return nil
+			}
+			return lerr
+		}
+		if info.Mode()&(os.ModeSymlink|os.ModeIrregular) != 0 {
+			return fmt.Errorf("ancestor %q must not be a symlink: %w", cur, ErrSymlink)
+		}
+	}
+	return nil
+}
+
+func openRegularFileNoReparse(path string, desiredAccess uint32, op string, requireSafeParent bool) (windows.Handle, windows.ByHandleFileInformation, string, error) {
 	var zeroInfo windows.ByHandleFileInformation
-	if _, err := ValidateExistingSafeDir(RawParentDir(path)); err != nil {
-		return 0, zeroInfo, "", fmt.Errorf("refuse to %s %q in unsafe directory: %w", op, path, err)
+	parent := RawParentDir(path)
+	if requireSafeParent {
+		if _, err := ValidateExistingSafeDir(parent); err != nil {
+			return 0, zeroInfo, "", fmt.Errorf("refuse to %s %q in unsafe directory: %w", op, path, err)
+		}
+	} else if err := rejectReparseAncestors(parent); err != nil {
+		return 0, zeroInfo, "", fmt.Errorf("refuse to %s %q through reparse ancestor: %w", op, path, err)
 	}
 	winPath, err := ToWinLongPath(path)
 	if err != nil {
@@ -1084,7 +1116,7 @@ func validateRegularFileHandle(h windows.Handle, path, op string) (windows.ByHan
 }
 
 func readOwnerOnlyFileOS(path string, maxBytes int64) ([]byte, error) {
-	h, bhfi, winPath, err := openRegularFileNoReparse(path, windows.GENERIC_READ|windows.READ_CONTROL, "read")
+	h, bhfi, winPath, err := openRegularFileNoReparse(path, windows.GENERIC_READ|windows.READ_CONTROL, "read", true)
 	if err != nil {
 		return nil, err
 	}
@@ -1115,7 +1147,7 @@ func readOwnerOrRootGroupReadFileOS(path string, maxBytes int64) ([]byte, error)
 }
 
 func readRegularFileNoFollowOS(path string, maxBytes int64) ([]byte, error) {
-	h, bhfi, winPath, err := openRegularFileNoReparse(path, windows.GENERIC_READ, "read")
+	h, bhfi, winPath, err := openRegularFileNoReparse(path, windows.GENERIC_READ, "read", false)
 	if err != nil {
 		return nil, err
 	}
@@ -1130,7 +1162,7 @@ func readRegularFileNoFollowOS(path string, maxBytes int64) ([]byte, error) {
 }
 
 func readRegularWritableFileNoFollowOS(path string, maxBytes int64) ([]byte, error) {
-	h, bhfi, winPath, err := openRegularFileNoReparse(path, windows.GENERIC_READ|windows.GENERIC_WRITE|windows.READ_CONTROL, "read")
+	h, bhfi, winPath, err := openRegularFileNoReparse(path, windows.GENERIC_READ|windows.GENERIC_WRITE|windows.READ_CONTROL, "read", true)
 	if err != nil {
 		return nil, err
 	}
@@ -1192,7 +1224,7 @@ func truncateOpenFileNoFollowOS(openFile *os.File, path string, size int64) erro
 		return err
 	}
 
-	attrH, _, _, err := openRegularFileNoReparse(path, windows.FILE_READ_ATTRIBUTES|windows.SYNCHRONIZE, "truncate")
+	attrH, _, _, err := openRegularFileNoReparse(path, windows.FILE_READ_ATTRIBUTES|windows.SYNCHRONIZE, "truncate", true)
 	if errors.Is(err, os.ErrNotExist) {
 		return fmt.Errorf("%q: %w", path, ErrFileIdentityChanged)
 	}
@@ -1204,7 +1236,7 @@ func truncateOpenFileNoFollowOS(openFile *os.File, path string, size int64) erro
 		return err
 	}
 
-	h, _, winPath, err := openRegularFileNoReparse(path, windows.FILE_WRITE_DATA|windows.SYNCHRONIZE, "truncate")
+	h, _, winPath, err := openRegularFileNoReparse(path, windows.FILE_WRITE_DATA|windows.SYNCHRONIZE, "truncate", true)
 	if errors.Is(err, os.ErrNotExist) {
 		return fmt.Errorf("%q: %w", path, ErrFileIdentityChanged)
 	}
@@ -1308,7 +1340,7 @@ func validateSafeTargetFileOS(path string) error {
 	if !exists {
 		return nil
 	}
-	h, _, winPath, err := openRegularFileNoReparse(path, windows.READ_CONTROL, "inspect")
+	h, _, winPath, err := openRegularFileNoReparse(path, windows.READ_CONTROL, "inspect", true)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) || errors.Is(err, windows.ERROR_FILE_NOT_FOUND) || errors.Is(err, windows.ERROR_PATH_NOT_FOUND) {
 			return nil

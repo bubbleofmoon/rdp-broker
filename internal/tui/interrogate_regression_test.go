@@ -35,24 +35,50 @@ func TestSameAddressDifferentPinNotTreatedAsActive(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	other, err := proto.ParseConnectionLink(strings.Replace(pickerFirst, pickerPin, "?pin="+strings.Repeat("ab", 32), 1))
+	otherLink := strings.Replace(pickerFirst, pickerPin, "?pin="+strings.Repeat("ab", 32), 1)
+	other, err := proto.ParseConnectionLink(otherLink)
 	if err != nil {
 		t.Fatal(err)
 	}
-	previous := profile.SavedServer{Name: "Same", Address: live.ServerAddr, Current: true}
-	sess := &SetupSession{Options: SetupOptions{Current: profile.Settings{Mode: profile.Client, Port: 1080}, CurrentServer: previous, HasSavedLink: true, Servers: &profile.Store{Dir: t.TempDir()}}}
-	backend := newFakeAttachClient(client.ClientStatusSnapshot{State: client.StateConnected, SOCKSAddr: "127.0.0.1:1080", ServerAddr: live.ServerAddr, CertPins: []string{live.CertPins[0].Hex()}})
+	store := &profile.Store{Dir: filepath.Join(testutil.ExecutableDir(t), "client")}
+	if err := store.Save(profile.Settings{Mode: profile.Client, Port: 1080}, pickerFirst); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.AddServer("Same", otherLink); err != nil {
+		t.Fatal(err)
+	}
+	items, err := store.Servers()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.RenameServer(items[0], "Same"); err != nil {
+		t.Fatal(err)
+	}
+	items, err = store.Servers()
+	if err != nil || len(items) != 2 {
+		t.Fatalf("Servers() = %d, %v", len(items), err)
+	}
+	if !items[0].MatchesPins([]string{live.CertPins[0].String()}) {
+		t.Fatal("positive pin match failed for sha256:-prefixed live pin")
+	}
+	if items[1].MatchesPins([]string{live.CertPins[0].String()}) {
+		t.Fatal("negative pin match falsely matched different pin")
+	}
+
+	sess := &SetupSession{Options: SetupOptions{Current: profile.Settings{Mode: profile.Client, Port: 1080}, CurrentServer: items[0], HasSavedLink: true, Servers: store}}
+	backend := newFakeAttachClient(client.ClientStatusSnapshot{State: client.StateConnected, SOCKSAddr: "127.0.0.1:1080", ServerAddr: live.ServerAddr, CertPins: []string{live.CertPins[0].String()}})
 	dashboard := NewModel(backend, Options{Settings: sess, Unified: true, NoUpdateCheck: true})
 	m, cmd := dashboard.Update(setupKey("c"))
 	if cmd == nil {
 		t.Fatal("missing server list request")
 	}
-	previous.Current = false
-	replacement := profile.SavedServer{Name: "Same", Address: other.ServerAddr, Current: true}
-	m = navigateUI(t, m, serverListMsg{request: m.(Model).menu.servers.pending, items: []profile.SavedServer{previous, replacement}}, tea.KeyEnter)
+	items[0].Current = false
+	items[1].Current = true
+	m = navigateUI(t, m, serverListMsg{request: m.(Model).menu.servers.pending, items: items}, tea.KeyEnter)
 	if m.(Model).menu.page != serverReview {
-		t.Fatalf("expected serverReview when live pin differs, got page=%v problem=%q", m.(Model).menu.page, m.(Model).menu.problem)
+		t.Fatalf("expected serverReview when live pin differs with identical name/address, got page=%v problem=%q", m.(Model).menu.page, m.(Model).menu.problem)
 	}
+	_ = other
 }
 
 func TestReplaceLinkAfterReviewEsc(t *testing.T) {
@@ -171,5 +197,13 @@ func TestCtrlCInMenuAndNarrowDashboardAndLogFilterRedaction(t *testing.T) {
 	fm, _ = fm.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("x")})
 	if strings.Contains(fm.View(), psk[:len(psk)-1]) {
 		t.Fatalf("log filter insertion inside secret revealed prefix:\n%s", fm.View())
+	}
+
+	fm, _ = fm.Update(tea.KeyMsg{Type: tea.KeyCtrlU})
+	fm, _ = fm.Update(pasteMsg(psk))
+	fm, _ = fm.Update(tea.KeyMsg{Type: tea.KeyLeft})
+	fm, _ = fm.Update(pasteMsg(psk))
+	if strings.Contains(fm.View(), psk[:len(psk)-1]) {
+		t.Fatalf("log filter pasting same secret inside secret leaked fragments:\n%s", fm.View())
 	}
 }
