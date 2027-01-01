@@ -49,7 +49,7 @@ jobs:
         run: |
           sh scripts/release_openwrt.sh --download-only --line "${{ matrix.line }}"
           cached="$OPENWRT_SDK_CACHE_DIR/${{ steps.pin.outputs.file }}"
-          [ -f "$cached" ] && [ ! -L "$cached" ]
+          [ -f "$cached" ] && [ ! -L "$cached" ] || exit 1
           printf '%s  %s\n' "${{ steps.pin.outputs.sha256 }}" "$cached" | sha256sum -c -
       - name: Save verified OpenWrt SDK archive cache
         if: steps.restore.outputs.cache-hit != 'true'

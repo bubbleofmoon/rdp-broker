@@ -483,7 +483,8 @@ if [ "$status" -ne 77 ] || [ "$(wc -c < "$state/attempts")" -ne 3 ]; then
 fi
 
 state="$fixture/download_only"
-cache_dl_dir="$fixture/cache-dl-nonexistent/nested"
+cache_dl_parent="$fixture/cache-dl-nonexistent"
+cache_dl_dir="$cache_dl_parent/nested"
 mkdir -p "$state"
 : > "$state/attempts"
 status=0
@@ -494,6 +495,13 @@ if [ "$status" -ne 0 ] || [ -f "$state/extract" ] || [ ! -f "$cache_dl_dir/$sdk2
     echo "SDK download_only cold nonexistent dir status=$status" >&2
     exit 1
 fi
+for d in "$cache_dl_parent" "$cache_dl_dir"; do
+    mode="$(stat -c '%a' "$d")"
+    if [ "$mode" != "700" ]; then
+        echo "Expected mode 700 on created cache dir $d, got $mode" >&2
+        exit 1
+    fi
+done
 
 state="$fixture/cache_dir_target"
 cache_dir_target="$fixture/cache-dir-target"
@@ -512,14 +520,16 @@ state="$fixture/cache_symlink_dir"
 mkdir -p "$state" "$fixture/real-cache-target"
 ln -s "$fixture/real-cache-target" "$fixture/symlink-cache-dir"
 : > "$state/attempts"
-status=0
-PATH="$fixture/bin:$PATH" GIT_DIR="$git_dir" OPENWRT_SDK_CACHE=enabled OPENWRT_SDK_CACHE_DIR="$fixture/symlink-cache-dir" scenario=resume state="$state" \
-    sh "$fixture/scripts/release_openwrt.sh" --download-only --line 24.10 > "$state/log" 2>&1 || status=$?
-if [ "$status" -eq 0 ]; then
-    cat "$state/log" >&2
-    echo "SDK download_only unexpectedly accepted symlinked cache dir" >&2
-    exit 1
-fi
+for sym_arg in "$fixture/symlink-cache-dir" "$fixture/symlink-cache-dir/."; do
+    status=0
+    PATH="$fixture/bin:$PATH" GIT_DIR="$git_dir" OPENWRT_SDK_CACHE=enabled OPENWRT_SDK_CACHE_DIR="$sym_arg" scenario=resume state="$state" \
+        sh "$fixture/scripts/release_openwrt.sh" --download-only --line 24.10 > "$state/log" 2>&1 || status=$?
+    if [ "$status" -eq 0 ]; then
+        cat "$state/log" >&2
+        echo "SDK download_only unexpectedly accepted symlinked cache dir $sym_arg" >&2
+        exit 1
+    fi
+done
 
 mock_repo="$fixture/mock-repo"
 mkdir -p "$mock_repo/scripts" "$mock_repo/contrib/openwrt" "$fixture/mockbin" "$fixture/mock-cache"

@@ -32,6 +32,15 @@ resolve_abs_path() {
         /*) target="$1" ;;
         *) target="$(pwd -P)/$1" ;;
     esac
+    while :; do
+        case "$target" in
+            /) break ;;
+            */) target="${target%/}" ;;
+            */.) target="${target%/.}" ;;
+            *) break ;;
+        esac
+    done
+    [ -n "$target" ] || target="/"
     parent="$(dirname "$target")"
     base="$(basename "$target")"
     mkdir -p "$parent"
@@ -83,7 +92,7 @@ done
 
 cache_dir=""
 if [ "${OPENWRT_SDK_CACHE:-enabled}" != "disabled" ] && [ -n "${OPENWRT_SDK_CACHE_DIR:-}" ]; then
-    cache_dir="$(resolve_abs_path "$OPENWRT_SDK_CACHE_DIR")"
+    cache_dir="$(umask 077 && resolve_abs_path "$OPENWRT_SDK_CACHE_DIR")"
     if [ -L "$cache_dir" ]; then
         echo "Refusing symlinked OpenWrt SDK cache directory: $cache_dir" >&2
         exit 1
