@@ -553,7 +553,7 @@ func (s dashboardShell) renderLogPanel(redactor *obs.Redactor, innerW, boxLines 
 	query := obs.SanitizeTerminal(redactor.RedactText(s.filterQuery, s.privacy))
 	if s.filterEditing {
 		header += "  filter: /"
-		header += s.filterCaret.filterWindow(query, innerW-lipgloss.Width(header))
+		header += s.filterCaret.filterWindow(s.filterQuery, query, innerW-lipgloss.Width(header))
 	} else if s.filterQuery != "" {
 		header += fmt.Sprintf("  filter=%q (%d/%d)", query, len(filtered), len(src))
 	} else if total != len(src) {

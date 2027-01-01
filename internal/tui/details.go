@@ -103,6 +103,9 @@ type panelLayout struct {
 }
 
 func (s dashboardShell) paginate(header string, rows []string, commands []control) panelLayout {
+	if banner := s.renderUpdateBanner(s.innerWidth()); banner != "" {
+		header += "\n" + banner
+	}
 	p := panelLayout{header: header, title: "Details", commands: commands}
 	reserve := 0
 	if s.panel == helpPanel {

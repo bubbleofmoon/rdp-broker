@@ -161,8 +161,21 @@ func (c caret) show(s, marker string) string {
 	return a + marker + b
 }
 
-func (c caret) filterWindow(query string, width int) string {
-	before, after := c.split(query)
+func (c caret) filterWindow(raw, safe string, width int) string {
+	prefix, suffix := c.split(raw)
+	var pos int
+	switch {
+	case suffix == "":
+		pos = len(safe)
+	case strings.HasPrefix(safe, prefix):
+		pos = len(prefix)
+	case strings.HasSuffix(safe, suffix):
+		pos = len(safe) - len(suffix)
+	default:
+		safe = strings.Repeat("*", utf8.RuneCountInString(raw))
+		pos = utf8.RuneCountInString(prefix)
+	}
+	before, after := safe[:pos], safe[pos:]
 	room := width - 1
 	left := max(room/2, room-lipgloss.Width(after))
 	if skip := lipgloss.Width(before) - left; skip > 0 {

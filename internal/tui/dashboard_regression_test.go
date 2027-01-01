@@ -109,6 +109,11 @@ func TestDashboardCaretAroundMaskedFilter(t *testing.T) {
 			edit(":338_9", tea.KeyEnd, tea.KeyLeft)
 			edit("/_ok "+obs.RedactedPlaceholder, tea.KeyCtrlU, "ok fixture-secret", tea.KeyHome)
 			edit("/_k "+obs.RedactedPlaceholder, tea.KeyDelete)
+			edit("*_*", tea.KeyEnd, tea.KeyLeft)
+			if strings.Contains(m.View(), "fixture-") {
+				t.Fatal("moving inside a masked value exposed part of the filter")
+			}
+			edit(obs.RedactedPlaceholder+"_", tea.KeyEnd)
 		})
 	}
 }
@@ -229,7 +234,7 @@ func TestDashboardUnassignedPanelKeys(t *testing.T) {
 		for _, panel := range []struct{ key, title string }{{"i", "Details"}, {"?", "Keybindings"}} {
 			t.Run(role+"/"+panel.title, func(t *testing.T) {
 				m := navigateUI(t, dashboardFixture(role, nil), panel.key)
-				for _, key := range []tea.KeyType{tea.KeyEnter, tea.KeySpace} {
+				for _, key := range []any{tea.KeyEnter, tea.KeySpace, "z"} {
 					requireDashboardText(t, navigateUI(t, m, key), panel.title)
 				}
 				m = navigateUI(t, m, tea.KeyRight, "privacy", tea.KeyEnter)
