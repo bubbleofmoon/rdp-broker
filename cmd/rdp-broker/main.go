@@ -42,6 +42,13 @@ func main() {
 }
 
 func run(args []string, signals <-chan os.Signal) (int, error) {
+	name := strings.TrimSuffix(filepath.Base(os.Args[0]), ".exe")
+	if name == "rdp-broker-server" {
+		return servercmd.Run(args, "", nil, signals, nil), nil
+	}
+	if name == "rdp-broker-client" && len(args) > 0 {
+		return clientcmd.Run(args, "", signals, nil), nil
+	}
 	if len(args) == 1 {
 		switch args[0] {
 		case "-version", "--version", "version":
@@ -60,16 +67,16 @@ func run(args []string, signals <-chan os.Signal) (int, error) {
 	if code, handled, err := platformCommand(args, signals); handled {
 		return code, err
 	}
-	name := strings.TrimSuffix(filepath.Base(os.Args[0]), ".exe")
-	if name == "rdp-broker-server" {
-		return servercmd.Run(args, "", nil, signals, nil), nil
-	}
-	if name == "rdp-broker-client" && len(args) > 0 {
-		return clientcmd.Run(args, "", signals, nil), nil
-	}
 	setup := false
 	if len(args) > 0 {
-		switch args[0] {
+		flagName := args[0]
+		if strings.HasPrefix(flagName, "--") {
+			flagName = flagName[1:]
+		}
+		if idx := strings.IndexByte(flagName, '='); idx >= 0 {
+			flagName = flagName[:idx]
+		}
+		switch flagName {
 		case "client":
 			return clientcmd.Run(args[1:], "", signals, nil), nil
 		case "server":

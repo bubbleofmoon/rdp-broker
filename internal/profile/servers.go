@@ -50,13 +50,14 @@ type serverEntry struct {
 }
 
 type serverBook struct {
-	entries  []serverEntry
-	links    []proto.ConnectionLink
-	stored   int
-	original []byte
-	active   []byte
-	current  int
-	revision [32]byte
+	entries         []serverEntry
+	links           []proto.ConnectionLink
+	stored          int
+	original        []byte
+	active          []byte
+	current         int
+	externalCurrent bool
+	revision        [32]byte
 }
 
 func (s Store) serversPath() string { return filepath.Join(s.Dir, "servers.json") }
@@ -72,6 +73,25 @@ func ValidateServerName(name string) error {
 	return nil
 }
 
+func nameContainsPSK(name string, psk []byte) bool {
+	if len(psk) == 0 {
+		return false
+	}
+	p := string(psk)
+	return name == p || (len(p) >= 4 && strings.Contains(name, p))
+}
+
+func validateBookNames(b serverBook) error {
+	for _, entry := range b.entries {
+		for _, link := range b.links {
+			if nameContainsPSK(entry.Name, link.PSK) {
+				return ErrServerName
+			}
+		}
+	}
+	return nil
+}
+
 func (e serverEntry) parse() (proto.ConnectionLink, error) {
 	if !utf8.ValidString(e.Link) || len(e.Link)+1 > proto.MaxLinkFileBytes {
 		return proto.ConnectionLink{}, ErrInvalidServer
@@ -80,7 +100,7 @@ func (e serverEntry) parse() (proto.ConnectionLink, error) {
 	if err != nil || strings.TrimSpace(string(link.PSK)) == "" {
 		return proto.ConnectionLink{}, ErrInvalidServer
 	}
-	if ValidateServerName(e.Name) != nil || e.Name == string(link.PSK) || len(link.PSK) >= 4 && strings.Contains(e.Name, string(link.PSK)) {
+	if ValidateServerName(e.Name) != nil || nameContainsPSK(e.Name, link.PSK) {
 		return proto.ConnectionLink{}, ErrServerName
 	}
 	return link, nil
@@ -142,6 +162,10 @@ func (s Store) readServers() (serverBook, error) {
 		b.current = len(b.entries)
 		b.entries = append(b.entries, entry)
 		b.links = append(b.links, link)
+		b.externalCurrent = true
+	}
+	if err := validateBookNames(b); err != nil {
+		return b, ErrServerFile
 	}
 	return b, nil
 }
@@ -192,7 +216,8 @@ func (s Store) AddServer(name, raw string) error {
 			return ErrDuplicateServer
 		}
 		b.entries = append(b.entries, entry)
-		return nil
+		b.links = append(b.links, link)
+		return validateBookNames(*b)
 	})
 }
 
@@ -203,8 +228,18 @@ func (s Store) RenameServer(server SavedServer, name string) error {
 			return err
 		}
 		b.entries[i].Name = strings.TrimSpace(name)
-		_, err = b.entries[i].parse()
-		return err
+		if _, err = b.entries[i].parse(); err != nil {
+			return err
+		}
+		if err := validateBookNames(*b); err != nil {
+			return err
+		}
+		if b.externalCurrent && i < b.stored && len(b.entries) > maxServers {
+			b.entries = b.entries[:b.stored]
+			b.links = b.links[:b.stored]
+			b.externalCurrent = false
+		}
+		return nil
 	})
 }
 
@@ -218,6 +253,12 @@ func (s Store) RemoveServer(server SavedServer) error {
 			return ErrCurrentServer
 		}
 		b.entries = slices.Delete(b.entries, i, i+1)
+		b.links = slices.Delete(b.links, i, i+1)
+		if b.externalCurrent && len(b.entries) > maxServers {
+			b.entries = b.entries[:len(b.entries)-1]
+			b.links = b.links[:len(b.links)-1]
+			b.externalCurrent = false
+		}
 		return nil
 	})
 }
@@ -306,8 +347,10 @@ func (s Store) saveClientLocked(b serverBook, settings Settings, link string, ap
 		return err
 	}
 	// Retain an imported legacy link before replacing the active file.
-	// A single unnamed link still needs just client.link.
-	if len(b.entries) > 1 && len(b.entries) > b.stored {
+	// A single unnamed link still needs just client.link. When the saved
+	// book is already full with an external active link, keep client.link
+	// and settings updates working without overflowing servers.json.
+	if len(b.entries) > 1 && len(b.entries) > b.stored && len(b.entries) <= maxServers {
 		written, err := s.writeServers(b)
 		if err != nil {
 			return err

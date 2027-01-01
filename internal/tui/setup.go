@@ -97,6 +97,7 @@ type setupModel struct {
 	port, input   string
 	target        string
 	problem       string
+	dropLinkPaste bool
 	result        SetupResult
 }
 
@@ -215,6 +216,7 @@ func (m *setupModel) focus(field string) {
 	m.field = field
 	m.replacePort = field == "port"
 	m.poolPrefix = false
+	m.dropLinkPaste = false
 	m.cursor = 0
 }
 
@@ -280,6 +282,9 @@ func (m *setupModel) edit(key tea.KeyMsg) {
 	} else if m.mode != profile.Client {
 		limit = 255
 	}
+	if key.Type == tea.KeyCtrlU || key.Type == tea.KeyBackspace || key.Type == tea.KeyEsc {
+		m.dropLinkPaste = false
+	}
 	if key.Type == tea.KeyRunes || key.Type == tea.KeySpace {
 		chunk := string(key.Runes)
 		if key.Type == tea.KeySpace {
@@ -287,6 +292,37 @@ func (m *setupModel) edit(key tea.KeyMsg) {
 		}
 		if key.Paste {
 			chunk = proto.TrimConnectionLink(chunk)
+		}
+		if m.mode != profile.Client && m.field == "address" {
+			if m.dropLinkPaste {
+				m.problem = "Enter a host only. Press Esc to import a connection link instead."
+				return
+			}
+			combined := strings.ToLower(*input + chunk)
+			if strings.ContainsAny(chunk, "/@") || strings.Contains(combined, "rdpbroker:") {
+				*input = ""
+				m.cursor = 0
+				m.dropLinkPaste = true
+				m.problem = "Enter a host only. Press Esc to import a connection link instead."
+				return
+			}
+		}
+		if m.mode == profile.Client && m.field == "address" && key.Paste {
+			lower := strings.ToLower(chunk)
+			if strings.Contains(lower, "rdpbroker://") {
+				if strings.Count(lower, "rdpbroker://") > 1 {
+					m.problem = "Paste one connection link at a time."
+					return
+				}
+				if len(chunk) > limit || strings.IndexFunc(chunk, unicode.IsControl) >= 0 {
+					m.problem = "Input too long or contains a control character. Press Ctrl+U to clear."
+					return
+				}
+				*input = chunk
+				m.cursor = 0
+				m.replacePort = false
+				return
+			}
 		}
 		if m.field == "port" && strings.Trim(chunk, "0123456789") != "" {
 			m.problem = "Enter a numeric port."
@@ -298,10 +334,6 @@ func (m *setupModel) edit(key tea.KeyMsg) {
 		}
 		if n+len(chunk) > limit || strings.IndexFunc(chunk, unicode.IsControl) >= 0 {
 			m.problem = "Input too long or contains a control character. Press Ctrl+U to clear."
-			return
-		}
-		if m.mode != profile.Client && m.field == "address" && strings.ContainsAny(chunk, "/@") {
-			m.problem = "Enter a host only. Press Esc to import a connection link instead."
 			return
 		}
 		if m.replacePort {
@@ -683,21 +715,35 @@ func (m setupModel) layout() screen {
 		}
 		l.buttons(w, true, button("enter", "[Enter] review"), back, button("tab", "[Tab] field"), button("clear", "[Ctrl+U] clear"))
 	case review:
+		compact := m.height < 28 || w < 52
 		if m.options.Editing {
-			add(toastErrStyle.Render("Applying changes may stop the current connection."), "")
+			add(toastErrStyle.Render("Applying changes may stop the current connection."))
+			if !compact {
+				add("")
+			}
 		}
 		no, yes := "cancel", "confirm"
 		switch m.mode {
 		case profile.Client:
-			add("Connect to "+accent(m.target), "Local SOCKS5   "+m.settings().Address(), fmt.Sprintf("Pool limit %d   Idle timeout %s", m.pool, m.idle), "",
-				"Save this private link for next time? [y/N]", dim("Owner-only file (0600)"), dim(obs.SanitizeTerminal(m.options.LinkPath)), "")
-			if runtime.GOOS == "windows" {
-				add("Save to start at boot using a Windows service. Decline UAC to run at sign-in instead.", "")
+			add("Connect to "+accent(m.target), "Local SOCKS5   "+m.settings().Address(), fmt.Sprintf("Pool limit %d   Idle timeout %s", m.pool, m.idle))
+			if !compact {
+				add("", "Save this private link for next time? [y/N]", dim("Owner-only file (0600)"), dim(obs.SanitizeTerminal(m.options.LinkPath)), "")
+			} else {
+				add("Save link for next time? [y/N]")
 			}
-			add(dim("Other users on this computer can use the local port."), "")
+			if runtime.GOOS == "windows" {
+				if compact {
+					add("Save enables boot start (UAC).")
+				} else {
+					add("Save to start at boot using a Windows service. Decline UAC to run at sign-in instead.", "")
+				}
+			}
+			if !compact {
+				add(dim("Other users on this computer can use the local port."), "")
+			}
 			no, yes = "connect once", "save & connect"
 			if m.options.Editing {
-				if m.input != "" && m.options.HasSavedLink {
+				if !compact && m.input != "" && m.options.HasSavedLink {
 					add(dim("Your previous server stays in Saved servers."), "")
 				}
 				no, yes = "cancel", "save & reconnect"

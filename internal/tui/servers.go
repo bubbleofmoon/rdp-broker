@@ -166,8 +166,21 @@ func (m setupModel) updateServers(msg tea.Msg) (tea.Model, tea.Cmd) {
 // client.link selects the default for the next start. A one-time client
 // or an attachment can still be using a different connection.
 func (m setupModel) activeServer(item profile.SavedServer) bool {
-	return item.Current && !m.options.Temporary &&
-		(m.options.liveAddress == "" || m.options.liveAddress == item.Address)
+	if !item.Current || m.options.Temporary {
+		return false
+	}
+	if m.options.liveAddress == "" {
+		return true
+	}
+	if m.options.liveAddress != item.Address {
+		return false
+	}
+	if m.options.CurrentServer.Address != "" {
+		return m.options.CurrentServer.Current &&
+			m.options.CurrentServer.Address == item.Address &&
+			m.options.CurrentServer.Name == item.Name
+	}
+	return true
 }
 
 func (m *setupModel) serverListKey(key tea.KeyMsg) {
@@ -231,6 +244,14 @@ func (m *setupModel) serverFormKey(key tea.KeyMsg) tea.Cmd {
 			m.problem = profile.ErrInvalidServer.Error()
 			return nil
 		}
+		psk := string(link.PSK)
+		if m.dropLinkPaste || profile.ValidateServerName(p.name) != nil || p.name == psk || (len(psk) >= 4 && strings.Contains(p.name, psk)) {
+			p.name = ""
+			m.cursor = 0
+			m.dropLinkPaste = false
+			m.problem = profile.ErrServerName.Error()
+			return nil
+		}
 		m.target = obs.SanitizeTerminal(link.ServerAddr)
 		m.page = serverReview
 		m.confirm = confirmation{}
@@ -239,11 +260,37 @@ func (m *setupModel) serverFormKey(key tea.KeyMsg) tea.Cmd {
 			m.edit(key)
 			return nil
 		}
+		if key.Type == tea.KeyCtrlU || key.Type == tea.KeyBackspace || key.Type == tea.KeyEsc {
+			m.dropLinkPaste = false
+		}
+		if m.dropLinkPaste && (key.Type == tea.KeyRunes || key.Type == tea.KeySpace) {
+			m.problem = profile.ErrServerName.Error()
+			return nil
+		}
 		name, cursor := p.name, m.cursor
 		cursor.edit(&name, key)
+		if strings.Contains(strings.ToLower(name), "rdpbroker:") || strings.ContainsAny(name, "/@\\") {
+			p.name = ""
+			m.cursor = 0
+			m.dropLinkPaste = true
+			m.problem = profile.ErrServerName.Error()
+			return nil
+		}
 		if err := profile.ValidateServerName(name); err != nil {
 			m.problem = profile.ErrServerName.Error()
 			return nil
+		}
+		if p.action == addServer {
+			if link, err := proto.ParseConnectionLink(m.input); err == nil {
+				psk := string(link.PSK)
+				if psk != "" && (name == psk || (len(psk) >= 4 && strings.Contains(name, psk))) {
+					p.name = ""
+					m.cursor = 0
+					m.dropLinkPaste = true
+					m.problem = profile.ErrServerName.Error()
+					return nil
+				}
+			}
 		}
 		p.name, m.cursor = name, cursor
 	}

@@ -491,6 +491,7 @@ func (m ServerModel) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		return m, nil
 	}
 	if handled, cmd := m.handleShellKey(msg, shellKeyHooks{
+		redactor:       m.redactor(),
 		panelLayout:    m.panelLayout,
 		ctx:            m.ctx,
 		handleTextEdit: m.handleHostEditIfActive,

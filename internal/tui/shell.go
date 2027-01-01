@@ -271,6 +271,7 @@ func (s *dashboardShell) handleEsc(closeOverlay func() bool) {
 }
 
 type shellKeyHooks struct {
+	redactor          *obs.Redactor
 	panelLayout       func() panelLayout
 	prepareSettings   func(*SetupOptions)
 	ctx               context.Context
@@ -285,6 +286,13 @@ type shellKeyHooks struct {
 // handleShellKey enforces the shared client/server key-precedence pipeline:
 // Ctrl+C -> text editing -> confirm prompts -> log scroll -> Esc -> shared single-key actions.
 func (s *dashboardShell) handleShellKey(msg tea.KeyMsg, h shellKeyHooks) (bool, tea.Cmd) {
+	if msg.Type == tea.KeyCtrlC {
+		if h.onQuit != nil {
+			h.onQuit()
+		}
+		s.quitting = true
+		return true, tea.Quit
+	}
 	if s.menu != nil {
 		if s.menu.page == chooseMode && s.menu.selectedAction(msg).String() == "u" && !msg.Paste {
 			s.menu = nil
@@ -308,13 +316,6 @@ func (s *dashboardShell) handleShellKey(msg tea.KeyMsg, h shellKeyHooks) (bool, 
 		}
 		return true, tea.Quit
 	}
-	if msg.Type == tea.KeyCtrlC {
-		if h.onQuit != nil {
-			h.onQuit()
-		}
-		s.quitting = true
-		return true, tea.Quit
-	}
 
 	if h.handleTextEdit != nil {
 		if handled, cmd := h.handleTextEdit(msg); handled {
@@ -322,7 +323,7 @@ func (s *dashboardShell) handleShellKey(msg tea.KeyMsg, h shellKeyHooks) (bool, 
 		}
 	}
 	if s.filterEditing {
-		s.handleFilterEditKey(msg)
+		s.handleFilterEditKey(msg, h.redactor)
 		return true, nil
 	}
 
@@ -437,7 +438,7 @@ func (s *dashboardShell) clearFilter() {
 	s.setToast(toastInfo, "Log filter cleared")
 }
 
-func (s *dashboardShell) handleFilterEditKey(msg tea.KeyMsg) {
+func (s *dashboardShell) handleFilterEditKey(msg tea.KeyMsg, redactor *obs.Redactor) {
 	switch msg.Type {
 	case tea.KeyEsc:
 		s.filterEditing = false
@@ -452,6 +453,17 @@ func (s *dashboardShell) handleFilterEditKey(msg tea.KeyMsg) {
 		}
 	case tea.KeyUp, tea.KeyDown, tea.KeyPgUp, tea.KeyPgDown:
 		return
+	case tea.KeyBackspace, tea.KeyDelete:
+		prevRedacted := ""
+		if redactor != nil {
+			prevRedacted = redactor.StripSecrets(s.filterQuery)
+		}
+		s.filterCaret.edit(&s.filterQuery, msg)
+		if redactor != nil && strings.Contains(prevRedacted, obs.RedactedPlaceholder) && !strings.Contains(redactor.StripSecrets(s.filterQuery), obs.RedactedPlaceholder) {
+			s.clearFilter()
+			return
+		}
+		s.logScrollBack = 0
 	default:
 		if msg.Type == tea.KeyRunes {
 			msg.Runes = []rune(obs.SanitizeTerminal(string(msg.Runes)))
@@ -707,7 +719,7 @@ func (s dashboardShell) dashboard(sections []string, redactor *obs.Redactor, con
 			add("Q", "stop daemon")
 		}
 	}
-	l.buttons(max(12, s.width), false, buttons...)
+	l.buttons(max(12, s.width), controls.prompt != "", buttons...)
 	if message != "" {
 		l.add(message)
 	}

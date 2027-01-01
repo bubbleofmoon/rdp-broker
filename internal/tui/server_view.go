@@ -241,6 +241,9 @@ func (m ServerModel) renderLinkDrawer(redactor *obs.Redactor, innerW int) string
 
 	if m.hostEditing {
 		shownHost := obs.SanitizeTerminal(m.hostInput)
+		if redactor != nil {
+			shownHost = redactor.StripSecrets(shownHost)
+		}
 		if m.privacy {
 			shownHost = strings.Repeat("*", len([]rune(shownHost)))
 		}

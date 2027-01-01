@@ -47,8 +47,14 @@ func (s dashboardShell) heading(role, build, running string, unified, attached b
 	if attached {
 		mode = badgeAttachStyle.Render("ATTACH")
 	}
-	build = fitText(obs.SanitizeTerminal(strings.TrimSpace(build)), width-lipgloss.Width(name+mode)-5)
-	line := titleStyle.Render(fmt.Sprintf("%s (%s)", name, build)) + "  " + mode
+	room := width - lipgloss.Width(name+mode) - 5
+	var line string
+	if room > 0 {
+		build = fitText(obs.SanitizeTerminal(strings.TrimSpace(build)), room)
+		line = titleStyle.Render(fmt.Sprintf("%s (%s)", name, build)) + "  " + mode
+	} else {
+		line = titleStyle.Render(name) + "  " + mode
+	}
 	if s.privacy {
 		badges = append(badges, badgePrivacyStyle.Render("PRIVACY ON"))
 	}

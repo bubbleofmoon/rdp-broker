@@ -172,8 +172,7 @@ func (c caret) filterWindow(raw, safe string, width int) string {
 	case strings.HasSuffix(safe, suffix):
 		pos = len(safe) - len(suffix)
 	default:
-		safe = strings.Repeat("*", utf8.RuneCountInString(raw))
-		pos = utf8.RuneCountInString(prefix)
+		return "*_*"
 	}
 	before, after := safe[:pos], safe[pos:]
 	room := width - 1
