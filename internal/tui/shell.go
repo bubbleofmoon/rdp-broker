@@ -438,6 +438,21 @@ func (s *dashboardShell) clearFilter() {
 	s.setToast(toastInfo, "Log filter cleared")
 }
 
+func redactionSpanBroken(redactor *obs.Redactor, prev, next string) bool {
+	if redactor == nil || prev == next {
+		return false
+	}
+	prevRed := redactor.StripSecrets(prev)
+	if prevRed == prev {
+		return false
+	}
+	nextRed := redactor.StripSecrets(next)
+	if strings.Count(nextRed, obs.RedactedPlaceholder) < strings.Count(prevRed, obs.RedactedPlaceholder) {
+		return true
+	}
+	return len(nextRed)-len(prevRed) != len(next)-len(prev)
+}
+
 func (s *dashboardShell) handleFilterEditKey(msg tea.KeyMsg, redactor *obs.Redactor) {
 	switch msg.Type {
 	case tea.KeyEsc:
@@ -453,17 +468,6 @@ func (s *dashboardShell) handleFilterEditKey(msg tea.KeyMsg, redactor *obs.Redac
 		}
 	case tea.KeyUp, tea.KeyDown, tea.KeyPgUp, tea.KeyPgDown:
 		return
-	case tea.KeyBackspace, tea.KeyDelete:
-		prevRedacted := ""
-		if redactor != nil {
-			prevRedacted = redactor.StripSecrets(s.filterQuery)
-		}
-		s.filterCaret.edit(&s.filterQuery, msg)
-		if redactor != nil && strings.Contains(prevRedacted, obs.RedactedPlaceholder) && !strings.Contains(redactor.StripSecrets(s.filterQuery), obs.RedactedPlaceholder) {
-			s.clearFilter()
-			return
-		}
-		s.logScrollBack = 0
 	default:
 		if msg.Type == tea.KeyRunes {
 			msg.Runes = []rune(obs.SanitizeTerminal(string(msg.Runes)))
@@ -471,7 +475,12 @@ func (s *dashboardShell) handleFilterEditKey(msg tea.KeyMsg, redactor *obs.Redac
 				return
 			}
 		}
+		prev := s.filterQuery
 		s.filterCaret.edit(&s.filterQuery, msg)
+		if redactionSpanBroken(redactor, prev, s.filterQuery) {
+			s.clearFilter()
+			return
+		}
 		s.logScrollBack = 0
 	}
 }

@@ -42,6 +42,11 @@ type SavedServer struct {
 	Current       bool
 	index         int
 	revision      [32]byte
+	pinHashes     []string
+}
+
+func (s SavedServer) MatchesPins(pins []string) bool {
+	return len(s.pinHashes) > 0 && slices.Equal(s.pinHashes, pins)
 }
 
 type serverEntry struct {
@@ -147,6 +152,9 @@ func (s Store) readServers() (serverBook, error) {
 	// second dashboard must not make an index refer to a different link.
 	b.revision = sha256.Sum256(append(append(raw, 0), active...))
 	if errors.Is(err, os.ErrNotExist) {
+		if err := validateBookNames(b); err != nil {
+			return b, ErrServerFile
+		}
 		return b, nil
 	}
 	if err != nil {
@@ -178,7 +186,11 @@ func (s Store) Servers() ([]SavedServer, error) {
 	}
 	list := make([]SavedServer, len(b.entries))
 	for i, entry := range b.entries {
-		list[i] = SavedServer{Name: entry.Name, Address: b.links[i].ServerAddr, Current: i == b.current, index: i, revision: b.revision}
+		pins := make([]string, len(b.links[i].CertPins))
+		for j, p := range b.links[i].CertPins {
+			pins[j] = p.Hex()
+		}
+		list[i] = SavedServer{Name: entry.Name, Address: b.links[i].ServerAddr, Current: i == b.current, index: i, revision: b.revision, pinHashes: pins}
 	}
 	return list, nil
 }
@@ -327,6 +339,10 @@ func (s Store) applyClient(settings Settings, link string, selected *SavedServer
 	return s.saveClientLocked(b, settings, link, apply)
 }
 
+func shouldPersistServerBook(b serverBook) bool {
+	return len(b.entries) > 1 && len(b.entries) > b.stored
+}
+
 // Keep the settings lock through local activation. Restore only our own
 // writes on failure, never overwrite a concurrent external link edit.
 func (s Store) saveClientLocked(b serverBook, settings Settings, link string, apply func(string) error) (result error) {
@@ -335,8 +351,16 @@ func (s Store) saveClientLocked(b serverBook, settings Settings, link string, ap
 	if err != nil {
 		return err
 	}
+	replacingActive := b.current < 0 || !parsed.Equal(b.links[b.current])
 	if b.find(parsed) < 0 {
 		b.entries = append(b.entries, entry)
+		b.links = append(b.links, parsed)
+	}
+	if err := validateBookNames(b); err != nil {
+		return err
+	}
+	if len(b.entries) > maxServers && (replacingActive || b.find(parsed) >= b.stored && !b.externalCurrent) {
+		return ErrServerLimit
 	}
 	previous, err := securefile.ReadOwnerOnlyFile(s.settingsPath(), 4096)
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
@@ -346,11 +370,7 @@ func (s Store) saveClientLocked(b serverBook, settings Settings, link string, ap
 	if err != nil {
 		return err
 	}
-	// Retain an imported legacy link before replacing the active file.
-	// A single unnamed link still needs just client.link. When the saved
-	// book is already full with an external active link, keep client.link
-	// and settings updates working without overflowing servers.json.
-	if len(b.entries) > 1 && len(b.entries) > b.stored && len(b.entries) <= maxServers {
+	if shouldPersistServerBook(b) && len(b.entries) <= maxServers {
 		written, err := s.writeServers(b)
 		if err != nil {
 			return err

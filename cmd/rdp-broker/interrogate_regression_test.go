@@ -49,20 +49,29 @@ func TestServerFlagsNormalizedRouting(t *testing.T) {
 		{"-listen=:3389", "-help"},
 		{"--listen", ":3389", "-help"},
 		{"-public-host=vpn.example", "-help"},
-		{"--print-link", "-help"},
+		{"--print-link=vpn.example", "-help"},
 	} {
 		origStderr := os.Stderr
 		r, w, err := os.Pipe()
 		if err != nil {
 			t.Fatal(err)
 		}
+		done := make(chan []byte, 1)
+		go func() {
+			data, _ := io.ReadAll(r)
+			done <- data
+		}()
 		os.Stderr = w
-		_, _ = run(args, nil)
+		code, runErr := run(args, nil)
 		_ = w.Close()
 		os.Stderr = origStderr
-		errOut, _ := io.ReadAll(r)
-		if strings.Contains(string(errOut), "flag provided but not defined") {
-			t.Fatalf("server flag %v misrouted to clientcmd: %s", args, strings.TrimSpace(string(errOut)))
+		errOut := string(<-done)
+		_ = r.Close()
+		if code != 0 || runErr != nil || !strings.Contains(errOut, "-print-link") {
+			t.Fatalf("server flag %v: code=%d err=%v stderr=%q", args, code, runErr, strings.TrimSpace(errOut))
 		}
+	}
+	if code, err := run([]string{"uninstall=false", "--yes"}, nil); code == 0 || err == nil {
+		t.Fatalf("uninstall=false was accepted: code=%d err=%v", code, err)
 	}
 }

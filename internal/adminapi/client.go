@@ -883,10 +883,12 @@ func (c *Client) syncLogs(ctx context.Context, store *obs.LogStore) error {
 	limit := c.logLimit
 	c.mu.RUnlock()
 
+	restarted := false
 	if wasDisconnected && sinceSeq > 0 {
 		latest, _, err := c.fetchLogs(ctx, 0, 1)
 		if err == nil && (len(latest) == 0 || latest[0].Seq < sinceSeq) {
 			sinceSeq = 0
+			restarted = true
 		}
 	}
 
@@ -894,6 +896,7 @@ func (c *Client) syncLogs(ctx context.Context, store *obs.LogStore) error {
 		entries, used, err := c.fetchLogs(ctx, sinceSeq, limit)
 		if err != nil && page == 0 && errors.Is(err, ErrUnauthorized) && c.reloadStateForUnauthorized(used) {
 			sinceSeq = 0
+			restarted = true
 			c.mu.RLock()
 			startGen = c.cursorGen
 			c.mu.RUnlock()
@@ -903,13 +906,26 @@ func (c *Client) syncLogs(ctx context.Context, store *obs.LogStore) error {
 			c.markDisconnected(err)
 			return err
 		}
+		if page == 0 && restarted {
+			c.mu.Lock()
+			if c.cursorGen == startGen {
+				c.cursorGen++
+				startGen = c.cursorGen
+				c.lastSeq = 0
+			}
+			c.mu.Unlock()
+		}
 		prevSeq := sinceSeq
+		c.mu.RLock()
+		committed := c.lastSeq
+		sameGen := c.cursorGen == startGen
+		c.mu.RUnlock()
 		for _, entry := range entries {
 			if entry.Seq <= sinceSeq {
 				continue
 			}
 			sinceSeq = entry.Seq
-			if store != nil {
+			if store != nil && (!sameGen || entry.Seq > committed) {
 				store.IngestRemote(entry)
 			}
 		}

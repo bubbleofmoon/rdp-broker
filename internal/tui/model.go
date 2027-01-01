@@ -580,6 +580,7 @@ func (m Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		updateSOCKSAddr: m.updateSOCKSAddr(),
 		prepareSettings: func(o *SetupOptions) {
 			o.liveAddress = m.snap.ServerAddr
+			o.livePins = append([]string(nil), m.snap.CertPins...)
 			// An attached daemon may have been started with command-line
 			// overrides. Keep them when the user edits an unrelated field.
 			if o.Current.Mode == profile.Client && m.snap.PoolSize > 0 {

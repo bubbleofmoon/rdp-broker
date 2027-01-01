@@ -175,10 +175,8 @@ func (m setupModel) activeServer(item profile.SavedServer) bool {
 	if m.options.liveAddress != item.Address {
 		return false
 	}
-	if m.options.CurrentServer.Address != "" {
-		return m.options.CurrentServer.Current &&
-			m.options.CurrentServer.Address == item.Address &&
-			m.options.CurrentServer.Name == item.Name
+	if len(m.options.livePins) > 0 {
+		return item.MatchesPins(m.options.livePins)
 	}
 	return true
 }

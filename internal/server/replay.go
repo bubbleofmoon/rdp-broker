@@ -532,8 +532,16 @@ func isTornReplayPrefix(line []byte) bool {
 	if len(noncePart) != nonceHexLen || !isASCIIHex(noncePart) {
 		return false
 	}
-	for _, b := range tsPart {
-		if b < '0' || b > '9' {
+	if len(tsPart) > 0 {
+		if len(tsPart) > 1 && tsPart[0] == '0' {
+			return false
+		}
+		for _, b := range tsPart {
+			if b < '0' || b > '9' {
+				return false
+			}
+		}
+		if _, err := strconv.ParseInt(string(tsPart), 10, 64); err != nil {
 			return false
 		}
 	}

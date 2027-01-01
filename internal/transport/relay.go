@@ -42,14 +42,8 @@ func RelayWithIdleTimeout(a, b net.Conn, idle time.Duration) {
 func (o RelayOptions) Relay(a, b net.Conn) {
 	bump := func() {}
 	if o.IdleTimeout > 0 {
-		refreshInterval := min(o.IdleTimeout/4, time.Second)
-		if refreshInterval < time.Millisecond {
-			refreshInterval = time.Millisecond
-		}
-		checkMargin := min(o.IdleTimeout/4, time.Second)
-		if checkMargin <= 0 {
-			checkMargin = time.Nanosecond
-		}
+		refreshInterval := max(min(o.IdleTimeout/4, time.Second), time.Nanosecond)
+		checkMargin := refreshInterval
 		intervalNs := refreshInterval.Nanoseconds()
 		var lastBump atomic.Int64
 		var lastActivity atomic.Int64
@@ -59,16 +53,11 @@ func (o RelayOptions) Relay(a, b net.Conn) {
 		var timer *time.Timer
 
 		scheduleCheckLocked := func(dl time.Time) {
-			if stopped {
+			if stopped || timer == nil {
 				return
 			}
-			delay := time.Until(dl) - checkMargin
-			if delay <= 0 {
-				delay = time.Nanosecond
-			}
-			if timer != nil {
-				timer.Reset(delay)
-			}
+			delay := max(time.Until(dl)-checkMargin, time.Nanosecond)
+			timer.Reset(delay)
 		}
 
 		applyDeadline := func(base time.Time) {
@@ -88,6 +77,10 @@ func (o RelayOptions) Relay(a, b net.Conn) {
 		now := time.Now()
 		lastBump.Store(now.UnixNano())
 		lastActivity.Store(now.UnixNano())
+		dlMu.Lock()
+		lastDeadline = now.Add(o.IdleTimeout)
+		_ = a.SetDeadline(lastDeadline)
+		_ = b.SetDeadline(lastDeadline)
 		timer = time.AfterFunc(max(o.IdleTimeout-checkMargin, time.Nanosecond), func() {
 			dlMu.Lock()
 			defer dlMu.Unlock()
@@ -102,13 +95,13 @@ func (o RelayOptions) Relay(a, b net.Conn) {
 				scheduleCheckLocked(target)
 			}
 		})
+		dlMu.Unlock()
 		defer func() {
 			dlMu.Lock()
 			stopped = true
 			timer.Stop()
 			dlMu.Unlock()
 		}()
-		applyDeadline(now)
 
 		bump = func() {
 			now := time.Now()

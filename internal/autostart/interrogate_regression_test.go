@@ -85,6 +85,31 @@ func TestSchtasksDisableOwnershipAndDisabledOwnedTask(t *testing.T) {
 		}
 	})
 
+	t.Run("enable_refuses_foreign_task_without_writing_link", func(t *testing.T) {
+		created := false
+		runner := &fakeRunner{handler: func(name string, args []string) autostart.CommandResult {
+			if name == "schtasks.exe" && args[0] == "/Query" {
+				return autostart.CommandResult{Output: []byte(makeXML(foreignExe, "true"))}
+			}
+			if name == "schtasks.exe" && args[0] == "/Create" {
+				created = true
+			}
+			return autostart.CommandResult{}
+		}}
+		cfgDir := filepath.Join(root, "enable-cfg")
+		mgr := autostart.New(autostart.Options{OS: "windows", Runner: runner, ExecPath: ownExe, ConfigDir: cfgDir, UID: testTaskSID})
+		if _, err := mgr.Enable(context.Background(), autostart.Config{
+			SOCKSAddr:     autostart.DefaultSOCKSAddr,
+			CanonicalLink: testSampleLink,
+			AllowSave:     true,
+		}); err == nil {
+			t.Fatal("expected Enable to refuse overwriting foreign task")
+		}
+		if created {
+			t.Fatal("Enable invoked /Create over foreign task")
+		}
+	})
+
 	t.Run("rejects_junction_link_file_windows", func(t *testing.T) {
 		if filepath.Separator != '\\' {
 			t.Skip("Windows-only junction test")
@@ -101,8 +126,13 @@ func TestSchtasksDisableOwnershipAndDisabledOwnedTask(t *testing.T) {
 			t.Fatalf("mklink /J: %v (%s)", err, out)
 		}
 		mgr := autostart.New(autostart.Options{
-			OS:        "windows",
-			Runner:    &fakeRunner{},
+			OS: "windows",
+			Runner: &fakeRunner{handler: func(name string, args []string) autostart.CommandResult {
+				if name == "schtasks.exe" && len(args) > 0 && args[0] == "/Query" {
+					return autostart.CommandResult{ExitCode: 1, Output: []byte("ERROR: The system cannot find the file specified.")}
+				}
+				return autostart.CommandResult{}
+			}},
 			ExecPath:  ownExe,
 			ConfigDir: filepath.Join(root, "cfg"),
 			UID:       testTaskSID,

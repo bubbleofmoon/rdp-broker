@@ -355,13 +355,34 @@ done
 sed 's/max_bytes=536870912/max_bytes=12/' "$fixture/scripts/release_openwrt.sh" > "$fixture/scripts/release_openwrt_cap.sh"
 state="$fixture/real_cap_exceeded"
 mkdir "$state"
+cat > "$fixture/realbin/curl_cap" <<EOF
+#!/bin/sh
+set -eu
+printf x >> "\$state/attempts"
+for arg do
+    case "\$arg" in
+        [0-9]*) ;;
+    esac
+done
+printf '%s\n' "\$*" >> "\$state/args"
+exec "$real_curl" -q --cacert "$fixture/ca.pem" --connect-to "downloads.openwrt.org:443:127.0.0.1:$port" -H "X-Scenario: \$scenario" "\$@"
+EOF
+chmod 0700 "$fixture/realbin/curl_cap"
+mkdir "$fixture/capbin"
+cp "$fixture/bin/sleep" "$fixture/bin/tar" "$fixture/bin/date" "$fixture/capbin/"
+mv "$fixture/realbin/curl_cap" "$fixture/capbin/curl"
 status=0
-PATH="$fixture/realbin:$PATH" GIT_DIR="$git_dir" scenario=real_cap_exceeded state="$state" \
+PATH="$fixture/capbin:$PATH" GIT_DIR="$git_dir" scenario=real_cap_exceeded state="$state" \
     sh "$fixture/scripts/release_openwrt_cap.sh" v1.0.0 "$fixture/out" > "$state/log" 2>&1 || status=$?
 attempts="$(wc -c < "$state/attempts")"
 if [ "$status" -ne 63 ] || [ "$attempts" -ne 2 ] || [ -f "$state/extract" ]; then
     cat "$state/log" >&2
     echo "REAL SDK real_cap_exceeded status=$status requests=$attempts" >&2
+    exit 1
+fi
+if ! grep -q -- '--max-filesize 4 ' "$state/args"; then
+    cat "$state/args" >&2
+    echo "REAL SDK real_cap_exceeded did not pass remaining --max-filesize 4 on resume" >&2
     exit 1
 fi
 

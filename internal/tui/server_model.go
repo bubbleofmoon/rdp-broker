@@ -675,7 +675,12 @@ func (m *ServerModel) handleHostEditKey(msg tea.KeyMsg) tea.Cmd {
 			}
 			msg.Runes = []rune(obs.SanitizeTerminal(string(msg.Runes)))
 		}
+		prev := m.hostInput
 		m.hostCaret.edit(&m.hostInput, msg)
+		if redactionSpanBroken(m.redactor(), prev, m.hostInput) {
+			m.hostInput = ""
+			m.hostCaret = 0
+		}
 	}
 	return nil
 }

@@ -102,6 +102,8 @@ func isSchtasksNotFound(decoded string) bool {
 	return strings.Contains(lower, "cannot find the file") ||
 		strings.Contains(lower, "cannot find the path") ||
 		strings.Contains(lower, "does not exist") ||
+		strings.Contains(lower, "0x80070002") ||
+		strings.Contains(lower, "error_file_not_found") ||
 		strings.Contains(decoded, "找不到指定的文件") ||
 		strings.Contains(decoded, "找不到指定的路径") ||
 		strings.Contains(decoded, "系统找不到指定的文件")
@@ -119,9 +121,23 @@ func extractSchtasksCommand(xmlText string) string {
 	return strings.Trim(strings.TrimSpace(parsed.Command), `"`)
 }
 
+func resolveComparablePath(p string) string {
+	clean := filepath.Clean(strings.TrimSpace(p))
+	if clean == "" {
+		return ""
+	}
+	if resolved, err := securefile.ResolveAliasPath(clean); err == nil && strings.TrimSpace(resolved) != "" {
+		return filepath.Clean(resolved)
+	}
+	if resolved, err := filepath.EvalSymlinks(clean); err == nil && strings.TrimSpace(resolved) != "" {
+		return filepath.Clean(resolved)
+	}
+	return clean
+}
+
 func isOwnedSchtasksCommand(cmdPath, ownExe string) bool {
-	cmdClean := filepath.Clean(strings.TrimSpace(cmdPath))
-	ownClean := filepath.Clean(strings.TrimSpace(ownExe))
+	cmdClean := resolveComparablePath(cmdPath)
+	ownClean := resolveComparablePath(ownExe)
 	if cmdClean == "" || ownClean == "" {
 		return false
 	}
@@ -135,6 +151,25 @@ func isOwnedSchtasksCommand(cmdPath, ownExe string) bool {
 		}
 	}
 	return false
+}
+
+func (b *schtasksBackend) checkOwnershipForEnable(ctx context.Context) error {
+	exists, _, xmlText, err := b.queryTaskXML(ctx)
+	if err != nil {
+		return err
+	}
+	if !exists {
+		return nil
+	}
+	ownExe, err := b.execPath()
+	if err != nil {
+		return err
+	}
+	cmdPath := extractSchtasksCommand(xmlText)
+	if !isOwnedSchtasksCommand(cmdPath, ownExe) {
+		return fmt.Errorf("%w: the login task belongs to a different installation", ErrInvalidConfig)
+	}
+	return nil
 }
 
 func (b *schtasksBackend) queryTaskXML(ctx context.Context) (exists bool, enabled bool, xmlText string, err error) {

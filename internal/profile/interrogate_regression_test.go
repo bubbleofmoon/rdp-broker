@@ -77,7 +77,35 @@ func TestFullServerBookWithExternalLinkAllowsSwitchRenameAndSettings(t *testing.
 	if err != nil {
 		t.Fatalf("Servers() after ApplyClient: %v", err)
 	}
-	if err := store.SwitchServer(list[0], local, nil); err != nil {
-		t.Fatalf("SwitchServer(list[0]): %v", err)
+	if err := store.SwitchServer(list[0], local, nil); err != profile.ErrServerLimit {
+		t.Fatalf("SwitchServer(list[0]) with full book and external link: got %v, want ErrServerLimit", err)
+	}
+	newLink := "rdpbroker://secret-new@new.example:3389" + pin
+	if err := store.ApplyClient(local, newLink, nil); err != profile.ErrServerLimit {
+		t.Fatalf("ApplyClient(newLink) with full book: got %v, want ErrServerLimit", err)
+	}
+}
+
+func TestApplyClientRejectsCrossServerPSKName(t *testing.T) {
+	store := profile.Store{Dir: filepath.Join(testutil.ExecutableDir(t), "client")}
+	local := profile.Settings{Mode: profile.Client, Port: 1080}
+	const (
+		pin   = "?pin=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+		pskA  = "alpha-secret-psk-11111"
+		pskB  = "bravo-secret-psk-22222"
+		linkA = "rdpbroker://" + pskA + "@alpha.example:3389" + pin
+		linkB = "rdpbroker://" + pskB + "@bravo.example:443" + pin
+	)
+	if err := store.Save(local, linkA); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.AddServer(pskB, linkA+"#other"); err == nil {
+		t.Fatal("expected duplicate link error")
+	}
+	if err := store.AddServer("label-"+pskB, "rdpbroker://charlie-secret-99999@charlie.example:443"+pin); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.ApplyClient(local, linkB, nil); err != profile.ErrServerName {
+		t.Fatalf("ApplyClient introducing PSK matching existing display name: got %v, want ErrServerName", err)
 	}
 }

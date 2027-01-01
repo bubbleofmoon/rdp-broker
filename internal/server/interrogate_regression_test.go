@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"io"
 	"net"
 	"os"
 	"path/filepath"
@@ -88,7 +89,7 @@ func TestControlGateMinimalNonTLSX224CC(t *testing.T) {
 		_, _ = conn.Write(minimalCC)
 		buf := make([]byte, 4)
 		_ = conn.SetReadDeadline(time.Now().Add(2 * time.Second))
-		n, _ := conn.Read(buf)
+		n, _ := io.ReadFull(conn, buf)
 		if n > 0 {
 			_, _ = conn.Write([]byte("OK"))
 		}
@@ -239,6 +240,20 @@ func TestReplayGuardRejectsMalformedTrailingLineAndPreservesFile(t *testing.T) {
 		t.Fatalf("newReplayGuard rejected genuinely torn trailing replay prefix: %v", err)
 	}
 	rg2.Close()
+
+	overflowPath := filepath.Join(testutil.ExecutableDir(t), "overflow.log")
+	overflow := []byte("0102030405060708090a0b0c 9999999999999999999999999999999")
+	if err := securefile.WriteOwnerOnlyFile(overflowPath, overflow); err != nil {
+		t.Fatalf("WriteOwnerOnlyFile overflow: %v", err)
+	}
+	if rg3, err := newReplayGuard([]byte("0123456789abcdef"), replayGuardOptions{ReplayFile: overflowPath}); err == nil {
+		rg3.Close()
+		t.Fatal("newReplayGuard accepted overflowing trailing timestamp")
+	}
+	afterOverflow, rerr := os.ReadFile(overflowPath)
+	if rerr != nil || string(afterOverflow) != string(overflow) {
+		t.Fatalf("overflow file modified: after=%q err=%v", string(afterOverflow), rerr)
+	}
 }
 
 func TestBuildConnectionLinkRejectsHostInjection(t *testing.T) {

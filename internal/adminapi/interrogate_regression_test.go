@@ -116,3 +116,46 @@ func TestTokenlessLoopbackMTLSStaleStateRecovery(t *testing.T) {
 	}
 	_ = h2.Close()
 }
+
+func TestSyncLogsRecoversAfterServerSequenceReset(t *testing.T) {
+	var restarted atomic.Bool
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/v1/status" {
+			WriteJSON(w, http.StatusOK, struct{}{})
+			return
+		}
+		if !restarted.Load() {
+			WriteJSON(w, http.StatusOK, []obs.LogEntry{{Seq: 10, Message: "before-restart"}})
+			return
+		}
+		if r.URL.Query().Get("since_seq") == "0" {
+			WriteJSON(w, http.StatusOK, []obs.LogEntry{{Seq: 1, Message: "after-restart"}})
+			return
+		}
+		WriteJSON(w, http.StatusOK, []obs.LogEntry{})
+	}))
+	defer server.Close()
+
+	c, err := NewClient(ClientConfig{AdminAddr: server.URL, HTTPClient: server.Client()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+
+	logs := obs.NewLogStore(obs.LogStoreOptions{})
+	if _, err := SyncStatusAndLogs(t.Context(), c, SyncOptions[struct{}]{LogStore: logs}); err != nil {
+		t.Fatal(err)
+	}
+	if c.lastSeq != 10 {
+		t.Fatalf("initial lastSeq = %d, want 10", c.lastSeq)
+	}
+
+	restarted.Store(true)
+	c.markDisconnected(errors.New("transient"))
+	if _, err := SyncStatusAndLogs(t.Context(), c, SyncOptions[struct{}]{LogStore: logs}); err != nil {
+		t.Fatal(err)
+	}
+	if c.lastSeq != 1 || logs.Len() != 2 {
+		t.Fatalf("after restart lastSeq=%d logs=%d, want 1 and 2", c.lastSeq, logs.Len())
+	}
+}

@@ -69,20 +69,11 @@ func run(args []string, signals <-chan os.Signal) (int, error) {
 	}
 	setup := false
 	if len(args) > 0 {
-		flagName := args[0]
-		if strings.HasPrefix(flagName, "--") {
-			flagName = flagName[1:]
-		}
-		if idx := strings.IndexByte(flagName, '='); idx >= 0 {
-			flagName = flagName[:idx]
-		}
-		switch flagName {
+		switch args[0] {
 		case "client":
 			return clientcmd.Run(args[1:], "", signals, nil), nil
 		case "server":
 			return servercmd.Run(args[1:], "", nil, signals, nil), nil
-		case "-systemd", "-systemd-reload", "-print-link", "-listen", "-public-host":
-			return servercmd.Run(args, "", nil, signals, nil), nil
 		case "setup":
 			if len(args) != 1 {
 				return 1, errors.New("usage: rdp-broker setup")
@@ -102,6 +93,9 @@ func run(args []string, signals <-chan os.Signal) (int, error) {
 			}
 			return clientcmd.Run([]string{"-update"}, "", signals, nil), nil
 		default:
+			if isServerFlag(args[0]) {
+				return servercmd.Run(args, "", nil, signals, nil), nil
+			}
 			if !strings.HasPrefix(args[0], "-") {
 				return 1, errors.New("unknown command, see rdp-broker help")
 			}
@@ -117,6 +111,24 @@ func run(args []string, signals <-chan os.Signal) (int, error) {
 		return 1, errors.New("open an interactive terminal for setup or use rdp-broker help for headless options")
 	}
 	return dashboard(setup, signals)
+}
+
+func isServerFlag(arg string) bool {
+	if !strings.HasPrefix(arg, "-") {
+		return false
+	}
+	name := strings.TrimPrefix(arg, "-")
+	if strings.HasPrefix(name, "-") {
+		name = name[1:]
+	}
+	if idx := strings.IndexByte(name, '='); idx >= 0 {
+		name = name[:idx]
+	}
+	switch name {
+	case "systemd", "systemd-reload", "print-link", "listen", "public-host":
+		return true
+	}
+	return false
 }
 
 func liveState(path string) (bool, error) {

@@ -684,6 +684,11 @@ func (m *Manager) enableForConfig(ctx context.Context, cfg Config) (Status, erro
 			return Status{}, err
 		}
 	}
+	if agent, ok := m.backend.(*schtasksBackend); ok {
+		if err := agent.checkOwnershipForEnable(ctx); err != nil {
+			return Status{}, err
+		}
+	}
 	linkFile, err := m.resolveEnableLinkFile(cfg)
 	if err != nil {
 		return Status{}, err

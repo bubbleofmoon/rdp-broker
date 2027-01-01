@@ -26,6 +26,7 @@ type SetupOptions struct {
 	CurrentServer     profile.SavedServer
 	Temporary         bool
 	liveAddress       string
+	livePins          []string
 	Privacy           bool
 	BBRIssue          server.BBRIssue
 	LinkPath          string

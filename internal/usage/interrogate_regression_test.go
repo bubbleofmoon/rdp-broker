@@ -27,6 +27,25 @@ func TestResetInsidePendingBatchWithTimezoneChange(t *testing.T) {
 	}
 }
 
+func TestPendingDeltaCompactionPreservesNonUTCMidnight(t *testing.T) {
+	loc := time.FixedZone("server", 8*3600)
+	reset := time.Date(2028, 6, 30, 16, 0, 0, 0, time.UTC)
+	now := reset.Add(-2050 * time.Second).In(loc)
+	m := usage.New("", func() time.Time { return now })
+	s := m.Open()
+	defer s.Close()
+	for i := range 2050 {
+		now = reset.Add(time.Duration(i-2050) * time.Second).In(loc)
+		s.Upload(1)
+	}
+	now = reset.Add(time.Second).In(loc)
+	s.Upload(7)
+	snap := m.Snapshot()
+	if !snap.Since.Equal(reset) || snap.Period.Upload != 7 {
+		t.Fatalf("after compaction across non-UTC midnight: since=%v upload=%d, want since=%v upload=7", snap.Since.UTC(), snap.Period.Upload, reset)
+	}
+}
+
 func TestMidnightFallbackKeepsResetMonotonic(t *testing.T) {
 	loc, err := time.LoadLocation("America/St_Johns")
 	if err != nil {

@@ -39,7 +39,7 @@ func TestSameAddressDifferentPinNotTreatedAsActive(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	previous := profile.SavedServer{Name: "Original", Address: live.ServerAddr, Current: true}
+	previous := profile.SavedServer{Name: "Same", Address: live.ServerAddr, Current: true}
 	sess := &SetupSession{Options: SetupOptions{Current: profile.Settings{Mode: profile.Client, Port: 1080}, CurrentServer: previous, HasSavedLink: true, Servers: &profile.Store{Dir: t.TempDir()}}}
 	backend := newFakeAttachClient(client.ClientStatusSnapshot{State: client.StateConnected, SOCKSAddr: "127.0.0.1:1080", ServerAddr: live.ServerAddr, CertPins: []string{live.CertPins[0].Hex()}})
 	dashboard := NewModel(backend, Options{Settings: sess, Unified: true, NoUpdateCheck: true})
@@ -48,7 +48,7 @@ func TestSameAddressDifferentPinNotTreatedAsActive(t *testing.T) {
 		t.Fatal("missing server list request")
 	}
 	previous.Current = false
-	replacement := profile.SavedServer{Name: "Replacement", Address: other.ServerAddr, Current: true}
+	replacement := profile.SavedServer{Name: "Same", Address: other.ServerAddr, Current: true}
 	m = navigateUI(t, m, serverListMsg{request: m.(Model).menu.servers.pending, items: []profile.SavedServer{previous, replacement}}, tea.KeyEnter)
 	if m.(Model).menu.page != serverReview {
 		t.Fatalf("expected serverReview when live pin differs, got page=%v problem=%q", m.(Model).menu.page, m.(Model).menu.problem)
@@ -163,5 +163,13 @@ func TestCtrlCInMenuAndNarrowDashboardAndLogFilterRedaction(t *testing.T) {
 	fm, _ = fm.Update(tea.KeyMsg{Type: tea.KeyBackspace})
 	if strings.Contains(fm.View(), psk[:len(psk)-1]) {
 		t.Fatalf("log filter Backspace revealed secret prefix:\n%s", fm.View())
+	}
+
+	fm, _ = fm.Update(tea.KeyMsg{Type: tea.KeyCtrlU})
+	fm, _ = fm.Update(pasteMsg(psk))
+	fm, _ = fm.Update(tea.KeyMsg{Type: tea.KeyLeft})
+	fm, _ = fm.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("x")})
+	if strings.Contains(fm.View(), psk[:len(psk)-1]) {
+		t.Fatalf("log filter insertion inside secret revealed prefix:\n%s", fm.View())
 	}
 }

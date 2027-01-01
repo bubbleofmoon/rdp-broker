@@ -87,9 +87,6 @@ func (r record) next(now time.Time) time.Time {
 	return boundary(now, 3, r.Day)
 }
 
-// Bucket uncommitted writes by whole UTC second so timezone changes inside a
-// pending batch never merge pre- and post-boundary bytes. Keep a generous
-// cap during storage outages and fold oldest same-day buckets first.
 const maxPendingDeltas = 2048
 
 type delta struct {
@@ -97,6 +94,16 @@ type delta struct {
 	bytes Bytes
 }
 type deltas []delta
+
+func foldOldestSameSlot(list []delta, same func(a, b time.Time) bool) ([]delta, bool) {
+	for i := range len(list) - 1 {
+		if same(list[i].at, list[i+1].at) {
+			list[i+1].bytes.merge(list[i].bytes)
+			return append(list[:i], list[i+1:]...), true
+		}
+	}
+	return list, false
+}
 
 func (p *deltas) add(now time.Time, b Bytes) {
 	list := *p
@@ -106,18 +113,19 @@ func (p *deltas) add(now time.Time, b Bytes) {
 		return
 	}
 	if len(list) >= maxPendingDeltas {
-		merged := false
-		for i := range len(list) - 1 {
-			y1, m1, d1 := list[i].at.Date()
-			y2, m2, d2 := list[i+1].at.Date()
-			if y1 == y2 && m1 == m2 && d1 == d2 {
-				list[i+1].bytes.merge(list[i].bytes)
-				list = append(list[:i], list[i+1:]...)
-				merged = true
-				break
-			}
+		var folded bool
+		list, folded = foldOldestSameSlot(list, func(a, b time.Time) bool {
+			return a.Unix()/900 == b.Unix()/900
+		})
+		if !folded {
+			loc := now.Location()
+			list, folded = foldOldestSameSlot(list, func(a, b time.Time) bool {
+				y1, m1, d1 := a.In(loc).Date()
+				y2, m2, d2 := b.In(loc).Date()
+				return y1 == y2 && m1 == m2 && d1 == d2
+			})
 		}
-		if !merged {
+		if !folded {
 			list[1].bytes.merge(list[0].bytes)
 			list = list[1:]
 		}

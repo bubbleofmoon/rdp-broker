@@ -60,4 +60,10 @@ func TestPrivacyTextRedactsBareIPv6AdjacentToPunctuation(t *testing.T) {
 			}
 		})
 	}
+	t.Run("long_malformed_colon_token", func(t *testing.T) {
+		in := strings.Repeat(":", 4000) + "not-an-ip"
+		if got := r.PrivacyText(in); got != in {
+			t.Fatalf("unexpected rewrite of malformed token (len %d -> %d)", len(in), len(got))
+		}
+	})
 }

@@ -364,7 +364,14 @@ func TestLinkFileResolutionPolicy(t *testing.T) {
 	t.Run("insecure_and_non_loopback_blocked_in_status_and_rejected_in_enable", func(t *testing.T) {
 		t.Parallel()
 		tmp := testutil.ExecutableDir(t)
-		runner := &fakeRunner{}
+		runner := &fakeRunner{
+			handler: func(name string, args []string) autostart.CommandResult {
+				if name == "schtasks.exe" && len(args) > 0 && args[0] == "/Query" {
+					return autostart.CommandResult{ExitCode: 1, Output: []byte("ERROR: The system cannot find the file specified.")}
+				}
+				return autostart.CommandResult{}
+			},
+		}
 		mgr := autostart.New(autostart.Options{
 			OS:        "linux",
 			Runner:    runner,
@@ -744,6 +751,7 @@ func TestAdaptersLifecycle(t *testing.T) {
 			configIsFile:     false,
 			wantEnableCalls: func(tmpXML string) []recordedCall {
 				return []recordedCall{
+					{name: "schtasks.exe", args: []string{"/Query", "/TN", autostart.WindowsTaskName, "/XML"}},
 					{name: "schtasks.exe", args: []string{"/Create", "/TN", autostart.WindowsTaskName, "/XML", tmpXML, "/F"}},
 				}
 			},
@@ -1062,6 +1070,9 @@ func TestAdaptersLifecycle(t *testing.T) {
 		var capturedXML string
 		winRunner := &fakeRunner{
 			handler: func(name string, args []string) autostart.CommandResult {
+				if name == "schtasks.exe" && len(args) > 0 && args[0] == "/Query" {
+					return autostart.CommandResult{ExitCode: 1, Output: []byte("ERROR: The system cannot find the file specified.")}
+				}
 				if name == "schtasks.exe" && len(args) > 0 && args[0] == "/Create" {
 					for i := 0; i+1 < len(args); i++ {
 						if args[i] == "/XML" {
@@ -1129,7 +1140,14 @@ func TestAdaptersLifecycle(t *testing.T) {
 		t.Parallel()
 
 		tmp := testutil.ExecutableDir(t)
-		runner := &fakeRunner{}
+		runner := &fakeRunner{
+			handler: func(name string, args []string) autostart.CommandResult {
+				if name == "schtasks.exe" && len(args) > 0 && args[0] == "/Query" {
+					return autostart.CommandResult{ExitCode: 1, Output: []byte("ERROR: The system cannot find the file specified.")}
+				}
+				return autostart.CommandResult{}
+			},
+		}
 		mgr := autostart.New(autostart.Options{
 			OS:            "plan9",
 			Runner:        runner,
@@ -1272,7 +1290,14 @@ func TestAdapterHostPathPolicyAndFallbacks(t *testing.T) {
 		tmp := testutil.ExecutableDir(t)
 		home := filepath.Join(tmp, "home")
 		appSupport := filepath.Join(home, "Library", "Application Support")
-		runner := &fakeRunner{}
+		runner := &fakeRunner{
+			handler: func(name string, args []string) autostart.CommandResult {
+				if name == "schtasks.exe" && len(args) > 0 && args[0] == "/Query" {
+					return autostart.CommandResult{ExitCode: 1, Output: []byte("ERROR: The system cannot find the file specified.")}
+				}
+				return autostart.CommandResult{}
+			},
+		}
 
 		mgr := autostart.New(autostart.Options{
 			OS:            "darwin",
@@ -1708,7 +1733,14 @@ func TestModeSaveLinkAndModeStartAcrossBackends(t *testing.T) {
 
 	t.Run("save_link_writes_file_without_touching_service", func(t *testing.T) {
 		tmp := testutil.ExecutableDir(t)
-		runner := &fakeRunner{}
+		runner := &fakeRunner{
+			handler: func(name string, args []string) autostart.CommandResult {
+				if name == "schtasks.exe" && len(args) > 0 && args[0] == "/Query" {
+					return autostart.CommandResult{ExitCode: 1, Output: []byte("ERROR: The system cannot find the file specified.")}
+				}
+				return autostart.CommandResult{}
+			},
+		}
 		mgr := autostart.New(autostart.Options{
 			OS:            "linux",
 			Runner:        runner,
@@ -1758,7 +1790,14 @@ func TestModeSaveLinkAndModeStartAcrossBackends(t *testing.T) {
 
 	t.Run("start_systemd_restart", func(t *testing.T) {
 		tmp := testutil.ExecutableDir(t)
-		runner := &fakeRunner{}
+		runner := &fakeRunner{
+			handler: func(name string, args []string) autostart.CommandResult {
+				if name == "schtasks.exe" && len(args) > 0 && args[0] == "/Query" {
+					return autostart.CommandResult{ExitCode: 1, Output: []byte("ERROR: The system cannot find the file specified.")}
+				}
+				return autostart.CommandResult{}
+			},
+		}
 		exe := filepath.Join(tmp, "rdp-broker-client")
 		if err := os.WriteFile(exe, []byte("bin"), 0o700); err != nil {
 			t.Fatal(err)
@@ -1853,7 +1892,14 @@ func TestModeSaveLinkAndModeStartAcrossBackends(t *testing.T) {
 
 	t.Run("start_windows_schtasks_run", func(t *testing.T) {
 		tmp := testutil.ExecutableDir(t)
-		runner := &fakeRunner{}
+		runner := &fakeRunner{
+			handler: func(name string, args []string) autostart.CommandResult {
+				if name == "schtasks.exe" && len(args) > 0 && args[0] == "/Query" {
+					return autostart.CommandResult{ExitCode: 1, Output: []byte("ERROR: The system cannot find the file specified.")}
+				}
+				return autostart.CommandResult{}
+			},
+		}
 		exe := filepath.Join(tmp, "rdp-broker-client.exe")
 		if err := os.WriteFile(exe, []byte("bin"), 0o700); err != nil {
 			t.Fatal(err)
@@ -2013,7 +2059,14 @@ func TestEnableRejectsReplaceableExecutable(t *testing.T) {
 			} else if err := os.Chmod(exe, 0o766); err != nil {
 				t.Fatal(err)
 			}
-			runner := &fakeRunner{}
+			runner := &fakeRunner{
+				handler: func(name string, args []string) autostart.CommandResult {
+					if name == "schtasks.exe" && len(args) > 0 && args[0] == "/Query" {
+						return autostart.CommandResult{ExitCode: 1, Output: []byte("ERROR: The system cannot find the file specified.")}
+					}
+					return autostart.CommandResult{}
+				},
+			}
 			m := autostart.New(autostart.Options{OS: "linux", Runner: runner, ExecPath: exe, ConfigDir: root})
 			_, err := m.Enable(context.Background(), autostart.Config{SOCKSAddr: autostart.DefaultSOCKSAddr, CanonicalLink: testSampleLink, AllowSave: true})
 			if !errors.Is(err, autostart.ErrInvalidConfig) || len(runner.calls) != 0 {

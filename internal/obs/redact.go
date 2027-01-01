@@ -605,9 +605,23 @@ func (r *Redactor) PrivacyText(s string) string {
 		for right > left && (m[right-1] == ':' || m[right-1] == '.') {
 			right--
 		}
-		for l := 0; l <= left; l++ {
-			for rEnd := len(m); rEnd >= right; rEnd-- {
-				if rEnd <= l {
+		ls := []int{0}
+		if left > 0 {
+			if left >= 2 {
+				ls = append(ls, left-2)
+			}
+			ls = append(ls, left)
+		}
+		rs := []int{len(m)}
+		if right < len(m) {
+			if right+2 <= len(m) {
+				rs = append(rs, right+2)
+			}
+			rs = append(rs, right)
+		}
+		for _, l := range ls {
+			for _, rEnd := range rs {
+				if (l == 0 && rEnd == len(m)) || rEnd <= l {
 					continue
 				}
 				if _, err := netip.ParseAddr(m[l:rEnd]); err == nil {

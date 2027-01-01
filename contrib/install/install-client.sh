@@ -1494,7 +1494,16 @@ if [ "$UNINSTALL" -eq 1 ]; then
       grep -q '^ExecStart=/usr/local/bin/rdp-broker -systemd ' /etc/systemd/system/rdp-broker-server.service; then
     die "use rdp-broker uninstall to remove the running system service"
   fi
-  if [ "$has_marker" -eq 1 ]; then
+  has_other_install=0
+  for other in "$HOME/.local/bin" "$HOME/.rdp-broker/bin" /usr/local/bin; do
+    [ "$other" = "$INSTALL_DIR" ] && continue
+    if [ -f "$other/.rdp-broker.install" ] && [ ! -L "$other/.rdp-broker.install" ] &&
+        [ "$(cat "$other/.rdp-broker.install")" = rdp-broker-v1 ] && [ -e "$other/rdp-broker" ]; then
+      has_other_install=1
+      break
+    fi
+  done
+  if [ "$has_marker" -eq 1 ] && [ "$has_other_install" -eq 0 ]; then
     find_installed_client_bin
     if [ -n "$UNINST_BIN" ]; then
       "$UNINST_BIN" -stop >/dev/null 2>&1 || true
@@ -1511,23 +1520,14 @@ if [ "$UNINSTALL" -eq 1 ]; then
       rm -f "$BIN_PATH"
       log "Removed $BIN_PATH"
     fi
-    remove_shell_path
+    if [ "$has_other_install" -eq 0 ]; then
+      remove_shell_path
+    fi
     remove_verifier "$INSTALL_DIR"
     rm -f "$marker"
   fi
-  if [ "$PURGE" -eq 1 ]; then
-    has_other_install=0
-    for other in "$HOME/.local/bin" "$HOME/.rdp-broker/bin" /usr/local/bin; do
-      [ "$other" = "$INSTALL_DIR" ] && continue
-      if [ -f "$other/.rdp-broker.install" ] && [ ! -L "$other/.rdp-broker.install" ] &&
-          [ "$(cat "$other/.rdp-broker.install")" = rdp-broker-v1 ] && [ -e "$other/rdp-broker" ]; then
-        has_other_install=1
-        break
-      fi
-    done
-    if [ "$has_other_install" -eq 0 ]; then
-      remove_user_data
-    fi
+  if [ "$PURGE" -eq 1 ] && [ "$has_other_install" -eq 0 ]; then
+    remove_user_data
   fi
   exit 0
 fi
