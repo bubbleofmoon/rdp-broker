@@ -203,13 +203,17 @@ func TestCtrlCInMenuAndNarrowDashboardAndLogFilterRedaction(t *testing.T) {
 	fm, _ = fm.Update(pasteMsg(psk))
 	fm, _ = fm.Update(tea.KeyMsg{Type: tea.KeyLeft})
 	fm, _ = fm.Update(pasteMsg(psk))
+	if strings.Contains(fm.View(), psk[:len(psk)-1]) {
+		t.Fatalf("log filter pasting same secret inside secret leaked fragments:\n%s", fm.View())
+	}
+
 	const sameEndPSK = "aSuperSecretPSKa"
 	fcl.LogStore().Redactor().RegisterSecretString(sameEndPSK)
 	fm, _ = fm.Update(tea.KeyMsg{Type: tea.KeyCtrlU})
 	fm, _ = fm.Update(pasteMsg(sameEndPSK))
 	fm, _ = fm.Update(tea.KeyMsg{Type: tea.KeyLeft})
 	fm, _ = fm.Update(pasteMsg(sameEndPSK))
-	if strings.Contains(fm.View(), "aSuperSecretPSK") {
+	if strings.Contains(fm.View(), "SuperSecretPSK") {
 		t.Fatalf("overlapping paste inside same-boundary secret leaked fragment:\n%s", fm.View())
 	}
 }

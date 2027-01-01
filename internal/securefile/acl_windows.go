@@ -1039,7 +1039,7 @@ func openNoReparseAncestors(dir string) ([]windows.Handle, error) {
 		}
 		h, herr := windows.CreateFile(
 			p16,
-			windows.FILE_READ_ATTRIBUTES,
+			windows.FILE_READ_ATTRIBUTES|windows.FILE_TRAVERSE,
 			windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE,
 			nil,
 			windows.OPEN_EXISTING,

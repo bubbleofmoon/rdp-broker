@@ -900,6 +900,7 @@ func (c *Client) syncLogs(ctx context.Context, store *obs.LogStore) error {
 	for page := 0; page < maxLogSyncPages; page++ {
 		entries, used, err := c.fetchLogs(ctx, sinceSeq, limit)
 		if err != nil && page == 0 && errors.Is(err, ErrUnauthorized) && c.reloadStateForUnauthorized(used) {
+			restarted = false
 			c.mu.RLock()
 			sinceSeq = c.lastSeq
 			startGen = c.cursorGen

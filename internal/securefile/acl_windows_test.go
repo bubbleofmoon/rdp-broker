@@ -611,3 +611,32 @@ func TestVerifySafeExistingDirACLRejectsUnknownOrCallbackAllowACE(t *testing.T) 
 		t.Fatalf("verifySafeExistingDirACL(callback ACE) = %v, want ErrInsecurePermissions", err)
 	}
 }
+
+func TestOpenNoReparseAncestorsDeniesRenameWhileOpen(t *testing.T) {
+	root := t.TempDir()
+	parent := filepath.Join(root, "parent")
+	child := filepath.Join(parent, "child")
+	if err := os.MkdirAll(child, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	handles, err := openNoReparseAncestors(child)
+	if err != nil {
+		t.Fatalf("openNoReparseAncestors: %v", err)
+	}
+	defer func() { closeWindowsHandles(handles) }()
+
+	parentMoved := filepath.Join(root, "parent-moved")
+	if err := os.Rename(parent, parentMoved); err == nil {
+		t.Fatalf("Rename(%q, %q) succeeded while ancestor handle was open", parent, parentMoved)
+	}
+	childMoved := filepath.Join(parent, "child-moved")
+	if err := os.Rename(child, childMoved); err == nil {
+		t.Fatalf("Rename(%q, %q) succeeded while ancestor handle was open", child, childMoved)
+	}
+
+	closeWindowsHandles(handles)
+	handles = nil
+	if err := os.Rename(parent, parentMoved); err != nil {
+		t.Fatalf("Rename(%q, %q) failed after closing ancestor handles: %v", parent, parentMoved, err)
+	}
+}
