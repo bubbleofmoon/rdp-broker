@@ -20,3 +20,4 @@ node --check "$files/luci/rdp-broker.js"
 python3 -I -m json.tool "$files/luci/menu.json" >/dev/null
 python3 -I -m json.tool "$files/luci/acl.json" >/dev/null
 python3 -I scripts/test_openwrt_install.py
+sh scripts/test_openwrt_sdk.sh

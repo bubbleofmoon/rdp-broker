@@ -27,7 +27,41 @@ build() (
     line="$1" release="$2" toolchain="$3" format="$4" digest="$5"
     file="openwrt-sdk-$release-x86-64_gcc-${toolchain}_musl.Linux-x86_64.tar.zst"
     url="https://downloads.openwrt.org/releases/$release/targets/x86/64/$file"
-    curl -fsSL --proto '=https' --retry 4 --max-time 900 "$url" -o "$file"
+    offset=0
+    stalls=0
+    delay=5
+    start="$(date +%s)"
+    deadline=$((start + 4500))
+    while :; do
+        now="$(date +%s)"
+        timeout=$((deadline - now))
+        [ "$timeout" -gt 0 ] || exit 28
+        if [ "$timeout" -gt 900 ]; then timeout=900; fi
+        if http="$(curl -q -fsSL --proto '=https' --proto-redir '=https' --http1.1 \
+            --connect-timeout 20 --speed-limit 1024 --speed-time 20 --max-time "$timeout" \
+            --continue-at - --write-out '%{http_code}' -o "$file" "$url")"; then
+            break
+        else
+            status=$?
+        fi
+        case "$status:$http" in
+            5:*|6:*|7:*|16:*|18:*|28:*|52:*|55:*|56:*|92:*|22:408|22:429|22:5??) ;;
+            *) exit "$status" ;;
+        esac
+        previous=$offset
+        offset=0
+        if [ -f "$file" ]; then offset="$(wc -c < "$file")"; fi
+        if [ "$offset" -gt "$previous" ]; then
+            stalls=0
+        else
+            stalls=$((stalls + 1))
+            [ "$stalls" -lt 5 ] || exit "$status"
+        fi
+        now="$(date +%s)"
+        [ "$((deadline - now))" -gt "$delay" ] || exit 28
+        printf 'Retrying OpenWrt %s SDK at byte %s (curl %d)\n' "$release" "$offset" "$status" >&2
+        sleep "$delay"
+    done
     printf '%s  %s\n' "$digest" "$file" | sha256sum -c -
     sdk="$work/sdk-$line"
     mkdir "$sdk"
