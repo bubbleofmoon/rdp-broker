@@ -2,66 +2,78 @@
 set -eu
 fixture="$(mktemp -d)"
 trap 'rm -rf -- "$fixture"' EXIT
-sed -n '/^build() (/,/^)/p' scripts/release_openwrt.sh > "$fixture/build.sh"
-cat >> "$fixture/build.sh" <<'EOF'
-work="$PWD"
-scenario="$1"
-sleep() { :; }
-tar() { exit 77; }
-curl() {
-    printf x >> attempts
-    [ "$(wc -c < attempts)" -le 5 ] || exit 65
-    resume=no
-    out=
-    source_url=
-    while [ "$#" -gt 0 ]; do
-        case "$1" in
-            --continue-at|-C) shift; [ "$1" = - ] && resume=yes ;;
-            -o|--output) shift; out="$1" ;;
-            https://*) source_url="$1" ;;
-        esac
-        shift
-    done
-    [ "$source_url" = "https://downloads.openwrt.org/releases/25.12.7/targets/x86/64/$file" ] || exit 66
-    [ "$out" = "$file" ] || exit 67
-    case "$scenario" in
-        notfound) printf 404; return 22 ;;
-        cert) return 60 ;;
-        throttled)
-            if [ ! -f busy ]; then touch busy; printf 429; return 22; fi
-            printf firstmiddlelast > "$out"
-            printf 200
-            return 0 ;;
-    esac
-    if [ ! -s "$out" ]; then
-        printf first > "$out"
-        return 28
-    fi
-    [ "$resume" = yes ] || exit 68
-    case "$scenario" in
-        resume)
-            if [ "$(cat "$out")" = first ]; then printf middle >> "$out"; return 92; fi
-            printf last >> "$out" ;;
-        corrupt) printf wrong >> "$out" ;;
-        stalled) return 92 ;;
-    esac
-    printf 206
-}
-build 25.12 25.12.7 14.3.0 apk "$2"
-EOF
-
+mkdir "$fixture/scripts" "$fixture/bin"
 pin="$(printf firstmiddlelast | sha256sum | cut -d' ' -f1)"
-for scenario in resume corrupt stalled cert notfound throttled; do
-    mkdir "$fixture/$scenario"
+sed -E "/^build 24[.]10 /s/[[:xdigit:]]{64}$/$pin/" scripts/release_openwrt.sh > "$fixture/scripts/release_openwrt.sh"
+grep -q "^build 24[.]10 .* $pin$" "$fixture/scripts/release_openwrt.sh"
+
+cat > "$fixture/bin/curl" <<'EOF'
+#!/bin/sh
+set -eu
+printf x >> "$state/attempts"
+[ "$(wc -c < "$state/attempts")" -le 12 ] || exit 65
+resume=no
+out=
+source_url=
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --continue-at|-C) shift; [ "$1" = - ] && resume=yes ;;
+        -o|--output) shift; out="$1" ;;
+        https://*) source_url="$1" ;;
+    esac
+    shift
+done
+case "$source_url" in
+    https://downloads.openwrt.org/releases/*/targets/x86/64/"$out") ;;
+    *) exit 66 ;;
+esac
+case "$scenario" in
+    empty) exit 28 ;;
+    notfound) printf 404; exit 22 ;;
+    cert) exit 60 ;;
+    throttled)
+        if [ ! -f "$state/busy" ]; then touch "$state/busy"; printf 429; exit 22; fi
+        printf firstmiddlelast > "$out"
+        printf 200
+        exit 0 ;;
+esac
+if [ ! -s "$out" ]; then
+    printf first > "$out"
+    exit 28
+fi
+[ "$resume" = yes ] || exit 68
+case "$scenario" in
+    resume)
+        if [ "$(cat "$out")" = first ]; then printf middle >> "$out"; exit 92; fi
+        printf last >> "$out" ;;
+    repeated)
+        size="$(wc -c < "$out")"
+        printf firstmiddlelast | dd bs=1 count=1 skip="$size" >> "$out" 2>/dev/null
+        if [ "$size" -lt 14 ]; then exit 28; fi ;;
+    corrupt) printf wrong >> "$out" ;;
+    stalled) exit 92 ;;
+esac
+printf 206
+EOF
+printf '%s\n' '#!/bin/sh' 'exit 0' > "$fixture/bin/sleep"
+printf '%s\n' '#!/bin/sh' 'touch "$state/extract"' 'exit 77' > "$fixture/bin/tar"
+chmod 0700 "$fixture/bin/"*
+git_dir="$(git rev-parse --absolute-git-dir)"
+for scenario in resume corrupt cert notfound throttled repeated empty stalled; do
+    state="$fixture/$scenario"
+    mkdir "$state"
     status=0
-    (cd "$fixture/$scenario" && sh -eu ../build.sh "$scenario" "$pin") > "$fixture/log" 2>&1 || status=$?
-    attempts="$(wc -c < "$fixture/$scenario/attempts")"
-    case "$scenario:$status:$attempts" in
-        resume:77:3|corrupt:1:2|stalled:92:5|cert:60:1|notfound:22:1|throttled:77:2) ;;
+    PATH="$fixture/bin:$PATH" GIT_DIR="$git_dir" scenario="$scenario" state="$state" \
+        sh "$fixture/scripts/release_openwrt.sh" v1.0.0 "$fixture/out" > "$state/log" 2>&1 || status=$?
+    attempts="$(wc -c < "$state/attempts")"
+    extracted=no
+    if [ -f "$state/extract" ]; then extracted=yes; fi
+    case "$scenario:$status:$attempts:$extracted" in
+        resume:77:3:yes|corrupt:1:2:no|stalled:92:6:no|empty:28:5:no|repeated:77:11:yes|cert:60:1:no|notfound:22:1:no|throttled:77:2:yes) ;;
         *)
-            cat "$fixture/log" >&2
-            echo "SDK $scenario returned $status after $attempts requests" >&2
+            cat "$state/log" >&2
+            echo "SDK $scenario status=$status requests=$attempts extracted=$extracted" >&2
             exit 1 ;;
     esac
 done
-echo "PASS OpenWrt SDK resume, retry bounds, TLS and checksum checks"
+echo "PASS OpenWrt SDK resume, repeated progress, stalled transfers, HTTP, TLS and checksum checks"
