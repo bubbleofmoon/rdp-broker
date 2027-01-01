@@ -51,6 +51,12 @@ case "$scenario" in
         size="$(wc -c < "$out")"
         printf firstmiddlelast | dd bs=1 count=1 skip="$size" >> "$out" 2>/dev/null
         if [ "$size" -lt 14 ]; then exit 28; fi ;;
+    intermittent)
+        case "$(wc -c < "$state/attempts")" in
+            6) printf middle >> "$out"; exit 28 ;;
+            11) printf last >> "$out" ;;
+            *) exit 92 ;;
+        esac ;;
     corrupt) printf wrong >> "$out" ;;
     stalled) exit 92 ;;
 esac
@@ -64,7 +70,7 @@ if [ -f "$state/elapsed" ]; then echo 5501; else echo 1000; fi
 EOF
 chmod 0700 "$fixture/bin/"*
 git_dir="$(git rev-parse --absolute-git-dir)"
-for scenario in resume corrupt cert notfound throttled repeated empty stalled deadline; do
+for scenario in resume corrupt cert notfound throttled repeated intermittent empty stalled deadline; do
     state="$fixture/$scenario"
     mkdir "$state"
     status=0
@@ -74,9 +80,9 @@ for scenario in resume corrupt cert notfound throttled repeated empty stalled de
     extracted=no
     if [ -f "$state/extract" ]; then extracted=yes; fi
     case "$scenario:$status:$attempts:$extracted" in
-        resume:77:3:yes|repeated:77:11:yes|throttled:77:2:yes) ;;
+        resume:77:3:yes|repeated:77:11:yes|intermittent:77:11:yes|throttled:77:2:yes) ;;
         corrupt:1:2:no|stalled:92:6:no|empty:28:5:no|cert:60:1:no|notfound:22:1:no) ;;
-        deadline:28:1:no|deadline:1:1:no) ;;
+        deadline:28:1:no) ;;
         *)
             cat "$state/log" >&2
             echo "SDK $scenario status=$status requests=$attempts extracted=$extracted" >&2
