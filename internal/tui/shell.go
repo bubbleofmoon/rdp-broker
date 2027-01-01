@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
@@ -446,7 +447,7 @@ func cutsSecretSpan(redactor *obs.Redactor, s string, idx int) bool {
 		strings.Count(redactor.StripSecrets(s), obs.RedactedPlaceholder)
 }
 
-func redactionSpanBroken(redactor *obs.Redactor, prev, next string) bool {
+func redactionSpanBroken(redactor *obs.Redactor, prev string, prevCaret caret, next string, key tea.KeyMsg) bool {
 	if redactor == nil || prev == next {
 		return false
 	}
@@ -458,16 +459,16 @@ func redactionSpanBroken(redactor *obs.Redactor, prev, next string) bool {
 	if strings.Count(nextRed, obs.RedactedPlaceholder) < strings.Count(prevRed, obs.RedactedPlaceholder) {
 		return true
 	}
-	p := 0
-	for p < len(prev) && p < len(next) && prev[p] == next[p] {
-		p++
-	}
-	s := 0
-	for s < len(prev)-p && s < len(next)-p && prev[len(prev)-1-s] == next[len(next)-1-s] {
-		s++
-	}
-	if cutsSecretSpan(redactor, prev, p) || cutsSecretSpan(redactor, prev, len(prev)-s) {
+	before, _ := prevCaret.split(prev)
+	pos := len(before)
+	if cutsSecretSpan(redactor, prev, pos) {
 		return true
+	}
+	if key.Type == tea.KeyBackspace && before != "" {
+		_, sz := utf8.DecodeLastRuneInString(before)
+		if cutsSecretSpan(redactor, prev, pos-sz) {
+			return true
+		}
 	}
 	return len(nextRed)-len(prevRed) != len(next)-len(prev)
 }
@@ -495,8 +496,9 @@ func (s *dashboardShell) handleFilterEditKey(msg tea.KeyMsg, redactor *obs.Redac
 			}
 		}
 		prev := s.filterQuery
+		prevCaret := s.filterCaret
 		s.filterCaret.edit(&s.filterQuery, msg)
-		if redactionSpanBroken(redactor, prev, s.filterQuery) {
+		if redactionSpanBroken(redactor, prev, prevCaret, s.filterQuery, msg) {
 			s.clearFilter()
 			return
 		}

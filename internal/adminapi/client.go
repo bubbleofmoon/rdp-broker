@@ -497,10 +497,12 @@ func (c *Client) markConnected() {
 }
 
 func (c *Client) resetLogCursor() {
+	c.ingestMu.Lock()
 	c.mu.Lock()
 	c.lastSeq = 0
 	c.cursorGen++
 	c.mu.Unlock()
+	c.ingestMu.Unlock()
 }
 
 func validateRuntimeToken(raw string) (string, error) {
@@ -605,6 +607,8 @@ func (c *Client) reloadState() (bool, error) {
 		return false, err
 	}
 
+	c.ingestMu.Lock()
+	defer c.ingestMu.Unlock()
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if !c.allowStateReload && c.adminAddr != "" && !sameAdminAddr(newAddr, c.adminAddr) {
@@ -896,9 +900,8 @@ func (c *Client) syncLogs(ctx context.Context, store *obs.LogStore) error {
 	for page := 0; page < maxLogSyncPages; page++ {
 		entries, used, err := c.fetchLogs(ctx, sinceSeq, limit)
 		if err != nil && page == 0 && errors.Is(err, ErrUnauthorized) && c.reloadStateForUnauthorized(used) {
-			sinceSeq = 0
-			restarted = true
 			c.mu.RLock()
+			sinceSeq = c.lastSeq
 			startGen = c.cursorGen
 			c.mu.RUnlock()
 			entries, _, err = c.fetchLogs(ctx, sinceSeq, limit)

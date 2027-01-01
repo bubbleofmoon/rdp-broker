@@ -1015,10 +1015,10 @@ func rejectTargetSymlink(path string) error {
 	return nil
 }
 
-func rejectReparseAncestors(dir string) error {
+func openNoReparseAncestors(dir string) ([]windows.Handle, error) {
 	abs, err := filepath.Abs(stripWinExtendedPrefix(dir))
 	if err != nil {
-		return err
+		return nil, err
 	}
 	vol := filepath.VolumeName(abs)
 	rest := strings.TrimPrefix(abs, vol)
@@ -1026,20 +1026,65 @@ func rejectReparseAncestors(dir string) error {
 	if strings.HasPrefix(rest, `\`) || strings.HasPrefix(rest, "/") {
 		cur += `\`
 	}
-	for _, seg := range splitRawWinSegments(rest) {
-		cur = joinWinSegment(cur, seg)
-		info, lerr := os.Lstat(cur)
-		if lerr != nil {
-			if errors.Is(lerr, os.ErrNotExist) {
-				return nil
-			}
-			return lerr
+	segs := splitRawWinSegments(rest)
+	handles := make([]windows.Handle, 0, len(segs)+1)
+	openAndCheck := func(p string) error {
+		winP, werr := ToWinLongPath(p)
+		if werr != nil {
+			return werr
 		}
-		if info.Mode()&(os.ModeSymlink|os.ModeIrregular) != 0 {
-			return fmt.Errorf("ancestor %q must not be a symlink: %w", cur, ErrSymlink)
+		p16, perr := windows.UTF16PtrFromString(winP)
+		if perr != nil {
+			return perr
+		}
+		h, herr := windows.CreateFile(
+			p16,
+			windows.FILE_READ_ATTRIBUTES,
+			windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE,
+			nil,
+			windows.OPEN_EXISTING,
+			windows.FILE_FLAG_BACKUP_SEMANTICS|windows.FILE_FLAG_OPEN_REPARSE_POINT,
+			0,
+		)
+		if herr != nil {
+			return herr
+		}
+		var bhfi windows.ByHandleFileInformation
+		if ierr := windows.GetFileInformationByHandle(h, &bhfi); ierr != nil {
+			_ = windows.CloseHandle(h)
+			return ierr
+		}
+		if bhfi.FileAttributes&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+			_ = windows.CloseHandle(h)
+			return fmt.Errorf("ancestor %q must not be a symlink: %w", p, ErrSymlink)
+		}
+		if bhfi.FileAttributes&windows.FILE_ATTRIBUTE_DIRECTORY == 0 {
+			_ = windows.CloseHandle(h)
+			return fmt.Errorf("ancestor %q is not a directory", p)
+		}
+		handles = append(handles, h)
+		return nil
+	}
+	if cur != "" {
+		if err := openAndCheck(cur); err != nil {
+			closeWindowsHandles(handles)
+			return nil, err
 		}
 	}
-	return nil
+	for _, seg := range segs {
+		cur = joinWinSegment(cur, seg)
+		if err := openAndCheck(cur); err != nil {
+			closeWindowsHandles(handles)
+			return nil, err
+		}
+	}
+	return handles, nil
+}
+
+func closeWindowsHandles(handles []windows.Handle) {
+	for i := len(handles) - 1; i >= 0; i-- {
+		_ = windows.CloseHandle(handles[i])
+	}
 }
 
 func openRegularFileNoReparse(path string, desiredAccess uint32, op string, requireSafeParent bool) (windows.Handle, windows.ByHandleFileInformation, string, error) {
@@ -1049,8 +1094,12 @@ func openRegularFileNoReparse(path string, desiredAccess uint32, op string, requ
 		if _, err := ValidateExistingSafeDir(parent); err != nil {
 			return 0, zeroInfo, "", fmt.Errorf("refuse to %s %q in unsafe directory: %w", op, path, err)
 		}
-	} else if err := rejectReparseAncestors(parent); err != nil {
-		return 0, zeroInfo, "", fmt.Errorf("refuse to %s %q through reparse ancestor: %w", op, path, err)
+	} else {
+		ancestors, err := openNoReparseAncestors(parent)
+		if err != nil {
+			return 0, zeroInfo, "", fmt.Errorf("refuse to %s %q through reparse ancestor: %w", op, path, err)
+		}
+		defer closeWindowsHandles(ancestors)
 	}
 	winPath, err := ToWinLongPath(path)
 	if err != nil {
