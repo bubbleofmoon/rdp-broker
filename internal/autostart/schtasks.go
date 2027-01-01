@@ -4,8 +4,10 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
+	"encoding/xml"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"os/user"
@@ -23,11 +25,15 @@ const (
 )
 
 type schtasksBackend struct {
-	cfg adapterConfig
+	cfg               adapterConfig
+	resolveExecutable func() (string, error)
 }
 
-func newSchtasksBackend(cfg adapterConfig) *schtasksBackend {
-	return &schtasksBackend{cfg: cfg}
+func (b *schtasksBackend) execPath() (string, error) {
+	if b.resolveExecutable != nil {
+		return b.resolveExecutable()
+	}
+	return "", errors.New("missing executable resolver")
 }
 
 func (*schtasksBackend) supported() bool { return true }
@@ -91,28 +97,71 @@ func isSchtasksDisabledXML(xmlText string) bool {
 	return strings.Contains(lower, "<enabled>false</enabled>")
 }
 
-func (b *schtasksBackend) status(ctx context.Context) (Status, error) {
+func isSchtasksNotFound(decoded string) bool {
+	lower := strings.ToLower(decoded)
+	return strings.Contains(lower, "cannot find the file") ||
+		strings.Contains(lower, "cannot find the path") ||
+		strings.Contains(lower, "does not exist") ||
+		strings.Contains(decoded, "找不到指定的文件") ||
+		strings.Contains(decoded, "找不到指定的路径") ||
+		strings.Contains(decoded, "系统找不到指定的文件")
+}
+
+func extractSchtasksCommand(xmlText string) string {
+	var parsed struct {
+		Command string `xml:"Actions>Exec>Command"`
+	}
+	dec := xml.NewDecoder(strings.NewReader(xmlText))
+	dec.CharsetReader = func(_ string, input io.Reader) (io.Reader, error) { return input, nil }
+	if err := dec.Decode(&parsed); err != nil {
+		return ""
+	}
+	return strings.Trim(strings.TrimSpace(parsed.Command), `"`)
+}
+
+func isOwnedSchtasksCommand(cmdPath, ownExe string) bool {
+	cmdClean := filepath.Clean(strings.TrimSpace(cmdPath))
+	ownClean := filepath.Clean(strings.TrimSpace(ownExe))
+	if cmdClean == "" || ownClean == "" {
+		return false
+	}
+	if strings.EqualFold(cmdClean, ownClean) {
+		return true
+	}
+	ownDir := filepath.Dir(ownClean)
+	for _, name := range []string{"rdp-broker.exe", "rdp-broker-background.exe", "rdp-broker-client.exe"} {
+		if strings.EqualFold(cmdClean, filepath.Join(ownDir, name)) {
+			return true
+		}
+	}
+	return false
+}
+
+func (b *schtasksBackend) queryTaskXML(ctx context.Context) (exists bool, enabled bool, xmlText string, err error) {
 	res := b.cfg.runner.Run(ctx, "schtasks.exe", "/Query", "/TN", WindowsTaskName, "/XML")
 	if ctx.Err() != nil {
-		return Status{}, ctx.Err()
+		return false, false, "", ctx.Err()
 	}
 	if errors.Is(res.Err, exec.ErrNotFound) {
-		return Status{}, formatCmdErr("schtasks /Query", res)
+		return false, false, "", formatCmdErr("schtasks /Query", res)
 	}
 	decoded := decodeSchtasksOutput(res.Output)
 	if res.Err != nil || res.ExitCode != 0 {
-		if strings.Contains(strings.ToLower(decoded), "access is denied") {
-			return Status{}, formatCmdErr("schtasks /Query", res)
+		if isSchtasksNotFound(decoded) {
+			return false, false, "", nil
 		}
-		return Status{
-			Enabled:    false,
-			Supported:  true,
-			Backend:    windowsBackendName,
-			ConfigPath: windowsTaskPath,
-		}, nil
+		return false, false, "", formatCmdErr("schtasks /Query", res)
+	}
+	return true, !isSchtasksDisabledXML(decoded), decoded, nil
+}
+
+func (b *schtasksBackend) status(ctx context.Context) (Status, error) {
+	exists, enabled, _, err := b.queryTaskXML(ctx)
+	if err != nil {
+		return Status{}, err
 	}
 	return Status{
-		Enabled:    !isSchtasksDisabledXML(decoded),
+		Enabled:    exists && enabled,
 		Supported:  true,
 		Backend:    windowsBackendName,
 		ConfigPath: windowsTaskPath,
@@ -192,12 +241,33 @@ func (b *schtasksBackend) start(ctx context.Context, _ Status) error {
 }
 
 func (b *schtasksBackend) disable(ctx context.Context) (Status, error) {
-	st, err := b.status(ctx)
+	exists, enabled, xmlText, err := b.queryTaskXML(ctx)
 	if err != nil {
 		return Status{}, err
 	}
-	if !st.Enabled {
-		return st, nil
+	if !exists {
+		return Status{
+			Enabled:    false,
+			Supported:  true,
+			Backend:    windowsBackendName,
+			ConfigPath: windowsTaskPath,
+		}, nil
+	}
+	cmdPath := extractSchtasksCommand(xmlText)
+	if cmdPath == "" && !enabled {
+		return Status{
+			Enabled:    false,
+			Supported:  true,
+			Backend:    windowsBackendName,
+			ConfigPath: windowsTaskPath,
+		}, nil
+	}
+	ownExe, err := b.execPath()
+	if err != nil {
+		return Status{}, err
+	}
+	if !isOwnedSchtasksCommand(cmdPath, ownExe) {
+		return Status{}, fmt.Errorf("%w: the login task belongs to a different installation", ErrInvalidConfig)
 	}
 	res := b.cfg.runner.Run(ctx, "schtasks.exe", "/Delete", "/TN", WindowsTaskName, "/F")
 	if res.Err != nil || res.ExitCode != 0 {

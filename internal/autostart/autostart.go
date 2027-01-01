@@ -325,7 +325,7 @@ func New(opts Options) *Manager {
 	case "darwin":
 		m.backend = &launchdBackend{cfg: cfg, resolveExecutable: m.resolveExecPath}
 	case "windows":
-		m.backend = newSchtasksBackend(cfg)
+		m.backend = &schtasksBackend{cfg: cfg, resolveExecutable: m.resolveExecPath}
 	default:
 		m.backend = newUnsupportedBackend()
 	}

@@ -1865,8 +1865,21 @@ if (-not [string]::IsNullOrWhiteSpace($Binary)) {
 }
 
 if ($Uninstall) {
-    if (Test-Path -LiteralPath $targetExe -PathType Leaf) { $Purge = $true }
     $null = Test-SafeWindowsDirChain -DirPath $InstallDir -CurrentUserSid $currentSid -Purpose "install directory" -RejectRootLeaf $true
+    $hasValidInstallMarker = (Test-Path -LiteralPath $installMarker -PathType Leaf) -and
+        -not (Test-IsReparsePoint -Path $installMarker) -and
+        ([IO.File]::ReadAllText($installMarker) -ceq "rdp-broker-v1")
+    if (-not $hasValidInstallMarker) {
+        if ((Test-Path -LiteralPath $targetExe -PathType Leaf) -or (Test-Path -LiteralPath $installMarker)) {
+            throw "Refusing to uninstall from '$InstallDir': missing or invalid .rdp-broker.install marker"
+        }
+        if (-not $Purge) {
+            Write-Host "[rdp-broker] No managed rdp-broker installation found in $InstallDir"
+            exit 0
+        }
+    } elseif (-not $PSBoundParameters.ContainsKey("Purge")) {
+        $Purge = $true
+    }
     if ($Purge) {
         $null = Test-SafeWindowsDirChain -DirPath $configDir -CurrentUserSid $currentSid -Purpose "config directory" -RejectRootLeaf $true
     }
@@ -1938,9 +1951,9 @@ if ($Uninstall) {
         } else {
             Remove-Item -LiteralPath $targetExe -Force
         }
-        if (Test-Path -LiteralPath $installMarker -PathType Leaf) { Remove-Item -LiteralPath $installMarker -Force }
         Write-Host "[rdp-broker] Removed $targetExe"
     }
+    if (Test-Path -LiteralPath $installMarker -PathType Leaf) { Remove-Item -LiteralPath $installMarker -Force }
     if ($pendingDelete) {
         [Console]::Out.WriteLine("RDP_BROKER_REMOVAL_READY")
         [Console]::Out.Flush()
@@ -2103,7 +2116,8 @@ try {
     # replacement cannot strand an active task on a mixed-version pair.
     $previousLauncher = Join-Path $tmpDir "prior-launcher.exe"
     $rollbackHash = ""
-    if ([IO.File]::Exists((ConvertTo-WinLongPath -Path $launcherExe))) {
+    $hadPriorLauncher = [IO.File]::Exists((ConvertTo-WinLongPath -Path $launcherExe))
+    if ($hadPriorLauncher) {
         Assert-SafeWindowsExecutable -ExePath $launcherExe -CurrentUserSid $currentSid -Purpose "previous launcher"
         $originalHash = Get-WinFileDigest -Path $launcherExe
         if ($originalHash -ine $digests.Launcher) {
@@ -2118,6 +2132,12 @@ try {
     } catch {
         if ($rollbackHash) {
             Install-VerifiedImage -Source $previousLauncher -Destination $launcherExe -ExpectedHash $rollbackHash -CurrentUserSid $currentSid -StageDir $tmpDir
+        } elseif (-not $hadPriorLauncher) {
+            $longLauncher = ConvertTo-WinLongPath -Path $launcherExe
+            if ([IO.File]::Exists($longLauncher) -and -not (Test-IsReparsePoint -Path $launcherExe) -and
+                (Get-WinFileDigest -Path $launcherExe) -ieq $digests.Launcher) {
+                Remove-Item -LiteralPath $launcherExe -Force
+            }
         }
         throw
     }

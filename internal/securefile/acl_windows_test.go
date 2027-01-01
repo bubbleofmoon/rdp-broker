@@ -222,6 +222,17 @@ func TestVerifySafeRootAncestorACL(t *testing.T) {
 
 func TestExecutablePathRejectsReplaceableTempAncestor(t *testing.T) {
 	root := t.TempDir()
+	bin := filepath.Join(root, "portable")
+	if err := os.Mkdir(bin, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	exe := filepath.Join(bin, "client.exe")
+	if err := os.WriteFile(exe, []byte("fixture"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := EnsureOwnerOnlyFile(exe); err != nil {
+		t.Fatal(err)
+	}
 	t.Setenv("TMP", root)
 	t.Setenv("TEMP", root)
 	user, err := windows.GetCurrentProcessToken().GetTokenUser()
@@ -237,17 +248,6 @@ func TestExecutablePathRejectsReplaceableTempAncestor(t *testing.T) {
 		mask        windows.ACCESS_MASK
 		inheritance uint32
 	}{{group, windows.DELETE | windows.FILE_APPEND_DATA, windows.SUB_CONTAINERS_AND_OBJECTS_INHERIT}})
-	bin := filepath.Join(root, "portable")
-	if err := os.Mkdir(bin, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	exe := filepath.Join(bin, "client.exe")
-	if err := os.WriteFile(exe, []byte("fixture"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if err := EnsureOwnerOnlyFile(exe); err != nil {
-		t.Fatal(err)
-	}
 	if _, err := ValidateExecutablePath(exe); !errors.Is(err, ErrInsecurePermissions) {
 		t.Fatalf("protected executable under replaceable ancestor: %v", err)
 	}

@@ -1,6 +1,7 @@
 package winclient
 
 import (
+	"context"
 	"errors"
 	"net/http"
 	"testing"
@@ -88,7 +89,13 @@ func TestVersionedServiceRefresh(t *testing.T) {
 			if tc.reviewedStopped {
 				from = ServiceState{Version: "v0.6.4"}
 			}
-			err := refreshService(t.Context(), from, tc.target, live, request)
+			installedVer := func(context.Context) (string, error) {
+				if tc.from != "" {
+					return tc.from, nil
+				}
+				return "v0.6.4", nil
+			}
+			err := refreshService(t.Context(), from, tc.target, live, installedVer, request)
 			if called != tc.wantCall || (err == nil) != tc.wantOK || (tc.decline && !errors.Is(err, winservice.ErrDeclined)) {
 				t.Fatalf("service update called=%t, error=%v", called, err)
 			}

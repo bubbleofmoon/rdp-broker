@@ -885,6 +885,9 @@ func ensureHandleOwnerOnlyDACL(h windows.Handle, path string) error {
 }
 
 func openOwnerOnlyAppendFileOS(path string) (*os.File, error) {
+	if _, err := ValidateExistingSafeDir(RawParentDir(path)); err != nil {
+		return nil, fmt.Errorf("unsafe parent dir for %q: %w", path, err)
+	}
 	winPath, err := ToWinLongPath(path)
 	if err != nil {
 		return nil, fmt.Errorf("resolve long path for %q: %w", path, err)
@@ -1014,6 +1017,9 @@ func rejectTargetSymlink(path string) error {
 
 func openRegularFileNoReparse(path string, desiredAccess uint32, op string) (windows.Handle, windows.ByHandleFileInformation, string, error) {
 	var zeroInfo windows.ByHandleFileInformation
+	if _, err := ValidateExistingSafeDir(RawParentDir(path)); err != nil {
+		return 0, zeroInfo, "", fmt.Errorf("refuse to %s %q in unsafe directory: %w", op, path, err)
+	}
 	winPath, err := ToWinLongPath(path)
 	if err != nil {
 		return 0, zeroInfo, "", fmt.Errorf("resolve long path for %q: %w", path, err)
@@ -1292,6 +1298,9 @@ func inspectOwnerOnlySecurityDescriptor(displayPath string, sd *windows.SECURITY
 }
 
 func validateSafeTargetFileOS(path string) error {
+	if _, err := ValidateExistingSafeDir(RawParentDir(path)); err != nil {
+		return fmt.Errorf("inspect target file %q in unsafe directory: %w", path, err)
+	}
 	_, exists, err := StatRegularFileNoFollow(path)
 	if err != nil {
 		return fmt.Errorf("inspect target file %q: %w", path, err)

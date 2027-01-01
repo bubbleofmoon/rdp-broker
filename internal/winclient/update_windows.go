@@ -117,7 +117,14 @@ func InspectService(ctx context.Context) (ServiceState, error) {
 // RefreshService leaves a stopped service stopped. A local repair passes
 // the version the operator reviewed. Recheck it before requesting approval.
 func RefreshService(ctx context.Context, from ServiceState, target string) error {
-	if err := refreshService(ctx, from, target, winservice.LiveState, winservice.Request); err != nil {
+	installedVer := func(ctx context.Context) (string, error) {
+		path, err := winservice.InstalledImage()
+		if err != nil {
+			return "", err
+		}
+		return updater.New(updater.Options{TargetPath: path, Role: updater.RoleBroker}).InstalledVersion(ctx)
+	}
+	if err := refreshService(ctx, from, target, winservice.LiveState, installedVer, winservice.Request); err != nil {
 		return err
 	}
 	// A stopped service has no live status. Verify the fixed copy on disk
@@ -129,7 +136,14 @@ func RefreshService(ctx context.Context, from ServiceState, target string) error
 	return updater.New(updater.Options{TargetPath: path, Role: updater.RoleBroker}).CheckInstalledVersion(ctx, target)
 }
 
-func refreshService(ctx context.Context, from ServiceState, target string, live func() (adminapi.RuntimeState, error), request func(string) error) error {
+func refreshService(
+	ctx context.Context,
+	from ServiceState,
+	target string,
+	live func() (adminapi.RuntimeState, error),
+	installedVersion func(context.Context) (string, error),
+	request func(string) error,
+) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -149,8 +163,25 @@ func refreshService(ctx context.Context, from ServiceState, target string, live 
 		if updater.StableUpgrade(target, running) {
 			return errors.New("the running Windows service is newer, reopen the latest app")
 		}
+		if version.IsDev(target) && !version.IsDev(running) {
+			return errors.New("refusing to replace a stable Windows service with a development build")
+		}
 		if running == "" || from.Version != "" && running != from.Version {
 			return errors.New("the Windows service version changed, check again")
+		}
+	} else {
+		installed, err := installedVersion(ctx)
+		if err != nil {
+			return err
+		}
+		if installed == "" || from.Version != "" && installed != from.Version {
+			return errors.New("the Windows service version changed, check again")
+		}
+		if updater.StableUpgrade(target, installed) {
+			return errors.New("the stopped Windows service is newer, reopen the latest app")
+		}
+		if version.IsDev(target) && !version.IsDev(installed) {
+			return errors.New("refusing to replace a stable Windows service with a development build")
 		}
 	}
 	if err := ctx.Err(); err != nil {

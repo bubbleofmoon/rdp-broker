@@ -405,7 +405,7 @@ func TestLinkFileResolutionPolicy(t *testing.T) {
 			OS: "windows",
 			Runner: &fakeRunner{
 				handler: func(string, []string) autostart.CommandResult {
-					return autostart.CommandResult{ExitCode: 1}
+					return autostart.CommandResult{ExitCode: 1, Output: []byte("ERROR: The system cannot find the file specified.")}
 				},
 			},
 			ExecPath: writeTestExecutable(t, filepath.Join(tmp, "rdp-broker-client.exe")),
@@ -443,7 +443,7 @@ func TestLinkFileResolutionPolicy(t *testing.T) {
 			OS: "windows",
 			Runner: &fakeRunner{
 				handler: func(string, []string) autostart.CommandResult {
-					return autostart.CommandResult{ExitCode: 1}
+					return autostart.CommandResult{ExitCode: 1, Output: []byte("ERROR: The system cannot find the file specified.")}
 				},
 			},
 			ExecPath: writeTestExecutable(t, filepath.Join(tmp, "rdp-broker-client.exe")),
@@ -814,7 +814,7 @@ func TestAdaptersLifecycle(t *testing.T) {
 							switch args[0] {
 							case "/Query":
 								if !taskCreated {
-									return autostart.CommandResult{ExitCode: 1, Err: errors.New("not found")}
+									return autostart.CommandResult{ExitCode: 1, Err: errors.New("not found"), Output: []byte("ERROR: The system cannot find the file specified.")}
 								}
 								return autostart.CommandResult{Output: []byte(capturedXML)}
 							case "/Create":
