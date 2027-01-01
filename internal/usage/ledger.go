@@ -53,13 +53,16 @@ func boundary(now time.Time, monthOffset, day int) time.Time {
 	return localStart(y, month, min(day, last), now.Location())
 }
 
-func (r *record) advance(now time.Time) {
+func (r *record) advance(now, floor time.Time) {
 	if r.Day == 0 {
 		return
 	}
 	last := boundary(now, 0, r.Day)
 	if last.After(now) {
 		last = boundary(now, -1, r.Day)
+	}
+	if floor.After(last) {
+		last = floor
 	}
 	if last.After(r.Changed) && last.After(r.Since) {
 		r.Since = last.UTC()
@@ -76,33 +79,50 @@ func (r record) next(now time.Time) time.Time {
 			now = anchor.In(now.Location())
 		}
 	}
-	if candidate := boundary(now, 0, r.Day); candidate.After(now) {
-		return candidate
+	for offset := range 3 {
+		if candidate := boundary(now, offset, r.Day); candidate.After(now) {
+			return candidate
+		}
 	}
-	return boundary(now, 1, r.Day)
+	return boundary(now, 3, r.Day)
 }
 
-// Bucket uncommitted writes by server-local date. A draining predecessor
-// can learn about a new reset day on its next checkpoint, after midnight.
-// Keep one full month plus a folded older bucket during storage outages.
+// Bucket uncommitted writes by whole UTC second so timezone changes inside a
+// pending batch never merge pre- and post-boundary bytes. Keep a generous
+// cap during storage outages and fold oldest same-day buckets first.
+const maxPendingDeltas = 2048
+
 type delta struct {
-	at, until time.Time
-	bytes     Bytes
+	at    time.Time
+	bytes Bytes
 }
 type deltas []delta
 
 func (p *deltas) add(now time.Time, b Bytes) {
 	list := *p
-	if n := len(list); n > 0 && now.Location() == list[n-1].at.Location() && now.Before(list[n-1].until) {
+	utc := now.UTC()
+	if n := len(list); n > 0 && utc.Unix() == list[n-1].at.Unix() {
 		list[n-1].bytes.merge(b)
 		return
 	}
-	if len(list) >= 34 {
-		list[1].bytes.merge(list[0].bytes)
-		list = list[1:]
+	if len(list) >= maxPendingDeltas {
+		merged := false
+		for i := range len(list) - 1 {
+			y1, m1, d1 := list[i].at.Date()
+			y2, m2, d2 := list[i+1].at.Date()
+			if y1 == y2 && m1 == m2 && d1 == d2 {
+				list[i+1].bytes.merge(list[i].bytes)
+				list = append(list[:i], list[i+1:]...)
+				merged = true
+				break
+			}
+		}
+		if !merged {
+			list[1].bytes.merge(list[0].bytes)
+			list = list[1:]
+		}
 	}
-	y, month, d := now.Date()
-	*p = append(list, delta{now, localStart(y, month, d+1, now.Location()), b})
+	*p = append(list, delta{at: utc, bytes: b})
 }
 func (p deltas) include(r *record) {
 	for _, block := range p {
@@ -115,6 +135,9 @@ func (p deltas) include(r *record) {
 type ledger struct {
 	path              string
 	base              record
+	highDay           int
+	highChanged       time.Time
+	highSince         time.Time
 	pending, flushing deltas
 	failed            bool
 
@@ -122,6 +145,23 @@ type ledger struct {
 	startOnce, closeOnce sync.Once
 	stop, done           chan struct{}
 	closeErr             error
+}
+
+func (l *ledger) floorFor(r record) time.Time {
+	if r.Day != 0 && r.Day == l.highDay && r.Changed.Equal(l.highChanged) {
+		return l.highSince
+	}
+	return time.Time{}
+}
+
+func (l *ledger) observeReset(now time.Time) {
+	tmp := l.base
+	tmp.advance(now, l.floorFor(tmp))
+	if tmp.Since.After(l.base.Since) && (l.highDay != tmp.Day || !l.highChanged.Equal(tmp.Changed) || tmp.Since.After(l.highSince)) {
+		l.highDay = tmp.Day
+		l.highChanged = tmp.Changed
+		l.highSince = tmp.Since
+	}
 }
 
 // Start is called only by a successfully bound server. A failed read or
@@ -214,7 +254,7 @@ func (m *Meter) checkpoint(day *int) (err error) {
 		next = l.base
 	}
 	now := m.nowLocked()
-	next.advance(now)
+	next.advance(now, l.floorFor(next))
 	l.flushing, l.pending = l.pending, nil
 	l.flushing.include(&next)
 	if day != nil && *day != next.Day {

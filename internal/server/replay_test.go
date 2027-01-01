@@ -1804,7 +1804,7 @@ func TestLoadReplayLinesRejectsMalformedNewlineTerminatedLastLine(t *testing.T) 
 		t.Fatal("loadReplayLines(bad\\n\\r) = nil, want error for newline-terminated malformed line before \\r")
 	}
 	rg2 := &replayGuard{seen: make(map[[12]byte]int64)}
-	if err := rg2.loadReplayLines([]byte(validLine+"partial"), now.Unix()-60); err != nil {
+	if err := rg2.loadReplayLines([]byte(validLine+"01020304"), now.Unix()-60); err != nil {
 		t.Fatalf("loadReplayLines(unterminated torn tail) = %v, want nil", err)
 	}
 	if len(rg2.seen) != 1 {

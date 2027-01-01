@@ -183,6 +183,14 @@ func hasControlOrSpace(s string) bool {
 }
 
 func validatePort(portStr string) error {
+	if len(portStr) == 0 {
+		return fmt.Errorf("invalid port %q", portStr)
+	}
+	for i := 0; i < len(portStr); i++ {
+		if portStr[i] < '0' || portStr[i] > '9' {
+			return fmt.Errorf("invalid port %q", portStr)
+		}
+	}
 	port, err := strconv.Atoi(portStr)
 	if err != nil || port < 1 || port > 65535 {
 		return fmt.Errorf("invalid port %q", portStr)
@@ -200,6 +208,12 @@ func validateHostPort(addr string) error {
 	}
 	if hasControlOrSpace(host) {
 		return errors.New("invalid whitespace or control character in host")
+	}
+	if strings.ContainsAny(host, "@#/?%\\[]") {
+		return errors.New("invalid delimiter character in host")
+	}
+	if strings.Contains(host, ":") && net.ParseIP(host) == nil {
+		return errors.New("invalid colon in non-IP host")
 	}
 	return validatePort(portStr)
 }
@@ -224,7 +238,10 @@ func ResolvePublicServerAddr(publicHostPort, listenAddr string) (string, error) 
 	if _, listenPort, err := net.SplitHostPort(strings.TrimSpace(listenAddr)); err == nil && validatePort(listenPort) == nil {
 		port = listenPort
 	}
-	host := strings.Trim(raw, "[]")
+	host := raw
+	if strings.HasPrefix(host, "[") && strings.HasSuffix(host, "]") {
+		host = host[1 : len(host)-1]
+	}
 	candidate := net.JoinHostPort(host, port)
 	if err := validateHostPort(candidate); err != nil {
 		return "", fmt.Errorf("invalid public server address %q: %w", publicHostPort, err)

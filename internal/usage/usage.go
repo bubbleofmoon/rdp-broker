@@ -85,9 +85,12 @@ func (m *Meter) nowLocked() time.Time {
 		m.lastSeen = m.ledger.base.Since
 	}
 	if now.Before(m.lastSeen) {
-		return m.lastSeen.In(now.Location())
+		clamped := m.lastSeen.In(now.Location())
+		m.ledger.observeReset(clamped)
+		return clamped
 	}
 	m.lastSeen = now.UTC()
+	m.ledger.observeReset(now)
 	return now
 }
 
@@ -192,7 +195,7 @@ func (m *Meter) Snapshot() Snapshot {
 	m.mu.Lock()
 	now := m.nowLocked()
 	rec := m.ledger.base
-	rec.advance(now)
+	rec.advance(now, m.ledger.floorFor(rec))
 	m.ledger.flushing.include(&rec)
 	m.ledger.pending.include(&rec)
 	snap := Snapshot{

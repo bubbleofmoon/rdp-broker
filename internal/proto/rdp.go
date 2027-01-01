@@ -116,12 +116,19 @@ func IsX224ConnConfirm(pdu []byte) bool {
 // Connection Confirm selects plaintext PROTOCOL_RDP (0x0) rather than TLS.
 var ErrDecoyProtocolRDP = errors.New("unsupported non-TLS selectedProtocol 0x0 (PROTOCOL_RDP)")
 
+// ErrDecoyNegFailure is returned by ParseX224ConnConfirm when an X.224
+// Connection Confirm carries an RDP_NEG_FAILURE structure (type 0x03).
+var ErrDecoyNegFailure = errors.New("decoy returned RDP_NEG_FAILURE")
+
 // ParseX224ConnConfirm structurally validates an MS-RDPBCGR §2.2.1.2 X.224
 // Connection Confirm PDU and verifies selectedProtocol carries TLS (0x01, 0x02,
 // or 0x08).
 func ParseX224ConnConfirm(pdu []byte) (uint32, error) {
-	if err := validateTPKTX224Header(pdu, 19, 0xd0); err != nil {
+	if err := validateTPKTX224Header(pdu, 11, 0xd0); err != nil {
 		return 0, err
+	}
+	if len(pdu) == 11 {
+		return 0, ErrDecoyProtocolRDP
 	}
 	if len(pdu) != 19 {
 		return 0, fmt.Errorf("unexpected X.224 CC length %d", len(pdu))
@@ -129,7 +136,7 @@ func ParseX224ConnConfirm(pdu []byte) (uint32, error) {
 	negType := pdu[11]
 	if negType == 0x03 {
 		code := binary.LittleEndian.Uint32(pdu[15:19])
-		return 0, fmt.Errorf("RDP_NEG_FAILURE code 0x%x", code)
+		return 0, fmt.Errorf("%w code 0x%x", ErrDecoyNegFailure, code)
 	}
 	if negType != 0x02 {
 		return 0, fmt.Errorf("unexpected RDP_NEG_RSP type 0x%02x", negType)

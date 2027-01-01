@@ -506,13 +506,50 @@ func (rg *replayGuard) loadReplayLines(raw []byte, cutoff int64) error {
 			return fmt.Errorf("line %d: replay entry exceeds max length", lineNum)
 		}
 		// Tolerate only a genuinely unterminated final record (torn write).
-		if line := bytes.TrimRight(rem, "\r"); len(line) != 0 {
-			if nonce, seenAt, err := parseReplayLine(line); err == nil && seenAt >= cutoff {
-				rg.seen[nonce] = seenAt
-			}
+		line := bytes.TrimSuffix(rem, []byte("\r"))
+		if !isTornReplayPrefix(line) {
+			return fmt.Errorf("line %d: malformed trailing replay entry", lineNum)
+		}
+		if nonce, seenAt, err := parseReplayLine(line); err == nil && seenAt >= cutoff {
+			rg.seen[nonce] = seenAt
 		}
 	}
 	return nil
+}
+
+func isTornReplayPrefix(line []byte) bool {
+	if len(line) == 0 {
+		return false
+	}
+	const nonceHexLen = 24
+	noncePart, tsPart, hasSpace := bytes.Cut(line, []byte(" "))
+	if !hasSpace {
+		if len(noncePart) == 0 || len(noncePart) > nonceHexLen {
+			return false
+		}
+		return isASCIIHex(noncePart)
+	}
+	if len(noncePart) != nonceHexLen || !isASCIIHex(noncePart) {
+		return false
+	}
+	for _, b := range tsPart {
+		if b < '0' || b > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+func isASCIIHex(b []byte) bool {
+	for _, c := range b {
+		isDigit := c >= '0' && c <= '9'
+		isLower := c >= 'a' && c <= 'f'
+		isUpper := c >= 'A' && c <= 'F'
+		if !isDigit && !isLower && !isUpper {
+			return false
+		}
+	}
+	return true
 }
 
 func parseReplayLine(line []byte) ([12]byte, int64, error) {

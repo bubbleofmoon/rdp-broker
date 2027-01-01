@@ -82,5 +82,9 @@ func ReadDatagram(r io.Reader, buf []byte) (int, error) {
 	if size > MaxDatagram || size > len(buf) {
 		return 0, ErrDatagram
 	}
-	return io.ReadFull(r, buf[:size])
+	n, err := io.ReadFull(r, buf[:size])
+	if size > 0 && errors.Is(err, io.EOF) {
+		return n, io.ErrUnexpectedEOF
+	}
+	return n, err
 }

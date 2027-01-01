@@ -365,6 +365,7 @@ func (g *controlGate) accept(raw net.Conn) (*tls.Conn, bool) {
 
 	ccPDU := proto.X224ConnConfirm
 	nonTLSConfirm := false
+	negFailure := false
 	if backend != nil {
 		var err error
 		ccPDU, err = exchangeDecoyX224(backend, initial)
@@ -376,9 +377,16 @@ func (g *controlGate) accept(raw net.Conn) (*tls.Conn, bool) {
 		if _, err := proto.ParseX224ConnConfirm(ccPDU); errors.Is(err, proto.ErrDecoyProtocolRDP) {
 			nonTLSConfirm = true
 			g.slog.Warn("[server] WARNING: decoy returned non-TLS X.224 CC selectedProtocol=0x0 (PROTOCOL_RDP); check decoy TLS configuration (e.g. `usermod -a -G ssl-cert xrdp`)", "remote", remote)
+		} else if errors.Is(err, proto.ErrDecoyNegFailure) {
+			negFailure = true
+			g.slog.Warn("[probe] decoy returned RDP_NEG_FAILURE, closing", "remote", remote, "err", err.Error())
 		}
 	}
 	if _, err := raw.Write(ccPDU); err != nil {
+		g.untrackConn(raw)
+		return nil, false
+	}
+	if negFailure {
 		g.untrackConn(raw)
 		return nil, false
 	}

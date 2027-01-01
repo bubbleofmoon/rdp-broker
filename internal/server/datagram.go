@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"net"
+	"sync"
 	"time"
 
 	"github.com/bubbleofmoon/rdp-broker/internal/proto"
@@ -56,8 +57,16 @@ func relayDatagrams(ctx context.Context, stream, dst net.Conn, idle time.Duratio
 	}
 	stop := context.AfterFunc(ctx, abort)
 	defer stop()
+	var deadlineMu sync.Mutex
+	var maxDeadline time.Time
 	touch := func() {
+		deadlineMu.Lock()
+		defer deadlineMu.Unlock()
 		until := time.Now().Add(idle)
+		if !until.After(maxDeadline) {
+			return
+		}
+		maxDeadline = until
 		_ = stream.SetReadDeadline(until)
 		_ = dst.SetReadDeadline(until)
 	}
