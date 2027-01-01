@@ -28,6 +28,7 @@ case "$source_url" in
     *) exit 66 ;;
 esac
 case "$scenario" in
+    deadline) printf first > "$out"; touch "$state/elapsed"; exit 28 ;;
     empty) exit 28 ;;
     notfound) printf 404; exit 22 ;;
     cert) exit 60 ;;
@@ -57,9 +58,13 @@ printf 206
 EOF
 printf '%s\n' '#!/bin/sh' 'exit 0' > "$fixture/bin/sleep"
 printf '%s\n' '#!/bin/sh' 'touch "$state/extract"' 'exit 77' > "$fixture/bin/tar"
+cat > "$fixture/bin/date" <<'EOF'
+#!/bin/sh
+if [ -f "$state/elapsed" ]; then echo 5501; else echo 1000; fi
+EOF
 chmod 0700 "$fixture/bin/"*
 git_dir="$(git rev-parse --absolute-git-dir)"
-for scenario in resume corrupt cert notfound throttled repeated empty stalled; do
+for scenario in resume corrupt cert notfound throttled repeated empty stalled deadline; do
     state="$fixture/$scenario"
     mkdir "$state"
     status=0
@@ -69,7 +74,9 @@ for scenario in resume corrupt cert notfound throttled repeated empty stalled; d
     extracted=no
     if [ -f "$state/extract" ]; then extracted=yes; fi
     case "$scenario:$status:$attempts:$extracted" in
-        resume:77:3:yes|corrupt:1:2:no|stalled:92:6:no|empty:28:5:no|repeated:77:11:yes|cert:60:1:no|notfound:22:1:no|throttled:77:2:yes) ;;
+        resume:77:3:yes|repeated:77:11:yes|throttled:77:2:yes) ;;
+        corrupt:1:2:no|stalled:92:6:no|empty:28:5:no|cert:60:1:no|notfound:22:1:no) ;;
+        deadline:28:1:no|deadline:1:1:no) ;;
         *)
             cat "$state/log" >&2
             echo "SDK $scenario status=$status requests=$attempts extracted=$extracted" >&2
