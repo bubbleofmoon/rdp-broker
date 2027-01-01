@@ -46,26 +46,79 @@ func (o RelayOptions) Relay(a, b net.Conn) {
 		if refreshInterval < time.Millisecond {
 			refreshInterval = time.Millisecond
 		}
+		checkMargin := min(o.IdleTimeout/4, time.Second)
+		if checkMargin <= 0 {
+			checkMargin = time.Nanosecond
+		}
 		intervalNs := refreshInterval.Nanoseconds()
 		var lastBump atomic.Int64
+		var lastActivity atomic.Int64
 		var dlMu sync.Mutex
 		var lastDeadline time.Time
+		var stopped bool
+		var timer *time.Timer
 
-		applyDeadline := func() {
+		scheduleCheckLocked := func(dl time.Time) {
+			if stopped {
+				return
+			}
+			delay := time.Until(dl) - checkMargin
+			if delay <= 0 {
+				delay = time.Nanosecond
+			}
+			if timer != nil {
+				timer.Reset(delay)
+			}
+		}
+
+		applyDeadline := func(base time.Time) {
 			dlMu.Lock()
-			dl := time.Now().Add(o.IdleTimeout)
-			if dl.After(lastDeadline) {
-				lastDeadline = dl
-				_ = a.SetDeadline(dl)
-				_ = b.SetDeadline(dl)
+			if !stopped {
+				dl := base.Add(o.IdleTimeout)
+				if dl.After(lastDeadline) {
+					lastDeadline = dl
+					_ = a.SetDeadline(dl)
+					_ = b.SetDeadline(dl)
+					scheduleCheckLocked(dl)
+				}
 			}
 			dlMu.Unlock()
 		}
-		lastBump.Store(time.Now().UnixNano())
-		applyDeadline()
+
+		now := time.Now()
+		lastBump.Store(now.UnixNano())
+		lastActivity.Store(now.UnixNano())
+		timer = time.AfterFunc(max(o.IdleTimeout-checkMargin, time.Nanosecond), func() {
+			dlMu.Lock()
+			defer dlMu.Unlock()
+			if stopped {
+				return
+			}
+			target := time.Unix(0, lastActivity.Load()).Add(o.IdleTimeout)
+			if target.After(lastDeadline) {
+				lastDeadline = target
+				_ = a.SetDeadline(target)
+				_ = b.SetDeadline(target)
+				scheduleCheckLocked(target)
+			}
+		})
+		defer func() {
+			dlMu.Lock()
+			stopped = true
+			timer.Stop()
+			dlMu.Unlock()
+		}()
+		applyDeadline(now)
 
 		bump = func() {
-			nowNs := time.Now().UnixNano()
+			now := time.Now()
+			nowNs := now.UnixNano()
+			for {
+				cur := lastActivity.Load()
+				if nowNs <= cur || lastActivity.CompareAndSwap(cur, nowNs) {
+					break
+				}
+			}
 			prev := lastBump.Load()
 			if nowNs-prev < intervalNs {
 				return
@@ -73,7 +126,7 @@ func (o RelayOptions) Relay(a, b net.Conn) {
 			if !lastBump.CompareAndSwap(prev, nowNs) {
 				return
 			}
-			applyDeadline()
+			applyDeadline(now)
 		}
 	}
 

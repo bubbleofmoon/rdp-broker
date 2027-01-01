@@ -926,7 +926,7 @@ func (c *Client) syncLogs(ctx context.Context, store *obs.LogStore) error {
 	}
 
 	c.mu.Lock()
-	if c.cursorGen == startGen {
+	if c.cursorGen == startGen && sinceSeq > c.lastSeq {
 		c.lastSeq = sinceSeq
 	}
 	c.disconnected = false

@@ -209,11 +209,12 @@ type dialResult struct {
 
 type dialAttempt struct {
 	dialResult
-	origin   dialOrigin
-	slotIdx  int
-	cancel   context.CancelFunc
-	tcpReady bool // guarded by Tunnel.mu
-	restart  bool // a route change superseded the outstanding TCP dial
+	origin      dialOrigin
+	slotIdx     int
+	cancel      context.CancelFunc
+	tcpReady    bool // guarded by Tunnel.mu
+	restart     bool // a route change superseded the outstanding TCP dial
+	sharedRetry *dialResult
 }
 
 // Tunnel coalesces cold starts, owns a bounded pool of TCP sessions, and
@@ -339,7 +340,6 @@ func (t *Tunnel) openStream(ctx context.Context, kind byte, rawAddr []byte, timi
 	var avoid *poolSlot
 	for attempt := 0; ; attempt++ {
 		timing.enter(SetupPool)
-		timing.SessionID = 0
 		slot, err := t.acquireSession(opCtx, ctx, attempt == 0 || avoid != nil, avoid, kind)
 		if err != nil {
 			return nil, fmt.Errorf("%w: %w", ErrTunnelUnavailable, err)
@@ -599,6 +599,10 @@ func (t *Tunnel) runDialAttempt(attempt *dialAttempt, attemptCtx context.Context
 			t.recovery.reset()
 			t.startDialLocked(0, dialOriginRetry)
 		}
+		if attempt.sharedRetry != nil {
+			close(attempt.sharedRetry.done)
+			attempt.sharedRetry = nil
+		}
 		t.notifyPoolLocked(nil, false)
 		t.mu.Unlock()
 		if s != nil {
@@ -632,6 +636,12 @@ func (t *Tunnel) runDialAttempt(attempt *dialAttempt, attemptCtx context.Context
 			t.lastErrorCat = errCat
 			t.lastErrorAt = time.Now()
 			t.scheduleRecoveryLocked(errCat, err)
+		}
+		if attempt.sharedRetry != nil {
+			attempt.sharedRetry.err = err
+			attempt.sharedRetry.ctxCanceled = attempt.ctxCanceled
+			close(attempt.sharedRetry.done)
+			attempt.sharedRetry = nil
 		}
 		if current {
 			t.notifyPoolLocked(err, attempt.ctxCanceled)
@@ -669,6 +679,10 @@ func (t *Tunnel) runDialAttempt(attempt *dialAttempt, attemptCtx context.Context
 	t.lastError = ""
 	t.lastErrorCat = ""
 	t.lastErrorAt = time.Time{}
+	if attempt.sharedRetry != nil {
+		close(attempt.sharedRetry.done)
+		attempt.sharedRetry = nil
+	}
 	t.notifyPoolLocked(nil, false)
 	t.mu.Unlock()
 	if t.opts.OnSession != nil {

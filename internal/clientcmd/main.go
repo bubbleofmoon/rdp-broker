@@ -113,7 +113,15 @@ func parseClientCLI(args []string, errOut io.Writer) (clientCLIOptions, error) {
 	return parseClientInput(args, errOut, "")
 }
 
-func parseClientInput(args []string, errOut io.Writer, importedLink string) (clientCLIOptions, error) {
+type redactedError struct {
+	msg string
+	err error
+}
+
+func (e redactedError) Error() string { return e.msg }
+func (e redactedError) Unwrap() error { return e.err }
+
+func parseClientInput(args []string, errOut io.Writer, importedLink string) (opts clientCLIOptions, err error) {
 	fs := flag.NewFlagSet("rdp-broker-client", flag.ContinueOnError)
 	var flagOut bytes.Buffer
 	fs.SetOutput(&flagOut)
@@ -156,6 +164,17 @@ func parseClientInput(args []string, errOut io.Writer, importedLink string) (cli
 	if err := fs.Parse(args); err != nil {
 		return clientCLIOptions{}, cli.SanitizeFlagSetOutput(err, flagOut.String(), errOut, *pskStr, *adminToken, *linkStr)
 	}
+	defer func() {
+		if err != nil && !errors.Is(err, flag.ErrHelp) {
+			var r obs.Redactor
+			r.RegisterSecretString(*pskStr)
+			r.RegisterSecretString(*adminToken)
+			r.RegisterLink(*linkStr, nil)
+			if clean := r.SanitizeError(err); clean != err.Error() {
+				err = redactedError{msg: clean, err: err}
+			}
+		}
+	}()
 	if fs.NArg() != 0 {
 		return clientCLIOptions{}, errors.New("unexpected positional argument (see -help)")
 	}
@@ -238,7 +257,7 @@ func parseClientInput(args []string, errOut io.Writer, importedLink string) (cli
 			"-doctor",
 			"doctor", "doctor-target", "link", "link-file", "psk", "psk-file",
 			"server", "pin", "sni", "insecure", "socks", "socks-allow-non-loopback",
-			"pool", "diag-out", "log-level", "tui",
+			"pool", "log-level", "tui",
 		); err != nil {
 			return clientCLIOptions{}, err
 		}
@@ -250,7 +269,7 @@ func parseClientInput(args []string, errOut io.Writer, importedLink string) (cli
 			"speedtest", "speedtest-bytes", "speedtest-dl-url", "speedtest-ul-url",
 			"speedtest-latency-url", "speedtest-no-upload", "speedtest-multi-upload",
 			"link", "link-file", "psk", "psk-file", "server", "pin", "sni", "insecure",
-			"socks", "socks-allow-non-loopback", "pool", "diag-out", "log-level", "tui",
+			"socks", "socks-allow-non-loopback", "pool", "log-level", "tui",
 		); err != nil {
 			return clientCLIOptions{}, err
 		}

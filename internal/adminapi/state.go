@@ -147,8 +147,14 @@ func looksLikeRuntimeStateData(raw []byte) bool {
 	}
 	if json.Valid(trimmed) {
 		var st RuntimeState
-		return json.Unmarshal(trimmed, &st) == nil && st.PID > 0 &&
-			strings.TrimSpace(st.AdminAddr) != "" && strings.TrimSpace(st.Token) != ""
+		if json.Unmarshal(trimmed, &st) != nil || st.PID <= 0 || strings.TrimSpace(st.AdminAddr) == "" {
+			return false
+		}
+		hasToken := strings.TrimSpace(st.Token) != ""
+		hasMTLS := strings.EqualFold(strings.TrimSpace(st.AdminScheme), "https") &&
+			strings.TrimSpace(st.CertPin) != "" &&
+			strings.TrimSpace(st.ClientIdentity) != ""
+		return hasToken || hasMTLS
 	}
 	if end, err := dec.Token(); err == nil && end == json.Delim('}') {
 		return false // A complete object followed by unrelated data is not a torn write.

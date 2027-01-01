@@ -597,6 +597,24 @@ func (r *Redactor) PrivacyText(s string) string {
 		if _, err := netip.ParseAddr(m); err == nil {
 			return "<redacted-host>"
 		}
+		left := 0
+		for left < len(m) && m[left] == ':' {
+			left++
+		}
+		right := len(m)
+		for right > left && (m[right-1] == ':' || m[right-1] == '.') {
+			right--
+		}
+		for l := 0; l <= left; l++ {
+			for rEnd := len(m); rEnd >= right; rEnd-- {
+				if rEnd <= l {
+					continue
+				}
+				if _, err := netip.ParseAddr(m[l:rEnd]); err == nil {
+					return m[:l] + "<redacted-host>" + m[rEnd:]
+				}
+			}
+		}
 		return m
 	})
 	out = domainPortPattern.ReplaceAllStringFunc(out, func(m string) string {

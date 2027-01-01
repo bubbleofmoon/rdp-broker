@@ -27,6 +27,7 @@ type dialRecovery struct {
 	count      int
 	next       time.Time
 	wake       chan struct{}
+	retryWait  *dialResult
 	hadSession bool
 }
 
@@ -34,6 +35,10 @@ func (r *dialRecovery) stopTimer() {
 	if r.wake != nil {
 		close(r.wake)
 		r.wake = nil
+	}
+	if r.retryWait != nil {
+		close(r.retryWait.done)
+		r.retryWait = nil
 	}
 	r.next = time.Time{}
 }
@@ -43,9 +48,9 @@ func (r *dialRecovery) reset() {
 	*r = dialRecovery{}
 }
 
-func (r *dialRecovery) tcpWait() <-chan struct{} {
-	if r.kind == proto.ErrCatTCPDial {
-		return r.wake
+func (r *dialRecovery) tcpWait() *dialResult {
+	if r.kind == proto.ErrCatTCPDial && r.wake != nil {
+		return r.retryWait
 	}
 	return nil
 }
@@ -99,6 +104,7 @@ func (t *Tunnel) scheduleRecoveryLocked(kind proto.ErrorCategory, err error) {
 	r.count = min(5, r.count+1)
 	r.next = time.Now().Add(delay)
 	r.wake = make(chan struct{})
+	r.retryWait = &dialResult{done: make(chan struct{})}
 	t.wg.Add(1)
 	go t.waitForRetry(r.wake, r.next)
 }
@@ -133,10 +139,15 @@ func (t *Tunnel) waitForRetry(wake <-chan struct{}, next time.Time) {
 		t.mu.Unlock()
 		return
 	}
+	shared := t.recovery.retryWait
+	t.recovery.retryWait = nil
 	t.recovery.stopTimer()
 	stale := t.evictClosedLocked()
 	if !t.hasHealthySlotLocked() && !t.hasDialLocked() {
-		t.startDialLocked(0, dialOriginRetry)
+		attempt := t.startDialLocked(0, dialOriginRetry)
+		attempt.sharedRetry = shared
+	} else if shared != nil {
+		close(shared.done)
 	}
 	t.mu.Unlock()
 	t.retireSessions(stale)

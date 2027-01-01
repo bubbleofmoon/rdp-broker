@@ -209,13 +209,16 @@ func (t *Tunnel) acquireSession(ctx, caller context.Context, allowScale bool, av
 					t.retireSessions(stale)
 					return nil, failed
 				}
-				if wake := t.recovery.tcpWait(); wake != nil {
+				if wait := t.recovery.tcpWait(); wait != nil {
 					t.mu.Unlock()
 					t.retireSessions(stale)
 					select {
 					case <-ctx.Done():
 						return nil, t.waitContextError(ctx, caller)
-					case <-wake:
+					case <-wait.done:
+						if wait.err != nil {
+							return nil, wait.err
+						}
 						continue
 					}
 				}

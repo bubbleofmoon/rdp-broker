@@ -281,7 +281,11 @@ func (c *Client) DialContext(ctx context.Context, network, address string) (net.
 	start := time.Now()
 	stream, setup, err := c.tunnel.OpenMeasuredStream(ctx, rawAddr)
 	if err != nil {
-		c.recordCompletedStream(address, start, "error", err.Error(), setup)
+		outcome := "error"
+		if errors.Is(err, proto.ErrTargetUnreachable) {
+			outcome = "unreachable"
+		}
+		c.recordCompletedStream(address, start, outcome, err.Error(), setup)
 		return nil, err
 	}
 	st := c.trackStream(address, setup)
