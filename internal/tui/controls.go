@@ -161,6 +161,30 @@ func (c caret) show(s, marker string) string {
 	return a + marker + b
 }
 
+func (c caret) filterWindow(raw, safe string, width int) string {
+	prefix, suffix := c.split(raw)
+	var pos int
+	switch {
+	case suffix == "":
+		pos = len(safe)
+	case strings.HasPrefix(safe, prefix):
+		pos = len(prefix)
+	case strings.HasSuffix(safe, suffix):
+		pos = len(safe) - len(suffix)
+	default:
+		safe = strings.Repeat("*", utf8.RuneCountInString(raw))
+		pos = utf8.RuneCountInString(prefix)
+	}
+	before, after := safe[:pos], safe[pos:]
+	room := width - 1
+	left := max(room/2, room-lipgloss.Width(after))
+	if skip := lipgloss.Width(before) - left; skip > 0 {
+		prefix := lipgloss.NewStyle().MaxWidth(skip + 1).Render(before)
+		before = strings.TrimPrefix(before, prefix)
+	}
+	return fitText(before+"_"+after, width)
+}
+
 func (c *caret) edit(s *string, k tea.KeyMsg) {
 	before, after := c.split(*s)
 	switch k.Type {

@@ -25,15 +25,21 @@ jobs:
         run: sh scripts/test_release_verification.sh
       - name: Test unified installer and command
         run: sh scripts/test_unified.sh
-      - name: Test both peer directions against the previous release
+      - name: Test both peer directions against v0.7.4 and v0.7.5
         run: |
           old="$RUNNER_TEMP/prior-cli"
-          curl -q --proto '=https' --proto-redir '=https' --retry 3 --max-time 180 --max-filesize 33554432 -fsSL \
-            https://github.com/bubbleofmoon/rdp-broker/releases/download/v0.7.4/rdp-broker-linux-amd64 -o "$old"
-          echo "52c8c570bc9cd16ea0142ea8ec53e584195d4803069f921a1aa50bf7ae0d6a59  $old" | sha256sum -c -
-          chmod 0700 "$old"
           go build -trimpath -o "$RUNNER_TEMP/new-cli" ./cmd/rdp-broker
-          python3 -I scripts/test_application_udp.py "$old" "$RUNNER_TEMP/new-cli" --previous-has-udp
+          while read -r version digest; do
+            echo "Checking $version"
+            curl -q --proto '=https' --proto-redir '=https' --retry 3 --max-time 180 --max-filesize 33554432 -fsSL \
+              "https://github.com/bubbleofmoon/rdp-broker/releases/download/$version/rdp-broker-linux-amd64" -o "$old"
+            echo "$digest  $old" | sha256sum -c -
+            chmod 0700 "$old"
+            python3 -I scripts/test_application_udp.py "$old" "$RUNNER_TEMP/new-cli" --previous-has-udp </dev/null
+          done <<'PEERS'
+          v0.7.4 52c8c570bc9cd16ea0142ea8ec53e584195d4803069f921a1aa50bf7ae0d6a59
+          v0.7.5 8ec99c0be980f2972e5ec122042d3a6e360194fcddbba27e4ab98261953ac63a
+          PEERS
       - name: Check the dashboard with a client that predates instance reports
         run: |
           old="$RUNNER_TEMP/legacy-cli"
@@ -88,6 +94,11 @@ jobs:
           go run ./scripts/check_installers.go -self-test -install-dir contrib/install -release-workflow .github/workflows/release.yml
       - name: Test with race detector
         run: go test -race -count=1 ./...
+      - name: Repeat dashboard and stream history tests under different schedules
+        run: |
+          go test -race -cpu=1,4 -count=3 -timeout=120s \
+            -run '^Test(Dashboard.*|ClientDiagnosticBundleRealSOCKS5StreamAndRecentStreams)$' \
+            ./internal/tui ./internal/client
       - name: Short wire-parser fuzz bursts
         run: |
           for pkg in $(grep -rl '^func Fuzz' internal/ | xargs -r -n1 dirname | sort -u); do

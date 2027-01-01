@@ -210,16 +210,20 @@ On startup, `rdp-broker server` logs its leaf **cert pin** as `cert_pin=sha256:<
 
 Press any arrow key or click **Actions** to open a vertical menu. Type a keyword, select with ↑ or ↓ and use → or **Enter** to open. Use ← or **Esc** to return. The shortcuts alongside each action work directly when the menu is closed.
 
+Press **i** or click **details** on either dashboard to inspect the connection. Press **?** for the full list of shortcuts. In either view, use **Tab** or **PgDn** for the next page, **Shift+Tab** or **PgUp** for the previous one, or scroll over the text. **Esc** returns to the dashboard with your log filter and pause state intact.
+
 Click a field or use ↑, ↓ or **Tab** to move between fields. Use ← and → to edit text or change a setting. Confirmations start on the safe choice. Select the other button before pressing **Enter**, click it, or press **y**. Pasting cannot confirm an action. On first import, **Enter** at the review screen connects once without saving.
 
 In terminals with mouse reporting, scroll up over logs to pause and scroll back down to follow the newest entries. A manual pause with **p** stays paused until you press **p** again. While paused, ↑ and ↓ scroll the log. Use ← or → for Actions.
 
 ### Client Interactive TUI Hotkeys (`-tui=auto|on` / `-attach`)
 
-When attached to an interactive terminal (or forced with `-tui=on`, or attached to a running daemon with `-attach`), `rdp-broker client` renders a pure-Go dashboard with a 4-state connection banner (`CONNECTED (TCP)`, `CONNECTING`, `ERROR / BLOCKED`, `DISCONNECTED`), live TCP RTT & throughput sparklines, active & recent SOCKS5 streams, and live logs. In `-attach` mode, if the daemon restarts or stops, the banner switches to `DAEMON DISCONNECTED (retrying...)` and automatically reattaches when the daemon returns.
+The client dashboard shows connection status, upload and download totals, combined transfer rate, pool use, errors and logs. If an attached daemon goes away, the dashboard labels the last snapshot and tries to reattach. The TCP time in **Details** comes from connection setup. It can stay unchanged for the life of a session.
 
 | Key | Action |
 |---|---|
+| `i` | Show the server and local addresses, certificate pins, TCP handshake estimate, throughput history and active and recent streams. |
+| `c` | Open saved servers when available in the unified client. |
 | `r` | Force a clean tunnel reconnect |
 | `l` | Toggle log level (`info` → `debug`) |
 | `d` | Run the isolated 5-stage **preflight check** and open the results drawer (`Esc` closes drawer) |
@@ -242,6 +246,7 @@ Running `rdp-broker server` in an interactive terminal opens the server dashboar
 
 | Key | Action |
 |---|---|
+| `i` | Show listener and certificate information, connection limits, counters and alerts. |
 | `t` | Show [online clients and traffic](#online-clients-and-traffic). Use `r` here to edit the reset day and `Esc` to go back. |
 | `g` | Expand or group repeated non-tunnel and malformed input from the same source within a UTC minute. Filtering or pausing shows individual events. The raw journal and authentication warnings remain intact. |
 | `c` | Copy the single-line `rdpbroker://` **connection link** to clipboard via OSC 52 (`go-osc52/v2`, works over SSH without `xclip`/`pbcopy`) |

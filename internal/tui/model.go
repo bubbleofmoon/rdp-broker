@@ -114,7 +114,6 @@ type Model struct {
 	prevSampleAt   time.Time
 	prevTotalBytes uint64
 	tputHist       sparkHistory
-	rttHist        sparkHistory
 
 	showPreflight bool
 	showSpeedTest bool
@@ -142,20 +141,13 @@ type Model struct {
 
 // NewModel constructs an initialized TUI state machine bound to c.
 func NewModel(c Client, opts Options) Model {
-	if opts.TickInterval <= 0 {
-		opts.TickInterval = defaultTickInterval
-	}
 	if strings.TrimSpace(opts.Version) == "" {
 		opts.Version = version.Version
 	}
 	snap := c.Snapshot()
 	upd := newUpdateState(updater.RoleClient, c.AttachMode(), c.CanRestartDaemon, opts)
 	upd.observeService(snap.Version)
-	shell := newDashboardShell(opts.TickInterval, upd)
-	shell.settings = opts.Settings
-	if opts.Settings != nil {
-		shell.privacy = opts.Settings.Options.Privacy
-	}
+	shell := newDashboardShell(opts, upd)
 	shell.refreshLogs(c.LogStore())
 	m := Model{
 		dashboardShell:     shell,
@@ -164,7 +156,6 @@ func NewModel(c Client, opts Options) Model {
 		ctx:                context.Background(),
 		snap:               snap,
 		tputHist:           newSparkHistory(32),
-		rttHist:            newSparkHistory(32),
 		daemonDisconnected: c.Disconnected(),
 		autostart:          newAutostartState(opts.Autostart, c.AttachMode(), snap),
 	}
@@ -286,6 +277,7 @@ func (m *Model) refreshAll() {
 	m.autostart.syncLiveSnapshot(snap)
 	m.recordSample(snap)
 	m.refreshLogs(m.client.LogStore())
+	m.clampPanelPage(m.panelLayout)
 }
 
 func (m *Model) recordSample(snap client.ClientStatusSnapshot) {
@@ -303,10 +295,6 @@ func (m *Model) recordSample(snap client.ClientStatusSnapshot) {
 	}
 	m.prevSampleAt = now
 	m.prevTotalBytes = totalBytes
-
-	if snap.TCPRTT > 0 {
-		m.rttHist.push(float64(snap.TCPRTT) / float64(time.Millisecond))
-	}
 }
 
 func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
@@ -334,6 +322,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		if msg.err == nil {
 			m.snap.HistoryEnabled = msg.report.Enabled
+			m.clampPanelPage(m.panelLayout)
 		}
 		return m, nil
 	case tea.WindowSizeMsg:
@@ -358,6 +347,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.daemonDisconnected = msg.disconnected
 		if msg.err != nil {
 			m.daemonSyncErr = msg.err.Error()
+			m.clampPanelPage(m.panelLayout)
 		} else {
 			m.daemonSyncErr = ""
 			m.refreshAll()
@@ -401,6 +391,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if otherConfirm && prevPhase == updateChecking && m.update.phase == updateConfirming {
 			m.update.phase = updateIdle
 		}
+		m.clampPanelPage(m.panelLayout)
 		return m, nil
 
 	case autostartStatusMsg, autostartActionMsg:
@@ -411,6 +402,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.confirm = confirmation{}
 		}
 		m.applyToast(upd)
+		m.clampPanelPage(m.panelLayout)
 		return m, cmd
 
 	case preflightResultMsg:
@@ -582,6 +574,7 @@ func (m Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		return m, nil
 	}
 	if handled, cmd := m.handleShellKey(msg, shellKeyHooks{
+		panelLayout:     m.panelLayout,
 		ctx:             m.ctx,
 		updateSOCKSAddr: m.updateSOCKSAddr(),
 		prepareSettings: func(o *SetupOptions) {
@@ -617,7 +610,6 @@ func (m Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		if m.client.AttachMode() {
 			m.confirm = confirmation{}
 			m.confirmStopDaemon = true
-			m.showHelp = false
 			return m, nil
 		}
 		return m, nil
@@ -659,7 +651,6 @@ func (m Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	case "d":
 		m.showPreflight = true
 		m.showSpeedTest = false
-		m.showHelp = false
 		if m.preflightRunning {
 			return m, nil
 		}
@@ -684,7 +675,6 @@ func (m Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		}
 		m.showSpeedTest = true
 		m.showPreflight = false
-		m.showHelp = false
 		if m.speedRunning {
 			return m, nil
 		}

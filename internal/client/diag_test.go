@@ -358,19 +358,27 @@ func TestClientDiagnosticBundleRealSOCKS5StreamAndRecentStreams(t *testing.T) {
 	}
 	defer cl.Close()
 
-	// Open a real SOCKS5 stream to a domain target and exchange bytes.
-	sock := dialLocalSOCKS5Domain(t, cl.Addr().String(), "internal.corp.example", 443)
-	payload := []byte("hello-stream-telemetry")
-	if _, err := sock.Write(payload); err != nil {
-		_ = sock.Close()
-		t.Fatal(err)
-	}
-	reply := make([]byte, len(payload))
-	if _, err := io.ReadFull(sock, reply); err != nil {
-		_ = sock.Close()
-		t.Fatal(err)
+	const payload = "hello-stream-telemetry"
+	dialAndEcho := func(port uint16) net.Conn {
+		t.Helper()
+		c := dialLocalSOCKS5Domain(t, cl.Addr().String(), "internal.corp.example", port)
+		if err := c.SetDeadline(time.Now().Add(2 * time.Second)); err != nil {
+			_ = c.Close()
+			t.Fatal(err)
+		}
+		if _, err := io.WriteString(c, payload); err != nil {
+			_ = c.Close()
+			t.Fatalf("write to port %d: %v", port, err)
+		}
+		reply := make([]byte, len(payload))
+		if _, err := io.ReadFull(c, reply); err != nil || string(reply) != payload {
+			_ = c.Close()
+			t.Fatalf("echo from port %d = %q, want %q, err=%v", port, reply, payload, err)
+		}
+		return c
 	}
 
+	sock := dialAndEcho(443)
 	deadline := time.Now().Add(2 * time.Second)
 	for {
 		snap := cl.Snapshot()
@@ -458,7 +466,7 @@ func TestClientDiagnosticBundleRealSOCKS5StreamAndRecentStreams(t *testing.T) {
 				time.Sleep(15 * time.Millisecond)
 			}
 		}
-		c := dialLocalSOCKS5Domain(t, cl.Addr().String(), "internal.corp.example", uint16(1000+i))
+		c := dialAndEcho(uint16(1000 + i))
 		_ = c.Close()
 	}
 	deadline = time.Now().Add(3 * time.Second)
