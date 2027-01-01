@@ -25,31 +25,55 @@ jobs:
         run: sh scripts/test_release_verification.sh
       - name: Test unified installer and command
         run: sh scripts/test_unified.sh
-      - name: Test both peer directions against v0.7.4 and v0.7.5
+      - name: Restore historical peer binary cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/peer-cache
+          key: peer-linux-amd64-v0.7.3-4b2bea63-v0.7.4-52c8c570-v0.7.5-8ec99c0b
+      - name: Test compatibility against v0.7.3, v0.7.4 and v0.7.5
         run: |
-          old="$RUNNER_TEMP/prior-cli"
+          cache_dir="$RUNNER_TEMP/peer-cache"
+          mkdir -p "$cache_dir"
           go build -trimpath -o "$RUNNER_TEMP/new-cli" ./cmd/rdp-broker
+          fetch_peer() {
+            version="$1"
+            digest="$2"
+            dest="$3"
+            cached="$cache_dir/rdp-broker-linux-amd64-$version"
+            rm -f -- "$dest"
+            if [ -f "$cached" ] && [ ! -L "$cached" ]; then
+              csize="$(wc -c < "$cached" | tr -d '[:space:]')"
+              if [ "$csize" -gt 0 ] && [ "$csize" -le 33554432 ] && cp -- "$cached" "$dest" 2>/dev/null; then
+                if echo "$digest  $dest" | sha256sum -c - >/dev/null 2>&1; then
+                  chmod 0700 "$dest"
+                  return 0
+                fi
+                echo "Warning: ignoring corrupt cached peer $version" >&2
+                rm -f -- "$dest"
+              fi
+            fi
+            curl -q --proto '=https' --proto-redir '=https' --retry 3 --max-time 180 --max-filesize 33554432 -fsSL \
+              "https://github.com/bubbleofmoon/rdp-broker/releases/download/$version/rdp-broker-linux-amd64" -o "$dest"
+            echo "$digest  $dest" | sha256sum -c -
+            tmp_peer="$(mktemp "$cache_dir/.peer.tmp.XXXXXXXX")"
+            cp -- "$dest" "$tmp_peer"
+            mv -fT "$tmp_peer" "$cached" 2>/dev/null || mv -f "$tmp_peer" "$cached"
+            chmod 0700 "$dest"
+          }
+          old="$RUNNER_TEMP/prior-cli"
           while read -r version digest; do
             echo "Checking $version"
-            curl -q --proto '=https' --proto-redir '=https' --retry 3 --max-time 180 --max-filesize 33554432 -fsSL \
-              "https://github.com/bubbleofmoon/rdp-broker/releases/download/$version/rdp-broker-linux-amd64" -o "$old"
-            echo "$digest  $old" | sha256sum -c -
-            chmod 0700 "$old"
+            fetch_peer "$version" "$digest" "$old"
             python3 -I scripts/test_application_udp.py "$old" "$RUNNER_TEMP/new-cli" --previous-has-udp </dev/null
           done <<'PEERS'
           v0.7.4 52c8c570bc9cd16ea0142ea8ec53e584195d4803069f921a1aa50bf7ae0d6a59
           v0.7.5 8ec99c0be980f2972e5ec122042d3a6e360194fcddbba27e4ab98261953ac63a
           PEERS
-      - name: Check the dashboard with a client that predates instance reports
-        run: |
-          old="$RUNNER_TEMP/legacy-cli"
-          curl -q --proto '=https' --proto-redir '=https' --retry 3 --max-time 180 --max-filesize 33554432 -fsSL \
-            https://github.com/bubbleofmoon/rdp-broker/releases/download/v0.7.3/rdp-broker-linux-amd64 -o "$old"
-          echo "4b2bea6370bb6f0ce230f86c060b949583802e54caaa43858453a4f48dd5a175  $old" | sha256sum -c -
-          chmod 0700 "$old"
+          legacy="$RUNNER_TEMP/legacy-cli"
+          fetch_peer v0.7.3 4b2bea6370bb6f0ce230f86c060b949583802e54caaa43858453a4f48dd5a175 "$legacy"
           work="$(mktemp -d)"
           mkdir -m 0700 "$work/home" "$work/config"
-          HOME="$work/home" XDG_CONFIG_HOME="$work/config" python3 -I scripts/test_dashboard.py "$RUNNER_TEMP/new-cli" "$work" "$old"
+          HOME="$work/home" XDG_CONFIG_HOME="$work/config" python3 -I scripts/test_dashboard.py "$RUNNER_TEMP/new-cli" "$work" "$legacy"
       - name: Recover after real TCP timeouts inside an empty network namespace
         run: |
           go test -c -o "$RUNNER_TEMP/switch.test" ./internal/e2e
@@ -122,13 +146,43 @@ jobs:
         with:
           go-version-file: go.mod
           cache-dependency-path: go.sum
+      - name: Resolve pinned OpenWrt SDK metadata
+        id: pin
+        run: |
+          pin24="$(sh scripts/release_openwrt.sh --print-sdk-pin 24.10)"
+          set -- $pin24
+          echo "sha24=$4" >> "$GITHUB_OUTPUT"
+          pin25="$(sh scripts/release_openwrt.sh --print-sdk-pin 25.12)"
+          set -- $pin25
+          echo "sha25=$4" >> "$GITHUB_OUTPUT"
+      - name: Restore OpenWrt 24.10 SDK archive cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/openwrt-sdk-cache-24.10
+          key: openwrt-sdk-v1-24.10-${{ steps.pin.outputs.sha24 }}
+      - name: Restore OpenWrt 25.12 SDK archive cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/openwrt-sdk-cache-25.12
+          key: openwrt-sdk-v1-25.12-${{ steps.pin.outputs.sha25 }}
       - name: Verify OpenWrt SDK downloads and build both package formats before tagging
         run: |
           sh scripts/check_openwrt.sh
           sudo apt-get update -qq
           sudo apt-get install -y --no-install-recommends build-essential bison flex gawk gettext libncurses-dev python3 rsync unzip zstd
           version="$(sed -n 's/^BROKER_VERSION?=//p' contrib/openwrt/rdp-broker/Makefile)"
-          sh scripts/release_openwrt.sh "v$version" "$RUNNER_TEMP/openwrt-dist"
+          mkdir -p "$RUNNER_TEMP/openwrt-meta"
+          OPENWRT_SDK_CACHE_DIR="$RUNNER_TEMP/openwrt-sdk-cache-24.10" \
+            sh scripts/release_openwrt.sh --line 24.10 \
+            --core-digest-out "$RUNNER_TEMP/openwrt-meta/core-24.10.sha256" \
+            "v$version" "$RUNNER_TEMP/openwrt-dist"
+          OPENWRT_SDK_CACHE_DIR="$RUNNER_TEMP/openwrt-sdk-cache-25.12" \
+            sh scripts/release_openwrt.sh --line 25.12 \
+            --core-digest-out "$RUNNER_TEMP/openwrt-meta/core-25.12.sha256" \
+            "v$version" "$RUNNER_TEMP/openwrt-dist"
+          grep -Eq '^[0-9a-f]{64}$' "$RUNNER_TEMP/openwrt-meta/core-24.10.sha256"
+          grep -Eq '^[0-9a-f]{64}$' "$RUNNER_TEMP/openwrt-meta/core-25.12.sha256"
+          cmp "$RUNNER_TEMP/openwrt-meta/core-24.10.sha256" "$RUNNER_TEMP/openwrt-meta/core-25.12.sha256"
 
   test-windows:
     runs-on: windows-latest
