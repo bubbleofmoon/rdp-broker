@@ -74,13 +74,42 @@ func TestDashboardUpdateWhileViewingPanel(t *testing.T) {
 				if !strings.Contains(progress.View(), "UPDATING") {
 					t.Error("installation progress hidden after confirmation")
 				}
-				done := navigateUI(t, progress, install())
+				during := navigateUI(t, progress, panel.key)
+				requireDashboardText(t, during, panel.title)
+				if !strings.Contains(during.View(), "UPDATING") {
+					t.Error("installation progress hidden on opening a panel")
+				}
+				completed := install()
+				done := navigateUI(t, progress, completed)
 				requireDashboardText(t, done, "UPDATE COMPLETE", "Reopen rdp-broker")
+				requireDashboardText(t, navigateUI(t, during, completed), "UPDATE COMPLETE", "Reopen rdp-broker")
 				if svc.updateCount() != 1 {
 					t.Fatalf("got %d installs, want 1", svc.updateCount())
 				}
 			})
 		}
+	}
+}
+
+func TestDashboardCaretAroundMaskedFilter(t *testing.T) {
+	for _, role := range []string{"client", "server"} {
+		t.Run(role, func(t *testing.T) {
+			m := navigateUI(t, dashboardFixture(role, nil), "x", "/", "ok edge.example:3389")
+			edit := func(want string, keys ...any) {
+				t.Helper()
+				m = navigateUI(t, m, keys...)
+				requireDashboardText(t, m, want)
+				if strings.Contains(m.View(), "edge.example") || strings.Contains(m.View(), "fixture-secret") {
+					t.Fatal("private filter displayed an unmasked value")
+				}
+			}
+			edit("/_ok <redacted-host>:3389", tea.KeyHome)
+			edit("/_k <redacted-host>:3389", tea.KeyDelete)
+			edit("/k_ <redacted-host>:3389", tea.KeyRight)
+			edit(":338_9", tea.KeyEnd, tea.KeyLeft)
+			edit("/_ok "+obs.RedactedPlaceholder, tea.KeyCtrlU, "ok fixture-secret", tea.KeyHome)
+			edit("/_k "+obs.RedactedPlaceholder, tea.KeyDelete)
+		})
 	}
 }
 
