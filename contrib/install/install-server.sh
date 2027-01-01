@@ -1447,23 +1447,38 @@ reconfigure_service() {
   # cannot consume the next systemd directive when BBR is turned off.
   terminal_bbr="$(awk 'NF==1 && $1 ~ /^-bbr(=(true|false))?$/ {print 1; exit}' "$SERVICE_PATH")"
   awk -v addr="$listen" -v host="$PUBLIC_HOST" -v caps="$capability" -v bbr="$BBR" -v terminal_bbr="$terminal_bbr" -v idle="$STREAM_IDLE" '
+    function emit(line) {
+      if (have_prev) print prev
+      prev = line
+      have_prev = 1
+    }
     $1=="-listen" {
-      print "  -listen " addr " \\"
-      if (host!="") print "  -public-host " host " \\"
-      if (bbr=="1" && !terminal_bbr) print "  -bbr \\"
-      if (idle!="") print "  -stream-idle " idle " \\"
+      emit("  -listen " addr " \\")
+      if (host!="") emit("  -public-host " host " \\")
+      if (bbr=="1" && !terminal_bbr) emit("  -bbr \\")
+      if (idle!="") emit("  -stream-idle " idle " \\")
       next
     }
     $1 ~ /^-bbr(=(true|false))?$/ && bbr!="" {
-      if (NF==1) print (bbr=="1" ? "  -bbr" : "  -bbr=false")
+      if (NF==1) emit(bbr=="1" ? "  -bbr" : "  -bbr=false")
       next
     }
     $1=="-stream-idle" && idle!="" {next}
     $1=="-public-host" && host!="" {next}
-    /^(AmbientCapabilities|CapabilityBoundingSet)=/ {sub(/=.*/, "=" caps)}
-    {print}
+    /^[[:space:]]*$/ || /^[A-Za-z][A-Za-z0-9-]*=/ {
+      if (have_prev && prev ~ / \\$/) sub(/ \\$/, "", prev)
+      if (/^(AmbientCapabilities|CapabilityBoundingSet)=/) sub(/=.*/, "=" caps)
+      emit($0)
+      next
+    }
+    {emit($0)}
+    END {if (have_prev) print prev}
   ' "$SERVICE_PATH" > "$tmp_unit"
   chmod 0644 "$tmp_unit"
+  was_enabled=0
+  if systemctl is-enabled --quiet rdp-broker-server.service >/dev/null 2>&1; then
+    was_enabled=1
+  fi
   mv -f "$tmp_unit" "$SERVICE_PATH"
   if systemctl daemon-reload && systemctl enable rdp-broker-server.service &&
       systemctl restart rdp-broker-server.service; then
@@ -1471,6 +1486,9 @@ reconfigure_service() {
   fi
   mv -f "$backup_unit" "$SERVICE_PATH"
   systemctl daemon-reload
+  if [ "$was_enabled" = 0 ]; then
+    systemctl disable rdp-broker-server.service >/dev/null 2>&1 || true
+  fi
   systemctl restart rdp-broker-server.service
   die "could not apply settings, restored the previous service"
 }

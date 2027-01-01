@@ -27,7 +27,10 @@ build() (
     line="$1" release="$2" toolchain="$3" format="$4" digest="$5"
     file="openwrt-sdk-$release-x86-64_gcc-${toolchain}_musl.Linux-x86_64.tar.zst"
     url="https://downloads.openwrt.org/releases/$release/targets/x86/64/$file"
+    hdr="$file.hdr"
+    max_bytes=536870912
     offset=0
+    if [ -f "$file" ]; then offset="$(wc -c < "$file")"; fi
     stalls=0
     resets=0
     backoff=5
@@ -38,16 +41,51 @@ build() (
         timeout=$((deadline - now))
         [ "$timeout" -gt 0 ] || exit 28
         if [ "$timeout" -gt 900 ]; then timeout=900; fi
+        [ "$offset" -lt "$max_bytes" ] || exit 63
+        rem=$((max_bytes - offset))
+        rm -f -- "$hdr"
         if http="$(curl -q -fsSL --proto '=https' --proto-redir '=https' --http1.1 \
             --connect-timeout 20 --speed-limit 1024 --speed-time 20 --max-time "$timeout" \
-            --max-filesize 536870912 --continue-at - --write-out '%{http_code}' -o "$file" "$url")"; then
-            if [ "$http" != 416 ]; then
-                break
+            --max-filesize "$rem" --continue-at - -D "$hdr" --write-out '%{http_code}' -o "$file" "$url")"; then
+            if [ -f "$file" ]; then
+                cur="$(wc -c < "$file")"
+                if [ "$cur" -gt "$max_bytes" ]; then
+                    rm -f -- "$hdr"
+                    exit 63
+                fi
             fi
-            status=22
+            if [ "$http" = 206 ] && [ -f "$hdr" ]; then
+                cr_line="$(tr -d '\r' < "$hdr" | grep -i '^content-range:' | tail -n 1 || true)"
+                if [ -n "$cr_line" ]; then
+                    cr_end="$(printf '%s\n' "$cr_line" | sed -nE 's/^[^:]*:[[:space:]]*bytes[[:space:]]+[0-9]+-([0-9]+)\/([0-9]+).*/\1/ip')"
+                    cr_total="$(printf '%s\n' "$cr_line" | sed -nE 's/^[^:]*:[[:space:]]*bytes[[:space:]]+[0-9]+-([0-9]+)\/([0-9]+).*/\2/ip')"
+                    if [ -n "$cr_end" ] && [ -n "$cr_total" ] && [ "$((cr_end + 1))" -lt "$cr_total" ]; then
+                        status=18
+                    else
+                        rm -f -- "$hdr"
+                        break
+                    fi
+                else
+                    rm -f -- "$hdr"
+                    break
+                fi
+            elif [ "$http" != 416 ]; then
+                rm -f -- "$hdr"
+                break
+            else
+                status=22
+            fi
         else
             status=$?
+            if [ -f "$file" ]; then
+                cur="$(wc -c < "$file")"
+                if [ "$cur" -gt "$max_bytes" ]; then
+                    rm -f -- "$hdr"
+                    exit 63
+                fi
+            fi
         fi
+        rm -f -- "$hdr"
         case "$status:$http" in
             22:416)
                 if [ -f "$file" ] && printf '%s  %s\n' "$digest" "$file" | sha256sum -c - >/dev/null 2>&1; then
@@ -95,6 +133,7 @@ build() (
         printf 'Retrying OpenWrt %s SDK at byte %s (curl %d, http %s, sleep %ds)\n' "$release" "$offset" "$status" "$http" "$delay" >&2
         sleep "$delay"
     done
+    rm -f -- "$hdr"
     printf '%s  %s\n' "$digest" "$file" | sha256sum -c -
     sdk="$work/sdk-$line"
     mkdir "$sdk"

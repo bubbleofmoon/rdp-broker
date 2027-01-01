@@ -3,7 +3,6 @@ package router
 import (
 	"context"
 	"crypto/rand"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"regexp"
@@ -69,12 +68,8 @@ func (cfg PassWallConfig) inspect(p Profile) NodeStatus {
 			s.Issue = "foreign"
 			return s
 		}
-		if s.Managed {
-			// Includes references through ACLs, groups, lists and shunt rules.
-			b, err := json.Marshal(values)
-			if err != nil || strings.Contains(string(b), p.NodeID) {
-				s.InUse = true
-			}
+		if s.Managed && referencesNode(values, p.NodeID) {
+			s.InUse = true
 		}
 	}
 	if !s.Managed {
@@ -112,6 +107,44 @@ func (cfg PassWallConfig) inspect(p Profile) NodeStatus {
 		s.Issue = "engine"
 	}
 	return s
+}
+
+func referencesNode(val any, nodeID string) bool {
+	switch v := val.(type) {
+	case string:
+		if v == nodeID {
+			return true
+		}
+		for _, tok := range strings.FieldsFunc(v, func(r rune) bool {
+			return r == ' ' || r == ',' || r == '\t'
+		}) {
+			if tok == nodeID {
+				return true
+			}
+		}
+	case []string:
+		for _, elem := range v {
+			if referencesNode(elem, nodeID) {
+				return true
+			}
+		}
+	case []any:
+		for _, elem := range v {
+			if referencesNode(elem, nodeID) {
+				return true
+			}
+		}
+	case map[string]any:
+		for k, elem := range v {
+			if k == "remarks" || strings.HasPrefix(k, ".") {
+				continue
+			}
+			if referencesNode(elem, nodeID) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // A missing program does not prevent removal of a verified, unused

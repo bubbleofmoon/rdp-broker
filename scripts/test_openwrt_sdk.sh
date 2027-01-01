@@ -238,6 +238,50 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(PAYLOAD)
             return
+        elif mode == "real_partial_206":
+            if n == 1:
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(PAYLOAD)))
+                self.send_header("Connection", "close")
+                self.end_headers()
+                self.wfile.write(PAYLOAD[:5])
+                self.wfile.flush()
+                return
+            if n == 2 and rng == "bytes=5-":
+                body = PAYLOAD[5:11]
+                self.send_response(206)
+                self.send_header("Content-Range", f"bytes 5-10/{len(PAYLOAD)}")
+                self.send_header("Content-Length", str(len(body)))
+                self.send_header("Connection", "close")
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            if n == 3 and rng == "bytes=11-":
+                body = PAYLOAD[11:]
+                self.send_response(206)
+                self.send_header("Content-Range", f"bytes 11-{len(PAYLOAD)-1}/{len(PAYLOAD)}")
+                self.send_header("Content-Length", str(len(body)))
+                self.send_header("Connection", "close")
+                self.end_headers()
+                self.wfile.write(body)
+                return
+        elif mode == "real_cap_exceeded":
+            if n == 1:
+                self.send_response(200)
+                self.send_header("Content-Length", "12")
+                self.send_header("Connection", "close")
+                self.end_headers()
+                self.wfile.write(PAYLOAD[:8])
+                self.wfile.flush()
+                return
+            if n == 2 and rng == "bytes=8-":
+                self.send_response(206)
+                self.send_header("Content-Range", "bytes 8-19/20")
+                self.send_header("Content-Length", "12")
+                self.send_header("Connection", "close")
+                self.end_headers()
+                self.wfile.write(b"123456789012")
+                return
         elif mode == "real_bad_content_range":
             if n == 1:
                 self.send_response(200)
@@ -288,7 +332,7 @@ exec "$real_curl" -q --cacert "$fixture/ca.pem" --connect-to "downloads.openwrt.
 EOF
 chmod 0700 "$fixture/realbin/"*
 
-for scenario in real_resume real_416_complete real_416_corrupt real_ignore_range_200 real_bad_content_range; do
+for scenario in real_resume real_416_complete real_416_corrupt real_ignore_range_200 real_bad_content_range real_partial_206; do
     state="$fixture/$scenario"
     mkdir "$state"
     status=0
@@ -298,7 +342,7 @@ for scenario in real_resume real_416_complete real_416_corrupt real_ignore_range
     extracted=no
     if [ -f "$state/extract" ]; then extracted=yes; fi
     case "$scenario:$status:$attempts:$extracted" in
-        real_resume:77:2:yes|real_416_complete:77:2:yes|real_416_corrupt:77:3:yes) ;;
+        real_resume:77:2:yes|real_416_complete:77:2:yes|real_416_corrupt:77:3:yes|real_partial_206:77:3:yes) ;;
         real_ignore_range_200:33:2:no) ;;
         real_bad_content_range:1:2:no|real_bad_content_range:33:2:no) ;;
         *)
@@ -307,5 +351,18 @@ for scenario in real_resume real_416_complete real_416_corrupt real_ignore_range
             exit 1 ;;
     esac
 done
+
+sed 's/max_bytes=536870912/max_bytes=12/' "$fixture/scripts/release_openwrt.sh" > "$fixture/scripts/release_openwrt_cap.sh"
+state="$fixture/real_cap_exceeded"
+mkdir "$state"
+status=0
+PATH="$fixture/realbin:$PATH" GIT_DIR="$git_dir" scenario=real_cap_exceeded state="$state" \
+    sh "$fixture/scripts/release_openwrt_cap.sh" v1.0.0 "$fixture/out" > "$state/log" 2>&1 || status=$?
+attempts="$(wc -c < "$state/attempts")"
+if [ "$status" -ne 63 ] || [ "$attempts" -ne 2 ] || [ -f "$state/extract" ]; then
+    cat "$state/log" >&2
+    echo "REAL SDK real_cap_exceeded status=$status requests=$attempts" >&2
+    exit 1
+fi
 
 echo "PASS OpenWrt SDK mock + real-curl HTTPS resume, 416, 429 backoff, Range-ignore, Content-Range, TLS and checksum checks"

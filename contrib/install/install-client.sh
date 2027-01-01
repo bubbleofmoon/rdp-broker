@@ -946,8 +946,11 @@ remove_user_data() {
   fi
   if [ -d "$CONF_DIR" ]; then
     check_safe_unix_dir "$CONF_DIR" 1 0
-    rm -rf "$CONF_DIR"
-    log "Purged $CONF_DIR"
+    remove_mac_files "$CONF_DIR/server" no psk rdp-broker-cert.pem rdp-broker-key.pem replay.log replay.log.lock replay.log.traffic.json replay.log.traffic.json.lock
+    remove_mac_files "$CONF_DIR" no client.link servers.json settings.json settings.lock diagnostic-history.json diagnostic-history.json.lock update-check.json
+    if [ ! -e "$CONF_DIR" ]; then
+      log "Purged $CONF_DIR"
+    fi
   fi
 }
 
@@ -1477,30 +1480,54 @@ if [ "$UNINSTALL" -eq 1 ]; then
     "$BIN_PATH" uninstall --yes
     return 0
   fi
-  if [ -f "$BIN_PATH" ]; then PURGE=1; fi
+  marker="$INSTALL_DIR/.rdp-broker.install"
+  has_marker=0
+  if [ ! -L "$marker" ] && [ -f "$marker" ] && [ "$(cat "$marker")" = rdp-broker-v1 ]; then
+    has_marker=1
+  fi
+  if [ "$has_marker" -eq 0 ] && { [ -e "$BIN_PATH" ] || [ -L "$BIN_PATH" ] || [ -e "$marker" ] || [ -L "$marker" ]; }; then
+    die "refusing to uninstall from $INSTALL_DIR: missing or invalid .rdp-broker.install marker"
+  fi
+  if [ "$has_marker" -eq 1 ]; then PURGE=1; fi
   if [ "$PURGE" -eq 1 ]; then validate_user_data; fi
   if [ "$INSTALL_DIR" = /usr/local/bin ] && [ -f /etc/systemd/system/rdp-broker-server.service ] &&
       grep -q '^ExecStart=/usr/local/bin/rdp-broker -systemd ' /etc/systemd/system/rdp-broker-server.service; then
     die "use rdp-broker uninstall to remove the running system service"
   fi
-  find_installed_client_bin
-  if [ -n "$UNINST_BIN" ]; then
-    "$UNINST_BIN" -stop >/dev/null 2>&1 || true
-    "$UNINST_BIN" -autostart=off
-  else
-    log "rdp-broker binary not found; skipping daemon stop and autostart removal"
+  if [ "$has_marker" -eq 1 ]; then
+    find_installed_client_bin
+    if [ -n "$UNINST_BIN" ]; then
+      "$UNINST_BIN" -stop >/dev/null 2>&1 || true
+      "$UNINST_BIN" -autostart=off
+    else
+      log "rdp-broker binary not found; skipping daemon stop and autostart removal"
+    fi
   fi
   if [ -L "$BIN_PATH" ]; then
     die "refusing to remove symlink binary path: $BIN_PATH"
   fi
-  if [ -e "$BIN_PATH" ]; then
-    rm -f "$BIN_PATH"
-    log "Removed $BIN_PATH"
+  if [ "$has_marker" -eq 1 ]; then
+    if [ -e "$BIN_PATH" ]; then
+      rm -f "$BIN_PATH"
+      log "Removed $BIN_PATH"
+    fi
+    remove_shell_path
+    remove_verifier "$INSTALL_DIR"
+    rm -f "$marker"
   fi
-  remove_shell_path
-  remove_verifier "$INSTALL_DIR"
   if [ "$PURGE" -eq 1 ]; then
-    remove_user_data
+    has_other_install=0
+    for other in "$HOME/.local/bin" "$HOME/.rdp-broker/bin" /usr/local/bin; do
+      [ "$other" = "$INSTALL_DIR" ] && continue
+      if [ -f "$other/.rdp-broker.install" ] && [ ! -L "$other/.rdp-broker.install" ] &&
+          [ "$(cat "$other/.rdp-broker.install")" = rdp-broker-v1 ] && [ -e "$other/rdp-broker" ]; then
+        has_other_install=1
+        break
+      fi
+    done
+    if [ "$has_other_install" -eq 0 ]; then
+      remove_user_data
+    fi
   fi
   exit 0
 fi

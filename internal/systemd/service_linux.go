@@ -64,7 +64,13 @@ func Run(ctx context.Context, cfg server.Config, args []string) error {
 	if err != nil {
 		return err
 	}
-	defer func() { _ = srv.Close() }()
+	var draining []*server.Server
+	defer func() {
+		_ = srv.Close()
+		for _, old := range draining {
+			_ = old.Close()
+		}
+	}()
 	control, err := net.ListenUnix("unix", reloadAddr(dir, os.Getpid()))
 	if err != nil {
 		return err
@@ -112,6 +118,17 @@ func Run(ctx context.Context, cfg server.Config, args []string) error {
 			if resumeErr != nil {
 				return fmt.Errorf("resume previous server: %w", resumeErr)
 			}
+			draining = append(draining, srv)
+			live := draining[:0]
+			for _, old := range draining {
+				select {
+				case <-old.Done():
+					_ = old.Close()
+				default:
+					live = append(live, old)
+				}
+			}
+			draining = live
 			srv = resumed
 			continue
 		}
@@ -122,6 +139,12 @@ func Run(ctx context.Context, cfg server.Config, args []string) error {
 		select {
 		case <-ctx.Done():
 		case <-srv.Done():
+		}
+		for _, old := range draining {
+			select {
+			case <-ctx.Done():
+			case <-old.Done():
+			}
 		}
 		return srv.Err()
 	}
