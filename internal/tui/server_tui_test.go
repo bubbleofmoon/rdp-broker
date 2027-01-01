@@ -176,6 +176,10 @@ func TestServerTUIDashboardMetricsAndTelemetry(t *testing.T) {
 	m = next.(ServerModel)
 
 	view := m.View()
+	if !strings.Contains(view, "accepted session") || strings.Contains(view, psk) {
+		t.Fatalf("server log missing or leaked PSK:\n%s", view)
+	}
+	view = applyServerKey(t, m, setupKey("i")).View()
 	for _, want := range []string{
 		"rdp-broker-server (v1.4.0)",
 		"0.0.0.0:3389",
@@ -196,7 +200,6 @@ func TestServerTUIDashboardMetricsAndTelemetry(t *testing.T) {
 		"replay=1",
 		"persist=0",
 		"egress_blocked=6",
-		"accepted session",
 	} {
 		if !strings.Contains(view, want) {
 			t.Fatalf("server TUI view missing %q:\n%s", want, view)

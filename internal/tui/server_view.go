@@ -11,7 +11,6 @@ import (
 	"github.com/bubbleofmoon/rdp-broker/internal/obs"
 	"github.com/bubbleofmoon/rdp-broker/internal/proto"
 	"github.com/bubbleofmoon/rdp-broker/internal/server"
-	"github.com/bubbleofmoon/rdp-broker/internal/version"
 )
 
 // View renders the full interactive server CLI dashboard.
@@ -28,121 +27,152 @@ func (m ServerModel) layout() screen {
 	redactor := m.redactor()
 	snap := m.snap.Redacted(redactor, m.privacy)
 
-	var sections []string
-	sections = append(sections, m.renderHeader(snap, innerW))
-	if m.disconnected {
-		sections = append(sections, m.renderDisconnectedBanner(redactor, innerW))
+	header := m.heading("Server", redactor.StripSecrets(m.opts.Version), snap.Version, m.opts.Unified, m.backend.AttachMode())
+	if m.panel != overview && m.update.confirmPrompt() == "" && !m.hostEditing {
+		var rows []string
+		if m.panel == detailsPanel {
+			rows = m.details(snap)
+		}
+		return m.panelScreen(header, rows, m.commands(), redactor)
 	}
-	if updBanner := m.renderUpdateBanner(innerW); updBanner != "" {
+	updBanner := m.renderUpdateBanner(innerW)
+	sections := []string{header, m.renderTelemetry(snap, innerW, m.summaryHeight(header, updBanner))}
+	if updBanner != "" {
 		sections = append(sections, updBanner)
 	}
-	sections = append(sections, m.renderTelemetry(snap, innerW))
 	if m.showLinkDrawer {
 		sections = append(sections, m.renderLinkDrawer(redactor, innerW))
-	}
-	if m.showHelp {
-		sections = append(sections, m.renderHelpOverlay(innerW))
 	}
 
 	return m.dashboard(sections, redactor, dashboardControls{
 		actions: m.commands(), prompt: m.update.confirmPrompt(), attached: m.backend.AttachMode(),
-		editing: m.hostEditing, drawer: m.showLinkDrawer, overlay: m.showHelp,
+		editing: m.hostEditing, drawer: m.showLinkDrawer,
 	})
 }
 
-func (m ServerModel) renderHeader(snap server.ServerStatusSnapshot, innerW int) string {
-	attach := m.backend.AttachMode()
-	ver := strings.TrimSpace(m.opts.Version)
-	if attach && strings.TrimSpace(snap.Version) != "" {
-		ver = strings.TrimSpace(snap.Version)
+func (m ServerModel) renderTelemetry(snap server.ServerStatusSnapshot, innerW, space int) string {
+	accent := colorSuccess
+	status := "● LISTENING"
+	if m.disconnected {
+		accent = colorDanger
+		status = "✖ SERVER DISCONNECTED (retrying...)"
 	}
-	if ver == "" {
-		ver = strings.TrimSpace(snap.Version)
+	line := lipgloss.NewStyle().Bold(true).Foreground(accent).Render(status)
+	if !m.disconnected {
+		line += mutedStyle.Render("   uptime=" + formatUptime(snap.UptimeSeconds))
+		if addr := obs.SanitizeTerminal(snap.ListenAddr); addr != "" && lipgloss.Width(line+"   "+addr) <= innerW {
+			line += mutedStyle.Render("   " + addr)
+		}
+	} else {
+		line += mutedStyle.Render("   Last snapshot")
 	}
-	if ver == "" {
-		ver = version.Version
+	sessions := sessionSummary(snap)
+	if snap.Traffic != nil && snap.Traffic.Unclassified != 0 && lipgloss.Width(sessions) > innerW {
+		sessions = strings.Replace(sessions, " unclassified", " unknown", 1)
 	}
-	lvl := emptyDash(snap.LogLevel)
-	pubHost := emptyDash(snap.PublicHost)
-	if m.hostOverride != "" {
-		if m.privacy {
-			pubHost = m.redactor().MaskHost(m.hostOverride)
-		} else {
-			pubHost = m.hostOverride
+	if trend := m.sessionTrend(); trend != "" && lipgloss.Width(sessions+"   "+trend) <= innerW {
+		sessions += "   " + mutedStyle.Render(trend)
+	}
+	lines := []string{line, sessions}
+	if snap.Traffic != nil {
+		traffic := trafficSummary(snap.Traffic, innerW)
+		if snap.Traffic.StorageError {
+			traffic = badgeUpdateStyle.Render(traffic)
+		} else if lipgloss.Width("This period   "+traffic) <= innerW {
+			traffic = "This period   " + traffic
+		}
+		lines = append(lines, traffic)
+	}
+	if warnings := serverWarnings(snap); len(warnings) > 0 {
+		notice := strings.Join(warnings, "   ")
+		if len(warnings) > 1 && lipgloss.Width(notice) > innerW {
+			notice = fmt.Sprintf("%s   +%d more [i]", warnings[0], len(warnings)-1)
+		}
+		lines = append(lines, badgeUpdateStyle.Render(notice))
+	}
+	if bbr := bbrStatus(snap); bbr != "" {
+		if snap.BBRUnavailable && lipgloss.Width(bbr) > innerW {
+			bbr = badgeUpdateStyle.Render("BBR unavailable for new sessions [i]")
+		}
+		lines = append(lines, bbr)
+	}
+	if m.disconnected && m.disconnectErr != "" {
+		msg := m.redactor().RedactText(strings.TrimSpace(m.disconnectErr), m.privacy)
+		limit := max(1, min(maxWrapLines, space-len(lines)))
+		for _, line := range wrapLines("Last error: ", obs.SanitizeTerminal(msg), innerW, limit) {
+			lines = append(lines, fitText(line, innerW))
 		}
 	}
+	for i, text := range lines {
+		lines[i] = fitText(text, innerW)
+	}
+	return strings.Join(lines, "\n")
+}
 
-	top := titleStyle.Render(fmt.Sprintf("rdp-broker-server (%s)", obs.SanitizeTerminal(ver)))
-	if m.opts.Unified {
-		top = titleStyle.Render(fmt.Sprintf("rdp-broker · Server (%s)", obs.SanitizeTerminal(ver)))
+func serverWarnings(snap server.ServerStatusSnapshot) []string {
+	var warnings []string
+	if snap.SessionLimit > 0 && snap.ActiveSessions >= int64(snap.SessionLimit) {
+		warnings = append(warnings, "Session limit reached")
 	}
-	if attach {
-		top += " " + badgeAttachStyle.Render("ATTACH")
+	if snap.PendingConns.Capacity > 0 && snap.PendingConns.InUse >= snap.PendingConns.Capacity {
+		warnings = append(warnings, "Pending limit reached")
 	}
-	if m.privacy {
-		top += " " + badgePrivacyStyle.Render("PRIVACY ON")
+	if snap.FallbackConns.Capacity > 0 && snap.FallbackConns.InUse >= snap.FallbackConns.Capacity {
+		warnings = append(warnings, "Fallback limit reached")
 	}
-	if badge := m.update.headerBadge(); badge != "" {
-		top += " " + badge
+	if snap.Knocks.PersistError > 0 {
+		warnings = append(warnings, fmt.Sprintf("Knock storage errors %d", snap.Knocks.PersistError))
 	}
-	top += fmt.Sprintf("  listen=%s  public=%s  log=%s  uptime=%s",
-		obs.SanitizeTerminal(emptyDash(snap.ListenAddr)), obs.SanitizeTerminal(pubHost), obs.SanitizeTerminal(lvl), formatUptime(snap.UptimeSeconds))
+	if snap.EgressBlocked > 0 {
+		warnings = append(warnings, fmt.Sprintf("Blocked outbound %d", snap.EgressBlocked))
+	}
+	return warnings
+}
 
+func bbrStatus(snap server.ServerStatusSnapshot) string {
+	switch {
+	case snap.BBRUnavailable:
+		msg := "BBR unavailable · " + bbrHint(snap.BBRReason)
+		if snap.BBRActive > 0 {
+			msg = fmt.Sprintf("BBR   Active on %d · unavailable for new sessions · %s", snap.BBRActive, bbrHint(snap.BBRReason))
+		}
+		return badgeUpdateStyle.Render(msg)
+	case snap.BBRRequested && snap.BBRActive > 0:
+		return fmt.Sprintf("BBR   Active on %d session(s) · verified by kernel", snap.BBRActive)
+	case snap.BBRRequested:
+		return "BBR   Requested · no confirmed active sessions"
+	case runtime.GOOS == "linux":
+		return "BBR   System default"
+	default:
+		return ""
+	}
+}
+
+func (m ServerModel) details(snap server.ServerStatusSnapshot) []string {
+	pubHost := emptyDash(snap.PublicHost)
+	if m.hostOverride != "" {
+		pubHost = m.redactor().MaskHostIf(m.hostOverride, m.privacy)
+	}
 	expiry := "-"
 	if !snap.CertNotAfter.IsZero() {
 		expiry = snap.CertNotAfter.UTC().Format("2006-01-02")
 	}
-	sub := fmt.Sprintf("pin=%s  expires=%s", obs.SanitizeTerminal(emptyDash(snap.CertPin)), expiry)
-
-	return truncateANSI(top, innerW+2) + "\n" + truncateRunes(sub, innerW+2)
-}
-
-func (m ServerModel) renderDisconnectedBanner(redactor *obs.Redactor, innerW int) string {
-	title := lipgloss.NewStyle().Bold(true).Foreground(colorDanger).Render("✖ SERVER DISCONNECTED (retrying...)")
-	lines := []string{title}
-	if msg := strings.TrimSpace(m.disconnectErr); msg != "" {
-		if redactor != nil {
-			msg = redactor.StripSecrets(msg)
-			if m.privacy {
-				msg = redactor.PrivacyText(msg)
-			}
-		}
-		lines = append(lines, wrapLines("Last error: ", obs.SanitizeTerminal(msg), innerW, maxWrapLines)...)
-	}
-	return boxStyle.BorderForeground(colorDanger).Width(innerW + 2).Render(strings.Join(lines, "\n"))
-}
-
-func (m ServerModel) renderTelemetry(snap server.ServerStatusSnapshot, innerW int) string {
-	borderColor := colorSuccess
-	badge := lipgloss.NewStyle().Bold(true).Foreground(colorSuccess).Render("● LISTENING")
+	status := "LISTENING"
 	if m.disconnected {
-		borderColor = colorDanger
-		badge = lipgloss.NewStyle().Bold(true).Foreground(colorDanger).Render("○ DISCONNECTED")
-	}
-	line1 := badge + "   " + sessionSummary(snap)
-	if trend := m.sessionTrend(); trend != "" && lipgloss.Width(line1)+lipgloss.Width(trend)+3 <= innerW {
-		line1 += "   " + mutedStyle.Render(trend)
-	}
-	const scope = "   This server process"
-	if snap.Traffic != nil && lipgloss.Width(line1)+len(scope) <= innerW {
-		line1 += mutedStyle.Render(scope)
-	}
-	header := []string{truncateANSI(line1, innerW)}
-	if snap.Traffic != nil {
-		header = append(header, truncateRunes(trafficSummary(snap.Traffic, innerW), innerW))
+		status = "SERVER DISCONNECTED · last snapshot"
 	}
 	gates := fmt.Sprintf("pending=%d/%d   fallback=%d/%d   egress_blocked=%d",
 		snap.PendingConns.InUse, snap.PendingConns.Capacity,
 		snap.FallbackConns.InUse, snap.FallbackConns.Capacity,
 		snap.EgressBlocked,
 	)
-	line2 := fmt.Sprintf("Decoy splices: total=%d  non_tls=%d  malformed=%d  failed_knock=%d",
+	splices := fmt.Sprintf("Decoy splices: total=%d  non_tls=%d  malformed=%d  failed_knock=%d",
 		snap.DecoySplices.Total,
 		snap.DecoySplices.NonTLSX224,
 		snap.DecoySplices.MalformedHello,
 		snap.DecoySplices.FailedKnock,
 	)
-	line3 := fmt.Sprintf("Knocks:        ok=%d  hmac=%d  skew=%d  replay=%d  persist=%d",
+	knocks := fmt.Sprintf("Knocks:        ok=%d  hmac=%d  skew=%d  replay=%d  persist=%d",
 		snap.Knocks.OK,
 		snap.Knocks.InvalidHMAC,
 		snap.Knocks.ClockSkew,
@@ -150,27 +180,31 @@ func (m ServerModel) renderTelemetry(snap server.ServerStatusSnapshot, innerW in
 		snap.Knocks.PersistError,
 	)
 
-	content := strings.Join(append(header,
-		truncateRunes(gates, innerW),
-		truncateRunes(line2, innerW),
-		truncateRunes(line3, innerW),
-	), "\n")
-	if runtime.GOOS == "linux" || snap.BBRRequested {
-		msg := "BBR   System default"
-		switch {
-		case snap.BBRUnavailable:
-			msg = "BBR unavailable · " + bbrHint(snap.BBRReason)
-			if snap.BBRActive > 0 {
-				msg = fmt.Sprintf("BBR   Active on %d · unavailable for new sessions · %s", snap.BBRActive, bbrHint(snap.BBRReason))
-			}
-		case snap.BBRRequested && snap.BBRActive > 0:
-			msg = fmt.Sprintf("BBR   Active on %d session(s) · verified by kernel", snap.BBRActive)
-		case snap.BBRRequested:
-			msg = "BBR   Requested · no confirmed active sessions"
-		}
-		content += "\n" + truncateRunes(msg, innerW)
+	rows := []string{
+		fmt.Sprintf("%s   uptime=%s   log=%s", status, formatUptime(snap.UptimeSeconds), obs.SanitizeTerminal(emptyDash(snap.LogLevel))),
+		fmt.Sprintf("listen=%s   public=%s", obs.SanitizeTerminal(emptyDash(snap.ListenAddr)), obs.SanitizeTerminal(pubHost)),
+		"pin=" + obs.SanitizeTerminal(emptyDash(snap.CertPin)),
+		"expires=" + expiry,
 	}
-	return boxStyle.BorderForeground(borderColor).Width(innerW + 2).Render(content)
+	if m.disconnected && m.disconnectErr != "" {
+		rows = append(rows, "Last error: "+obs.SanitizeTerminal(m.redactor().RedactText(m.disconnectErr, m.privacy)))
+	}
+	rows = append(rows,
+		"",
+		titleStyle.Render("This server process"),
+		sessionSummary(snap),
+		gates,
+		splices,
+		knocks,
+	)
+	if bbr := bbrStatus(snap); bbr != "" {
+		rows = append(rows, bbr)
+	}
+	if warnings := serverWarnings(snap); len(warnings) > 0 {
+		rows = append(rows, "", titleStyle.Render("Alerts"))
+		rows = append(rows, warnings...)
+	}
+	return rows
 }
 
 // Never render arbitrary reason strings from a remote status response.
@@ -260,33 +294,6 @@ func maskConnectionLink(raw string, redactor *obs.Redactor, privacy bool) string
 		return fmt.Sprintf("%s://********@%s?pin=%s", proto.LinkScheme, hostPort, pin)
 	}
 	return fmt.Sprintf("%s://********@%s", proto.LinkScheme, hostPort)
-}
-
-func (m ServerModel) renderHelpOverlay(innerW int) string {
-	quitHelp := "  q       Stop server and quit (Ctrl+C also stops cleanly)"
-	if m.backend.AttachMode() {
-		quitHelp = "  q       Detach TUI without stopping the server (Ctrl+C also detaches)"
-	}
-	lines := []string{
-		titleStyle.Render("Keybindings") + "  " + mutedStyle.Render("[? or Esc to close]"),
-		"  Arrows  Actions • type to filter • Enter opens • Esc returns",
-		"  Mouse   Click actions or fields • wheel scrolls logs",
-		"  t       Clients, traffic and monthly reset day",
-		"  c       Copy one-line connection link to clipboard (OSC 52)",
-		"  v       Toggle masked-by-default connection link drawer (m reveal, h host)",
-		"  l       Toggle log level (info <-> debug)",
-		"  u       Check for updates / install newer GitHub release",
-		"  g       Group/expand repeated warnings. Pause or filter for details.",
-		"  /       Filter live logs (Enter apply, Esc clear)",
-		"  p       Pause / resume log scroll (Up/Down/PgUp/PgDn while paused)",
-		"  x       Toggle privacy redaction (masks listen/public host, cert pin, logs)",
-		"  ?       Toggle this help overlay",
-		quitHelp,
-	}
-	if m.settings != nil {
-		lines = append(lines, "  ,       Settings, change host or port, update, uninstall")
-	}
-	return m.renderHelpBox(innerW, lines)
 }
 
 func formatUptime(sec int64) string {

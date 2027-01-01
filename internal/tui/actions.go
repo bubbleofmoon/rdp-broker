@@ -22,7 +22,10 @@ func (s dashboardShell) actions(attach bool, specific ...control) []control {
 	if s.settings != nil && s.update.phase != updateInstalling {
 		list = append(list, control{",", "Settings"})
 	}
-	list = append(list, specific...)
+	details := "Show details"
+	if s.panel == detailsPanel {
+		details = "Close details"
+	}
 	pause, quit := "Pause logs", "Quit"
 	if s.logsPaused {
 		pause = "Resume logs"
@@ -30,7 +33,9 @@ func (s dashboardShell) actions(attach bool, specific ...control) []control {
 	if attach {
 		quit = "Detach"
 	}
-	return append(list, control{"u", "Check for updates"}, control{"/", "Filter logs"}, control{"p", pause}, control{"l", "Toggle log level"}, control{"x", "Toggle privacy"}, control{"?", "Keyboard shortcuts"}, control{"q", quit})
+	list = append(list, control{"i", details}, control{"x", "Toggle privacy"}, control{"/", "Filter logs"})
+	list = append(list, specific...)
+	return append(list, control{"u", "Check for updates"}, control{"p", pause}, control{"l", "Toggle log level"}, control{"?", "Keyboard shortcuts"}, control{"q", quit})
 }
 
 func (m Model) commands() []control {
@@ -132,7 +137,7 @@ func (s *dashboardShell) navigate(k tea.KeyMsg, commands []control, editing, con
 	}
 	switch k.Type {
 	case tea.KeyUp, tea.KeyDown:
-		if s.logsPaused {
+		if s.logsPaused && s.panel == overview {
 			return k, true
 		}
 	case tea.KeyLeft, tea.KeyRight:
@@ -143,7 +148,7 @@ func (s *dashboardShell) navigate(k tea.KeyMsg, commands []control, editing, con
 	return k, false
 }
 
-func (s dashboardShell) actionScreen(commands []control, sections []string) screen {
+func (s dashboardShell) actionScreen(commands []control, sections []string, redactor *obs.Redactor) screen {
 	var l screen
 	width := max(12, min(68, s.width-2))
 	choices := s.palette.matches(commands)
@@ -166,11 +171,11 @@ func (s dashboardShell) actionScreen(commands []control, sections []string) scre
 	}
 	title := fmt.Sprintf("Actions   %d/%d", pos, count)
 	l.add(titleStyle.Render(title) + mutedStyle.Render(strings.Repeat(" ─", max(0, (width-len(title))/2))))
-	query := s.palette.query + "▏"
+	query := obs.SanitizeTerminal(redactor.RedactText(s.palette.query, s.privacy)) + "▏"
 	if s.palette.query == "" {
 		query = "▏ Type to filter"
 	}
-	l.add("  " + truncateRunes(query, width-2))
+	l.add("  " + fitText(query, width-2))
 	for i := first; i < first+visible; i++ {
 		item := choices[i]
 		key := "[" + item.key + "]"
@@ -207,12 +212,14 @@ func (s *dashboardShell) mouse(ev tea.MouseMsg, l screen, commands []control) (t
 		}
 		if s.palette.open {
 			s.palette.move(-delta, len(s.palette.matches(commands)))
+		} else if id == "pages" {
+			s.panelPage -= delta
 		} else if id == "logs" {
 			s.scrollLogs(delta*3, true)
 		}
 		return tea.KeyMsg{}, false
 	case tea.MouseButtonLeft:
-		if id == "" || id == "logs" {
+		if id == "" || id == "logs" || id == "pages" {
 			return tea.KeyMsg{}, false
 		}
 		if s.palette.open && strings.HasPrefix(id, "pick") {

@@ -114,7 +114,6 @@ type Model struct {
 	prevSampleAt   time.Time
 	prevTotalBytes uint64
 	tputHist       sparkHistory
-	rttHist        sparkHistory
 
 	showPreflight bool
 	showSpeedTest bool
@@ -142,20 +141,13 @@ type Model struct {
 
 // NewModel constructs an initialized TUI state machine bound to c.
 func NewModel(c Client, opts Options) Model {
-	if opts.TickInterval <= 0 {
-		opts.TickInterval = defaultTickInterval
-	}
 	if strings.TrimSpace(opts.Version) == "" {
 		opts.Version = version.Version
 	}
 	snap := c.Snapshot()
 	upd := newUpdateState(updater.RoleClient, c.AttachMode(), c.CanRestartDaemon, opts)
 	upd.observeService(snap.Version)
-	shell := newDashboardShell(opts.TickInterval, upd)
-	shell.settings = opts.Settings
-	if opts.Settings != nil {
-		shell.privacy = opts.Settings.Options.Privacy
-	}
+	shell := newDashboardShell(opts, upd)
 	shell.refreshLogs(c.LogStore())
 	m := Model{
 		dashboardShell:     shell,
@@ -164,7 +156,6 @@ func NewModel(c Client, opts Options) Model {
 		ctx:                context.Background(),
 		snap:               snap,
 		tputHist:           newSparkHistory(32),
-		rttHist:            newSparkHistory(32),
 		daemonDisconnected: c.Disconnected(),
 		autostart:          newAutostartState(opts.Autostart, c.AttachMode(), snap),
 	}
@@ -303,10 +294,6 @@ func (m *Model) recordSample(snap client.ClientStatusSnapshot) {
 	}
 	m.prevSampleAt = now
 	m.prevTotalBytes = totalBytes
-
-	if snap.TCPRTT > 0 {
-		m.rttHist.push(float64(snap.TCPRTT) / float64(time.Millisecond))
-	}
 }
 
 func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
@@ -617,7 +604,6 @@ func (m Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		if m.client.AttachMode() {
 			m.confirm = confirmation{}
 			m.confirmStopDaemon = true
-			m.showHelp = false
 			return m, nil
 		}
 		return m, nil
@@ -659,7 +645,6 @@ func (m Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	case "d":
 		m.showPreflight = true
 		m.showSpeedTest = false
-		m.showHelp = false
 		if m.preflightRunning {
 			return m, nil
 		}
@@ -684,7 +669,6 @@ func (m Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		}
 		m.showSpeedTest = true
 		m.showPreflight = false
-		m.showHelp = false
 		if m.speedRunning {
 			return m, nil
 		}

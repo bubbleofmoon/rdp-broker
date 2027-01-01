@@ -310,9 +310,12 @@ func TestTUIModelFourStateBannerAndMetrics(t *testing.T) {
 	next, _ = m.Update(tickMsg(snap2.Timestamp))
 	m = next.(Model)
 
-	viewTCP := m.View()
+	if view := m.View(); !strings.Contains(view, "CONNECTED (TCP)") || !strings.Contains(view, "4.80 Mbps") {
+		t.Fatalf("missing connection or throughput:\n%s", view)
+	}
+	viewTCP := applyKey(t, m, setupKey("i")).View()
 	for _, want := range []string{
-		"CONNECTED (TCP)",
+		"transport=TCP",
 		"TCP control channel active",
 		"203.0.113.10:3389",
 		"deadbeef",
@@ -704,6 +707,7 @@ func TestTUIViewRendersRecentStreamsWithoutActiveStreams(t *testing.T) {
 	next, _ := m.Update(tea.WindowSizeMsg{Width: 120, Height: 38})
 	m = next.(Model)
 
+	m = applyKey(t, m, setupKey("i"))
 	view := m.View()
 	for _, want := range []string{"Recent Streams (1)", "completed.example.org:443", "closed"} {
 		if !strings.Contains(view, want) {
@@ -1506,6 +1510,7 @@ func TestSetupTraceInDashboard(t *testing.T) {
 		RecentStreams: []client.RecentStreamSnapshot{{ID: 2, Setup: transport.StreamSetup{Stage: "status", Attempts: 1, SessionID: 0xff, Status: 15 * time.Second}}, {ID: 3, Setup: transport.StreamSetup{Stage: "private-field", Retry: "private-field"}}},
 	})
 	m := NewModel(f, Options{})
+	m = applyKey(t, m, setupKey("i"))
 	for _, s := range []string{"s=10203040 ready 2s ×2/queue", "s=000000ff status 15s"} {
 		if !strings.Contains(m.View(), s) {
 			t.Fatalf("missing %q", s)
@@ -1531,10 +1536,10 @@ func TestDashboardShowsCurrentApplicationProtocols(t *testing.T) {
 		udp   client.DatagramStatus
 		want  string
 	}{
-		{client.StateConnected, client.DatagramSupported, "TCP + UDP"},
+		{client.StateConnected, client.DatagramSupported, "apps=TCP + UDP"},
 		{client.StateConnected, client.DatagramUnsupported, "TCP only, upgrade server for UDP"},
 		{client.StateConnected, client.DatagramLocalOnly, "UDP requires loopback"},
-		{client.StateConnected, "", "transport=TCP"},
+		{client.StateConnected, "", "CONNECTED (TCP)"},
 		{client.StateDisconnected, client.DatagramSupported, "DISCONNECTED"},
 	} {
 		m := NewModel(newFakeClient(client.ClientStatusSnapshot{State: tc.state, Datagrams: tc.udp}), Options{})
@@ -1542,6 +1547,9 @@ func TestDashboardShowsCurrentApplicationProtocols(t *testing.T) {
 		view := next.(Model).View()
 		if !strings.Contains(view, tc.want) || (tc.state != client.StateConnected && strings.Contains(view, "TCP + UDP")) {
 			t.Fatalf("wanted %q for %v: %s", tc.want, tc.state, view)
+		}
+		if tc.state == client.StateConnected && !strings.Contains(view, "CONNECTED (TCP)") {
+			t.Fatalf("lost the transport when showing application protocol support:\n%s", view)
 		}
 	}
 }

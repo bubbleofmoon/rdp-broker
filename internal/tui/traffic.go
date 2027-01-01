@@ -107,7 +107,11 @@ func trafficSummary(t *usage.Snapshot, width int) string {
 	if visibleRuneLen(full) <= width {
 		return full
 	}
-	return fmt.Sprintf("%s↑ %s  ↓ %s  Total %s", prefix, up, down, total)
+	short := fmt.Sprintf("%s↑ %s  ↓ %s", prefix, up, down)
+	if both := short + "  Total " + total; visibleRuneLen(both) <= width {
+		return both
+	}
+	return short
 }
 
 func dayLabel(day int) string {

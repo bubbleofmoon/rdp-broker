@@ -40,16 +40,6 @@ func (s sparkHistory) latest() float64 {
 	return s.values[len(s.values)-1]
 }
 
-func (s sparkHistory) max() float64 {
-	var m float64
-	for _, v := range s.values {
-		if v > m {
-			m = v
-		}
-	}
-	return m
-}
-
 func (s sparkHistory) render(width int) string {
 	if width <= 0 {
 		return ""
@@ -58,14 +48,15 @@ func (s sparkHistory) render(width int) string {
 	if len(vals) > width {
 		vals = vals[len(vals)-width:]
 	}
-	if len(vals) == 0 {
-		return strings.Repeat(string(sparkBlocks[0]), min(width, 12))
+	if len(vals) < 2 {
+		return ""
 	}
-	maxV := 0.0
+	minV, maxV := vals[0], vals[0]
 	for _, v := range vals {
-		if v > maxV {
-			maxV = v
-		}
+		minV, maxV = min(minV, v), max(maxV, v)
+	}
+	if maxV == minV {
+		return ""
 	}
 	var b strings.Builder
 	b.Grow(len(vals))

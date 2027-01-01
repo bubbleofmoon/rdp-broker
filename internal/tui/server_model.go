@@ -150,16 +150,12 @@ type ServerModel struct {
 
 // NewServerModel constructs an initialized server TUI state machine bound to backend.
 func NewServerModel(backend ServerBackend, opts Options) ServerModel {
-	if opts.TickInterval <= 0 {
-		opts.TickInterval = defaultTickInterval
-	}
 	if strings.TrimSpace(opts.Version) == "" {
 		opts.Version = version.Version
 	}
 	snap := backend.Snapshot()
 	upd := newUpdateState(updater.RoleServer, backend.AttachMode(), nil, opts)
-	shell := newDashboardShell(opts.TickInterval, upd)
-	shell.settings = opts.Settings
+	shell := newDashboardShell(opts, upd)
 	shell.groupProbes = true
 	shell.refreshLogs(backend.LogStore())
 	disconnected, disconnectErr := backend.Disconnected()
@@ -174,7 +170,7 @@ func NewServerModel(backend ServerBackend, opts Options) ServerModel {
 		disconnected:   disconnected,
 		disconnectErr:  disconnectErr,
 		pollInFlight:   new(atomic.Bool),
-		copyGuard:      &oscCopyGuard{},
+		copyGuard:      &oscCopyGuard{privacy: shell.privacy},
 	}
 	m.sessionHist.push(float64(snap.ActiveSessions))
 	return m
@@ -496,6 +492,9 @@ func (m ServerModel) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		handleTextEdit: m.handleHostEditIfActive,
 		closeOverlay:   m.closeOverlayOnEsc,
 	}); handled {
+		if m.panel != overview || m.menu != nil {
+			m.linkRevealed = false
+		}
 		return m, cmd
 	}
 
@@ -504,7 +503,7 @@ func (m ServerModel) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		if m.update.phase == updateInstalling || m.update.phase == updateChecking {
 			return m, nil
 		}
-		m.showHelp, m.showLinkDrawer, m.linkRevealed = false, false, false
+		m.showLinkDrawer, m.linkRevealed = false, false
 		m.linkSeq++
 		m.linkCopySeq++
 		m.syncCopyGuard()
@@ -586,7 +585,6 @@ func (m ServerModel) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		seq := m.linkSeq
 		m.showLinkDrawer = true
 		m.linkRevealed = false
-		m.showHelp = false
 		b := m.backend
 		override := m.hostOverride
 		return m, func() tea.Msg {
