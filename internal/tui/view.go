@@ -16,6 +16,25 @@ import (
 // View renders the full interactive CLI dashboard.
 func (m Model) View() string { return m.layout().text() }
 
+func (m Model) displaySnapshot() client.ClientStatusSnapshot {
+	redactor := m.redactor()
+	snap := m.snap.Redacted(redactor, m.privacy)
+	if m.privacy {
+		snap.SOCKSAddr = redactor.MaskHost(snap.SOCKSAddr)
+		snap.SessionIDHex = obs.RedactedPlaceholder
+	}
+	return snap
+}
+
+func (m Model) panelLayout() panelLayout {
+	snap := m.displaySnapshot()
+	var rows []string
+	if m.panel == detailsPanel {
+		rows = m.details(snap, m.innerWidth())
+	}
+	return m.paginate(m.renderHeader(snap), rows, m.commands())
+}
+
 func (m Model) layout() screen {
 	if m.history.open {
 		return m.history.layout(m.width, m.height)
@@ -23,22 +42,14 @@ func (m Model) layout() screen {
 	if m.menu != nil {
 		return m.menu.layout()
 	}
-	innerW := m.innerWidth()
 	redactor := m.redactor()
-	snap := m.snap.Redacted(redactor, m.privacy)
-	if m.privacy {
-		snap.SOCKSAddr = redactor.MaskHost(snap.SOCKSAddr)
-		snap.SessionIDHex = obs.RedactedPlaceholder
+	if m.panel != overview && m.confirmPrompt() == "" {
+		return m.panelScreen(m.panelLayout(), redactor)
 	}
 
+	innerW := m.innerWidth()
+	snap := m.displaySnapshot()
 	header := m.renderHeader(snap)
-	if m.panel != overview && m.confirmPrompt() == "" {
-		var rows []string
-		if m.panel == detailsPanel {
-			rows = m.details(snap, innerW)
-		}
-		return m.panelScreen(header, rows, m.commands(), redactor)
-	}
 	updBanner := m.renderUpdateBanner(innerW)
 	space := m.summaryHeight(header, updBanner)
 	sections := []string{header, m.renderBanner(snap, redactor, innerW, space)}

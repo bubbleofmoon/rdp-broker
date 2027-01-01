@@ -235,6 +235,9 @@ func (s *dashboardShell) triggerUpdate(ctx context.Context, socksAddr string) te
 func (s *dashboardShell) handleUpdateConfirmKey(msg tea.KeyMsg, ctx context.Context, socksAddr string) (bool, tea.Cmd) {
 	handled, upd, cmd := s.update.handleConfirmKey(msg, ctx, socksAddr, s.clockNow())
 	if handled {
+		if s.update.phase == updateInstalling {
+			s.panel, s.panelPage = overview, 0
+		}
 		s.applyToast(upd)
 	}
 	return handled, cmd
@@ -268,6 +271,7 @@ func (s *dashboardShell) handleEsc(closeOverlay func() bool) {
 }
 
 type shellKeyHooks struct {
+	panelLayout       func() panelLayout
 	prepareSettings   func(*SetupOptions)
 	ctx               context.Context
 	updateSOCKSAddr   string
@@ -338,23 +342,17 @@ func (s *dashboardShell) handleShellKey(msg tea.KeyMsg, h shellKeyHooks) (bool, 
 
 	if s.panel != overview {
 		switch msg.Type {
-		case tea.KeyTab, tea.KeyPgDown:
-			s.panelPage++
-			return true, nil
-		case tea.KeyShiftTab, tea.KeyPgUp:
-			s.panelPage--
+		case tea.KeyTab, tea.KeyPgDown, tea.KeyShiftTab, tea.KeyPgUp:
+			p := h.panelLayout()
+			step := 1
+			if msg.Type == tea.KeyShiftTab || msg.Type == tea.KeyPgUp {
+				step = -1
+			}
+			s.panelPage = (p.page + step + p.pages) % p.pages
 			return true, nil
 		case tea.KeyEsc:
-			s.panel = overview
+			s.panel, s.panelPage = overview, 0
 			return true, nil
-		}
-		switch msg.String() {
-		case "x":
-			s.panelPage = 0
-			return false, nil
-		case "i", "?":
-		default:
-			s.panel = overview
 		}
 	}
 
@@ -554,7 +552,8 @@ func (s dashboardShell) renderLogPanel(redactor *obs.Redactor, innerW, boxLines 
 	}
 	query := obs.SanitizeTerminal(redactor.RedactText(s.filterQuery, s.privacy))
 	if s.filterEditing {
-		header += "  filter: /" + s.filterCaret.show(query, "_")
+		header += "  filter: /"
+		header += s.filterCaret.filterWindow(query, innerW-lipgloss.Width(header))
 	} else if s.filterQuery != "" {
 		header += fmt.Sprintf("  filter=%q (%d/%d)", query, len(filtered), len(src))
 	} else if total != len(src) {

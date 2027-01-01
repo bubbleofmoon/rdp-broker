@@ -277,6 +277,7 @@ func (m *Model) refreshAll() {
 	m.autostart.syncLiveSnapshot(snap)
 	m.recordSample(snap)
 	m.refreshLogs(m.client.LogStore())
+	m.clampPanelPage(m.panelLayout)
 }
 
 func (m *Model) recordSample(snap client.ClientStatusSnapshot) {
@@ -321,6 +322,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		if msg.err == nil {
 			m.snap.HistoryEnabled = msg.report.Enabled
+			m.clampPanelPage(m.panelLayout)
 		}
 		return m, nil
 	case tea.WindowSizeMsg:
@@ -345,6 +347,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.daemonDisconnected = msg.disconnected
 		if msg.err != nil {
 			m.daemonSyncErr = msg.err.Error()
+			m.clampPanelPage(m.panelLayout)
 		} else {
 			m.daemonSyncErr = ""
 			m.refreshAll()
@@ -388,6 +391,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if otherConfirm && prevPhase == updateChecking && m.update.phase == updateConfirming {
 			m.update.phase = updateIdle
 		}
+		m.clampPanelPage(m.panelLayout)
 		return m, nil
 
 	case autostartStatusMsg, autostartActionMsg:
@@ -398,6 +402,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.confirm = confirmation{}
 		}
 		m.applyToast(upd)
+		m.clampPanelPage(m.panelLayout)
 		return m, cmd
 
 	case preflightResultMsg:
@@ -569,6 +574,7 @@ func (m Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		return m, nil
 	}
 	if handled, cmd := m.handleShellKey(msg, shellKeyHooks{
+		panelLayout:     m.panelLayout,
 		ctx:             m.ctx,
 		updateSOCKSAddr: m.updateSOCKSAddr(),
 		prepareSettings: func(o *SetupOptions) {

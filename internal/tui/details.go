@@ -95,40 +95,56 @@ func (s dashboardShell) shortcuts(actions []control) []string {
 	return lines
 }
 
-func (s dashboardShell) panelScreen(header string, rows []string, commands []control, redactor *obs.Redactor) screen {
-	if s.palette.open {
-		return s.actionScreen(commands, []string{header}, redactor)
-	}
-	var l screen
-	l.add(header)
-	width := s.innerWidth() + 2
-	title := "Details"
+type panelLayout struct {
+	header, title string
+	commands      []control
+	visible       []string
+	page, pages   int
+}
+
+func (s dashboardShell) paginate(header string, rows []string, commands []control) panelLayout {
+	p := panelLayout{header: header, title: "Details", commands: commands}
 	reserve := 0
 	if s.panel == helpPanel {
-		title = "Keybindings"
+		p.title = "Keybindings"
 		rows = s.shortcuts(commands)
 		reserve = minLogBoxLines
 	}
-	body := lipgloss.NewStyle().Width(width).Render(strings.Join(rows, "\n"))
+	body := lipgloss.NewStyle().Width(s.innerWidth() + 2).Render(strings.Join(rows, "\n"))
 	lines := strings.Split(body, "\n")
-	size := max(1, s.height-len(l.rows)-3-reserve)
-	pages := (len(lines) + size - 1) / size
-	page := (s.panelPage%pages + pages) % pages
-	label := title
+	size := max(1, s.height-lipgloss.Height(header)-3-reserve)
+	p.pages = (len(lines) + size - 1) / size
+	p.page = min(s.panelPage, p.pages-1)
+	p.visible = lines[p.page*size : min((p.page+1)*size, len(lines))]
+	return p
+}
+
+func (s *dashboardShell) clampPanelPage(layout func() panelLayout) {
+	if s.panel != overview && s.panelPage > 0 {
+		s.panelPage = layout().page
+	}
+}
+
+func (s dashboardShell) panelScreen(p panelLayout, redactor *obs.Redactor) screen {
+	if s.palette.open {
+		return s.actionScreen(p.commands, []string{p.header}, redactor)
+	}
+	var l screen
+	l.add(p.header)
+	label := p.title
 	controls := []control{{"esc", "[Esc] back"}}
-	if pages > 1 {
-		label += fmt.Sprintf("   %d/%d", page+1, pages)
+	if p.pages > 1 {
+		label += fmt.Sprintf("   %d/%d", p.page+1, p.pages)
 		controls = append(controls, control{"tab", "[Tab] next page"})
 	}
 	l.add(titleStyle.Render(label))
-	visible := lines[page*size : min((page+1)*size, len(lines))]
-	l.hit(0, len(l.rows), s.width, len(visible), "pages")
-	l.rows = append(l.rows, visible...)
+	l.hit(0, len(l.rows), s.width, len(p.visible), "pages")
+	l.rows = append(l.rows, p.visible...)
 	if s.panel == helpPanel {
 		log := s.renderLogPanel(redactor, s.innerWidth(), max(minLogBoxLines, s.height-len(l.rows)-2))
 		l.hit(0, len(l.rows), s.width, lipgloss.Height(log), "logs")
 		l.add(log)
-		for _, c := range commands {
+		for _, c := range p.commands {
 			if c.key == "b" {
 				controls = append(controls, control{"b", "[b] boot"})
 				break
@@ -138,7 +154,7 @@ func (s dashboardShell) panelScreen(header string, rows []string, commands []con
 	for len(l.rows) < s.height-2 {
 		l.add("")
 	}
-	l.buttons(width, false, append(controls, control{"actions", "[←→] Actions"}, control{"x", "[x] privacy"})...)
+	l.buttons(s.innerWidth()+2, false, append(controls, control{"actions", "[←→] Actions"}, control{"x", "[x] privacy"})...)
 	if msg := s.footerMessage("", redactor, s.innerWidth()); msg != "" {
 		l.add(msg)
 	}

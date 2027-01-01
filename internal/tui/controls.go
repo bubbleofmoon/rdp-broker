@@ -161,6 +161,17 @@ func (c caret) show(s, marker string) string {
 	return a + marker + b
 }
 
+func (c caret) filterWindow(query string, width int) string {
+	before, after := c.split(query)
+	room := width - 1
+	left := max(room/2, room-lipgloss.Width(after))
+	if skip := lipgloss.Width(before) - left; skip > 0 {
+		prefix := lipgloss.NewStyle().MaxWidth(skip + 1).Render(before)
+		before = strings.TrimPrefix(before, prefix)
+	}
+	return fitText(before+"_"+after, width)
+}
+
 func (c *caret) edit(s *string, k tea.KeyMsg) {
 	before, after := c.split(*s)
 	switch k.Type {

@@ -240,6 +240,7 @@ func (m *ServerModel) refreshAll() {
 	m.snap = snap
 	m.sessionHist.push(float64(snap.ActiveSessions))
 	m.refreshLogs(m.backend.LogStore())
+	m.clampPanelPage(m.panelLayout)
 }
 
 func (m ServerModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
@@ -280,6 +281,7 @@ func (m ServerModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.sessionHist.push(float64(msg.snap.ActiveSessions))
 		}
 		m.refreshLogs(m.backend.LogStore())
+		m.clampPanelPage(m.panelLayout)
 		return m, nil
 
 	case logEventMsg:
@@ -310,6 +312,7 @@ func (m ServerModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if otherConfirm && prevPhase == updateChecking && m.update.phase == updateConfirming {
 			m.update.phase = updateIdle
 		}
+		m.clampPanelPage(m.panelLayout)
 		return m, nil
 
 	case linkDrawerMsg:
@@ -488,6 +491,7 @@ func (m ServerModel) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		return m, nil
 	}
 	if handled, cmd := m.handleShellKey(msg, shellKeyHooks{
+		panelLayout:    m.panelLayout,
 		ctx:            m.ctx,
 		handleTextEdit: m.handleHostEditIfActive,
 		closeOverlay:   m.closeOverlayOnEsc,

@@ -16,6 +16,19 @@ import (
 // View renders the full interactive server CLI dashboard.
 func (m ServerModel) View() string { return m.layout().text() }
 
+func (m ServerModel) renderHeader(snap server.ServerStatusSnapshot) string {
+	return m.heading("Server", m.redactor().StripSecrets(m.opts.Version), snap.Version, m.opts.Unified, m.backend.AttachMode())
+}
+
+func (m ServerModel) panelLayout() panelLayout {
+	snap := m.snap.Redacted(m.redactor(), m.privacy)
+	var rows []string
+	if m.panel == detailsPanel {
+		rows = m.details(snap)
+	}
+	return m.paginate(m.renderHeader(snap), rows, m.commands())
+}
+
 func (m ServerModel) layout() screen {
 	if m.traffic.open {
 		return m.trafficLayout()
@@ -23,18 +36,13 @@ func (m ServerModel) layout() screen {
 	if m.menu != nil {
 		return m.menu.layout()
 	}
-	innerW := m.innerWidth()
 	redactor := m.redactor()
-	snap := m.snap.Redacted(redactor, m.privacy)
-
-	header := m.heading("Server", redactor.StripSecrets(m.opts.Version), snap.Version, m.opts.Unified, m.backend.AttachMode())
 	if m.panel != overview && m.update.confirmPrompt() == "" && !m.hostEditing {
-		var rows []string
-		if m.panel == detailsPanel {
-			rows = m.details(snap)
-		}
-		return m.panelScreen(header, rows, m.commands(), redactor)
+		return m.panelScreen(m.panelLayout(), redactor)
 	}
+	innerW := m.innerWidth()
+	snap := m.snap.Redacted(redactor, m.privacy)
+	header := m.renderHeader(snap)
 	updBanner := m.renderUpdateBanner(innerW)
 	sections := []string{header, m.renderTelemetry(snap, innerW, m.summaryHeight(header, updBanner))}
 	if updBanner != "" {

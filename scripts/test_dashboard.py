@@ -313,6 +313,38 @@ def exercise_server_usage(previous=None):
             child.wait(timeout=10)
 
 
+def exercise_panel_keys(ui):
+    ui.send(b"i")
+    ui.wait(b"Details")
+    ui.wait(b"[Esc] back")
+    ui.send(b" \rx")
+    ui.wait(b"PRIVACY ON")
+    ui.wait(b"pin=sha256:<redacted>")
+    ui.send(b"x")
+    ui.wait(b"Privacy redaction OFF")
+    ui.send(b"i")
+    ui.wait(b"[i] details")
+
+    ui.send(b"p")
+    ui.wait(b"[PAUSED]")
+    ui.send(b"?")
+    ui.wait(b"Keybindings")
+    ui.wait(b"[Esc] back")
+    ui.send(b"\x1b[A?")
+    ui.wait(b"[i] details")
+    ui.send(b"p")
+    ui.wait(b"Log scroll resumed")
+
+    ui.send(b"/")
+    ui.wait(b"filter: /")
+    ui.send(b"\x1b[200~" + b"a" * ui.cols + b"END\x1b[201~")
+    ui.wait(b"END_")
+    ui.send(b"\x1b[D")
+    ui.wait(b"EN_D")
+    ui.send(b"\x1b")
+    ui.wait(b"[i] details")
+
+
 def exercise():
     with Dashboard() as ui:
         ui.wait(b"\x1b[?1006h")
@@ -327,6 +359,7 @@ def exercise():
         ui.send(b"\x1b[C\r")
         ui.wait(b"[,] settings")
         roundtrip(port)
+        exercise_panel_keys(ui)
         ui.click(7, 31)  # Actions is anchored above the status line.
         ui.wait(b"Type to filter")
         ui.send(b"sett")
@@ -567,6 +600,7 @@ def create_and_reopen():
         ui.wait(b"\x1b[?1006h")
         ui.wait(b"BBR   System default")
         ui.wait(b"[,] settings")
+        exercise_panel_keys(ui)
         ui.click(6, 23)
         ui.wait(b"Type to filter")
         ui.send(b"bbr")

@@ -3,6 +3,7 @@ package tui
 import (
 	"fmt"
 	"runtime"
+	"slices"
 	"strings"
 
 	tea "github.com/charmbracelet/bubbletea"
@@ -130,17 +131,29 @@ func (s *dashboardShell) navigate(k tea.KeyMsg, commands []control, editing, con
 		return k, false
 	}
 	if s.palette.open {
-		return s.palette.handle(k, commands)
-	}
-	if confirming {
+		var selected bool
+		k, selected = s.palette.handle(k, commands)
+		if !selected {
+			return k, false
+		}
+	} else if confirming {
 		return s.confirm.answer(k)
 	}
 	switch k.Type {
 	case tea.KeyUp, tea.KeyDown:
-		if s.logsPaused && s.panel == overview {
+		if s.logsPaused && s.panel != detailsPanel {
 			return k, true
 		}
 	case tea.KeyLeft, tea.KeyRight:
+	case tea.KeyRunes:
+		key := k.String()
+		if s.panel != overview && slices.ContainsFunc(commands, func(c control) bool { return c.key == key }) {
+			s.panelPage = 0
+			if key != "i" && key != "?" && key != "x" {
+				s.panel = overview
+			}
+		}
+		return k, true
 	default:
 		return k, true
 	}
@@ -213,7 +226,10 @@ func (s *dashboardShell) mouse(ev tea.MouseMsg, l screen, commands []control) (t
 		if s.palette.open {
 			s.palette.move(-delta, len(s.palette.matches(commands)))
 		} else if id == "pages" {
-			s.panelPage -= delta
+			if delta > 0 {
+				return tea.KeyMsg{Type: tea.KeyPgUp}, true
+			}
+			return tea.KeyMsg{Type: tea.KeyPgDown}, true
 		} else if id == "logs" {
 			s.scrollLogs(delta*3, true)
 		}
