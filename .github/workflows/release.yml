@@ -29,7 +29,52 @@ env:
     install-server.sh
 
 jobs:
-  build:
+  build-openwrt:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        line: ["24.10", "25.12"]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache-dependency-path: go.sum
+      - name: Resolve pinned OpenWrt SDK metadata
+        id: pin
+        run: |
+          pin="$(sh scripts/release_openwrt.sh --print-sdk-pin "${{ matrix.line }}")"
+          set -- $pin
+          echo "sha256=$4" >> "$GITHUB_OUTPUT"
+      - name: Restore OpenWrt SDK archive cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/openwrt-sdk-cache-${{ matrix.line }}
+          key: openwrt-sdk-v1-${{ matrix.line }}-${{ steps.pin.outputs.sha256 }}
+      - name: Build OpenWrt ${{ matrix.line }} archive with pinned SDK
+        env:
+          OPENWRT_SDK_CACHE_DIR: ${{ runner.temp }}/openwrt-sdk-cache-${{ matrix.line }}
+        run: |
+          sh scripts/check_openwrt.sh "$GITHUB_REF_NAME"
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends build-essential bison flex gawk gettext libncurses-dev python3 rsync unzip zstd
+          sh scripts/release_openwrt.sh --line "${{ matrix.line }}" \
+            --core-digest-out "openwrt-stage/meta/core-${{ matrix.line }}.sha256" \
+            "$GITHUB_REF_NAME" openwrt-stage/pkg
+      - name: Upload OpenWrt ${{ matrix.line }} artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: openwrt-package-${{ matrix.line }}
+          path: openwrt-stage/
+          if-no-files-found: error
+
+  build-desktop:
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -55,14 +100,9 @@ jobs:
         run: |
           sh scripts/check_openwrt.sh "$GITHUB_REF_NAME"
           go run ./scripts/check_installers.go -self-test -install-dir contrib/install -release-workflow .github/workflows/release.yml
-      - name: Build OpenWrt IPK and APK archives with pinned SDKs
-        run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends build-essential bison flex gawk gettext libncurses-dev python3 rsync unzip zstd
-          sh scripts/release_openwrt.sh "$GITHUB_REF_NAME" dist
       - name: Build multi-platform binaries
         run: |
-          mkdir -p dist
+          mkdir -p desktop-dist
           VERSION="${GITHUB_REF_NAME:-dev}"
           COMMIT="${GITHUB_SHA:0:12}"
           COMMIT="${COMMIT:-unknown}"
@@ -72,17 +112,83 @@ jobs:
             goos="${os_arch%/*}"
             goarch="${os_arch#*/}"
             if [ "$goos" = "windows" ]; then
-              python3 scripts/build_windows_pair.py dist "$LDFLAGS"
+              python3 scripts/build_windows_pair.py desktop-dist "$LDFLAGS"
               continue
             fi
             CGO_ENABLED=0 GOOS="$goos" GOARCH="$goarch" go build -trimpath -ldflags="$LDFLAGS" \
-              -o "dist/rdp-broker-${goos}-${goarch}" ./cmd/rdp-broker
+              -o "desktop-dist/rdp-broker-${goos}-${goarch}" ./cmd/rdp-broker
           done
+      - name: Upload desktop binaries
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: desktop-binaries
+          path: desktop-dist/
+          if-no-files-found: error
+
+  assemble:
+    needs: [build-desktop, build-openwrt]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: desktop-binaries
+          path: stage/desktop
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: openwrt-package-24.10
+          path: stage/openwrt-24.10
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: openwrt-package-25.12
+          path: stage/openwrt-25.12
+      - name: Verify staged artifacts, core parity, and package release manifest
+        shell: bash
+        run: |
+          set -euo pipefail
+          check_digest() {
+            [ -f "$1" ] && [ ! -L "$1" ]
+            [ "$(wc -l < "$1")" -eq 1 ]
+            grep -Eq '^[0-9a-f]{64}$' "$1"
+          }
+          check_digest stage/openwrt-24.10/meta/core-24.10.sha256
+          check_digest stage/openwrt-25.12/meta/core-25.12.sha256
+          cmp stage/openwrt-24.10/meta/core-24.10.sha256 stage/openwrt-25.12/meta/core-25.12.sha256
+
+          expected_desktop=(
+            rdp-broker-background-windows-amd64.exe
+            rdp-broker-darwin-amd64
+            rdp-broker-darwin-arm64
+            rdp-broker-linux-amd64
+            rdp-broker-linux-arm64
+            rdp-broker-windows-amd64.exe
+          )
+          cmp <(printf '%s\n' "${expected_desktop[@]}" | sort) \
+            <(find stage/desktop -mindepth 1 -maxdepth 1 -printf '%f\n' | sort)
+          cmp <(printf '%s\n' rdp-broker-openwrt-24.10-x86_64-ipk.tar.gz | sort) \
+            <(find stage/openwrt-24.10/pkg -mindepth 1 -maxdepth 1 -printf '%f\n' | sort)
+          cmp <(printf '%s\n' rdp-broker-openwrt-25.12-x86_64-apk.tar.gz | sort) \
+            <(find stage/openwrt-25.12/pkg -mindepth 1 -maxdepth 1 -printf '%f\n' | sort)
+
+          mkdir -p dist
+          for f in "${expected_desktop[@]}"; do
+            cp -- "stage/desktop/$f" "dist/$f"
+          done
+          cp -- stage/openwrt-24.10/pkg/rdp-broker-openwrt-24.10-x86_64-ipk.tar.gz dist/
+          cp -- stage/openwrt-25.12/pkg/rdp-broker-openwrt-25.12-x86_64-apk.tar.gz dist/
+
+          VERSION="${GITHUB_REF_NAME:-dev}"
           python3 scripts/pack_release.py dist "$VERSION"
           python3 scripts/stamp_mac_installer.py dist "$GITHUB_REPOSITORY" "$VERSION"
           python3 scripts/stamp_windows_installer.py dist "$GITHUB_REPOSITORY" "$VERSION"
           mapfile -t release_assets <<< "$RELEASE_ASSETS"
           (cd dist && sha256sum "${release_assets[@]}" > SHA256SUMS.txt)
+          cmp <(printf '%s\n' "${release_assets[@]}" SHA256SUMS.txt | sort) \
+            <(find dist -mindepth 1 -maxdepth 1 -printf '%f\n' | sort)
           ls -la dist
       - name: Upload release artifacts
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -127,7 +233,7 @@ jobs:
         run: python3 -I scripts/test_mac_install.py
 
   attest:
-    needs: [build, test-windows, test-macos]
+    needs: [assemble, test-windows, test-macos]
     runs-on: ubuntu-latest
     permissions:
       contents: read

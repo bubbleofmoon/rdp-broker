@@ -112,8 +112,9 @@ git_dir="$(git rev-parse --absolute-git-dir)"
 for scenario in resume corrupt cert notfound throttled backoff429 range416_complete range416_corrupt range416_loop repeated intermittent empty stalled deadline; do
     state="$fixture/$scenario"
     mkdir "$state"
+    : > "$state/attempts"
     status=0
-    PATH="$fixture/bin:$PATH" GIT_DIR="$git_dir" scenario="$scenario" state="$state" \
+    PATH="$fixture/bin:$PATH" GIT_DIR="$git_dir" OPENWRT_SDK_CACHE_DIR="" OPENWRT_SDK_CACHE=disabled scenario="$scenario" state="$state" \
         sh "$fixture/scripts/release_openwrt.sh" v1.0.0 "$fixture/out" > "$state/log" 2>&1 || status=$?
     attempts="$(wc -c < "$state/attempts")"
     extracted=no
@@ -335,8 +336,9 @@ chmod 0700 "$fixture/realbin/"*
 for scenario in real_resume real_416_complete real_416_corrupt real_ignore_range_200 real_bad_content_range real_partial_206; do
     state="$fixture/$scenario"
     mkdir "$state"
+    : > "$state/attempts"
     status=0
-    PATH="$fixture/realbin:$PATH" GIT_DIR="$git_dir" scenario="$scenario" state="$state" \
+    PATH="$fixture/realbin:$PATH" GIT_DIR="$git_dir" OPENWRT_SDK_CACHE_DIR="" OPENWRT_SDK_CACHE=disabled scenario="$scenario" state="$state" \
         sh "$fixture/scripts/release_openwrt.sh" v1.0.0 "$fixture/out" > "$state/log" 2>&1 || status=$?
     attempts="$(wc -c < "$state/attempts")"
     extracted=no
@@ -355,6 +357,7 @@ done
 sed 's/max_bytes=536870912/max_bytes=12/' "$fixture/scripts/release_openwrt.sh" > "$fixture/scripts/release_openwrt_cap.sh"
 state="$fixture/real_cap_exceeded"
 mkdir "$state"
+: > "$state/attempts"
 cat > "$fixture/realbin/curl_cap" <<EOF
 #!/bin/sh
 set -eu
@@ -372,7 +375,7 @@ mkdir "$fixture/capbin"
 cp "$fixture/bin/sleep" "$fixture/bin/tar" "$fixture/bin/date" "$fixture/capbin/"
 mv "$fixture/realbin/curl_cap" "$fixture/capbin/curl"
 status=0
-PATH="$fixture/capbin:$PATH" GIT_DIR="$git_dir" scenario=real_cap_exceeded state="$state" \
+PATH="$fixture/capbin:$PATH" GIT_DIR="$git_dir" OPENWRT_SDK_CACHE_DIR="" OPENWRT_SDK_CACHE=disabled scenario=real_cap_exceeded state="$state" \
     sh "$fixture/scripts/release_openwrt_cap.sh" v1.0.0 "$fixture/out" > "$state/log" 2>&1 || status=$?
 attempts="$(wc -c < "$state/attempts")"
 if [ "$status" -ne 63 ] || [ "$attempts" -ne 2 ] || [ -f "$state/extract" ]; then
@@ -386,4 +389,183 @@ if ! grep -q -- '--max-filesize 4 ' "$state/args"; then
     exit 1
 fi
 
-echo "PASS OpenWrt SDK mock + real-curl HTTPS resume, 416, 429 backoff, Range-ignore, Content-Range, TLS and checksum checks"
+pin24="$(sh scripts/release_openwrt.sh --print-sdk-pin 24.10)"
+pin25="$(sh scripts/release_openwrt.sh --print-sdk-pin 25.12)"
+case "$pin24" in "24.10 24.10.8 openwrt-sdk-24.10.8-x86-64_gcc-13.3.0_musl.Linux-x86_64.tar.zst "*) ;; *) echo "Unexpected pin24: $pin24" >&2; exit 1 ;; esac
+case "$pin25" in "25.12 25.12.7 openwrt-sdk-25.12.7-x86-64_gcc-14.3.0_musl.Linux-x86_64.tar.zst "*) ;; *) echo "Unexpected pin25: $pin25" >&2; exit 1 ;; esac
+if sh scripts/release_openwrt.sh --print-sdk-pin 99.99 >/dev/null 2>&1; then
+    echo "Expected --print-sdk-pin 99.99 to fail" >&2
+    exit 1
+fi
+if sh scripts/release_openwrt.sh --line 99.99 v1.0.0 "$fixture/out" >/dev/null 2>&1; then
+    echo "Expected --line 99.99 to fail" >&2
+    exit 1
+fi
+if sh scripts/release_openwrt.sh --core-digest-out "$fixture/bad.sha256" v1.0.0 "$fixture/out" >/dev/null 2>&1; then
+    echo "Expected --core-digest-out without --line to fail" >&2
+    exit 1
+fi
+
+sdk24_file="$(printf '%s\n' "$pin24" | cut -d' ' -f3)"
+sdk25_file="$(printf '%s\n' "$pin25" | cut -d' ' -f3)"
+
+# Warm cache hit must make zero curl calls.
+state="$fixture/cache_hit"
+cache_hit_dir="$fixture/cache-hit-dir"
+mkdir -p "$state" "$cache_hit_dir" "$fixture/nocurlbin"
+: > "$state/attempts"
+printf firstmiddlelast > "$cache_hit_dir/$sdk24_file"
+cp "$fixture/bin/sleep" "$fixture/bin/tar" "$fixture/bin/date" "$fixture/nocurlbin/"
+printf '%s\n' '#!/bin/sh' 'printf x >> "$state/attempts"' 'exit 99' > "$fixture/nocurlbin/curl"
+chmod 0700 "$fixture/nocurlbin/curl"
+status=0
+PATH="$fixture/nocurlbin:$PATH" GIT_DIR="$git_dir" OPENWRT_SDK_CACHE_DIR="$cache_hit_dir" state="$state" \
+    sh "$fixture/scripts/release_openwrt.sh" --line 24.10 v1.0.0 "$fixture/out" > "$state/log" 2>&1 || status=$?
+if [ "$status" -ne 77 ] || [ "$(wc -c < "$state/attempts")" -ne 0 ] || [ ! -f "$state/extract" ]; then
+    cat "$state/log" >&2
+    echo "SDK cache_hit status=$status attempts=$(wc -c < "$state/attempts")" >&2
+    exit 1
+fi
+
+# Corrupt cache entry must fall back to verified upstream download.
+state="$fixture/cache_corrupt"
+cache_corrupt_dir="$fixture/cache-corrupt-dir"
+mkdir -p "$state" "$cache_corrupt_dir"
+: > "$state/attempts"
+printf corrupteddata!! > "$cache_corrupt_dir/$sdk24_file"
+status=0
+PATH="$fixture/bin:$PATH" GIT_DIR="$git_dir" OPENWRT_SDK_CACHE_DIR="$cache_corrupt_dir" scenario=resume state="$state" \
+    sh "$fixture/scripts/release_openwrt.sh" --line 24.10 v1.0.0 "$fixture/out" > "$state/log" 2>&1 || status=$?
+if [ "$status" -ne 77 ] || [ "$(wc -c < "$state/attempts")" -ne 3 ] || [ "$(cat "$cache_corrupt_dir/$sdk24_file")" != "firstmiddlelast" ]; then
+    cat "$state/log" >&2
+    echo "SDK cache_corrupt status=$status attempts=$(wc -c < "$state/attempts")" >&2
+    exit 1
+fi
+
+# Oversized cache entry must be rejected before copying or hashing.
+state="$fixture/cache_oversized"
+cache_over_dir="$fixture/cache-over-dir"
+mkdir -p "$state" "$cache_over_dir"
+: > "$state/attempts"
+printf 0123456789abcdef0123456789 > "$cache_over_dir/$sdk24_file"
+sed 's/max_bytes=536870912/max_bytes=20/' "$fixture/scripts/release_openwrt.sh" > "$fixture/scripts/release_openwrt_cachecap.sh"
+status=0
+PATH="$fixture/bin:$PATH" GIT_DIR="$git_dir" OPENWRT_SDK_CACHE_DIR="$cache_over_dir" scenario=resume state="$state" \
+    sh "$fixture/scripts/release_openwrt_cachecap.sh" --line 24.10 v1.0.0 "$fixture/out" > "$state/log" 2>&1 || status=$?
+if [ "$status" -ne 77 ] || [ "$(wc -c < "$state/attempts")" -ne 3 ] || ! grep -q 'oversized' "$state/log"; then
+    cat "$state/log" >&2
+    echo "SDK cache_oversized status=$status attempts=$(wc -c < "$state/attempts")" >&2
+    exit 1
+fi
+
+# Symlinked cache entry must be ignored and replaced cleanly.
+state="$fixture/cache_symlink"
+cache_sym_dir="$fixture/cache-sym-dir"
+mkdir -p "$state" "$cache_sym_dir"
+: > "$state/attempts"
+printf firstmiddlelast > "$fixture/sym-target"
+ln -s "$fixture/sym-target" "$cache_sym_dir/$sdk24_file"
+status=0
+PATH="$fixture/bin:$PATH" GIT_DIR="$git_dir" OPENWRT_SDK_CACHE_DIR="$cache_sym_dir" scenario=resume state="$state" \
+    sh "$fixture/scripts/release_openwrt.sh" --line 24.10 v1.0.0 "$fixture/out" > "$state/log" 2>&1 || status=$?
+if [ "$status" -ne 77 ] || [ "$(wc -c < "$state/attempts")" -ne 3 ] || [ -L "$cache_sym_dir/$sdk24_file" ]; then
+    cat "$state/log" >&2
+    echo "SDK cache_symlink status=$status attempts=$(wc -c < "$state/attempts")" >&2
+    exit 1
+fi
+
+# OPENWRT_SDK_CACHE=disabled must bypass a valid cache entry.
+state="$fixture/cache_disabled"
+mkdir "$state"
+: > "$state/attempts"
+status=0
+PATH="$fixture/bin:$PATH" GIT_DIR="$git_dir" OPENWRT_SDK_CACHE_DIR="$cache_hit_dir" OPENWRT_SDK_CACHE=disabled scenario=resume state="$state" \
+    sh "$fixture/scripts/release_openwrt.sh" --line 24.10 v1.0.0 "$fixture/out" > "$state/log" 2>&1 || status=$?
+if [ "$status" -ne 77 ] || [ "$(wc -c < "$state/attempts")" -ne 3 ]; then
+    cat "$state/log" >&2
+    echo "SDK cache_disabled status=$status attempts=$(wc -c < "$state/attempts")" >&2
+    exit 1
+fi
+
+# --download-only populates cache without calling tar.
+state="$fixture/download_only"
+cache_dl_dir="$fixture/cache-dl-dir"
+mkdir -p "$state" "$cache_dl_dir"
+: > "$state/attempts"
+status=0
+PATH="$fixture/bin:$PATH" GIT_DIR="$git_dir" OPENWRT_SDK_CACHE_DIR="$cache_dl_dir" scenario=resume state="$state" \
+    sh "$fixture/scripts/release_openwrt.sh" --download-only --line 24.10 > "$state/log" 2>&1 || status=$?
+if [ "$status" -ne 0 ] || [ -f "$state/extract" ] || [ "$(cat "$cache_dl_dir/$sdk24_file")" != "firstmiddlelast" ]; then
+    cat "$state/log" >&2
+    echo "SDK download_only status=$status" >&2
+    exit 1
+fi
+
+# Successful mocked single-line builds produce exact archives and valid relative --core-digest-out.
+mock_repo="$fixture/mock-repo"
+mkdir -p "$mock_repo/scripts" "$mock_repo/contrib/openwrt" "$fixture/mockbin" "$fixture/mock-cache"
+sed -E "/^build 24[.]10 /s/[[:xdigit:]]{64}$/$pin/;/^build 25[.]12 /s/[[:xdigit:]]{64}$/$pin/" scripts/release_openwrt.sh > "$mock_repo/scripts/release_openwrt.sh"
+printf 'mock readme\n' > "$mock_repo/contrib/openwrt/README.md"
+printf 'mock license\n' > "$mock_repo/LICENSE"
+cat > "$mock_repo/scripts/build_openwrt.sh" <<'EOF'
+#!/bin/sh
+set -eu
+sdk="$1"
+out="$2"
+mkdir -p "$sdk/package/rdp-broker/files" "$out"
+cat > "$sdk/package/rdp-broker/files/rdp-broker-core" <<'CORE'
+#!/bin/sh
+echo "rdp-broker-core v1.0.0 (commit 0123456789ab, built 2027-01-01T00:00:00Z)"
+CORE
+chmod 0755 "$sdk/package/rdp-broker/files/rdp-broker-core"
+printf '#!/bin/sh\nexit 0\n' > "$out/install.sh"
+case "$out" in
+    *-ipk)
+        printf 'ipk1\n' > "$out/rdp-broker-core_1.0.0-r1_x86_64.ipk"
+        printf 'ipk2\n' > "$out/luci-app-rdp-broker_1.0.0-r1_all.ipk"
+        (cd "$out" && sha256sum install.sh "rdp-broker-core_1.0.0-r1_x86_64.ipk" "luci-app-rdp-broker_1.0.0-r1_all.ipk" > SHA256SUMS)
+        ;;
+    *-apk)
+        printf 'apk1\n' > "$out/rdp-broker-core-1.0.0-r1.apk"
+        printf 'apk2\n' > "$out/luci-app-rdp-broker-1.0.0-r1.apk"
+        printf 'adb\n' > "$out/packages.adb"
+        printf 'pem\n' > "$out/rdp-broker-dev.pem"
+        (cd "$out" && sha256sum install.sh "rdp-broker-core-1.0.0-r1.apk" "luci-app-rdp-broker-1.0.0-r1.apk" packages.adb rdp-broker-dev.pem > SHA256SUMS)
+        ;;
+esac
+EOF
+chmod 0700 "$mock_repo/scripts/build_openwrt.sh"
+printf firstmiddlelast > "$fixture/mock-cache/$sdk24_file"
+printf firstmiddlelast > "$fixture/mock-cache/$sdk25_file"
+real_tar="$(command -v tar)"
+cat > "$fixture/mockbin/tar" <<EOF
+#!/bin/sh
+case "\$*" in
+    *--zstd*) exit 0 ;;
+    *) exec "$real_tar" "\$@" ;;
+esac
+EOF
+cat > "$fixture/mockbin/git" <<'EOF'
+#!/bin/sh
+case "$*" in
+    *"%ct"*) echo 1700000000 ;;
+    *"rev-parse"*) echo 0123456789ab ;;
+    *) exit 1 ;;
+esac
+EOF
+chmod 0700 "$fixture/mockbin/tar" "$fixture/mockbin/git"
+mkdir -p "$fixture/single-cwd"
+(
+    cd "$fixture/single-cwd"
+    PATH="$fixture/mockbin:$PATH" OPENWRT_SDK_CACHE_DIR="$fixture/mock-cache" \
+        sh "$mock_repo/scripts/release_openwrt.sh" --line 24.10 --core-digest-out meta24/core-24.10.sha256 v1.0.0 dist24
+    PATH="$fixture/mockbin:$PATH" OPENWRT_SDK_CACHE_DIR="$fixture/mock-cache" \
+        sh "$mock_repo/scripts/release_openwrt.sh" --line 25.12 --core-digest-out meta25/core-25.12.sha256 v1.0.0 dist25
+    [ "$(ls -1 dist24)" = "rdp-broker-openwrt-24.10-x86_64-ipk.tar.gz" ]
+    [ "$(ls -1 dist25)" = "rdp-broker-openwrt-25.12-x86_64-apk.tar.gz" ]
+    grep -Eq '^[0-9a-f]{64}$' meta24/core-24.10.sha256
+    grep -Eq '^[0-9a-f]{64}$' meta25/core-25.12.sha256
+    cmp meta24/core-24.10.sha256 meta25/core-25.12.sha256
+)
+
+echo "PASS OpenWrt SDK mock + real-curl HTTPS resume, 416, 429 backoff, Range-ignore, Content-Range, TLS, cache, pin and single-line checks"

@@ -1,0 +1,56 @@
+name: openwrt-sdk-cache
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'scripts/release_openwrt.sh'
+      - '.github/workflows/openwrt-sdk-cache.yml'
+  schedule:
+    - cron: '0 3 */3 * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  warm:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        line: ["24.10", "25.12"]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Resolve pinned OpenWrt SDK metadata
+        id: pin
+        run: |
+          pin="$(sh scripts/release_openwrt.sh --print-sdk-pin "${{ matrix.line }}")"
+          set -- $pin
+          echo "line=$1" >> "$GITHUB_OUTPUT"
+          echo "release=$2" >> "$GITHUB_OUTPUT"
+          echo "file=$3" >> "$GITHUB_OUTPUT"
+          echo "sha256=$4" >> "$GITHUB_OUTPUT"
+      - name: Restore OpenWrt SDK archive cache
+        id: restore
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/openwrt-sdk-cache-${{ matrix.line }}
+          key: openwrt-sdk-v1-${{ matrix.line }}-${{ steps.pin.outputs.sha256 }}
+      - name: Verify or download pinned OpenWrt SDK archive
+        env:
+          OPENWRT_SDK_CACHE_DIR: ${{ runner.temp }}/openwrt-sdk-cache-${{ matrix.line }}
+        run: |
+          sh scripts/release_openwrt.sh --download-only --line "${{ matrix.line }}"
+      - name: Save verified OpenWrt SDK archive cache
+        if: steps.restore.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/openwrt-sdk-cache-${{ matrix.line }}
+          key: openwrt-sdk-v1-${{ matrix.line }}-${{ steps.pin.outputs.sha256 }}
