@@ -182,7 +182,11 @@ func (b *schtasksBackend) queryTaskXML(ctx context.Context) (exists bool, enable
 	if b.useCOMQuery {
 		return b.queryTaskXMLPlatform(ctx)
 	}
-	res := b.cfg.runner.Run(ctx, "schtasks.exe", "/Query", "/TN", WindowsTaskName, "/XML")
+	return b.queryTaskXMLWithCommand(ctx, "schtasks.exe")
+}
+
+func (b *schtasksBackend) queryTaskXMLWithCommand(ctx context.Context, command string) (exists bool, enabled bool, xmlText string, err error) {
+	res := b.cfg.runner.Run(ctx, command, "/Query", "/TN", WindowsTaskName, "/XML")
 	if ctx.Err() != nil {
 		return false, false, "", ctx.Err()
 	}
