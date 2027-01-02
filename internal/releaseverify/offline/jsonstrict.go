@@ -208,32 +208,11 @@ func (d *strictDecoder) readBase64() ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	if s == "" {
-		return nil, nil
-	}
-	if strings.ContainsAny(s, "\r\n") {
-		return nil, errors.New("newline in base64 value")
-	}
-	enc := base64.StdEncoding
-	if strings.ContainsAny(s, "-_") {
-		enc = base64.URLEncoding
-	}
-	if len(s)%4 != 0 {
-		enc = enc.WithPadding(base64.NoPadding)
-	}
-	b, err := enc.DecodeString(s)
-	if err != nil {
-		return nil, errors.New("invalid base64 value")
-	}
-	return b, nil
+	return decodeStrictPaddedBase64(s)
 }
 
 func (d *strictDecoder) readStrictPaddedBase64() ([]byte, error) {
-	s, err := d.readString()
-	if err != nil {
-		return nil, err
-	}
-	return decodeStrictPaddedBase64(s)
+	return d.readBase64()
 }
 
 func decodeStrictPaddedBase64(s string) ([]byte, error) {

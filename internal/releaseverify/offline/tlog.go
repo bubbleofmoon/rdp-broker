@@ -54,14 +54,25 @@ func verifyTlogEntries(trust *TrustedRoot, bundle *parsedBundle) ([]observerTime
 			return nil, err
 		}
 
+		hasSET := len(entry.signedEntryTS) > 0
+		hasProof := entry.inclusionProof != nil
+		// Enforce exact IEEE-754 integer bounds fatally for EVERY present
+		// Rekor v1 SET before unknown-log or skippable SET handling.
+		if hasSET && !isRekorV2 {
+			if entry.integratedTime <= 0 || entry.integratedTime > maxExactJSONFloat64Int {
+				return nil, errors.New("SET integratedTime out of exact JSON integer range")
+			}
+			if entry.logIndex < 0 || entry.logIndex > maxExactJSONFloat64Int {
+				return nil, errors.New("SET logIndex out of exact JSON integer range")
+			}
+		}
+
 		logIDHex := hex.EncodeToString(entry.logID)
 		tlog, ok := trust.RekorLogs[logIDHex]
 		if !ok {
 			continue
 		}
 
-		hasSET := len(entry.signedEntryTS) > 0
-		hasProof := entry.inclusionProof != nil
 		if !hasSET && !hasProof {
 			return nil, errors.New("tlog entry missing both inclusion promise and inclusion proof")
 		}
@@ -72,14 +83,6 @@ func verifyTlogEntries(trust *TrustedRoot, bundle *parsedBundle) ([]observerTime
 		if hasSET {
 			if isRekorV2 {
 				continue
-			}
-			// Enforce exact IEEE-754 integer bounds fatally before the skippable
-			// SET verification path so out-of-range entries are never silently masked.
-			if entry.integratedTime <= 0 || entry.integratedTime > maxExactJSONFloat64Int {
-				return nil, errors.New("SET integratedTime out of exact JSON integer range")
-			}
-			if entry.logIndex < 0 || entry.logIndex > maxExactJSONFloat64Int {
-				return nil, errors.New("SET logIndex out of exact JSON integer range")
 			}
 			if err := verifyRekorV1SET(entry, tlog, logIDHex); err != nil {
 				// Match sigstore-go verify/tlog.go:106-112: skip entry whose SET cannot verify.
@@ -645,8 +648,8 @@ func decodePEMCertificate(pemBytes []byte) ([]byte, error) {
 }
 
 func decodePEMX509Certificate(pemBytes []byte) (*x509.Certificate, error) {
-	block, _ := pem.Decode(pemBytes)
-	if block == nil || len(block.Bytes) == 0 {
+	block, rest := pem.Decode(pemBytes)
+	if block == nil || block.Type != "CERTIFICATE" || len(block.Bytes) == 0 || len(bytes.TrimSpace(rest)) != 0 {
 		return nil, errors.New("invalid PEM certificate in tlog entry")
 	}
 	cert, err := x509.ParseCertificate(block.Bytes)
@@ -780,7 +783,7 @@ func defaultRekorV2Algorithm(pub crypto.PublicKey) (keyDetails, protoHashAlg str
 		}
 		return "PKIX_ED25519_PH", "SHA2_512", crypto.SHA512, nil
 	case *rsa.PublicKey:
-		switch k.Size() * 8 {
+		switch k.N.BitLen() {
 		case 2048:
 			return "PKIX_RSA_PKCS1V15_2048_SHA256", "SHA2_256", crypto.SHA256, nil
 		case 3072:

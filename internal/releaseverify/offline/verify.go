@@ -148,7 +148,7 @@ func verifyDSSESignature(pub crypto.PublicKey, env *parsedDSSEEnvelope) error {
 		// Pure Ed25519 for DSSE envelopes (sigstore-go/pkg/verify/signature.go:179-185).
 		return verifyRawSignature(k, 0, pae, env.signature)
 	case *rsa.PublicKey:
-		switch k.Size() * 8 {
+		switch k.N.BitLen() {
 		case 2048, 3072, 4096:
 			return verifyRawSignature(k, crypto.SHA256, pae, env.signature)
 		default:

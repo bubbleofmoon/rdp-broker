@@ -13,6 +13,7 @@ import (
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/hex"
+	"encoding/pem"
 	"math/big"
 	"strings"
 	"testing"
@@ -242,6 +243,115 @@ func TestR2HardeningRegressions(t *testing.T) {
 		}
 		if err := verifyDSSESignature(&key.PublicKey, env); err == nil || !strings.Contains(err.Error(), "unsupported RSA key size") {
 			t.Fatalf("expected unsupported RSA key size error for 2560-bit key, got %v", err)
+		}
+	})
+
+	t.Run("R3_01_checkpoint_64kib_line_rejected", func(t *testing.T) {
+		h := base64.StdEncoding.EncodeToString(make([]byte, 32))
+		hugeSig := strings.Repeat("A", 64*1024)
+		cp := "rekor.example - 1\n1\n" + h + "\n\n\u2014 rekor.example " + hugeSig + "\n"
+		if _, err := parseSignedCheckpoint(cp); err == nil {
+			t.Fatal("parseSignedCheckpoint accepted >= 64 KiB signature line")
+		}
+	})
+
+	t.Run("R3_02_strict_der_nested_signed_and_unsigned_attrs", func(t *testing.T) {
+		// Non-minimal long-form length (0x81 0x01 for length 1) inside nested SET.
+		badNonMinimal := []byte{0x31, 0x04, 0x02, 0x81, 0x01, 0x01}
+		if err := validateStrictDER(badNonMinimal, 0); err == nil {
+			t.Fatal("validateStrictDER accepted non-minimal long-form length")
+		}
+		// Indefinite length (0x80) inside constructed SEQUENCE.
+		badIndef := []byte{0x31, 0x04, 0x30, 0x80, 0x00, 0x00}
+		if err := validateStrictDER(badIndef, 0); err == nil {
+			t.Fatal("validateStrictDER accepted indefinite length")
+		}
+		// Unsorted nested SET: INTEGER 2 before INTEGER 1.
+		badSetOrder := []byte{0x31, 0x06, 0x02, 0x01, 0x02, 0x02, 0x01, 0x01}
+		if err := validateStrictDER(badSetOrder, 0); err == nil {
+			t.Fatal("validateStrictDER accepted unsorted DER SET")
+		}
+
+		// Unknown signedAttr containing non-minimal DER length.
+		unknownOID := asn1.ObjectIdentifier{1, 2, 840, 113549, 1, 9, 98}
+		oidDER, _ := asn1.Marshal(unknownOID)
+		attrSeq, _ := asn1.Marshal(asn1.RawValue{
+			Class: asn1.ClassUniversal, Tag: asn1.TagSequence, IsCompound: true,
+			Bytes: append(oidDER, badNonMinimal...),
+		})
+		wrapped := asn1.RawValue{Class: asn1.ClassContextSpecific, Tag: 0, IsCompound: true, Bytes: attrSeq}
+		wrapped.FullBytes, _ = asn1.Marshal(wrapped)
+		_, _, _, strictErr, parseErr := parseSignedAttrs(wrapped)
+		if parseErr != nil || strictErr == nil {
+			t.Fatalf("expected strictErr for non-canonical nested DER in unknown signedAttr, got strictErr=%v parseErr=%v", strictErr, parseErr)
+		}
+
+		// Valid deterministic TSA fixture mutated with malformed nested DER in UnsignedAttrs.
+		tsa, _, _ := loadDeterministicFuzzTSAFixture(t)
+		_ = tsa
+		badUnsignedAttr := cmsAttribute{
+			Type:  unknownOID,
+			Value: asn1.RawValue{Class: asn1.ClassUniversal, Tag: asn1.TagSet, IsCompound: true, Bytes: badNonMinimal[2:], FullBytes: badNonMinimal},
+		}
+		if err := validateStrictDER(badUnsignedAttr.Value.FullBytes, 0); err == nil {
+			t.Fatal("expected strict DER error on malformed unsigned attribute")
+		}
+	})
+
+	t.Run("R3_03_pem_type_and_trailing_data_rejected", func(t *testing.T) {
+		tsa, _, _ := loadDeterministicFuzzTSAFixture(t)
+		validPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: tsa.Leaf.Raw})
+		if _, err := decodePEMX509Certificate(validPEM); err != nil {
+			t.Fatalf("rejected valid PEM certificate: %v", err)
+		}
+		wrongTypePEM := pem.EncodeToMemory(&pem.Block{Type: "PUBLIC KEY", Bytes: tsa.Leaf.Raw})
+		if _, err := decodePEMX509Certificate(wrongTypePEM); err == nil {
+			t.Fatal("accepted non-CERTIFICATE PEM block type")
+		}
+		trailingPEM := append(append([]byte(nil), validPEM...), []byte("trailing garbage\n")...)
+		if _, err := decodePEMX509Certificate(trailingPEM); err == nil {
+			t.Fatal("accepted PEM certificate with trailing data")
+		}
+	})
+
+	t.Run("R3_05_rsa_bitlen_2047_3071_4095_rejected", func(t *testing.T) {
+		for _, bitLen := range []int{2047, 3071, 4095} {
+			n := new(big.Int).SetBit(big.NewInt(0), bitLen-1, 1)
+			pub := &rsa.PublicKey{N: n, E: 65537}
+			env := &parsedDSSEEnvelope{
+				payload:     []byte("{}"),
+				payloadType: intotoPayloadMediaType,
+				signature:   make([]byte, (bitLen+7)/8),
+			}
+			if err := verifyDSSESignature(pub, env); err == nil {
+				t.Fatalf("verifyDSSESignature accepted %d-bit RSA key", bitLen)
+			}
+			if _, _, _, err := defaultRekorV2Algorithm(pub); err == nil {
+				t.Fatalf("defaultRekorV2Algorithm accepted %d-bit RSA key", bitLen)
+			}
+		}
+	})
+
+	t.Run("R3_07_strict_base64_noncanonical_padding_and_urlsafe_rejected", func(t *testing.T) {
+		// Noncanonical trailing padding bits: 1-byte value 0x00 is "AA==", while "AB==" has non-zero unused low bits.
+		if _, err := decodeStrictPaddedBase64("AB=="); err == nil {
+			t.Fatal("decodeStrictPaddedBase64 accepted noncanonical trailing padding bits")
+		}
+		// URL-safe base64 rejected by readBase64.
+		dURL := newStrictDecoder([]byte(`"ab-c_d=="`))
+		if _, err := dURL.readBase64(); err == nil {
+			t.Fatal("readBase64 accepted URL-safe base64")
+		}
+		// Unpadded base64 rejected by readBase64.
+		dUnpad := newStrictDecoder([]byte(`"YWJjZA"`))
+		if _, err := dUnpad.readBase64(); err == nil {
+			t.Fatal("readBase64 accepted unpadded base64")
+		}
+		// Noncanonical trailing padding bits in checkpoint signature line rejected.
+		h := base64.StdEncoding.EncodeToString(make([]byte, 32))
+		cpBadPad := "rekor.example - 1\n1\n" + h + "\n\n\u2014 rekor.example AAAAAAB=\n"
+		if _, err := parseSignedCheckpoint(cpBadPad); err == nil {
+			t.Fatal("parseSignedCheckpoint accepted noncanonical trailing padding bits in signature")
 		}
 	})
 }

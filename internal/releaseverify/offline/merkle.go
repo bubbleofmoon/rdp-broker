@@ -9,7 +9,6 @@ import (
 	"crypto/sha256"
 	"crypto/sha512"
 	"crypto/x509"
-	"encoding/base64"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -22,9 +21,10 @@ import (
 )
 
 const (
-	rfc6962LeafPrefix = 0x00
-	rfc6962NodePrefix = 0x01
-	maxNoteSignatures = 100
+	rfc6962LeafPrefix    = 0x00
+	rfc6962NodePrefix    = 0x01
+	maxNoteSignatures    = 100
+	maxCheckpointLineLen = 64 * 1024
 )
 
 var treeIDSuffixRegex = regexp.MustCompile(`.* - [0-9]+$`)
@@ -122,6 +122,11 @@ func parseSignedCheckpoint(envelope string) (*parsedCheckpoint, error) {
 	if !utf8.Valid(noteText) || !utf8.Valid(sigBlock) {
 		return nil, errors.New("invalid UTF-8 in checkpoint")
 	}
+	for _, line := range bytes.Split(noteText[:len(noteText)-1], []byte("\n")) {
+		if len(line) >= maxCheckpointLineLen {
+			return nil, errors.New("checkpoint note line exceeds 64 KiB limit")
+		}
+	}
 
 	originBytes, rem, ok := bytes.Cut(noteText, []byte("\n"))
 	if !ok || len(originBytes) == 0 {
@@ -139,11 +144,7 @@ func parseSignedCheckpoint(envelope string) (*parsedCheckpoint, error) {
 	if err != nil {
 		return nil, fmt.Errorf("invalid checkpoint size: %w", err)
 	}
-	hashStr := string(hashBytes)
-	if strings.ContainsAny(hashStr, "\r\n") {
-		return nil, errors.New("invalid checkpoint root hash")
-	}
-	rootHash, err := base64.StdEncoding.DecodeString(hashStr)
+	rootHash, err := decodeStrictPaddedBase64(string(hashBytes))
 	if err != nil || len(rootHash) != sha256.Size {
 		return nil, errors.New("invalid checkpoint root hash")
 	}
@@ -151,6 +152,9 @@ func parseSignedCheckpoint(envelope string) (*parsedCheckpoint, error) {
 	const sigPrefix = "\u2014 "
 	var sigs []noteSignature
 	for _, rawLine := range bytes.Split(sigBlock[:len(sigBlock)-1], []byte("\n")) {
+		if len(rawLine) >= maxCheckpointLineLen {
+			return nil, errors.New("checkpoint signature line exceeds 64 KiB limit")
+		}
 		if len(sigs) >= maxNoteSignatures {
 			return nil, errors.New("checkpoint exceeds maximum signature count")
 		}
@@ -166,10 +170,7 @@ func parseSignedCheckpoint(envelope string) (*parsedCheckpoint, error) {
 		if strings.IndexFunc(name, unicode.IsSpace) != -1 {
 			return nil, errors.New("whitespace in checkpoint signer name")
 		}
-		if strings.ContainsAny(sigB64, "\r\n") {
-			return nil, errors.New("invalid whitespace in checkpoint signature")
-		}
-		raw, err := base64.StdEncoding.DecodeString(sigB64)
+		raw, err := decodeStrictPaddedBase64(sigB64)
 		if err != nil || len(raw) < 5 {
 			return nil, errors.New("invalid checkpoint signature encoding")
 		}

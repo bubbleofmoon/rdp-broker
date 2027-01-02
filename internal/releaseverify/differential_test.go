@@ -382,6 +382,9 @@ type synthSpec struct {
 	rekorV2SmallOrderR    bool
 	useSKITSA             bool
 	badSignedAttrsTSR     bool
+	dupMsgDigestTSR       bool
+	outOfWindowSignTime   bool
+	pqcPolicyTSR          bool
 }
 
 func (p *syntheticPKI) defaultSpec(manifest []byte) synthSpec {
@@ -571,7 +574,15 @@ func (p *syntheticPKI) buildTSR(t *testing.T, sigBytes []byte, genTime time.Time
 	return raw
 }
 
-func (p *syntheticPKI) buildCustomTSR(t *testing.T, sigBytes []byte, genTime time.Time, leafCert *x509.Certificate, leafKey *ecdsa.PrivateKey, useSKI bool, badSigningTime bool) []byte {
+type customTSROpts struct {
+	useSKI              bool
+	badSigningTime      bool
+	dupMessageDigest    bool
+	outOfWindowSignTime bool
+	pqcPolicy           bool
+}
+
+func (p *syntheticPKI) buildCustomTSR(t *testing.T, sigBytes []byte, genTime time.Time, leafCert *x509.Certificate, leafKey *ecdsa.PrivateKey, copts customTSROpts) []byte {
 	t.Helper()
 	type tstInfo struct {
 		Version        int
@@ -619,9 +630,13 @@ func (p *syntheticPKI) buildCustomTSR(t *testing.T, sigBytes []byte, genTime tim
 	oidTSTInfo := asn1.ObjectIdentifier{1, 2, 840, 113549, 1, 9, 16, 1, 4}
 
 	h := sha256.Sum256(sigBytes)
+	policyOID := asn1.ObjectIdentifier{1, 3, 6, 1, 4, 1, 57264, 2}
+	if copts.pqcPolicy {
+		policyOID = asn1.ObjectIdentifier{1, 3, 6, 1, 4, 1, 57264, 2, 1}
+	}
 	ti := tstInfo{
 		Version:      1,
-		Policy:       asn1.ObjectIdentifier{1, 3, 6, 1, 4, 1, 57264, 2},
+		Policy:       policyOID,
 		SerialNumber: big.NewInt(99),
 		GenTime:      genTime.UTC(),
 	}
@@ -636,15 +651,24 @@ func (p *syntheticPKI) buildCustomTSR(t *testing.T, sigBytes []byte, genTime tim
 	ctVal, _ := asn1.Marshal(oidTSTInfo)
 	mdVal, _ := asn1.Marshal(tstDigest[:])
 	var stVal []byte
-	if badSigningTime {
+	switch {
+	case copts.badSigningTime:
 		stVal, _ = asn1.Marshal("not-a-timestamp")
-	} else {
+	case copts.outOfWindowSignTime:
+		stVal, _ = asn1.Marshal(leafCert.NotAfter.Add(48 * time.Hour).UTC())
+	default:
 		stVal, _ = asn1.Marshal(genTime.UTC())
 	}
 	attrs := []attr{
 		{Type: asn1.ObjectIdentifier{1, 2, 840, 113549, 1, 9, 3}, Value: asn1.RawValue{Class: asn1.ClassUniversal, Tag: asn1.TagSet, IsCompound: true, Bytes: ctVal}},
 		{Type: asn1.ObjectIdentifier{1, 2, 840, 113549, 1, 9, 4}, Value: asn1.RawValue{Class: asn1.ClassUniversal, Tag: asn1.TagSet, IsCompound: true, Bytes: mdVal}},
 		{Type: asn1.ObjectIdentifier{1, 2, 840, 113549, 1, 9, 5}, Value: asn1.RawValue{Class: asn1.ClassUniversal, Tag: asn1.TagSet, IsCompound: true, Bytes: stVal}},
+	}
+	if copts.dupMessageDigest {
+		attrs = append(attrs, attr{
+			Type:  asn1.ObjectIdentifier{1, 2, 840, 113549, 1, 9, 4},
+			Value: asn1.RawValue{Class: asn1.ClassUniversal, Tag: asn1.TagSet, IsCompound: true, Bytes: mdVal},
+		})
 	}
 	encAttrs, err := asn1.Marshal(struct {
 		A []attr `asn1:"set"`
@@ -667,7 +691,7 @@ func (p *syntheticPKI) buildCustomTSR(t *testing.T, sigBytes []byte, genTime tim
 
 	var sid asn1.RawValue
 	siVer := 1
-	if useSKI {
+	if copts.useSKI {
 		siVer = 3
 		ski := leafCert.SubjectKeyId
 		if len(ski) == 0 {
@@ -726,11 +750,11 @@ func (p *syntheticPKI) buildCustomTSR(t *testing.T, sigBytes []byte, genTime tim
 }
 
 func (p *syntheticPKI) buildSKITSR(t *testing.T, sigBytes []byte, genTime time.Time, leafCert *x509.Certificate, leafKey *ecdsa.PrivateKey) []byte {
-	return p.buildCustomTSR(t, sigBytes, genTime, leafCert, leafKey, true, false)
+	return p.buildCustomTSR(t, sigBytes, genTime, leafCert, leafKey, customTSROpts{useSKI: true})
 }
 
 func (p *syntheticPKI) buildMalformedSigningTimeTSR(t *testing.T, sigBytes []byte, genTime time.Time, leafCert *x509.Certificate, leafKey *ecdsa.PrivateKey) []byte {
-	return p.buildCustomTSR(t, sigBytes, genTime, leafCert, leafKey, false, true)
+	return p.buildCustomTSR(t, sigBytes, genTime, leafCert, leafKey, customTSROpts{badSigningTime: true})
 }
 
 func (p *syntheticPKI) buildBundle(t *testing.T, spec synthSpec) []byte {
@@ -984,6 +1008,12 @@ func (p *syntheticPKI) buildBundle(t *testing.T, spec synthSpec) []byte {
 			tsr = p.buildSKITSR(t, targetSig, tsTime, cert, key)
 		case spec.badSignedAttrsTSR:
 			tsr = p.buildMalformedSigningTimeTSR(t, targetSig, tsTime, cert, key)
+		case spec.dupMsgDigestTSR:
+			tsr = p.buildCustomTSR(t, targetSig, tsTime, cert, key, customTSROpts{dupMessageDigest: true})
+		case spec.outOfWindowSignTime:
+			tsr = p.buildCustomTSR(t, targetSig, tsTime, cert, key, customTSROpts{outOfWindowSignTime: true})
+		case spec.pqcPolicyTSR:
+			tsr = p.buildCustomTSR(t, targetSig, tsTime, cert, key, customTSROpts{pqcPolicy: true})
 		default:
 			tsr = p.buildTSR(t, targetSig, tsTime, cert, key)
 		}
@@ -1602,6 +1632,57 @@ func TestDifferentialSyntheticAndNegativeFixtures(t *testing.T) {
 			t.Fatal("offline must reject SET logIndex > 2^53 fatally even with a second valid entry")
 		}
 		t.Logf("SET logIndex > 2^53 + second valid entry: sigstore=%v offline=%v", sgErr, offErr)
+	})
+
+	t.Run("strict_R3_04_authenticated_tsa_strict_failures_not_masked_by_valid_SET", func(t *testing.T) {
+		for _, tc := range []struct {
+			name   string
+			mutate func(*synthSpec)
+		}{
+			{"duplicate_messageDigest", func(s *synthSpec) { s.dupMsgDigestTSR = true }},
+			{"out_of_validity_signingTime", func(s *synthSpec) { s.outOfWindowSignTime = true }},
+			{"post_chain_pqc_policy_mismatch", func(s *synthSpec) { s.pqcPolicyTSR = true }},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				spec := pki.defaultSpec(manifest)
+				spec.includeSET = true
+				spec.tsaTimes = []time.Time{pki.baseTime.Add(2 * time.Minute)}
+				tc.mutate(&spec)
+				b := pki.buildBundle(t, spec)
+				sgErr, offErr := verifyBothBackends(t, pki.trustJSON, spec.repo, spec.tag, manifest, b)
+				if offErr == nil {
+					t.Fatalf("offline must reject authenticated TSA %s fatally even alongside a valid SET", tc.name)
+				}
+				t.Logf("TSA %s + valid SET: sigstore=%v offline=%v", tc.name, sgErr, offErr)
+			})
+		}
+	})
+
+	t.Run("strict_R3_06_unknown_log_id_set_logindex_gt_2p53_fatal_with_valid_entry", func(t *testing.T) {
+		spec := pki.defaultSpec(manifest)
+		b := pki.buildBundle(t, spec)
+		var m map[string]any
+		if err := json.Unmarshal(b, &m); err != nil {
+			t.Fatal(err)
+		}
+		vm := m["verificationMaterial"].(map[string]any)
+		validEntry := vm["tlogEntries"].([]any)[0].(map[string]any)
+		unknownOver := make(map[string]any, len(validEntry))
+		for k, v := range validEntry {
+			unknownOver[k] = v
+		}
+		unknownOver["logId"] = map[string]any{"keyId": base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{0xab}, 32))}
+		unknownOver["logIndex"] = fmt.Sprintf("%d", (int64(1)<<53)+1)
+		vm["tlogEntries"] = []any{unknownOver, validEntry}
+		combined, err := json.Marshal(m)
+		if err != nil {
+			t.Fatal(err)
+		}
+		sgErr, offErr := verifyBothBackends(t, pki.trustJSON, spec.repo, spec.tag, manifest, combined)
+		if offErr == nil {
+			t.Fatal("offline must reject unknown-log SET with logIndex > 2^53 fatally before skipping unknown log")
+		}
+		t.Logf("unknown-log SET > 2^53 + valid entry: sigstore=%v offline=%v", sgErr, offErr)
 	})
 }
 
