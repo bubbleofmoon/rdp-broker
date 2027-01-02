@@ -760,6 +760,7 @@ func TestAdaptersLifecycle(t *testing.T) {
 			},
 			wantDisableCalls: []recordedCall{
 				{name: "schtasks.exe", args: []string{"/Query", "/TN", autostart.WindowsTaskName, "/XML"}},
+				{name: "schtasks.exe", args: []string{"/Query", "/TN", autostart.WindowsTaskName, "/XML"}},
 				{name: "schtasks.exe", args: []string{"/Delete", "/TN", autostart.WindowsTaskName, "/F"}},
 			},
 			verifyConfig: func(t *testing.T, _ autostart.Status, linkPath, exePath, _, capturedXML string) {

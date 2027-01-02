@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -28,9 +29,23 @@ func writeTestExecutableInternal(t *testing.T, path string) string {
 	return path
 }
 
-// Opt in on a non-elevated Windows desktop. Exercises the real native COM
-// Task Scheduler + XML importer with an isolated temporary task name and an
-// inert action. Never replaces or runs a real user task.
+func cleanupTestTask(tb testing.TB, schtasksExe, taskName string) {
+	tb.Helper()
+	tb.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		out, err := exec.CommandContext(ctx, schtasksExe, "/Delete", "/TN", taskName, "/F").CombinedOutput()
+		if err == nil {
+			return
+		}
+		decoded := decodeSchtasksOutput(out)
+		if isSchtasksNotFound(decoded) {
+			return
+		}
+		tb.Errorf("cleanup temporary task %s: %v (%s)", taskName, err, strings.TrimSpace(decoded))
+	})
+}
+
 func TestWindowsTaskRegistration(t *testing.T) {
 	if os.Getenv("RDP_BROKER_TEST_SCHTASKS") != "1" {
 		t.Skip("set RDP_BROKER_TEST_SCHTASKS=1 to exercise Task Scheduler")
@@ -42,6 +57,7 @@ func TestWindowsTaskRegistration(t *testing.T) {
 	}
 	taskName := "rdp-broker-xml-test-" + rand.Text()
 	schtasksExe := filepath.Join(systemDir, "schtasks.exe")
+	cleanupTestTask(t, schtasksExe, taskName)
 
 	writeTestExecutableInternal(t, filepath.Join(dir, "临时 文件", "rdp-broker-background.exe"))
 	exe := writeTestExecutableInternal(t, filepath.Join(dir, "临时 文件", "rdp-broker.exe"))
@@ -52,16 +68,6 @@ func TestWindowsTaskRegistration(t *testing.T) {
 	})
 	backend := manager.backend.(*schtasksBackend)
 	backend.taskNameOverride = taskName
-
-	t.Cleanup(func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-		defer cancel()
-		if _, exists, err := backend.scheduler.QueryXML(ctx, taskName); err == nil && exists {
-			if out, derr := exec.CommandContext(ctx, schtasksExe, "/Delete", "/TN", taskName, "/F").CombinedOutput(); derr != nil {
-				t.Errorf("remove temporary task %s: %v %s", taskName, derr, out)
-			}
-		}
-	})
 
 	if _, err := manager.Enable(t.Context(), Config{
 		SOCKSAddr:     DefaultSOCKSAddr,

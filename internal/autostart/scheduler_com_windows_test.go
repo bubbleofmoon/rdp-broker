@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -92,7 +93,6 @@ func TestCOMSchedulerABILayout(t *testing.T) {
 		t.Fatalf("offsetof(excepInfo.scode) = %d, want %d", off, wantScodeOff)
 	}
 
-	// Verify exact XML fingerprinting strips BOM and outer whitespace without re-serializing.
 	raw := "<Task><Settings><Enabled>true</Enabled></Settings></Task>"
 	if taskXMLFingerprint("\ufeff  "+raw+"\r\n") != taskXMLFingerprint(raw) {
 		t.Fatal("taskXMLFingerprint did not normalize BOM and outer whitespace consistently")
@@ -113,11 +113,10 @@ func TestCOMSchedulerWorkerCancellation(t *testing.T) {
 		}
 	})
 
-	// 1. Pre-canceled context returns immediately without executing.
 	preCanceled, cancelPre := context.WithCancel(context.Background())
 	cancelPre()
 	ran := false
-	rep := w.submit(preCanceled, true, func(context.Context, *atomic.Bool) comReply {
+	rep := w.submit(preCanceled, true, func(context.Context, *atomic.Int32) comReply {
 		ran = true
 		return comReply{}
 	})
@@ -125,15 +124,45 @@ func TestCOMSchedulerWorkerCancellation(t *testing.T) {
 		t.Fatalf("pre-canceled submit: err=%v ran=%v", rep.err, ran)
 	}
 
-	// 2. Context canceled after mutation has started reports indeterminate outcome
-	// and never blocks the worker when the reply arrives later.
+	enteredBeforeMut := make(chan struct{})
+	releaseBeforeMut := make(chan struct{})
+	workerDoneBeforeMut := make(chan struct{})
+	var mutatedBeforeCancel atomic.Bool
+	preMutCtx, cancelPreMut := context.WithCancel(context.Background())
+	preMutDone := make(chan comReply, 1)
+	go func() {
+		preMutDone <- w.submit(preMutCtx, true, func(ctx context.Context, state *atomic.Int32) comReply {
+			defer close(workerDoneBeforeMut)
+			close(enteredBeforeMut)
+			<-releaseBeforeMut
+			if err := beginMutation(ctx, state); err != nil {
+				return comReply{err: err}
+			}
+			mutatedBeforeCancel.Store(true)
+			return comReply{}
+		})
+	}()
+	<-enteredBeforeMut
+	cancelPreMut()
+	gotPreMut := <-preMutDone
+	if !errors.Is(gotPreMut.err, context.Canceled) || strings.Contains(gotPreMut.err.Error(), "indeterminate") {
+		t.Fatalf("pre-mutation cancel: got err=%v, want plain context.Canceled", gotPreMut.err)
+	}
+	close(releaseBeforeMut)
+	<-workerDoneBeforeMut
+	if mutatedBeforeCancel.Load() {
+		t.Fatal("worker executed mutation after caller won cancel CAS")
+	}
+
 	started := make(chan struct{})
 	release := make(chan struct{})
 	mutCtx, cancelMut := context.WithCancel(context.Background())
 	doneCh := make(chan comReply, 1)
 	go func() {
-		doneCh <- w.submit(mutCtx, true, func(_ context.Context, mutated *atomic.Bool) comReply {
-			mutated.Store(true)
+		doneCh <- w.submit(mutCtx, true, func(ctx context.Context, state *atomic.Int32) comReply {
+			if err := beginMutation(ctx, state); err != nil {
+				return comReply{err: err}
+			}
 			close(started)
 			<-release
 			return comReply{}
@@ -147,8 +176,7 @@ func TestCOMSchedulerWorkerCancellation(t *testing.T) {
 	}
 	close(release)
 
-	// 3. Subsequent request still succeeds on the same serialized worker.
-	okRep := w.submit(context.Background(), false, func(context.Context, *atomic.Bool) comReply {
+	okRep := w.submit(context.Background(), false, func(context.Context, *atomic.Int32) comReply {
 		return comReply{xml: "ok", exists: true}
 	})
 	if okRep.err != nil || !okRep.exists || okRep.xml != "ok" {
@@ -177,7 +205,6 @@ func TestCOMSchedulerFingerprintAndMissing(t *testing.T) {
 		t.Fatalf("DeleteChecked(missing) err = %v, want errTaskNotFound", err)
 	}
 
-	// Register a real temporary inert task with a Unicode path.
 	dir := testutil.ExecutableDir(t)
 	unicodeDir := filepath.Join(dir, "临时 文件")
 	writeTestExecutableInternal(t, filepath.Join(unicodeDir, "rdp-broker-background.exe"))
@@ -189,15 +216,7 @@ func TestCOMSchedulerFingerprintAndMissing(t *testing.T) {
 		t.Fatal(err)
 	}
 	schtasksExe := filepath.Join(systemDir, "schtasks.exe")
-	t.Cleanup(func() {
-		cleanCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-		defer cancel()
-		if _, exists, err := sched.QueryXML(cleanCtx, taskName); err == nil && exists {
-			if out, derr := exec.CommandContext(cleanCtx, schtasksExe, "/Delete", "/TN", taskName, "/F").CombinedOutput(); derr != nil {
-				t.Errorf("cleanup temporary task %s: %v %s", taskName, derr, out)
-			}
-		}
-	})
+	cleanupTestTask(t, schtasksExe, taskName)
 
 	mgr := New(Options{ExecPath: exe, ConfigDir: dir})
 	mgr.backend.(*schtasksBackend).taskNameOverride = taskName
@@ -221,7 +240,6 @@ func TestCOMSchedulerFingerprintAndMissing(t *testing.T) {
 		t.Fatalf("QueryState(created) = (%q, %v), want ready", state, err)
 	}
 
-	// Wrong fingerprint must reject RunChecked and DeleteChecked without mutating.
 	badFP := strings.Repeat("0", 64)
 	if err := sched.RunChecked(ctx, taskName, badFP); !errors.Is(err, errTaskFingerprintChanged) {
 		t.Fatalf("RunChecked(wrong fp) err = %v, want errTaskFingerprintChanged", err)
@@ -238,7 +256,6 @@ func TestCOMSchedulerFingerprintAndMissing(t *testing.T) {
 		t.Fatal("task XML changed unexpectedly after rejected operations")
 	}
 
-	// Matching fingerprint deletes cleanly via native COM DeleteTask.
 	if err := sched.DeleteChecked(ctx, taskName, realFP); err != nil {
 		t.Fatalf("DeleteChecked(valid fp): %v", err)
 	}
@@ -270,6 +287,9 @@ type jobObjectBasicAccountingInfo struct {
 func queryJobTotalProcesses(job windows.Handle) (uint32, error) {
 	var info jobObjectBasicAccountingInfo
 	var retLen uint32
+	var pinner runtime.Pinner
+	pinner.Pin(&info)
+	defer pinner.Unpin()
 	err := windows.QueryInformationJobObject(
 		job,
 		windows.JobObjectBasicAccountingInformation,
@@ -283,19 +303,12 @@ func queryJobTotalProcesses(job windows.Handle) (uint32, error) {
 	return info.TotalProcesses, nil
 }
 
-// Negative control proving native COM QueryXML / QueryState / Status / LoginTask
-// / DeleteChecked spawn ZERO child processes, verified via:
-// 1. Poisoned PATH with decoy schtasks/powershell executables,
-// 2. A fail-fast CommandRunner, AND
-// 3. A Win32 Job Object TotalProcesses counter with positive calibration.
 func TestSchedulerZeroChildProcesses(t *testing.T) {
 	if os.Getenv("RDP_BROKER_TEST_SCHTASKS") != "1" {
 		t.Skip("set RDP_BROKER_TEST_SCHTASKS=1 to exercise native COM zero-child-process control")
 	}
 	ctx := t.Context()
 
-	// Create temporary inert task BEFORE enabling zero-child-process accounting
-	// (Enable legitimately invokes System32\schtasks.exe /Create).
 	dir := testutil.ExecutableDir(t)
 	unicodeDir := filepath.Join(dir, "临时 文件")
 	writeTestExecutableInternal(t, filepath.Join(unicodeDir, "rdp-broker-background.exe"))
@@ -307,16 +320,7 @@ func TestSchedulerZeroChildProcesses(t *testing.T) {
 		t.Fatal(err)
 	}
 	schtasksExe := filepath.Join(systemDir, "schtasks.exe")
-	realSched := newCOMTaskScheduler(execCommandRunner{})
-	t.Cleanup(func() {
-		cleanCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-		defer cancel()
-		if _, exists, err := realSched.QueryXML(cleanCtx, taskName); err == nil && exists {
-			if out, derr := exec.CommandContext(cleanCtx, schtasksExe, "/Delete", "/TN", taskName, "/F").CombinedOutput(); derr != nil {
-				t.Errorf("cleanup temporary task %s: %v %s", taskName, derr, out)
-			}
-		}
-	})
+	cleanupTestTask(t, schtasksExe, taskName)
 
 	setupMgr := New(Options{ExecPath: exe, ConfigDir: dir})
 	setupMgr.backend.(*schtasksBackend).taskNameOverride = taskName
@@ -328,7 +332,6 @@ func TestSchedulerZeroChildProcesses(t *testing.T) {
 		t.Fatalf("Enable fixture task: %v", err)
 	}
 
-	// Poison PATH with decoys that leave a marker if ever invoked.
 	poisonDir := t.TempDir()
 	marker := filepath.Join(poisonDir, "decoy-ran.txt")
 	decoyCmd := "@echo decoy>\"" + marker + "\"\r\nexit /b 99\r\n"
@@ -339,33 +342,24 @@ func TestSchedulerZeroChildProcesses(t *testing.T) {
 	}
 	t.Setenv("PATH", poisonDir+";"+os.Getenv("PATH"))
 
-	// Attach an accounting-only Win32 Job Object to detect ANY CreateProcess call
-	// (including absolute paths like C:\Windows\System32\WindowsPowerShell\...).
 	job, err := windows.CreateJobObject(nil, nil)
 	if err != nil {
 		t.Fatalf("CreateJobObject: %v", err)
 	}
 	t.Cleanup(func() { _ = windows.CloseHandle(job) })
-	jobActive := false
-	if err := windows.AssignProcessToJobObject(job, windows.CurrentProcess()); err == nil {
-		jobActive = true
-	} else {
-		t.Logf("AssignProcessToJobObject unavailable (%v); relying on poisoned PATH + failOnExecRunner", err)
+	if err := windows.AssignProcessToJobObject(job, windows.CurrentProcess()); err != nil {
+		t.Fatalf("AssignProcessToJobObject: %v", err)
 	}
 
-	// Build manager backed by native COM with a fail-on-exec runner.
 	noExecSched := newCOMTaskScheduler(failOnExecRunner{t: t})
 	mgr := New(Options{ExecPath: exe, ConfigDir: dir})
 	b := mgr.backend.(*schtasksBackend)
 	b.scheduler = noExecSched
 	b.taskNameOverride = taskName
 
-	var beforeProcs uint32
-	if jobActive {
-		beforeProcs, err = queryJobTotalProcesses(job)
-		if err != nil {
-			t.Fatalf("queryJobTotalProcesses(before): %v", err)
-		}
+	beforeProcs, err := queryJobTotalProcesses(job)
+	if err != nil {
+		t.Fatalf("queryJobTotalProcesses(before): %v", err)
 	}
 
 	xmlText, exists, err := noExecSched.QueryXML(ctx, taskName)
@@ -395,26 +389,23 @@ func TestSchedulerZeroChildProcesses(t *testing.T) {
 	if _, err := os.Stat(marker); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("PATH decoy was executed (marker err=%v)", err)
 	}
-	if jobActive {
-		afterProcs, err := queryJobTotalProcesses(job)
-		if err != nil {
-			t.Fatalf("queryJobTotalProcesses(after): %v", err)
-		}
-		if afterProcs != beforeProcs {
-			t.Fatalf("native COM scheduler spawned %d child process(es) (before=%d after=%d)", afterProcs-beforeProcs, beforeProcs, afterProcs)
-		}
-		// Positive calibration: confirm the Job Object actually counts child spawns.
-		cmdExe := filepath.Join(systemDir, "cmd.exe")
-		if err := exec.CommandContext(ctx, cmdExe, "/c", "exit", "0").Run(); err != nil {
-			t.Fatalf("calibration child process failed: %v", err)
-		}
-		calibratedProcs, err := queryJobTotalProcesses(job)
-		if err != nil {
-			t.Fatalf("queryJobTotalProcesses(calibrated): %v", err)
-		}
-		if calibratedProcs <= afterProcs {
-			t.Fatalf("Job Object calibration failed: before=%d afterChild=%d", afterProcs, calibratedProcs)
-		}
+	afterProcs, err := queryJobTotalProcesses(job)
+	if err != nil {
+		t.Fatalf("queryJobTotalProcesses(after): %v", err)
+	}
+	if afterProcs != beforeProcs {
+		t.Fatalf("native COM scheduler spawned %d child process(es) (before=%d after=%d)", afterProcs-beforeProcs, beforeProcs, afterProcs)
+	}
+	cmdExe := filepath.Join(systemDir, "cmd.exe")
+	if err := exec.CommandContext(ctx, cmdExe, "/c", "exit", "0").Run(); err != nil {
+		t.Fatalf("calibration child process failed: %v", err)
+	}
+	calibratedProcs, err := queryJobTotalProcesses(job)
+	if err != nil {
+		t.Fatalf("queryJobTotalProcesses(calibrated): %v", err)
+	}
+	if calibratedProcs <= afterProcs {
+		t.Fatalf("Job Object calibration failed: before=%d afterChild=%d", afterProcs, calibratedProcs)
 	}
 }
 
@@ -441,13 +432,7 @@ func BenchmarkSchedulerLookup(b *testing.B) {
 		b.Fatal(err)
 	}
 	schtasksExe := filepath.Join(systemDir, "schtasks.exe")
-	b.Cleanup(func() {
-		cleanCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-		defer cancel()
-		if _, exists, err := sched.QueryXML(cleanCtx, taskName); err == nil && exists {
-			_ = exec.CommandContext(cleanCtx, schtasksExe, "/Delete", "/TN", taskName, "/F").Run()
-		}
-	})
+	cleanupTestTask(b, schtasksExe, taskName)
 
 	mgr := New(Options{ExecPath: exe, ConfigDir: dir})
 	mgr.backend.(*schtasksBackend).taskNameOverride = taskName
@@ -459,7 +444,6 @@ func BenchmarkSchedulerLookup(b *testing.B) {
 		b.Fatalf("Enable benchmark task: %v", err)
 	}
 
-	// Warm up COM worker once before timing loop.
 	if _, exists, err := sched.QueryXML(ctx, taskName); err != nil || !exists {
 		b.Fatalf("warmup QueryXML: exists=%v err=%v", exists, err)
 	}

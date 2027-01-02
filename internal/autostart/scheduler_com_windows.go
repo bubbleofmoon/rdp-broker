@@ -76,12 +76,14 @@ const (
 	hrUnexpected    int32 = -2147418113 // 0x8000FFFF E_UNEXPECTED
 	hrDispException int32 = -2147352567 // 0x80020009 DISP_E_EXCEPTION
 
-	// Every UTF-16 code unit encodes to at least 1 UTF-8 byte, so capping
-	// UTF-16 length slightly above maxTaskXMLBytes (allowing BOM/whitespace)
-	// bounds allocations before decoding to Go string.
-	maxTaskXMLUTF16Units uint32 = maxTaskXMLBytes + 1024
+	maxTaskXMLUTF16Slack        = 1024
+	maxTaskXMLUTF16Units uint32 = maxTaskXMLBytes + maxTaskXMLUTF16Slack
 
 	comWorkerQueueCap = 16
+
+	reqPending  int32 = 0
+	reqStarted  int32 = 1
+	reqCanceled int32 = 2
 )
 
 // comVariant matches Win32 VARIANT (24 bytes on 64-bit, 16 bytes on 32-bit).
@@ -262,8 +264,6 @@ func newBSTRVariant(s string) (comVariant, error) {
 	return comVariant{vt: vtBSTR, val: bstr}, nil
 }
 
-// takeDispatch transfers single-owner custody of a VT_DISPATCH pointer out of v,
-// clearing v to VT_EMPTY so a deferred variantClear(&v) will not double-release.
 func (v *comVariant) takeDispatch() (*iDispatch, error) {
 	if v.vt != vtDispatch || v.val == 0 {
 		return nil, fmt.Errorf("%w: unexpected COM dispatch result (vt=%d)", errSchedulerUnavailable, v.vt)
@@ -408,11 +408,10 @@ func readRegisteredTaskXML(task *iDispatch) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	normalized := normalizeTaskXML(raw)
-	if len(normalized) > maxTaskXMLBytes {
+	if len(raw) > maxTaskXMLBytes {
 		return "", errors.New("oversized login task")
 	}
-	return normalized, nil
+	return normalizeTaskXML(raw), nil
 }
 
 func readRegisteredTaskState(task *iDispatch) (taskStatus, error) {
@@ -457,9 +456,6 @@ func deleteRegisteredTask(folder *iDispatch, name string) error {
 	flagsVar := comVariant{vt: vtI4, val: 0}
 	res, hr, wCode := folder.invoke("DeleteTask", dispatchMethod, nameVar, flagsVar)
 	variantClear(&res)
-	if hr == hrFileNotFound || hr == hrPathNotFound {
-		return errTaskNotFound
-	}
 	if hr < 0 {
 		return formatCOMError("DeleteTask", hr, wCode)
 	}
@@ -474,15 +470,26 @@ type comReply struct {
 }
 
 type comRequest struct {
-	ctx     context.Context
-	mutated *atomic.Bool
-	fn      func(ctx context.Context, mutated *atomic.Bool) comReply
-	reply   chan comReply
+	ctx   context.Context
+	state *atomic.Int32
+	fn    func(ctx context.Context, state *atomic.Int32) comReply
+	reply chan comReply
 }
 
-// comWorker serializes Task Scheduler COM calls on a single lazy-started,
-// OS-thread-locked MTA goroutine so COM apartment lifetime is well-defined
-// and timeouts never spawn unbounded replacement threads.
+func beginMutation(ctx context.Context, state *atomic.Int32) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if !state.CompareAndSwap(reqPending, reqStarted) {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		return context.Canceled
+	}
+	return nil
+}
+
+// comWorker pins CoInitializeEx(COINIT_MULTITHREADED) calls to one OS thread.
 type comWorker struct {
 	startOnce sync.Once
 	closeOnce sync.Once
@@ -529,11 +536,19 @@ func (w *comWorker) loop() {
 		case <-w.stop:
 			return
 		case req := <-w.reqs:
+			if req.state != nil && req.state.Load() == reqCanceled {
+				err := req.ctx.Err()
+				if err == nil {
+					err = context.Canceled
+				}
+				req.reply <- comReply{err: err}
+				continue
+			}
 			if err := req.ctx.Err(); err != nil {
 				req.reply <- comReply{err: err}
 				continue
 			}
-			req.reply <- req.fn(req.ctx, req.mutated)
+			req.reply <- req.fn(req.ctx, req.state)
 		}
 	}
 }
@@ -544,7 +559,7 @@ func (w *comWorker) close() {
 	})
 }
 
-func (w *comWorker) submit(ctx context.Context, isMutation bool, fn func(ctx context.Context, mutated *atomic.Bool) comReply) comReply {
+func (w *comWorker) submit(ctx context.Context, isMutation bool, fn func(ctx context.Context, state *atomic.Int32) comReply) comReply {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -564,15 +579,15 @@ func (w *comWorker) submit(ctx context.Context, isMutation bool, fn func(ctx con
 		return comReply{err: w.initErr}
 	}
 
-	var mutated *atomic.Bool
+	var state *atomic.Int32
 	if isMutation {
-		mutated = &atomic.Bool{}
+		state = &atomic.Int32{}
 	}
 	req := comRequest{
-		ctx:     ctx,
-		mutated: mutated,
-		fn:      fn,
-		reply:   make(chan comReply, 1),
+		ctx:   ctx,
+		state: state,
+		fn:    fn,
+		reply: make(chan comReply, 1),
 	}
 
 	select {
@@ -589,7 +604,7 @@ func (w *comWorker) submit(ctx context.Context, isMutation bool, fn func(ctx con
 	case <-w.done:
 		return comReply{err: errSchedulerUnavailable}
 	case <-ctx.Done():
-		if mutated != nil && mutated.Load() {
+		if state != nil && !state.CompareAndSwap(reqPending, reqCanceled) {
 			return comReply{err: fmt.Errorf("Windows Task Scheduler mutation outcome is indeterminate after context cancellation: %w", ctx.Err())}
 		}
 		return comReply{err: ctx.Err()}
@@ -614,7 +629,7 @@ func newCOMTaskScheduler(runner CommandRunner) *comTaskScheduler {
 }
 
 func (s *comTaskScheduler) QueryXML(ctx context.Context, name string) (string, bool, error) {
-	rep := s.worker.submit(ctx, false, func(ctx context.Context, _ *atomic.Bool) comReply {
+	rep := s.worker.submit(ctx, false, func(ctx context.Context, _ *atomic.Int32) comReply {
 		if err := ctx.Err(); err != nil {
 			return comReply{err: err}
 		}
@@ -644,7 +659,7 @@ func (s *comTaskScheduler) QueryXML(ctx context.Context, name string) (string, b
 }
 
 func (s *comTaskScheduler) QueryState(ctx context.Context, name string) (taskStatus, error) {
-	rep := s.worker.submit(ctx, false, func(ctx context.Context, _ *atomic.Bool) comReply {
+	rep := s.worker.submit(ctx, false, func(ctx context.Context, _ *atomic.Int32) comReply {
 		if err := ctx.Err(); err != nil {
 			return comReply{err: err}
 		}
@@ -673,13 +688,11 @@ func (s *comTaskScheduler) QueryState(ctx context.Context, name string) (taskSta
 	return rep.state, rep.err
 }
 
-// RunChecked verifies the live task XML fingerprint inside the same serialized
-// COM request before invoking Run on that exact IRegisteredTask instance.
 func (s *comTaskScheduler) RunChecked(ctx context.Context, name, expectedFingerprint string) error {
 	if expectedFingerprint == "" {
 		return errTaskFingerprintChanged
 	}
-	rep := s.worker.submit(ctx, true, func(ctx context.Context, mutated *atomic.Bool) comReply {
+	rep := s.worker.submit(ctx, true, func(ctx context.Context, state *atomic.Int32) comReply {
 		if err := ctx.Err(); err != nil {
 			return comReply{err: err}
 		}
@@ -703,10 +716,9 @@ func (s *comTaskScheduler) RunChecked(ctx context.Context, name, expectedFingerp
 		if taskXMLFingerprint(xmlText) != expectedFingerprint {
 			return comReply{err: errTaskFingerprintChanged}
 		}
-		if err := ctx.Err(); err != nil {
+		if err := beginMutation(ctx, state); err != nil {
 			return comReply{err: err}
 		}
-		mutated.Store(true)
 		if err := runRegisteredTask(task); err != nil {
 			return comReply{err: err}
 		}
@@ -715,16 +727,12 @@ func (s *comTaskScheduler) RunChecked(ctx context.Context, name, expectedFingerp
 	return rep.err
 }
 
-// DeleteChecked verifies the live task XML fingerprint inside the same
-// serialized COM request before calling ITaskFolder.DeleteTask(name, 0).
-// Note: Task Scheduler's DeleteTask API is name-based rather than handle-based,
-// so this prevents in-process races but cannot eliminate cross-process TOCTOU
-// between XML inspection and DeleteTask.
+// ITaskFolder::DeleteTask is name-based, not handle-based, so cross-process TOCTOU between XML inspection and DeleteTask cannot be eliminated.
 func (s *comTaskScheduler) DeleteChecked(ctx context.Context, name, expectedFingerprint string) error {
 	if expectedFingerprint == "" {
 		return errTaskFingerprintChanged
 	}
-	rep := s.worker.submit(ctx, true, func(ctx context.Context, mutated *atomic.Bool) comReply {
+	rep := s.worker.submit(ctx, true, func(ctx context.Context, state *atomic.Int32) comReply {
 		if err := ctx.Err(); err != nil {
 			return comReply{err: err}
 		}
@@ -748,10 +756,9 @@ func (s *comTaskScheduler) DeleteChecked(ctx context.Context, name, expectedFing
 		if taskXMLFingerprint(xmlText) != expectedFingerprint {
 			return comReply{err: errTaskFingerprintChanged}
 		}
-		if err := ctx.Err(); err != nil {
+		if err := beginMutation(ctx, state); err != nil {
 			return comReply{err: err}
 		}
-		mutated.Store(true)
 		if err := deleteRegisteredTask(folder, name); err != nil {
 			return comReply{err: err}
 		}
@@ -760,10 +767,8 @@ func (s *comTaskScheduler) DeleteChecked(ctx context.Context, name, expectedFing
 	return rep.err
 }
 
-// Run starts an already-created task by name (used by ModeStart immediately
-// after CreateXML registers the task).
 func (s *comTaskScheduler) Run(ctx context.Context, name string) error {
-	rep := s.worker.submit(ctx, true, func(ctx context.Context, mutated *atomic.Bool) comReply {
+	rep := s.worker.submit(ctx, true, func(ctx context.Context, state *atomic.Int32) comReply {
 		if err := ctx.Err(); err != nil {
 			return comReply{err: err}
 		}
@@ -780,10 +785,9 @@ func (s *comTaskScheduler) Run(ctx context.Context, name string) error {
 		}
 		defer task.release()
 
-		if err := ctx.Err(); err != nil {
+		if err := beginMutation(ctx, state); err != nil {
 			return comReply{err: err}
 		}
-		mutated.Store(true)
 		if err := runRegisteredTask(task); err != nil {
 			return comReply{err: err}
 		}
@@ -792,26 +796,27 @@ func (s *comTaskScheduler) Run(ctx context.Context, name string) error {
 	return rep.err
 }
 
-// CreateXML registers the UTF-16 task definition using the absolute system
-// schtasks.exe path (never a PATH-resolved bare executable name).
 func (s *comTaskScheduler) CreateXML(ctx context.Context, name, xmlPath string) error {
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	systemDir, err := windows.GetSystemDirectory()
-	if err != nil {
-		return fmt.Errorf("resolve Windows system directory: %w", err)
-	}
-	cmd := filepath.Join(systemDir, "schtasks.exe")
-	res := s.runner.Run(ctx, cmd, "/Create", "/TN", name, "/XML", xmlPath, "/F")
-	if ctx.Err() != nil {
-		return ctx.Err()
-	}
-	if res.Err != nil || res.ExitCode != 0 {
-		return formatCmdErr("schtasks /Create", res)
-	}
-	return nil
+	rep := s.worker.submit(ctx, true, func(ctx context.Context, state *atomic.Int32) comReply {
+		if err := ctx.Err(); err != nil {
+			return comReply{err: err}
+		}
+		systemDir, err := windows.GetSystemDirectory()
+		if err != nil {
+			return comReply{err: fmt.Errorf("resolve Windows system directory: %w", err)}
+		}
+		cmd := filepath.Join(systemDir, "schtasks.exe")
+		if err := beginMutation(ctx, state); err != nil {
+			return comReply{err: err}
+		}
+		res := s.runner.Run(ctx, cmd, "/Create", "/TN", name, "/XML", xmlPath, "/F")
+		if res.Err != nil || res.ExitCode != 0 {
+			if ctx.Err() != nil {
+				return comReply{err: fmt.Errorf("Windows Task Scheduler mutation outcome is indeterminate after context cancellation: %w", ctx.Err())}
+			}
+			return comReply{err: formatCmdErr("schtasks /Create", res)}
+		}
+		return comReply{}
+	})
+	return rep.err
 }

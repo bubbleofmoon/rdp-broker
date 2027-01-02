@@ -49,12 +49,9 @@ func taskXMLFingerprint(raw string) string {
 }
 
 type runnerTaskScheduler struct {
+	mu          sync.Mutex
 	runner      CommandRunner
 	schtasksCmd string
-
-	mu                   sync.Mutex
-	lastQueryName        string
-	lastQueryFingerprint string
 }
 
 func newRunnerTaskScheduler(runner CommandRunner, schtasksCmd string) *runnerTaskScheduler {
@@ -70,7 +67,7 @@ func newRunnerTaskScheduler(runner CommandRunner, schtasksCmd string) *runnerTas
 	}
 }
 
-func (s *runnerTaskScheduler) QueryXML(ctx context.Context, name string) (string, bool, error) {
+func (s *runnerTaskScheduler) queryXMLLocked(ctx context.Context, name string) (string, bool, error) {
 	res := s.runner.Run(ctx, s.schtasksCmd, "/Query", "/TN", name, "/XML")
 	if ctx.Err() != nil {
 		return "", false, ctx.Err()
@@ -81,7 +78,6 @@ func (s *runnerTaskScheduler) QueryXML(ctx context.Context, name string) (string
 	decoded := decodeSchtasksOutput(res.Output)
 	if res.Err != nil || res.ExitCode != 0 {
 		if isSchtasksNotFound(decoded) {
-			s.clearLastQuery(name)
 			return "", false, nil
 		}
 		return "", false, formatCmdErr("schtasks /Query", res)
@@ -89,15 +85,29 @@ func (s *runnerTaskScheduler) QueryXML(ctx context.Context, name string) (string
 	if len(decoded) > maxTaskXMLBytes {
 		return "", false, errors.New("oversized login task")
 	}
-	normalized := normalizeTaskXML(decoded)
-	if len(normalized) > maxTaskXMLBytes {
-		return "", false, errors.New("oversized login task")
+	return normalizeTaskXML(decoded), true, nil
+}
+
+func (s *runnerTaskScheduler) runLocked(ctx context.Context, name string) error {
+	res := s.runner.Run(ctx, s.schtasksCmd, "/Run", "/TN", name)
+	if ctx.Err() != nil {
+		return ctx.Err()
 	}
-	s.recordLastQuery(name, taskXMLFingerprint(normalized))
-	return normalized, true, nil
+	if res.Err != nil || res.ExitCode != 0 {
+		return formatCmdErr("schtasks /Run", res)
+	}
+	return nil
+}
+
+func (s *runnerTaskScheduler) QueryXML(ctx context.Context, name string) (string, bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.queryXMLLocked(ctx, name)
 }
 
 func (s *runnerTaskScheduler) QueryState(ctx context.Context, name string) (taskStatus, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	res := s.runner.Run(ctx, s.schtasksCmd, "/Query", "/TN", name, "/FO", "CSV", "/NH")
 	if ctx.Err() != nil {
 		return "", ctx.Err()
@@ -146,7 +156,9 @@ func (s *runnerTaskScheduler) RunChecked(ctx context.Context, name, expectedFing
 	if expectedFingerprint == "" {
 		return errTaskFingerprintChanged
 	}
-	xmlText, exists, err := s.QueryXML(ctx, name)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	xmlText, exists, err := s.queryXMLLocked(ctx, name)
 	if err != nil {
 		return err
 	}
@@ -156,7 +168,7 @@ func (s *runnerTaskScheduler) RunChecked(ctx context.Context, name, expectedFing
 	if taskXMLFingerprint(xmlText) != expectedFingerprint {
 		return errTaskFingerprintChanged
 	}
-	return s.Run(ctx, name)
+	return s.runLocked(ctx, name)
 }
 
 func (s *runnerTaskScheduler) DeleteChecked(ctx context.Context, name, expectedFingerprint string) error {
@@ -164,10 +176,15 @@ func (s *runnerTaskScheduler) DeleteChecked(ctx context.Context, name, expectedF
 		return errTaskFingerprintChanged
 	}
 	s.mu.Lock()
-	lastName := s.lastQueryName
-	lastFP := s.lastQueryFingerprint
-	s.mu.Unlock()
-	if lastName == name && lastFP != "" && lastFP != expectedFingerprint {
+	defer s.mu.Unlock()
+	xmlText, exists, err := s.queryXMLLocked(ctx, name)
+	if err != nil {
+		return err
+	}
+	if !exists {
+		return errTaskNotFound
+	}
+	if taskXMLFingerprint(xmlText) != expectedFingerprint {
 		return errTaskFingerprintChanged
 	}
 	res := s.runner.Run(ctx, s.schtasksCmd, "/Delete", "/TN", name, "/F")
@@ -175,29 +192,20 @@ func (s *runnerTaskScheduler) DeleteChecked(ctx context.Context, name, expectedF
 		return ctx.Err()
 	}
 	if res.Err != nil || res.ExitCode != 0 {
-		decoded := decodeSchtasksOutput(res.Output)
-		if isSchtasksNotFound(decoded) {
-			s.clearLastQuery(name)
-			return errTaskNotFound
-		}
 		return formatCmdErr("schtasks /Delete", res)
 	}
-	s.clearLastQuery(name)
 	return nil
 }
 
 func (s *runnerTaskScheduler) Run(ctx context.Context, name string) error {
-	res := s.runner.Run(ctx, s.schtasksCmd, "/Run", "/TN", name)
-	if ctx.Err() != nil {
-		return ctx.Err()
-	}
-	if res.Err != nil || res.ExitCode != 0 {
-		return formatCmdErr("schtasks /Run", res)
-	}
-	return nil
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.runLocked(ctx, name)
 }
 
 func (s *runnerTaskScheduler) CreateXML(ctx context.Context, name, xmlPath string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	res := s.runner.Run(ctx, s.schtasksCmd, "/Create", "/TN", name, "/XML", xmlPath, "/F")
 	if ctx.Err() != nil {
 		return ctx.Err()
@@ -205,22 +213,5 @@ func (s *runnerTaskScheduler) CreateXML(ctx context.Context, name, xmlPath strin
 	if res.Err != nil || res.ExitCode != 0 {
 		return formatCmdErr("schtasks /Create", res)
 	}
-	s.clearLastQuery(name)
 	return nil
-}
-
-func (s *runnerTaskScheduler) recordLastQuery(name, fp string) {
-	s.mu.Lock()
-	s.lastQueryName = name
-	s.lastQueryFingerprint = fp
-	s.mu.Unlock()
-}
-
-func (s *runnerTaskScheduler) clearLastQuery(name string) {
-	s.mu.Lock()
-	if s.lastQueryName == name {
-		s.lastQueryName = ""
-		s.lastQueryFingerprint = ""
-	}
-	s.mu.Unlock()
 }
