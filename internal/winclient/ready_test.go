@@ -122,3 +122,65 @@ func TestDirWatcherRapidCancelNoGoroutineLeak(t *testing.T) {
 		t.Fatalf("goroutine leak detected: baseline=%d after=%d", baseline, after)
 	}
 }
+
+func TestDirWatcherConcurrentWaitCancelClose(t *testing.T) {
+	dir := t.TempDir()
+
+	runtime.GC()
+	time.Sleep(15 * time.Millisecond)
+	baseline := runtime.NumGoroutine()
+
+	for i := range 50 {
+		w := winclient.NewDirWatcher(dir)
+		ctx, cancel := context.WithCancel(context.Background())
+
+		waitDone := make(chan bool, 1)
+		closeDone := make(chan struct{})
+		go func() {
+			waitDone <- w.Wait(ctx, 5*time.Second)
+		}()
+
+		if i%2 == 0 {
+			go func() {
+				defer close(closeDone)
+				w.Close()
+			}()
+			cancel()
+		} else {
+			time.Sleep(time.Millisecond)
+			go func() {
+				defer close(closeDone)
+				w.Close()
+			}()
+			if i%4 == 3 || runtime.GOOS != "windows" {
+				cancel()
+			}
+		}
+
+		select {
+		case ok := <-waitDone:
+			if ok {
+				cancel()
+				<-closeDone
+				t.Fatalf("iteration %d: Wait returned true after concurrent Close/cancel", i)
+			}
+		case <-time.After(time.Second):
+			cancel()
+			t.Fatalf("iteration %d: Wait hung on concurrent Close/cancel", i)
+		}
+		cancel()
+		select {
+		case <-closeDone:
+		case <-time.After(time.Second):
+			t.Fatalf("iteration %d: Close hung", i)
+		}
+	}
+
+	runtime.GC()
+	time.Sleep(25 * time.Millisecond)
+	after := runtime.NumGoroutine()
+	t.Logf("DirWatcher concurrent Wait/cancel/Close goroutines: baseline=%d after=%d", baseline, after)
+	if after > baseline {
+		t.Fatalf("goroutine leak detected: baseline=%d after=%d", baseline, after)
+	}
+}

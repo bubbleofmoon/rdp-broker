@@ -252,10 +252,10 @@ func (m Model) maybeStartupUpdateCmd() tea.Cmd {
 }
 
 func (m Model) startRemoteSyncCmd() tea.Cmd {
-	if !m.client.AttachMode() {
+	if m.client == nil || m.syncInFlight == nil || !m.client.AttachMode() {
 		return nil
 	}
-	if m.syncInFlight != nil && !m.syncInFlight.CompareAndSwap(false, true) {
+	if !m.syncInFlight.CompareAndSwap(false, true) {
 		return nil
 	}
 	return syncRemoteCmd(m.ctx, m.client)
@@ -346,7 +346,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	case tickMsg:
 		return m, m.handleTick(msg, func(time.Time) tea.Cmd {
-			if m.client.AttachMode() {
+			if m.client != nil && m.client.AttachMode() {
 				return m.startRemoteSyncCmd()
 			}
 			m.refreshAll()
@@ -377,7 +377,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case actionResultMsg:
 		m.setToast(msg.kind, msg.toast)
 		if msg.refresh {
-			if m.client.AttachMode() {
+			if m.client != nil && m.client.AttachMode() {
 				if syncCmd := m.startRemoteSyncCmd(); syncCmd != nil {
 					return m, syncCmd
 				}

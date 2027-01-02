@@ -10,7 +10,8 @@ import (
 
 // DirWatcher waits for directory change notifications as a readiness wakeup hint.
 type DirWatcher struct {
-	mu     sync.Mutex
+	waitMu sync.Mutex // Held across WaitForMultipleObjects, FindNextChangeNotification, and handle teardown.
+	mu     sync.Mutex // Protects closed/handles for AfterFunc and Close signaling; lock order: waitMu -> mu.
 	change windows.Handle
 	cancel windows.Handle
 	closed bool
@@ -31,7 +32,7 @@ func NewDirWatcher(dir string) *DirWatcher {
 	if err != nil || !validHandle(change) {
 		return &DirWatcher{change: windows.InvalidHandle, cancel: windows.InvalidHandle}
 	}
-	// Manual-reset event avoids losing a cancellation signaled before WaitForMultipleObjects enters the kernel.
+	// Manual-reset event (bManualReset=1), cleared via ResetEvent on each Wait entry.
 	cancel, err := windows.CreateEvent(nil, 1, 0, nil)
 	if err != nil || !validHandle(cancel) {
 		_ = windows.FindCloseChangeNotification(change)
@@ -41,7 +42,7 @@ func NewDirWatcher(dir string) *DirWatcher {
 }
 
 // Wait blocks until the watched directory changes, fallback elapses, or ctx is done.
-// It returns false when ctx is cancelled or its deadline is exceeded.
+// It returns false when ctx is cancelled, its deadline is exceeded, or Close is called.
 func (w *DirWatcher) Wait(ctx context.Context, fallback time.Duration) bool {
 	if ctx == nil {
 		ctx = context.Background()
@@ -56,9 +57,16 @@ func (w *DirWatcher) Wait(ctx context.Context, fallback time.Duration) bool {
 		return waitTimer(ctx, fallback)
 	}
 
+	w.waitMu.Lock()
 	w.mu.Lock()
-	if w.closed || !validHandle(w.change) || !validHandle(w.cancel) {
+	if w.closed {
 		w.mu.Unlock()
+		w.waitMu.Unlock()
+		return false
+	}
+	if !validHandle(w.change) || !validHandle(w.cancel) {
+		w.mu.Unlock()
+		w.waitMu.Unlock()
 		return waitTimer(ctx, fallback)
 	}
 	change, cancel := w.change, w.cancel
@@ -91,32 +99,41 @@ func (w *DirWatcher) Wait(ctx context.Context, fallback time.Duration) bool {
 		<-cbDone
 	}
 	if err != nil {
-		w.dropWatch()
+		w.dropWatchLocked()
+		w.waitMu.Unlock()
 		return waitTimer(ctx, fallback)
 	}
 
 	switch ev {
 	case windows.WAIT_OBJECT_0:
 		w.mu.Lock()
-		if !w.closed && w.change == change {
+		closed := w.closed
+		if !closed && w.change == change {
 			if nerr := windows.FindNextChangeNotification(change); nerr != nil {
 				_ = windows.FindCloseChangeNotification(w.change)
 				w.change = windows.InvalidHandle
 			}
 		}
 		w.mu.Unlock()
-		return ctx.Err() == nil
+		w.waitMu.Unlock()
+		return !closed && ctx.Err() == nil
 	case windows.WAIT_OBJECT_0 + 1:
+		w.waitMu.Unlock()
 		return false
 	case uint32(windows.WAIT_TIMEOUT):
-		return ctx.Err() == nil
+		w.mu.Lock()
+		closed := w.closed
+		w.mu.Unlock()
+		w.waitMu.Unlock()
+		return !closed && ctx.Err() == nil
 	default:
-		w.dropWatch()
+		w.dropWatchLocked()
+		w.waitMu.Unlock()
 		return waitTimer(ctx, fallback)
 	}
 }
 
-func (w *DirWatcher) dropWatch() {
+func (w *DirWatcher) dropWatchLocked() {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	if validHandle(w.change) {
@@ -125,17 +142,24 @@ func (w *DirWatcher) dropWatch() {
 	}
 }
 
-// Close releases all OS handles held by DirWatcher.
+// Close wakes any active Wait and releases all OS handles held by DirWatcher.
 func (w *DirWatcher) Close() {
 	if w == nil {
 		return
 	}
 	w.mu.Lock()
-	defer w.mu.Unlock()
 	if w.closed {
+		w.mu.Unlock()
 		return
 	}
 	w.closed = true
+	if validHandle(w.cancel) {
+		_ = windows.SetEvent(w.cancel)
+	}
+	w.mu.Unlock()
+
+	w.waitMu.Lock()
+	w.mu.Lock()
 	if validHandle(w.change) {
 		_ = windows.FindCloseChangeNotification(w.change)
 		w.change = windows.InvalidHandle
@@ -144,6 +168,8 @@ func (w *DirWatcher) Close() {
 		_ = windows.CloseHandle(w.cancel)
 		w.cancel = windows.InvalidHandle
 	}
+	w.mu.Unlock()
+	w.waitMu.Unlock()
 }
 
 func waitTimer(ctx context.Context, fallback time.Duration) bool {

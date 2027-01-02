@@ -764,7 +764,7 @@ func TestRemoteServerBackendSyncStatusOnlySkipsLogs(t *testing.T) {
 		t.Fatalf("NewRemoteServerBackend(bad): %v", err)
 	}
 	defer bBad.Close()
-	if err := bBad.SyncStatus(t.Context()); !IsRemoteAuthError(err) {
-		t.Fatalf("SyncStatus(wrong token) err=%v, want IsRemoteAuthError", err)
+	if err := bBad.SyncStatus(t.Context()); !isRemoteAuthError(err) {
+		t.Fatalf("SyncStatus(wrong token) err=%v, want isRemoteAuthError", err)
 	}
 }

@@ -78,9 +78,9 @@ func (c *Client) ensureTargetLoaded() error {
 	return err
 }
 
-func (c *Client) handleObservedStartedAt(observed time.Time) {
+func (c *Client) handleObservedStartedAt(observed time.Time) error {
 	if c == nil {
-		return
+		return nil
 	}
 	c.mu.Lock()
 	restarted := c.hasSyncedStatus && !observed.IsZero() && !c.lastStartedAt.IsZero() && !observed.Equal(c.lastStartedAt)
@@ -92,9 +92,11 @@ func (c *Client) handleObservedStartedAt(observed time.Time) {
 	if restarted {
 		c.resetLogCursor()
 		if c.loadState != nil {
-			_, _ = c.reloadState()
+			_, err := c.reloadState()
+			return err
 		}
 	}
+	return nil
 }
 
 func (c *Client) doWithUnauthorizedRetry(fn func() (authSnapshot, error)) error {
@@ -171,7 +173,11 @@ func fetchStatus[T any](ctx context.Context, client *Client, opts SyncOptions[T]
 	}
 
 	if opts.StartedAt != nil {
-		client.handleObservedStartedAt(opts.StartedAt(snap))
+		if err := client.handleObservedStartedAt(opts.StartedAt(snap)); err != nil && (managed || client.hasManagedIdentity() || opts.FailOnReloadErr) {
+			mapped := mapErr(err)
+			client.markDisconnected(mapped)
+			return zero, mapped
+		}
 	}
 	return snap, nil
 }

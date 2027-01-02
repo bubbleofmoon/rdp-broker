@@ -106,3 +106,62 @@ func TestSyncStatusOnlySkipsLogsAndFailsClosed(t *testing.T) {
 		t.Fatal("expected Disconnected()=true after reload error")
 	}
 }
+
+func TestSyncStartedAtRestartReloadErrorFailsClosed(t *testing.T) {
+	t.Parallel()
+
+	type statusSnap struct {
+		StartedAt time.Time `json:"started_at"`
+	}
+
+	t1 := time.Now().UTC().Add(-time.Minute).Truncate(time.Second)
+	t2 := t1.Add(30 * time.Second)
+	var currentStart atomic.Int64
+	currentStart.Store(t1.Unix())
+
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/v1/status":
+			WriteJSON(w, http.StatusOK, statusSnap{StartedAt: time.Unix(currentStart.Load(), 0).UTC()})
+		case "/api/v1/logs":
+			WriteJSON(w, http.StatusOK, []obs.LogEntry{})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	reloadErr := errors.New("state reload failed after restart")
+	var failReload atomic.Bool
+	c, err := NewClient(ClientConfig{
+		AdminAddr:  srv.URL,
+		HTTPClient: srv.Client(),
+		LoadState: func() (RuntimeState, error) {
+			if failReload.Load() {
+				return RuntimeState{}, reloadErr
+			}
+			return RuntimeState{AdminAddr: srv.URL, AdminScheme: "https"}, nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+
+	opts := SyncOptions[statusSnap]{
+		FailOnReloadErr: true,
+		StartedAt:       func(s statusSnap) time.Time { return s.StartedAt },
+	}
+	if _, err := SyncStatusOnly[statusSnap](t.Context(), c, opts); err != nil {
+		t.Fatalf("initial SyncStatusOnly: %v", err)
+	}
+
+	currentStart.Store(t2.Unix())
+	failReload.Store(true)
+	if _, err := SyncStatusOnly[statusSnap](t.Context(), c, opts); !errors.Is(err, reloadErr) {
+		t.Fatalf("SyncStatusOnly after restart reload err=%v, want %v", err, reloadErr)
+	}
+	if !c.Disconnected() {
+		t.Fatal("expected Disconnected()=true when StartedAt reload fails")
+	}
+}

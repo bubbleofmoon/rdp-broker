@@ -21,8 +21,7 @@ const defaultRemoteTimeout = 2 * time.Second
 
 var errRemoteAuth = errors.New("admin API authentication failed")
 
-// IsRemoteAuthError reports whether err represents a 401/403 Admin API auth failure.
-func IsRemoteAuthError(err error) bool {
+func isRemoteAuthError(err error) bool {
 	return errors.Is(err, errRemoteAuth)
 }
 
@@ -192,8 +191,9 @@ func (b *RemoteServerBackend) SyncStatus(ctx context.Context) error {
 	defer cancel()
 
 	snap, err := adminapi.SyncStatusOnly[server.ServerStatusSnapshot](reqCtx, b.api, adminapi.SyncOptions[server.ServerStatusSnapshot]{
-		MapErr:    mapRemoteServerError,
-		StartedAt: func(s server.ServerStatusSnapshot) time.Time { return s.StartedAt },
+		FailOnReloadErr: true,
+		MapErr:          mapRemoteServerError,
+		StartedAt:       func(s server.ServerStatusSnapshot) time.Time { return s.StartedAt },
 	})
 	if err != nil {
 		return err
@@ -214,9 +214,10 @@ func (b *RemoteServerBackend) Sync(ctx context.Context) error {
 	defer cancel()
 
 	snap, err := adminapi.SyncStatusAndLogs[server.ServerStatusSnapshot](reqCtx, b.api, adminapi.SyncOptions[server.ServerStatusSnapshot]{
-		LogStore:  b.logStore,
-		MapErr:    mapRemoteServerError,
-		StartedAt: func(s server.ServerStatusSnapshot) time.Time { return s.StartedAt },
+		LogStore:        b.logStore,
+		FailOnReloadErr: true,
+		MapErr:          mapRemoteServerError,
+		StartedAt:       func(s server.ServerStatusSnapshot) time.Time { return s.StartedAt },
 	})
 	if err != nil {
 		return err

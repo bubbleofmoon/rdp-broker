@@ -1567,6 +1567,27 @@ func TestServerCLIAttachRejectsNonLoopbackHTTPAndSupportsPinnedHTTPS(t *testing.
 		if rcExplicitAddr.StateFile != statePath || rcExplicitAddr.AllowStateReload || rcExplicitAddr.CertPin != pin || rcExplicitAddr.ExplicitCertPin {
 			t.Fatalf("explicit-addr attach config = %+v, want StateFile=%q AllowStateReload=false CertPin=%s ExplicitCertPin=false", rcExplicitAddr, statePath, pin)
 		}
+
+		// 5. Mismatched -admin-cert-pin fails closed before launching the TUI.
+		stdout.Reset()
+		stderr.Reset()
+		wrongPin := "sha256:" + strings.Repeat("0", 64)
+		tuiCalled := false
+		failDeps := serverRunnerDeps{
+			runTUI: func(context.Context, tui.ServerBackend, tui.Options) error {
+				tuiCalled = true
+				return nil
+			},
+		}
+		if code := runServerWithDeps([]string{
+			"-attach",
+			"-state-file=",
+			"-admin", tlsSrv.URL,
+			"-admin-cert-pin", wrongPin,
+			"-admin-token", tok,
+		}, &stdout, &stderr, nil, failDeps); code == 0 || tuiCalled {
+			t.Fatalf("mismatched pin attach: code=%d tuiCalled=%v stderr=%s", code, tuiCalled, stderr.String())
+		}
 	})
 }
 
