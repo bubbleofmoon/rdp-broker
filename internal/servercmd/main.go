@@ -522,9 +522,9 @@ func runServerAttach(opts serverCLIOptions, stdout, stderr io.Writer, sigCh <-ch
 	defer cancel()
 
 	initCtx, initCancel := context.WithTimeout(ctx, 2*time.Second)
-	pollErr := remote.Sync(initCtx)
+	pollErr := remote.SyncStatus(initCtx)
 	initCancel()
-	if tui.IsRemoteAuthError(pollErr) {
+	if pollErr != nil {
 		fmt.Fprintf(stderr, "attach: %s\n", cli.SanitizeError(remote.LogStore(), remoteCfg.Token, pollErr))
 		return 1
 	}

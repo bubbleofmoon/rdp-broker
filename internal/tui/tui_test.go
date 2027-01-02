@@ -1553,3 +1553,128 @@ func TestDashboardShowsCurrentApplicationProtocols(t *testing.T) {
 		}
 	}
 }
+
+func TestModelInitAttachModeHydratesLogsWithoutOverlappingTick(t *testing.T) {
+	t.Parallel()
+
+	fc := newFakeAttachClient(client.ClientStatusSnapshot{
+		State:      client.StateConnected,
+		ServerAddr: "198.51.100.10:3389",
+		SOCKSAddr:  "127.0.0.1:1080",
+	})
+	m := NewModel(fc, Options{NoUpdateCheck: true})
+
+	initCmd := m.Init()
+	if initCmd == nil {
+		t.Fatal("expected Init() command in attach mode")
+	}
+
+	next, tickCmd := m.Update(tickMsg(time.Now()))
+	m = next.(Model)
+	if tickCmd != nil {
+		msg := tickCmd()
+		if batch, ok := msg.(tea.BatchMsg); ok {
+			for _, sub := range batch {
+				if sub == nil {
+					continue
+				}
+				if _, isSync := sub().(remoteSyncMsg); isSync {
+					t.Fatal("tick started an overlapping remoteSyncMsg while Init() sync was in flight")
+				}
+			}
+		} else if _, isSync := msg.(remoteSyncMsg); isSync {
+			t.Fatal("tick started an overlapping remoteSyncMsg while Init() sync was in flight")
+		}
+	}
+
+	fc.LogStore().Logger("client").Info("hydrated-from-init-sync")
+	var gotSyncMsg *remoteSyncMsg
+	var collect func(tea.Cmd)
+	collect = func(c tea.Cmd) {
+		if c == nil {
+			return
+		}
+		switch msg := c().(type) {
+		case tea.BatchMsg:
+			for _, sub := range msg {
+				collect(sub)
+			}
+		case remoteSyncMsg:
+			cp := msg
+			gotSyncMsg = &cp
+		}
+	}
+	collect(initCmd)
+	if gotSyncMsg == nil {
+		t.Fatal("Init() in attach mode did not schedule remoteSyncMsg")
+	}
+	if fc.syncCalls != 1 {
+		t.Fatalf("syncCalls = %d, want 1", fc.syncCalls)
+	}
+
+	next, _ = m.Update(*gotSyncMsg)
+	m = next.(Model)
+	if len(m.logs) == 0 || !strings.Contains(m.logs[len(m.logs)-1].Message, "hydrated-from-init-sync") {
+		t.Fatalf("logs did not hydrate after Init() remoteSyncMsg: %+v", m.logs)
+	}
+
+	m = applyAttachTick(t, m)
+	if fc.syncCalls != 2 {
+		t.Fatalf("syncCalls after follow-up tick = %d, want 2", fc.syncCalls)
+	}
+}
+
+func TestModelZeroValueInitAndCopiedSyncGuard(t *testing.T) {
+	t.Parallel()
+
+	var zero Model
+	if cmd := zero.Init(); cmd == nil {
+		t.Fatal("expected zero-value Model.Init() to return tick command without panicking")
+	}
+	nextZero, _ := zero.Update(tickMsg(time.Now()))
+	if _, ok := nextZero.(Model); !ok {
+		t.Fatalf("unexpected model type %T", nextZero)
+	}
+
+	fc := newFakeAttachClient(client.ClientStatusSnapshot{
+		State:      client.StateConnected,
+		ServerAddr: "198.51.100.10:3389",
+		SOCKSAddr:  "127.0.0.1:1080",
+	})
+	m1 := NewModel(fc, Options{NoUpdateCheck: true})
+	m2 := m1
+
+	initCmd := m1.Init()
+	if initCmd == nil {
+		t.Fatal("expected Init() command on attach model")
+	}
+	if syncCmd := m2.startRemoteSyncCmd(); syncCmd != nil {
+		t.Fatal("copied model started overlapping sync while original Init() sync was in flight")
+	}
+
+	var gotSyncMsg *remoteSyncMsg
+	var collect func(tea.Cmd)
+	collect = func(c tea.Cmd) {
+		if c == nil {
+			return
+		}
+		switch msg := c().(type) {
+		case tea.BatchMsg:
+			for _, sub := range msg {
+				collect(sub)
+			}
+		case remoteSyncMsg:
+			cp := msg
+			gotSyncMsg = &cp
+		}
+	}
+	collect(initCmd)
+	if gotSyncMsg == nil {
+		t.Fatal("expected remoteSyncMsg from Init()")
+	}
+	next, _ := m2.Update(*gotSyncMsg)
+	m2 = next.(Model)
+	if syncCmd := m1.startRemoteSyncCmd(); syncCmd == nil {
+		t.Fatal("expected original model to allow sync after copied model cleared syncInFlight")
+	}
+}

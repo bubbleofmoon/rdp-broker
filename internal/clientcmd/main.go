@@ -857,7 +857,7 @@ func runAttach(opts clientCLIOptions, stdout, stderr io.Writer, sigCh <-chan os.
 	defer rc.Close()
 
 	initCtx, initCancel := context.WithTimeout(context.Background(), 5*time.Second)
-	err = rc.Sync(initCtx)
+	err = rc.SyncStatus(initCtx)
 	initCancel()
 	if err != nil {
 		target := opts.Config.AdminAddr

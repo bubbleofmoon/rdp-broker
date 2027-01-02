@@ -78,23 +78,33 @@ func (c *Client) ensureTargetLoaded() error {
 	return err
 }
 
-func (c *Client) handleObservedStartedAt(observed time.Time) {
+func (c *Client) handleObservedStartedAt(observed time.Time, requireReload bool) error {
 	if c == nil {
-		return
+		return nil
 	}
 	c.mu.Lock()
 	restarted := c.hasSyncedStatus && !observed.IsZero() && !c.lastStartedAt.IsZero() && !observed.Equal(c.lastStartedAt)
-	c.hasSyncedStatus = true
-	if !observed.IsZero() {
-		c.lastStartedAt = observed
-	}
-	c.mu.Unlock()
-	if restarted {
-		c.resetLogCursor()
-		if c.loadState != nil {
-			_, _ = c.reloadState()
+	if !restarted {
+		c.hasSyncedStatus = true
+		if !observed.IsZero() {
+			c.lastStartedAt = observed
 		}
 	}
+	c.mu.Unlock()
+	if !restarted {
+		return nil
+	}
+	c.resetLogCursor()
+	if c.loadState != nil {
+		if _, err := c.reloadState(); err != nil && requireReload {
+			return err
+		}
+	}
+	c.mu.Lock()
+	c.hasSyncedStatus = true
+	c.lastStartedAt = observed
+	c.mu.Unlock()
+	return nil
 }
 
 func (c *Client) doWithUnauthorizedRetry(fn func() (authSnapshot, error)) error {
@@ -129,11 +139,7 @@ func (c *Client) PostNDJSON(ctx context.Context, reqPath string, reqBody any, on
 	})
 }
 
-// SyncStatusAndLogs performs one attach-session sync tick: reloading live
-// runtime state when unattached, disconnected, or after a 401/transport error,
-// fetching GET /api/v1/status into T, detecting same-address restarts via
-// StartedAt, and cursor-polling GET /api/v1/logs into LogStore.
-func SyncStatusAndLogs[T any](ctx context.Context, client *Client, opts SyncOptions[T]) (T, error) {
+func fetchStatus[T any](ctx context.Context, client *Client, opts SyncOptions[T]) (T, error) {
 	var zero T
 	if client == nil {
 		return zero, errors.New("nil admin client")
@@ -175,13 +181,51 @@ func SyncStatusAndLogs[T any](ctx context.Context, client *Client, opts SyncOpti
 	}
 
 	if opts.StartedAt != nil {
-		client.handleObservedStartedAt(opts.StartedAt(snap))
+		requireReload := managed || client.hasManagedIdentity() || opts.FailOnReloadErr
+		if err := client.handleObservedStartedAt(opts.StartedAt(snap), requireReload); err != nil {
+			mapped := mapErr(err)
+			client.markDisconnected(mapped)
+			return zero, mapped
+		}
+	}
+	return snap, nil
+}
+
+// SyncStatusOnly fetches GET /api/v1/status into T with the same state-reload
+// and auth-retry behavior as SyncStatusAndLogs, without polling /api/v1/logs.
+func SyncStatusOnly[T any](ctx context.Context, client *Client, opts SyncOptions[T]) (T, error) {
+	snap, err := fetchStatus(ctx, client, opts)
+	if err != nil {
+		var zero T
+		return zero, err
+	}
+	client.markConnected()
+	return snap, nil
+}
+
+// SyncStatusAndLogs performs one attach-session sync tick: reloading live
+// runtime state when unattached, disconnected, or after a 401/transport error,
+// fetching GET /api/v1/status into T, detecting same-address restarts via
+// StartedAt, and cursor-polling GET /api/v1/logs into LogStore.
+func SyncStatusAndLogs[T any](ctx context.Context, client *Client, opts SyncOptions[T]) (T, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	snap, err := fetchStatus(ctx, client, opts)
+	if err != nil {
+		var zero T
+		return zero, err
 	}
 	if err := client.syncLogs(ctx, opts.LogStore); err != nil {
+		mapErr := opts.MapErr
+		if mapErr == nil {
+			mapErr = func(err error) error { return err }
+		}
 		mapped := mapErr(err)
 		if opts.MapErr != nil {
 			client.markDisconnected(mapped)
 		}
+		var zero T
 		return zero, mapped
 	}
 	client.markConnected()

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net"
 	"os"
+	"path/filepath"
 	"runtime"
 	"strconv"
 	"time"
@@ -19,6 +20,7 @@ import (
 	"github.com/bubbleofmoon/rdp-broker/internal/server"
 	"github.com/bubbleofmoon/rdp-broker/internal/servercmd"
 	"github.com/bubbleofmoon/rdp-broker/internal/tui"
+	"github.com/bubbleofmoon/rdp-broker/internal/winclient"
 )
 
 var errSettings = errors.New("open service settings")
@@ -447,8 +449,12 @@ func (d *desktop) waitForClient(ctx context.Context) error {
 }
 
 func (d *desktop) waitForReplacement(ctx context.Context, previous adminapi.RuntimeState) error {
-	tick := time.NewTicker(100 * time.Millisecond)
-	defer tick.Stop()
+	watchDir := ""
+	if d.clientState != "" {
+		watchDir = filepath.Dir(d.clientState)
+	}
+	watcher := winclient.NewDirWatcher(watchDir)
+	defer watcher.Close()
 	for {
 		st, err := adminapi.LookupLiveRuntimeState(d.clientState)
 		// A supervisor can supply the same admin token on every start.
@@ -461,10 +467,8 @@ func (d *desktop) waitForReplacement(ctx context.Context, previous adminapi.Runt
 		} else if err != nil && !errors.Is(err, adminapi.ErrNoRuntimeState) && !errors.Is(err, adminapi.ErrStaleRuntimeState) {
 			return err
 		}
-		select {
-		case <-ctx.Done():
+		if !watcher.Wait(ctx, 100*time.Millisecond) {
 			return errors.New("the registered client did not start, check the background service")
-		case <-tick.C:
 		}
 	}
 }

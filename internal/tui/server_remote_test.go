@@ -718,3 +718,53 @@ func TestRemoteServerBuildConnectionLinkValidatesAndCanonicalizes(t *testing.T) 
 		t.Fatalf("BuildConnectionLink returned non-canonical link: %q", got)
 	}
 }
+
+func TestRemoteServerBackendSyncStatusOnlySkipsLogs(t *testing.T) {
+	t.Parallel()
+
+	const tok = "server-status-only-tok"
+	snap := testServerSnapshot()
+	snap.LogLevel = "debug"
+	mock := newMockAdminServer(snap, tok)
+	mock.requireRead = true
+	mock.logStore.Logger("server").Info("existing server log")
+
+	ts := httptest.NewTLSServer(mock.handler())
+	defer ts.Close()
+
+	b, err := NewRemoteServerBackend(adminapi.ClientConfig{
+		AdminAddr: ts.URL,
+		CertPin:   proto.CertPinFromDER(ts.Certificate().Raw).String(),
+		Token:     tok,
+	})
+	if err != nil {
+		t.Fatalf("NewRemoteServerBackend: %v", err)
+	}
+	defer b.Close()
+
+	if err := b.SyncStatus(t.Context()); err != nil {
+		t.Fatalf("SyncStatus: %v", err)
+	}
+	if b.Snapshot().PublicHost != snap.PublicHost || strings.ToLower(b.LogStore().Level().String()) != "debug" {
+		t.Fatalf("unexpected snapshot=%+v level=%s", b.Snapshot(), b.LogStore().Level())
+	}
+	mock.mu.Lock()
+	logQueries := len(mock.logQueries)
+	mock.mu.Unlock()
+	if logQueries != 0 || b.LogStore().Len() != 0 {
+		t.Fatalf("SyncStatus fetched logs: queries=%d len=%d", logQueries, b.LogStore().Len())
+	}
+
+	bBad, err := NewRemoteServerBackend(adminapi.ClientConfig{
+		AdminAddr: ts.URL,
+		CertPin:   proto.CertPinFromDER(ts.Certificate().Raw).String(),
+		Token:     "wrong-tok",
+	})
+	if err != nil {
+		t.Fatalf("NewRemoteServerBackend(bad): %v", err)
+	}
+	defer bBad.Close()
+	if err := bBad.SyncStatus(t.Context()); !isRemoteAuthError(err) {
+		t.Fatalf("SyncStatus(wrong token) err=%v, want isRemoteAuthError", err)
+	}
+}
