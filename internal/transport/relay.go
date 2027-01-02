@@ -203,7 +203,12 @@ func (g *drainGuard) stop() {
 
 func relayHalf(dst, src net.Conn, bump, onFirstEOF func(), onBytes func(int64)) {
 	bufPtr := relayBufPool.Get().(*[]byte)
-	defer relayBufPool.Put(bufPtr)
+	poisoned := false
+	defer func() {
+		if !poisoned {
+			relayBufPool.Put(bufPtr)
+		}
+	}()
 	buf := *bufPtr
 
 	for {
@@ -214,7 +219,13 @@ func relayHalf(dst, src net.Conn, bump, onFirstEOF func(), onBytes func(int64)) 
 			if written > 0 && onBytes != nil {
 				onBytes(int64(written))
 			}
+			if werr == nil && written != n {
+				werr = io.ErrShortWrite
+			}
 			if werr != nil {
+				// smux may retain the written slice after an error or timeout;
+				// discard the buffer rather than returning it to relayBufPool.
+				poisoned = true
 				_ = dst.Close()
 				_ = src.Close()
 				return

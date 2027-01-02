@@ -5,6 +5,7 @@ import (
 	"errors"
 	"io"
 	"testing"
+	"unsafe"
 
 	"github.com/bubbleofmoon/rdp-broker/internal/proto"
 )
@@ -83,4 +84,104 @@ func FuzzSOCKSDatagram(f *testing.F) {
 			t.Fatal("wrong datagram split")
 		}
 	})
+}
+
+type retainFaultWriter struct {
+	retained []byte
+	retN     int
+	retErr   error
+}
+
+func (w *retainFaultWriter) Write(p []byte) (int, error) {
+	w.retained = p
+	if w.retN >= 0 {
+		return w.retN, w.retErr
+	}
+	return len(p), w.retErr
+}
+
+type ptrCaptureWriter struct {
+	seen map[*byte]struct{}
+}
+
+func (w *ptrCaptureWriter) Write(p []byte) (int, error) {
+	if len(p) > 0 {
+		w.seen[unsafe.SliceData(p)] = struct{}{}
+	}
+	return len(p), nil
+}
+
+func TestWriteDatagramDoesNotRecycleBufferOnErrorOrShortWrite(t *testing.T) {
+	errBoom := errors.New("write timeout")
+	for _, tier := range []struct {
+		name string
+		size int
+	}{
+		{"small", 128},
+		{"large", 4096},
+	} {
+		for _, tc := range []struct {
+			name    string
+			retN    int
+			retErr  error
+			wantErr error
+		}{
+			{"write_error", 0, errBoom, errBoom},
+			{"partial_error", 10, errBoom, errBoom},
+			{"short_write", 10, nil, io.ErrShortWrite},
+		} {
+			t.Run(tier.name+"/"+tc.name, func(t *testing.T) {
+				payload := bytes.Repeat([]byte{0xA5}, tier.size)
+				fw := &retainFaultWriter{retN: tc.retN, retErr: tc.retErr}
+				err := proto.WriteDatagram(fw, payload)
+				if !errors.Is(err, tc.wantErr) {
+					t.Fatalf("WriteDatagram err = %v, want %v", err, tc.wantErr)
+				}
+				if len(fw.retained) != 2+tier.size {
+					t.Fatalf("retained len = %d, want %d", len(fw.retained), 2+tier.size)
+				}
+				retainedPtr := unsafe.SliceData(fw.retained)
+				snapshot := bytes.Clone(fw.retained)
+
+				// Subsequent writes with a different fill must never reuse the discarded slice.
+				other := bytes.Repeat([]byte{0x3C}, tier.size)
+				capture := &ptrCaptureWriter{seen: make(map[*byte]struct{})}
+				for i := 0; i < 64; i++ {
+					if err := proto.WriteDatagram(capture, other); err != nil {
+						t.Fatalf("subsequent WriteDatagram %d: %v", i, err)
+					}
+				}
+				if _, reused := capture.seen[retainedPtr]; reused {
+					t.Fatal("failed/short write buffer was recycled into datagram pool")
+				}
+				if !bytes.Equal(fw.retained, snapshot) {
+					t.Fatal("retained slice was overwritten after failed/short write")
+				}
+			})
+		}
+	}
+}
+
+func BenchmarkWriteDatagram(b *testing.B) {
+	for _, tc := range []struct {
+		name string
+		size int
+	}{
+		{"small_1200B", 1200},
+		{"large_8192B", 8192},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			payload := bytes.Repeat([]byte{'D'}, tc.size)
+			if err := proto.WriteDatagram(io.Discard, payload); err != nil {
+				b.Fatal(err)
+			}
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				if err := proto.WriteDatagram(io.Discard, payload); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
 }

@@ -64,6 +64,9 @@ type setupClock struct {
 func (s *setupClock) enter(stage SetupStage) {
 	now := time.Now()
 	elapsed := now.Sub(s.since)
+	if elapsed < 0 {
+		elapsed = 0
+	}
 	switch s.Stage {
 	case SetupPool:
 		s.PoolWait += elapsed

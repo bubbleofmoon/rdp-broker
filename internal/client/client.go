@@ -231,6 +231,7 @@ func New(cfg Config) *Client {
 			CertPins:       cfg.CertPins,
 			Insecure:       cfg.Insecure,
 			PoolSize:       poolSize,
+			SchedulingMode: transport.SchedulingLatencyAware,
 			Logger:         slogger,
 			Redactor:       store.Redactor(),
 			ValidateConfig: cfg.Validate,
@@ -728,7 +729,7 @@ func (c *Client) handleSOCKS5(conn net.Conn) {
 	}
 	streamStart := time.Now()
 
-	stream, setup, err := c.tunnel.OpenMeasuredStream(context.Background(), rawAddr)
+	stream, setup, err := c.tunnel.OpenMeasuredStreamWithClass(context.Background(), transport.AcquireDefault, rawAddr)
 	if err != nil {
 		logger := c.slog.With("stage", setup.Stage, "attempts", setup.Attempts, "sessionID", fmt.Sprintf("%08x", setup.SessionID),
 			"pool_wait", setup.PoolWait, "open", setup.Open, "request", setup.Request, "status", setup.Status, "retry", setup.Retry)

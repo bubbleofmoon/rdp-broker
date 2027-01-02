@@ -788,3 +788,104 @@ func TestServerSessionDoneClosesOnClose(t *testing.T) {
 		t.Fatal("Done() remained open after Close()")
 	}
 }
+
+func TestReportClientAsyncNonBlockingAndCleanClose(t *testing.T) {
+	// Not parallel so runtime.NumGoroutine() leak check stays deterministic.
+	info := proto.NewClientInfo([16]byte{7}, "v0.8.0", "Windows 11")
+
+	t.Run("delivers_async_and_joins_on_close", func(t *testing.T) {
+		cSide, sSide := net.Pipe()
+		defer cSide.Close()
+		defer sSide.Close()
+
+		grant := proto.SessionGrant{Version: proto.GrantVersion, Flags: proto.GrantClientInfo, SessionID: 0x4242}
+		gotInfo := make(chan proto.ClientInfo, 1)
+		srvDone := make(chan struct{})
+		go func() {
+			defer close(srvDone)
+			ss, err := OpenServerSession(sSide, grant, slog.New(slog.DiscardHandler))
+			if err != nil {
+				return
+			}
+			defer ss.Close()
+			ss.ServeStreams(func(stream net.Conn, _ string) {
+				_ = proto.WriteProxyDialStatus(stream, true)
+				_ = stream.Close()
+			}, nil, func(ci proto.ClientInfo) { gotInfo <- ci })
+		}()
+		gotGrant, err := proto.ReadSessionGrant(cSide)
+		if err != nil {
+			t.Fatal(err)
+		}
+		cs, err := DialClientSession(cSide, gotGrant, ClientSessionOptions{
+			ServerAddr: "127.0.0.1:3389",
+			Logger:     slog.New(slog.DiscardHandler),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		cs.reportClientAsync(info)
+		select {
+		case got := <-gotInfo:
+			if got != info {
+				t.Fatalf("got ClientInfo %+v, want %+v", got, info)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for async ClientInfo")
+		}
+		_ = cs.Close()
+		_ = cSide.Close()
+		_ = sSide.Close()
+		<-srvDone
+	})
+
+	t.Run("stalled_transport_does_not_block_caller_or_leak_on_close", func(t *testing.T) {
+		runOnce := func() {
+			cRaw, sSide := net.Pipe()
+			cSide := &stallWriteConn{Conn: cRaw, unblock: make(chan struct{})}
+			grant := proto.SessionGrant{Version: proto.GrantVersion, Flags: proto.GrantClientInfo, SessionID: 0x4343}
+			srvDone := make(chan struct{})
+			go func() {
+				defer close(srvDone)
+				ss, err := OpenServerSession(sSide, grant, slog.New(slog.DiscardHandler))
+				if err != nil {
+					return
+				}
+				defer ss.Close()
+				ss.ServeStreams(func(stream net.Conn, _ string) { _ = stream.Close() }, nil, func(proto.ClientInfo) {})
+			}()
+			gotGrant, err := proto.ReadSessionGrant(cSide)
+			if err != nil {
+				t.Fatal(err)
+			}
+			cs, err := DialClientSession(cSide, gotGrant, ClientSessionOptions{
+				ServerAddr: "127.0.0.1:3389",
+				Logger:     slog.New(slog.DiscardHandler),
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			cSide.stall.Store(true)
+			start := time.Now()
+			cs.reportClientAsync(info)
+			if elapsed := time.Since(start); elapsed > 100*time.Millisecond {
+				t.Fatalf("reportClientAsync blocked caller for %v", elapsed)
+			}
+			close(cSide.unblock)
+			_ = cs.Close()
+			_ = cRaw.Close()
+			_ = sSide.Close()
+			<-srvDone
+		}
+		runOnce()
+		baseline := runtime.NumGoroutine()
+		runOnce()
+		deadline := time.Now().Add(2 * time.Second)
+		for runtime.NumGoroutine() > baseline && time.Now().Before(deadline) {
+			time.Sleep(10 * time.Millisecond)
+		}
+		if got := runtime.NumGoroutine(); got > baseline {
+			t.Fatalf("goroutine leak after stalled reportClientAsync + Close: got %d, baseline %d", got, baseline)
+		}
+	})
+}

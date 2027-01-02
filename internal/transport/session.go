@@ -189,6 +189,8 @@ type ClientSession struct {
 	supportsUDP bool
 	tcpRTT      time.Duration
 	socket      *connDeathTracker
+	ctx         context.Context
+	cancel      context.CancelFunc
 	closeOnce   sync.Once
 	closed      chan struct{}
 	openCh      chan *openReq
@@ -274,12 +276,15 @@ func DialClientSession(controlConn net.Conn, grant proto.SessionGrant, opts Clie
 		"sessionID", fmt.Sprintf("%08x", grant.SessionID),
 		"transport", "TCP",
 	)
+	ctx, cancel := context.WithCancel(context.Background())
 	cs := &ClientSession{
 		tcpMux:      tcpMux,
 		sessionID:   grant.SessionID,
 		supportsUDP: grant.Flags&proto.GrantUDP != 0,
 		tcpRTT:      opts.TCPRTT,
 		socket:      trackedConn,
+		ctx:         ctx,
+		cancel:      cancel,
 		closed:      make(chan struct{}),
 		openCh:      make(chan *openReq),
 	}
@@ -392,23 +397,34 @@ func (c *ClientSession) openMuxStream(dialCtx context.Context, queueLimit time.D
 	return stream, nil
 }
 
-// The one-way report is optional. No server reply or extra round trip
-// is required before application streams can start.
-func (c *ClientSession) reportClient(ctx context.Context, info proto.ClientInfo) {
-	send, cancel := context.WithTimeout(ctx, 2*time.Second)
-	defer cancel()
-	stream, err := c.openMuxStream(send, 0)
-	if err != nil {
-		return
-	}
-	deadline, _ := send.Deadline()
-	_ = stream.SetWriteDeadline(deadline)
-	stop := context.AfterFunc(send, func() { _ = stream.SetWriteDeadline(time.Now()) })
-	_ = proto.WriteClientInfo(stream, info)
-	stop()
-	// smux FIN can wait longer than the report deadline on a stalled
-	// connection. Join it on session close, not on the first user request.
-	c.spawnAbort(func() { _ = stream.Close() })
+// The one-way report is optional. Launch asynchronously so dialDefault never
+// waits on an extra stream open, while abortWG joins it on session Close.
+func (c *ClientSession) reportClientAsync(info proto.ClientInfo) {
+	c.spawnAbort(func() {
+		base := c.ctx
+		if base == nil {
+			base = context.Background()
+		}
+		send, cancel := context.WithTimeout(base, 2*time.Second)
+		defer cancel()
+		if c.closed != nil {
+			select {
+			case <-c.closed:
+				return
+			default:
+			}
+		}
+		stream, err := c.openMuxStream(send, 0)
+		if err != nil {
+			return
+		}
+		deadline, _ := send.Deadline()
+		_ = stream.SetWriteDeadline(deadline)
+		stop := context.AfterFunc(send, func() { _ = stream.SetWriteDeadline(time.Now()) })
+		_ = proto.WriteClientInfo(stream, info)
+		stop()
+		_ = stream.Close()
+	})
 }
 
 // Only the queue before WriteProxyHeader is eligible for early failover.
@@ -518,6 +534,9 @@ func (c *ClientSession) numStreams() int {
 func (c *ClientSession) Close() error {
 	var err error
 	c.closeOnce.Do(func() {
+		if c.cancel != nil {
+			c.cancel()
+		}
 		if c.closed != nil {
 			close(c.closed)
 		}

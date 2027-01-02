@@ -633,3 +633,164 @@ func TestMeasuredSetupBoundaries(t *testing.T) {
 		})
 	}
 }
+
+func TestSetupClockMonotonicAndZeroDoubleCount(t *testing.T) {
+	withPoolClock(t, func(t *testing.T) {
+		var clock setupClock
+		clock.enter(SetupPool)
+		time.Sleep(10 * time.Millisecond)
+		clock.enter(SetupOpen)
+		time.Sleep(25 * time.Millisecond)
+		// Simulated retry back to pool -> open -> request -> status -> ready.
+		clock.enter(SetupPool)
+		time.Sleep(15 * time.Millisecond)
+		clock.enter(SetupOpen)
+		time.Sleep(5 * time.Millisecond)
+		clock.enter(SetupRequest)
+		time.Sleep(7 * time.Millisecond)
+		clock.enter(SetupStatus)
+		time.Sleep(33 * time.Millisecond)
+		clock.enter(SetupReady)
+		// Closing out SetupReady must not add extra time.
+		time.Sleep(40 * time.Millisecond)
+		clock.enter(clock.Stage)
+
+		got := clock.StreamSetup
+		if got.PoolWait != 25*time.Millisecond || got.Open != 30*time.Millisecond || got.Request != 7*time.Millisecond || got.Status != 33*time.Millisecond {
+			t.Fatalf("unexpected stage breakdown: %+v", got)
+		}
+		sum := got.PoolWait + got.Open + got.Request + got.Status
+		if got.Elapsed() != sum || sum != 95*time.Millisecond {
+			t.Fatalf("Elapsed() = %v, sum = %v, want 95ms", got.Elapsed(), sum)
+		}
+		if got.PoolWait < 0 || got.Open < 0 || got.Request < 0 || got.Status < 0 {
+			t.Fatalf("negative stage duration in %+v", got)
+		}
+	})
+}
+
+func TestQueueFailoverWith180msReplacementDial(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		class AcquireClass
+	}{
+		{"interactive", AcquireInteractive},
+		{"datagram", AcquireDatagram},
+		{"default", AcquireDefault},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			withPoolClock(t, func(t *testing.T) {
+				var attempts, submissions atomic.Int32
+				unblock := make(chan struct{})
+				tun := NewTunnel(TunnelOptions{
+					PoolSize:       2,
+					SchedulingMode: SchedulingLatencyAware,
+					Logger:         slog.New(slog.DiscardHandler),
+					DialSession: func(ctx context.Context) (*ClientSession, proto.ErrorCategory, error) {
+						id := attempts.Add(1)
+						if id == 2 {
+							timer := time.NewTimer(180 * time.Millisecond)
+							defer timer.Stop()
+							select {
+							case <-timer.C:
+							case <-ctx.Done():
+								return nil, proto.ErrCatTCPDial, ctx.Err()
+							}
+						}
+						c, s := net.Pipe()
+						if id == 1 {
+							blocked := &stallWriteConn{Conn: c, unblock: unblock}
+							blocked.stall.Store(true)
+							c = blocked
+						}
+						ps := newTestUDPEchoPipeSession(t, uint32(id), func(conn net.Conn, _ string) {
+							defer conn.Close()
+							submissions.Add(1)
+							_ = proto.WriteProxyDialStatus(conn, true)
+						}, c, s)
+						return ps.cs, "", nil
+					},
+				})
+				defer tun.Close()
+				defer close(unblock)
+
+				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				defer cancel()
+				c, setup, err := tun.OpenMeasuredStreamWithClass(ctx, tc.class, poolTestAddr)
+				if err != nil {
+					t.Fatalf("OpenMeasuredStreamWithClass(%s): %v", tc.name, err)
+				}
+				defer c.Close()
+
+				if setup.Retry != RetryQueue || setup.PreviousSessionID != 1 || setup.SessionID != 2 || setup.Attempts != 2 {
+					t.Fatalf("failover did not land on 180ms replacement session: %+v", setup)
+				}
+				if got := setup.PoolWait + setup.Open + setup.Request + setup.Status; got != setup.Elapsed() {
+					t.Fatalf("setupClock sum %v != Elapsed() %v", got, setup.Elapsed())
+				}
+				if attempts.Load() != 2 || submissions.Load() != 1 {
+					t.Fatalf("attempts=%d submissions=%d, want 2 and 1", attempts.Load(), submissions.Load())
+				}
+			})
+		})
+	}
+}
+
+func newTestUDPEchoPipeSession(t *testing.T, id uint32, onStream func(net.Conn, string), cConn, sConn net.Conn) *testPipeSession {
+	t.Helper()
+	ps := &testPipeSession{cConn: cConn, sConn: sConn}
+	grant := proto.SessionGrant{Version: proto.GrantVersion, Flags: proto.GrantUDP, SessionID: id}
+	srvReady := make(chan *ServerSession, 1)
+	go func() {
+		ss, err := OpenServerSession(sConn, grant, slog.New(slog.DiscardHandler))
+		if err != nil {
+			_ = sConn.Close()
+			return
+		}
+		srvReady <- ss
+		handler := func(stream net.Conn, target string) {
+			ps.streamCount.Add(1)
+			if onStream != nil {
+				onStream(stream, target)
+				return
+			}
+			_ = proto.WriteProxyDialStatus(stream, true)
+			_, _ = io.Copy(stream, stream)
+			_ = stream.Close()
+		}
+		ss.ServeStreams(handler, handler, nil)
+	}()
+	gotGrant, err := proto.ReadSessionGrant(cConn)
+	if err != nil {
+		_ = cConn.Close()
+		_ = sConn.Close()
+		t.Fatalf("ReadSessionGrant: %v", err)
+	}
+	cs, err := DialClientSession(cConn, gotGrant, ClientSessionOptions{
+		ServerAddr: "127.0.0.1:3389",
+		TCPRTT:     5 * time.Millisecond,
+		Logger:     slog.New(slog.DiscardHandler),
+	})
+	if err != nil {
+		_ = cConn.Close()
+		_ = sConn.Close()
+		t.Fatalf("DialClientSession: %v", err)
+	}
+	var ss *ServerSession
+	select {
+	case ss = <-srvReady:
+	case <-time.After(2 * time.Second):
+		_ = cs.Close()
+		_ = sConn.Close()
+		t.Fatal("timed out waiting for OpenServerSession")
+	}
+	ps.cs = cs
+	ps.ss = ss
+	t.Cleanup(func() {
+		_ = cs.Close()
+		_ = ss.Close()
+		_ = cConn.Close()
+		_ = sConn.Close()
+	})
+	return ps
+}
