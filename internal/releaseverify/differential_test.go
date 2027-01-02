@@ -346,45 +346,50 @@ func newSyntheticPKI(t *testing.T) *syntheticPKI {
 }
 
 type synthSpec struct {
-	repo                  string
-	tag                   string
-	workflowPath          string
-	runnerEnv             string
-	repoID                string
-	predicateType         string
-	subjects              []map[string]any
-	sctTime               time.Time
-	leafNotBefore         time.Time
-	leafNotAfter          time.Time
-	useRekorV2            bool
-	rekorV2OriginOverride string
-	includeSET            bool
-	setTime               time.Time
-	tsaTimes              []time.Time
-	extraInvalidTSA       bool
-	badTSAEKU             bool
-	badTSAImprint         bool
-	duplicateTlog         bool
-	useCertChainV03       bool
-	dsseKeyID             string
-	useMatchingDSSEKeyID  bool
-	predicateOverride     any
-	outerLogIndexOverride int64
-	omitEnvelopeHash      bool
-	mixProposedContent    bool
-	useIntotoV002         bool
-	intotoMissingPType    bool
-	intotoOmitPayload     bool
-	intotoMultiSig        bool
-	rekorV2BadKeyDetails  bool
-	rekorV2BadHashAlg     bool
-	rekorV2BadSigFirst    bool
-	rekorV2SmallOrderR    bool
-	useSKITSA             bool
-	badSignedAttrsTSR     bool
-	dupMsgDigestTSR       bool
-	outOfWindowSignTime   bool
-	pqcPolicyTSR          bool
+	repo                    string
+	tag                     string
+	workflowPath            string
+	runnerEnv               string
+	repoID                  string
+	predicateType           string
+	subjects                []map[string]any
+	sctTime                 time.Time
+	leafNotBefore           time.Time
+	leafNotAfter            time.Time
+	useRekorV2              bool
+	rekorV2OriginOverride   string
+	includeSET              bool
+	setTime                 time.Time
+	tsaTimes                []time.Time
+	extraInvalidTSA         bool
+	badTSAEKU               bool
+	badTSAImprint           bool
+	duplicateTlog           bool
+	useCertChainV03         bool
+	dsseKeyID               string
+	useMatchingDSSEKeyID    bool
+	predicateOverride       any
+	outerLogIndexOverride   int64
+	omitEnvelopeHash        bool
+	mixProposedContent      bool
+	useIntotoV002           bool
+	intotoMissingPType      bool
+	intotoOmitPayload       bool
+	intotoMultiSig          bool
+	rekorV2BadKeyDetails    bool
+	rekorV2BadHashAlg       bool
+	rekorV2BadSigFirst      bool
+	rekorV2SmallOrderR      bool
+	useSKITSA               bool
+	badSignedAttrsTSR       bool
+	dupMsgDigestTSR         bool
+	outOfWindowSignTime     bool
+	pqcPolicyTSR            bool
+	mismatchThenMatchMDTSR  bool
+	emptyUnknownSignedAttr  bool
+	unsignedTrailingElemTSR bool
+	unsignedConstructedOct  bool
+	alsoValidTSATime        *time.Time
 }
 
 func (p *syntheticPKI) defaultSpec(manifest []byte) synthSpec {
@@ -575,11 +580,15 @@ func (p *syntheticPKI) buildTSR(t *testing.T, sigBytes []byte, genTime time.Time
 }
 
 type customTSROpts struct {
-	useSKI              bool
-	badSigningTime      bool
-	dupMessageDigest    bool
-	outOfWindowSignTime bool
-	pqcPolicy           bool
+	useSKI               bool
+	badSigningTime       bool
+	dupMessageDigest     bool
+	mismatchThenMatchMD  bool
+	emptyUnknownAttr     bool
+	outOfWindowSignTime  bool
+	pqcPolicy            bool
+	unsignedTrailingElem bool
+	unsignedConstructed  bool
 }
 
 func (p *syntheticPKI) buildCustomTSR(t *testing.T, sigBytes []byte, genTime time.Time, leafCert *x509.Certificate, leafKey *ecdsa.PrivateKey, copts customTSROpts) []byte {
@@ -609,6 +618,7 @@ func (p *syntheticPKI) buildCustomTSR(t *testing.T, sigBytes []byte, genTime tim
 		SignedAttrs        asn1.RawValue `asn1:"optional,tag:0"`
 		SignatureAlgorithm pkix.AlgorithmIdentifier
 		Signature          []byte
+		UnsignedAttrs      []asn1.RawValue `asn1:"optional,tag:1"`
 	}
 	type signedData struct {
 		Version          int
@@ -670,6 +680,21 @@ func (p *syntheticPKI) buildCustomTSR(t *testing.T, sigBytes []byte, genTime tim
 			Value: asn1.RawValue{Class: asn1.ClassUniversal, Tag: asn1.TagSet, IsCompound: true, Bytes: mdVal},
 		})
 	}
+	if copts.mismatchThenMatchMD {
+		// Put a mismatching messageDigest FIRST (sorts lexicographically before
+		// valid mdVal when filled with 0x00, or build raw unsorted order).
+		badMDVal, _ := asn1.Marshal(make([]byte, 32))
+		attrs = append([]attr{{
+			Type:  asn1.ObjectIdentifier{1, 2, 840, 113549, 1, 9, 4},
+			Value: asn1.RawValue{Class: asn1.ClassUniversal, Tag: asn1.TagSet, IsCompound: true, Bytes: badMDVal},
+		}}, attrs...)
+	}
+	if copts.emptyUnknownAttr {
+		attrs = append(attrs, attr{
+			Type:  asn1.ObjectIdentifier{1, 2, 840, 113549, 1, 9, 97},
+			Value: asn1.RawValue{Class: asn1.ClassUniversal, Tag: asn1.TagSet, IsCompound: true, Bytes: nil},
+		})
+	}
 	encAttrs, err := asn1.Marshal(struct {
 		A []attr `asn1:"set"`
 	}{A: attrs})
@@ -714,6 +739,23 @@ func (p *syntheticPKI) buildCustomTSR(t *testing.T, sigBytes []byte, genTime tim
 	if err != nil {
 		t.Fatal(err)
 	}
+	var unsignedAttrs []asn1.RawValue
+	if copts.unsignedTrailingElem {
+		uOID, _ := asn1.Marshal(asn1.ObjectIdentifier{1, 2, 840, 113549, 1, 9, 96})
+		uVal, _ := asn1.Marshal("ok")
+		uSet, _ := asn1.Marshal(asn1.RawValue{Class: asn1.ClassUniversal, Tag: asn1.TagSet, IsCompound: true, Bytes: uVal})
+		uExtra, _ := asn1.Marshal(1)
+		uSeq, _ := asn1.Marshal(asn1.RawValue{Class: asn1.ClassUniversal, Tag: asn1.TagSequence, IsCompound: true, Bytes: append(append(uOID, uSet...), uExtra...)})
+		unsignedAttrs = []asn1.RawValue{{FullBytes: uSeq}}
+	} else if copts.unsignedConstructed {
+		uOID, _ := asn1.Marshal(asn1.ObjectIdentifier{1, 2, 840, 113549, 1, 9, 95})
+		// Constructed OCTET STRING (tag 0x24) wrapping a primitive OCTET STRING.
+		constructedOct := []byte{0x24, 0x03, 0x04, 0x01, 0x41}
+		uSet, _ := asn1.Marshal(asn1.RawValue{Class: asn1.ClassUniversal, Tag: asn1.TagSet, IsCompound: true, Bytes: constructedOct})
+		uSeq, _ := asn1.Marshal(asn1.RawValue{Class: asn1.ClassUniversal, Tag: asn1.TagSequence, IsCompound: true, Bytes: append(uOID, uSet...)})
+		unsignedAttrs = []asn1.RawValue{{FullBytes: uSeq}}
+	}
+
 	sd := signedData{
 		Version:          3,
 		DigestAlgorithms: []pkix.AlgorithmIdentifier{{Algorithm: oidSHA256}},
@@ -729,6 +771,7 @@ func (p *syntheticPKI) buildCustomTSR(t *testing.T, sigBytes []byte, genTime tim
 			SignedAttrs:        asn1.RawValue{Class: asn1.ClassContextSpecific, Tag: 0, IsCompound: true, Bytes: setAttrs.Bytes},
 			SignatureAlgorithm: pkix.AlgorithmIdentifier{Algorithm: oidECDSASHA256},
 			Signature:          sig,
+			UnsignedAttrs:      unsignedAttrs,
 		}},
 	}
 	sdBytes, err := asn1.Marshal(sd)
@@ -1014,11 +1057,25 @@ func (p *syntheticPKI) buildBundle(t *testing.T, spec synthSpec) []byte {
 			tsr = p.buildCustomTSR(t, targetSig, tsTime, cert, key, customTSROpts{outOfWindowSignTime: true})
 		case spec.pqcPolicyTSR:
 			tsr = p.buildCustomTSR(t, targetSig, tsTime, cert, key, customTSROpts{pqcPolicy: true})
+		case spec.mismatchThenMatchMDTSR:
+			tsr = p.buildCustomTSR(t, targetSig, tsTime, cert, key, customTSROpts{mismatchThenMatchMD: true})
+		case spec.emptyUnknownSignedAttr:
+			tsr = p.buildCustomTSR(t, targetSig, tsTime, cert, key, customTSROpts{emptyUnknownAttr: true})
+		case spec.unsignedTrailingElemTSR:
+			tsr = p.buildCustomTSR(t, targetSig, tsTime, cert, key, customTSROpts{unsignedTrailingElem: true})
+		case spec.unsignedConstructedOct:
+			tsr = p.buildCustomTSR(t, targetSig, tsTime, cert, key, customTSROpts{unsignedConstructed: true})
 		default:
 			tsr = p.buildTSR(t, targetSig, tsTime, cert, key)
 		}
 		tsaEntries = append(tsaEntries, map[string]any{
 			"signedTimestamp": base64.StdEncoding.EncodeToString(tsr),
+		})
+	}
+	if spec.alsoValidTSATime != nil {
+		validTSR := p.buildTSR(t, dsseSig, *spec.alsoValidTSATime, p.tsaLeafCert, p.tsaLeafKey)
+		tsaEntries = append(tsaEntries, map[string]any{
+			"signedTimestamp": base64.StdEncoding.EncodeToString(validTSR),
 		})
 	}
 
@@ -1640,8 +1697,20 @@ func TestDifferentialSyntheticAndNegativeFixtures(t *testing.T) {
 			mutate func(*synthSpec)
 		}{
 			{"duplicate_messageDigest", func(s *synthSpec) { s.dupMsgDigestTSR = true }},
+			{"mismatch_then_match_messageDigest", func(s *synthSpec) { s.mismatchThenMatchMDTSR = true }},
+			{"empty_unknown_signed_attr_set", func(s *synthSpec) { s.emptyUnknownSignedAttr = true }},
 			{"out_of_validity_signingTime", func(s *synthSpec) { s.outOfWindowSignTime = true }},
 			{"post_chain_pqc_policy_mismatch", func(s *synthSpec) { s.pqcPolicyTSR = true }},
+			{"unsigned_attr_trailing_sequence_elem", func(s *synthSpec) {
+				s.unsignedTrailingElemTSR = true
+				ts := pki.baseTime.Add(3 * time.Minute)
+				s.alsoValidTSATime = &ts
+			}},
+			{"unsigned_attr_constructed_octet_string", func(s *synthSpec) {
+				s.unsignedConstructedOct = true
+				ts := pki.baseTime.Add(3 * time.Minute)
+				s.alsoValidTSATime = &ts
+			}},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				spec := pki.defaultSpec(manifest)

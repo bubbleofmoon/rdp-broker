@@ -198,7 +198,9 @@ func TestR2HardeningRegressions(t *testing.T) {
 		})
 		var si cmsSignerInfo
 		if _, err := asn1.Unmarshal(rawSI, &si); err == nil {
-			t.Fatal("accepted malformed UnsignedAttrs inside SignerInfo")
+			if verr := validateUnsignedAttrs(si.UnsignedAttrs); verr == nil {
+				t.Fatal("accepted malformed UnsignedAttrs inside SignerInfo")
+			}
 		}
 		_ = rootCert
 	})
@@ -352,6 +354,148 @@ func TestR2HardeningRegressions(t *testing.T) {
 		cpBadPad := "rekor.example - 1\n1\n" + h + "\n\n\u2014 rekor.example AAAAAAB=\n"
 		if _, err := parseSignedCheckpoint(cpBadPad); err == nil {
 			t.Fatal("parseSignedCheckpoint accepted noncanonical trailing padding bits in signature")
+		}
+	})
+
+	t.Run("R4_01_strict_der_universal_tag_rules_and_overflow", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			raw  []byte
+		}{
+			{"end_of_contents", []byte{0x00, 0x00}},
+			{"constructed_octet_string", []byte{0x24, 0x02, 0x04, 0x00}},
+			{"constructed_integer", []byte{0x22, 0x03, 0x02, 0x01, 0x01}},
+			{"primitive_sequence", []byte{0x10, 0x00}},
+			{"primitive_set", []byte{0x11, 0x00}},
+			{"huge_length_overflow_guard", []byte{0x04, 0x84, 0x7f, 0xff, 0xff, 0xff, 0x00}},
+		} {
+			if err := validateStrictDER(tc.raw, 0); err == nil {
+				t.Fatalf("validateStrictDER accepted invalid case %s", tc.name)
+			}
+		}
+	})
+
+	t.Run("R4_05_fatal_tsa_error_beats_benign_authority_success", func(t *testing.T) {
+		now := time.Date(2026, 8, 1, 12, 0, 0, 0, time.UTC)
+		rootKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+		if err != nil {
+			t.Fatal(err)
+		}
+		rootTmpl := &x509.Certificate{
+			SerialNumber: big.NewInt(1), Subject: pkix.Name{CommonName: "r4-root"},
+			NotBefore: now.Add(-24 * time.Hour), NotAfter: now.Add(365 * 24 * time.Hour),
+			KeyUsage: x509.KeyUsageCertSign, BasicConstraintsValid: true, IsCA: true,
+		}
+		rootDER, err := x509.CreateCertificate(rand.Reader, rootTmpl, rootTmpl, &rootKey.PublicKey, rootKey)
+		if err != nil {
+			t.Fatal(err)
+		}
+		rootCert, _ := x509.ParseCertificate(rootDER)
+
+		// Shared intermediate key with two certificates: one unrestricted (passes),
+		// one restricted to CodeSigning EKU (fails verifyTSALeafAndChain -> fatalTSAError).
+		intKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+		if err != nil {
+			t.Fatal(err)
+		}
+		goodIntDER, err := x509.CreateCertificate(rand.Reader, &x509.Certificate{
+			SerialNumber: big.NewInt(2), Subject: pkix.Name{CommonName: "r4-int"},
+			NotBefore: now.Add(-12 * time.Hour), NotAfter: now.Add(180 * 24 * time.Hour),
+			KeyUsage: x509.KeyUsageCertSign, BasicConstraintsValid: true, IsCA: true,
+		}, rootCert, &intKey.PublicKey, rootKey)
+		if err != nil {
+			t.Fatal(err)
+		}
+		goodIntCert, _ := x509.ParseCertificate(goodIntDER)
+
+		leafKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ekuVal, _ := asn1.Marshal([]asn1.ObjectIdentifier{{1, 3, 6, 1, 5, 5, 7, 3, 8}})
+		leafDER, err := x509.CreateCertificate(rand.Reader, &x509.Certificate{
+			SerialNumber: big.NewInt(3), Subject: pkix.Name{CommonName: "r4-leaf"},
+			NotBefore: now.Add(-12 * time.Hour), NotAfter: now.Add(180 * 24 * time.Hour),
+			KeyUsage: x509.KeyUsageDigitalSignature,
+			ExtraExtensions: []pkix.Extension{{
+				Id: oidExtKeyUsage, Critical: true, Value: ekuVal,
+			}},
+		}, goodIntCert, &leafKey.PublicKey, intKey)
+		if err != nil {
+			t.Fatal(err)
+		}
+		leafCert, _ := x509.ParseCertificate(leafDER)
+
+		// Second authority pins a same-key/serial leaf with non-critical EKU so
+		// chain auth succeeds and triggers fatalTSAError via verifyTSALeafAndChain.
+		badLeafDER, err := x509.CreateCertificate(rand.Reader, &x509.Certificate{
+			SerialNumber: big.NewInt(3), Subject: pkix.Name{CommonName: "r4-leaf"},
+			NotBefore: now.Add(-12 * time.Hour), NotAfter: now.Add(180 * 24 * time.Hour),
+			KeyUsage: x509.KeyUsageDigitalSignature,
+			ExtraExtensions: []pkix.Extension{{
+				Id: oidExtKeyUsage, Critical: false, Value: ekuVal,
+			}},
+		}, goodIntCert, &leafKey.PublicKey, intKey)
+		if err != nil {
+			t.Fatal(err)
+		}
+		badLeafCert, _ := x509.ParseCertificate(badLeafDER)
+
+		// Build a valid TSR with NO embedded certs so each TSA uses its own tsa.Leaf.
+		art := []byte("r4-05-artifact")
+		ah := sha256.Sum256(art)
+		tstBytes, _ := asn1.Marshal(tstInfoASN1{
+			Version: 1, Policy: oidTSAPolicy,
+			MessageImprint: messageImprintASN1{
+				HashAlgorithm: pkix.AlgorithmIdentifier{Algorithm: oidDigestSHA256, Parameters: asn1.NullRawValue},
+				HashedMessage: ah[:],
+			},
+			SerialNumber: big.NewInt(7), GenTime: now,
+		})
+		td := sha256.Sum256(tstBytes)
+		ctVal, _ := asn1.Marshal(oidTSTInfoContentType)
+		mdVal, _ := asn1.Marshal(td[:])
+		stVal, _ := asn1.Marshal(now)
+		attrs := []cmsAttribute{
+			{Type: oidAttrContentType, Value: asn1.RawValue{Class: asn1.ClassUniversal, Tag: asn1.TagSet, IsCompound: true, Bytes: ctVal}},
+			{Type: oidAttrMessageDigest, Value: asn1.RawValue{Class: asn1.ClassUniversal, Tag: asn1.TagSet, IsCompound: true, Bytes: mdVal}},
+			{Type: oidAttrSigningTime, Value: asn1.RawValue{Class: asn1.ClassUniversal, Tag: asn1.TagSet, IsCompound: true, Bytes: stVal}},
+		}
+		encA, _ := asn1.Marshal(struct {
+			A []cmsAttribute `asn1:"set"`
+		}{A: attrs})
+		var seqA, setA asn1.RawValue
+		asn1.Unmarshal(encA, &seqA)
+		asn1.Unmarshal(seqA.Bytes, &setA)
+		ad := sha256.Sum256(seqA.Bytes)
+		sig, _ := ecdsa.SignASN1(rand.Reader, leafKey, ad[:])
+		ias, _ := asn1.Marshal(cmsIssuerAndSerial{Issuer: asn1.RawValue{FullBytes: leafCert.RawIssuer}, SerialNumber: leafCert.SerialNumber})
+		encapOctet, _ := asn1.Marshal(tstBytes)
+		sdBytes, _ := asn1.Marshal(cmsSignedData{
+			Version:          3,
+			DigestAlgorithms: []pkix.AlgorithmIdentifier{{Algorithm: oidDigestSHA256}},
+			EncapContentInfo: cmsContentInfo{ContentType: oidTSTInfoContentType, Content: asn1.RawValue{Class: asn1.ClassContextSpecific, Tag: 0, IsCompound: true, Bytes: encapOctet}},
+			SignerInfos: []cmsSignerInfo{{
+				Version: 1, SID: asn1.RawValue{FullBytes: ias},
+				DigestAlgorithm:    pkix.AlgorithmIdentifier{Algorithm: oidDigestSHA256},
+				SignedAttrs:        asn1.RawValue{Class: asn1.ClassContextSpecific, Tag: 0, IsCompound: true, Bytes: setA.Bytes},
+				SignatureAlgorithm: pkix.AlgorithmIdentifier{Algorithm: oidECDSASHA256},
+				Signature:          sig,
+			}},
+		})
+		tokBytes, _ := asn1.Marshal(cmsContentInfo{ContentType: oidSignedData, Content: asn1.RawValue{Class: asn1.ClassContextSpecific, Tag: 0, IsCompound: true, Bytes: sdBytes}})
+		tsrBytes, _ := asn1.Marshal(tsrASN1{Status: pkiStatusInfoASN1{Status: 0}, TimeStampToken: asn1.RawValue{FullBytes: tokBytes}})
+
+		tsaGood := &TimestampAuthority{URI: "https://tsa1.example.test", Leaf: leafCert, Intermediates: []*x509.Certificate{goodIntCert}, Root: rootCert, ValidStart: now.Add(-24 * time.Hour)}
+		tsaFatal := &TimestampAuthority{URI: "https://tsa2.example.test", Leaf: badLeafCert, Intermediates: []*x509.Certificate{goodIntCert}, Root: rootCert, ValidStart: now.Add(-24 * time.Hour)}
+
+		// Sanity: tsaGood alone succeeds.
+		if _, ok, fatalErr := verifyOneTimestampAgainstTSAs(tsrBytes, art, []*TimestampAuthority{tsaGood}); !ok || fatalErr != nil {
+			t.Fatalf("expected tsaGood alone to succeed, got ok=%v fatalErr=%v", ok, fatalErr)
+		}
+		// With tsaGood FIRST and tsaFatal SECOND, fatal error must take precedence!
+		if _, ok, fatalErr := verifyOneTimestampAgainstTSAs(tsrBytes, art, []*TimestampAuthority{tsaGood, tsaFatal}); ok || fatalErr == nil {
+			t.Fatalf("expected fatalTSAError from second authority to beat first benign success, got ok=%v fatalErr=%v", ok, fatalErr)
 		}
 	})
 }

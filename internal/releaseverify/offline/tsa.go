@@ -94,22 +94,33 @@ func verifySignedTimestamps(trust *TrustedRoot, bundle *parsedBundle) ([]observe
 }
 
 func verifyOneTimestampAgainstTSAs(rawTSR, signatureBytes []byte, tsas []*TimestampAuthority) (observerTimestamp, bool, error) {
-	var fatalErr error
+	var (
+		verifiedTS  observerTimestamp
+		hasVerified bool
+		fatalErr    error
+	)
 	for _, tsa := range tsas {
 		genTime, err := verifyTimestampResponse(rawTSR, signatureBytes, tsa)
 		if err == nil {
-			return observerTimestamp{
-				source: "TimestampAuthority",
-				uri:    tsa.URI,
-				ts:     genTime,
-			}, true, nil
+			if !hasVerified {
+				verifiedTS = observerTimestamp{
+					source: "TimestampAuthority",
+					uri:    tsa.URI,
+					ts:     genTime,
+				}
+				hasVerified = true
+			}
+			continue
 		}
 		var fe *fatalTSAError
 		if errors.As(err, &fe) && fatalErr == nil {
 			fatalErr = fe
 		}
 	}
-	return observerTimestamp{}, false, fatalErr
+	if fatalErr != nil {
+		return observerTimestamp{}, false, fatalErr
+	}
+	return verifiedTS, hasVerified, nil
 }
 
 type tsrASN1 struct {
@@ -168,7 +179,7 @@ type cmsSignerInfo struct {
 	SignedAttrs        asn1.RawValue `asn1:"optional,tag:0"`
 	SignatureAlgorithm pkix.AlgorithmIdentifier
 	Signature          []byte
-	UnsignedAttrs      []cmsAttribute `asn1:"optional,omitempty,tag:1"`
+	UnsignedAttrs      []asn1.RawValue `asn1:"optional,tag:1"`
 }
 
 type cmsIssuerAndSerial struct {
@@ -305,13 +316,7 @@ func verifyTimestampResponse(tsrBytes, artifactBytes []byte, tsa *TimestampAutho
 	}
 
 	if len(signer.UnsignedAttrs) > 0 {
-		for _, ua := range signer.UnsignedAttrs {
-			if ua.Value.Class != asn1.ClassUniversal || ua.Value.Tag != asn1.TagSet || !ua.Value.IsCompound || len(ua.Value.Bytes) == 0 {
-				recordStrict(errors.New("CMS unsigned attribute value is not non-empty SET"))
-			} else if derr := validateStrictDER(ua.Value.FullBytes, 0); derr != nil {
-				recordStrict(fmt.Errorf("non-canonical CMS unsigned attribute DER: %w", derr))
-			}
-		}
+		recordStrict(validateUnsignedAttrs(signer.UnsignedAttrs))
 	}
 
 	if len(signer.SignedAttrs.FullBytes) > 0 {
@@ -323,26 +328,35 @@ func verifyTimestampResponse(tsrBytes, artifactBytes []byte, tsa *TimestampAutho
 		}
 		recordStrict(strictErr)
 
-		msgDigestFound, msgDigestRaw, mdErr := findCMSAttr(attrs, oidAttrMessageDigest)
-		if !msgDigestFound {
+		mdValues, mdErr := findCMSAttrValues(attrs, oidAttrMessageDigest)
+		if len(mdValues) == 0 {
 			return time.Time{}, errors.New("CMS signedAttrs missing messageDigest")
 		}
 		recordStrict(mdErr)
-		var msgDigest []byte
-		if rest, err := asn1.Unmarshal(msgDigestRaw, &msgDigest); err != nil || len(rest) != 0 {
-			return time.Time{}, errors.New("malformed CMS messageDigest attribute")
-		}
 		computed, err := hashMessage(signerDigestHash, tstInfoBytes)
 		if err != nil {
 			return time.Time{}, err
 		}
-		if subtle.ConstantTimeCompare(msgDigest, computed) != 1 {
+		mdMatched := false
+		for _, rawVal := range mdValues {
+			var msgDigest []byte
+			if rest, err := asn1.Unmarshal(rawVal, &msgDigest); err != nil || len(rest) != 0 {
+				recordStrict(errors.New("malformed CMS messageDigest attribute"))
+				continue
+			}
+			if subtle.ConstantTimeCompare(msgDigest, computed) == 1 {
+				mdMatched = true
+			} else {
+				recordStrict(errors.New("mismatched CMS messageDigest attribute"))
+			}
+		}
+		if !mdMatched {
 			return time.Time{}, errors.New("CMS messageDigest mismatch")
 		}
 
-		ctFound, ctRaw, ctErr := findCMSAttr(attrs, oidAttrContentType)
+		ctValues, ctErr := findCMSAttrValues(attrs, oidAttrContentType)
 		recordStrict(ctErr)
-		if ctFound {
+		for _, ctRaw := range ctValues {
 			var ct asn1.ObjectIdentifier
 			if rest, err := asn1.Unmarshal(ctRaw, &ct); err != nil || len(rest) != 0 {
 				recordStrict(errors.New("malformed CMS contentType attribute"))
@@ -351,9 +365,9 @@ func verifyTimestampResponse(tsrBytes, artifactBytes []byte, tsa *TimestampAutho
 			}
 		}
 
-		stFound, stRaw, stErr := findCMSAttr(attrs, oidAttrSigningTime)
+		stValues, stErr := findCMSAttrValues(attrs, oidAttrSigningTime)
 		recordStrict(stErr)
-		if stFound {
+		for _, stRaw := range stValues {
 			var signingTime time.Time
 			if rest, err := asn1.Unmarshal(stRaw, &signingTime); err != nil || len(rest) != 0 {
 				recordStrict(errors.New("malformed CMS signingTime attribute"))
@@ -533,8 +547,11 @@ func parseSignedAttrs(raw asn1.RawValue) (attrs []cmsAttribute, exactSetDER, can
 		}
 		valCopy := valElem
 		var valBody cryptobyte.String
-		if !valCopy.ReadASN1(&valBody, cryptobyte_asn1.SET) || !valCopy.Empty() || valBody.Empty() {
-			return nil, nil, nil, nil, errors.New("CMS signed attribute value is not non-empty SET")
+		if !valCopy.ReadASN1(&valBody, cryptobyte_asn1.SET) || !valCopy.Empty() {
+			return nil, nil, nil, nil, errors.New("CMS signed attribute value is not SET")
+		}
+		if valBody.Empty() && strictErr == nil {
+			strictErr = errors.New("CMS signed attribute value is empty SET")
 		}
 		if derr := validateStrictDER(valElem, 0); derr != nil && strictErr == nil {
 			strictErr = fmt.Errorf("non-canonical CMS signed attribute DER: %w", derr)
@@ -585,38 +602,89 @@ func parseSignedAttrs(raw asn1.RawValue) (attrs []cmsAttribute, exactSetDER, can
 	return attrs, exactSetDER, canonicalDER, strictErr, nil
 }
 
-// findCMSAttr returns the first matching attribute's single value and records
-// any duplicate-OID or multi-value violation without dropping the first value.
-func findCMSAttr(attrs []cmsAttribute, oid asn1.ObjectIdentifier) (found bool, valueBytes []byte, attrErr error) {
+func validateUnsignedAttrs(raws []asn1.RawValue) error {
+	for _, rv := range raws {
+		s := cryptobyte.String(rv.FullBytes)
+		var seqBody cryptobyte.String
+		if !s.ReadASN1(&seqBody, cryptobyte_asn1.SEQUENCE) || !s.Empty() {
+			return errors.New("CMS unsigned attribute is not SEQUENCE")
+		}
+		var oid asn1.ObjectIdentifier
+		if !seqBody.ReadASN1ObjectIdentifier(&oid) {
+			return errors.New("CMS unsigned attribute missing OID")
+		}
+		var valElem cryptobyte.String
+		if !seqBody.ReadASN1Element(&valElem, cryptobyte_asn1.SET) {
+			return errors.New("CMS unsigned attribute missing SET value")
+		}
+		if !seqBody.Empty() {
+			return errors.New("trailing elements in CMS unsigned attribute SEQUENCE")
+		}
+		valCopy := valElem
+		var valBody cryptobyte.String
+		if !valCopy.ReadASN1(&valBody, cryptobyte_asn1.SET) || !valCopy.Empty() || valBody.Empty() {
+			return errors.New("CMS unsigned attribute value is not non-empty SET")
+		}
+		if err := validateStrictDER(valElem, 0); err != nil {
+			return fmt.Errorf("non-canonical CMS unsigned attribute DER: %w", err)
+		}
+	}
+	return nil
+}
+
+// findCMSAttrValues returns every value across all matching attributes and
+// records any duplicate-OID or multi-value violation without dropping later
+// candidates.
+func findCMSAttrValues(attrs []cmsAttribute, oid asn1.ObjectIdentifier) (values [][]byte, attrErr error) {
+	attrCount := 0
 	for _, attr := range attrs {
 		if !attr.Type.Equal(oid) {
 			continue
 		}
-		if found {
-			if attrErr == nil {
-				attrErr = fmt.Errorf("duplicate CMS signed attribute %s", oid)
+		attrCount++
+		if attrCount > 1 && attrErr == nil {
+			attrErr = fmt.Errorf("duplicate CMS signed attribute %s", oid)
+		}
+		rem := attr.Value.Bytes
+		valCount := 0
+		for len(rem) > 0 {
+			var elem asn1.RawValue
+			var err error
+			rem, err = asn1.Unmarshal(rem, &elem)
+			if err != nil {
+				if attrErr == nil {
+					attrErr = fmt.Errorf("malformed CMS signed attribute %s", oid)
+				}
+				break
 			}
-			continue
+			valCount++
+			if valCount > 1 && attrErr == nil {
+				attrErr = fmt.Errorf("CMS signed attribute %s must contain a single value", oid)
+			}
+			values = append(values, elem.FullBytes)
 		}
-		var first asn1.RawValue
-		rest, err := asn1.Unmarshal(attr.Value.Bytes, &first)
-		if err != nil {
-			return false, nil, fmt.Errorf("malformed CMS signed attribute %s", oid)
+		if valCount == 0 && attrErr == nil {
+			attrErr = fmt.Errorf("empty CMS signed attribute %s", oid)
 		}
-		if len(rest) != 0 && attrErr == nil {
-			attrErr = fmt.Errorf("CMS signed attribute %s must contain a single value", oid)
-		}
-		found = true
-		valueBytes = first.FullBytes
 	}
-	return found, valueBytes, attrErr
+	return values, attrErr
 }
 
 const maxDERValidationDepth = 16
 
-// validateStrictDER enforces definite-length minimal DER encoding, complete
-// consumption, primitive canonicality (BOOLEAN, INTEGER, NULL), and ascending
-// DER SET element ordering up to maxDERValidationDepth.
+func isUniversalPrimitiveOnlyTag(tag uint32) bool {
+	switch tag {
+	case 1, 2, 3, 4, 5, 6, 7, 9, 10, 12, 13, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 30:
+		return true
+	default:
+		return false
+	}
+}
+
+// validateStrictDER enforces definite-length minimal DER encoding, universal
+// tag construction rules, complete consumption, primitive canonicality
+// (BOOLEAN, INTEGER, NULL), and ascending DER SET element ordering up to
+// maxDERValidationDepth.
 func validateStrictDER(data []byte, depth int) error {
 	if depth > maxDERValidationDepth {
 		return errors.New("ASN.1 DER nesting depth exceeded")
@@ -626,11 +694,11 @@ func validateStrictDER(data []byte, depth int) error {
 	}
 	pos := 0
 	for pos < len(data) {
-		elemStart := pos
 		tagByte := data[pos]
 		pos++
+		tagClass := tagByte >> 6
 		constructed := tagByte&0x20 != 0
-		tagNum := tagByte & 0x1f
+		tagNum := uint32(tagByte & 0x1f)
 		if tagNum == 0x1f {
 			if pos >= len(data) {
 				return errors.New("truncated high-tag-number DER tag")
@@ -655,6 +723,19 @@ func validateStrictDER(data []byte, depth int) error {
 			if high < 31 {
 				return errors.New("non-minimal DER high-tag-number (< 31)")
 			}
+			tagNum = high
+		}
+
+		if tagClass == 0 {
+			if tagNum == 0 {
+				return errors.New("end-of-contents tag forbidden in DER")
+			}
+			if isUniversalPrimitiveOnlyTag(tagNum) && constructed {
+				return fmt.Errorf("primitive-only universal ASN.1 tag %d must not be constructed", tagNum)
+			}
+			if (tagNum == 16 || tagNum == 17) && !constructed {
+				return fmt.Errorf("constructed-only universal ASN.1 tag %d must be constructed", tagNum)
+			}
 		}
 
 		if pos >= len(data) {
@@ -665,28 +746,29 @@ func validateStrictDER(data []byte, depth int) error {
 		if lenByte == 0x80 {
 			return errors.New("indefinite DER length forbidden")
 		}
-		var valLen int
+		var valLen64 uint64
 		if lenByte < 0x80 {
-			valLen = int(lenByte)
+			valLen64 = uint64(lenByte)
 		} else {
 			numLenBytes := int(lenByte & 0x7f)
-			if numLenBytes == 0 || numLenBytes > 4 || pos+numLenBytes > len(data) {
+			if numLenBytes == 0 || numLenBytes > 4 || numLenBytes > len(data)-pos {
 				return errors.New("invalid DER long-form length")
 			}
 			if data[pos] == 0x00 {
 				return errors.New("non-minimal DER length leading zero")
 			}
 			for i := 0; i < numLenBytes; i++ {
-				valLen = (valLen << 8) | int(data[pos+i])
+				valLen64 = (valLen64 << 8) | uint64(data[pos+i])
 			}
 			pos += numLenBytes
-			if valLen < 128 {
+			if valLen64 < 128 {
 				return errors.New("non-minimal DER long-form length (< 128)")
 			}
 		}
-		if valLen < 0 || pos+valLen > len(data) {
+		if valLen64 > uint64(len(data)-pos) {
 			return errors.New("DER value exceeds remaining buffer")
 		}
+		valLen := int(valLen64)
 		valBytes := data[pos : pos+valLen]
 		pos += valLen
 
@@ -701,7 +783,7 @@ func validateStrictDER(data []byte, depth int) error {
 					}
 				}
 			}
-		} else if tagByte&0xc0 == 0 {
+		} else if tagClass == 0 {
 			switch tagByte {
 			case 0x01: // BOOLEAN
 				if len(valBytes) != 1 || (valBytes[0] != 0x00 && valBytes[0] != 0xff) {
@@ -723,7 +805,6 @@ func validateStrictDER(data []byte, depth int) error {
 				}
 			}
 		}
-		_ = elemStart
 	}
 	return nil
 }
