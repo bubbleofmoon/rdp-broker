@@ -121,6 +121,9 @@ else
     printf '%s\n' "$version" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$' || exit 2
     [ -z "$core_digest_out" ] || [ -n "$selected_line" ] || { echo '--core-digest-out requires --line' >&2; exit 2; }
     if [ -n "$core_digest_out" ]; then
+        case "$core_digest_out" in
+            .|..|*/|*/.|*/..) echo "Invalid --core-digest-out file path: $core_digest_out" >&2; exit 2 ;;
+        esac
         core_digest_out="$(resolve_abs_path "$core_digest_out")"
     fi
     src="$(CDPATH='' cd "$(dirname "$0")/.." && pwd -P)"

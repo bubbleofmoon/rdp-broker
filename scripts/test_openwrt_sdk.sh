@@ -405,6 +405,13 @@ if sh scripts/release_openwrt.sh --core-digest-out "$fixture/bad.sha256" v1.0.0 
     echo "Expected --core-digest-out without --line to fail" >&2
     exit 1
 fi
+printf 'keep\n' > "$fixture/keep-file"
+status=0
+sh scripts/release_openwrt.sh --line 24.10 --core-digest-out "$fixture/keep-file/." v1.0.0 "$fixture/out" >/dev/null 2>&1 || status=$?
+if [ "$status" -ne 2 ] || [ "$(cat "$fixture/keep-file")" != "keep" ]; then
+    echo "Expected --core-digest-out keep-file/. to exit 2 without touching file (status=$status)" >&2
+    exit 1
+fi
 
 sdk24_file="$(printf '%s\n' "$pin24" | cut -d' ' -f3)"
 sdk25_file="$(printf '%s\n' "$pin25" | cut -d' ' -f3)"
