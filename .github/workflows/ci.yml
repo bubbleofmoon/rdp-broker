@@ -4,6 +4,9 @@ on:
   push:
     branches: [main, 'codex/release-*']
   pull_request:
+  schedule:
+    - cron: '17 3 * * *'
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -36,12 +39,33 @@ jobs:
             echo "$unformatted"
             exit 1
           fi
-      - name: Go vet
+      - name: Go vet (parallel)
+        shell: bash
         run: |
-          go vet ./...
-          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go vet ./...
-          CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go vet ./...
-          CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go vet ./...
+          set -euo pipefail
+          logdir="$(mktemp -d "$RUNNER_TEMP/govet.XXXXXX")"
+          trap 'rm -rf "$logdir"' EXIT
+          names=(native linux-amd64 windows-amd64 darwin-arm64)
+          cmds=(
+            "go vet ./..."
+            "CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go vet ./..."
+            "CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go vet ./..."
+            "CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go vet ./..."
+          )
+          pids=()
+          for i in "${!names[@]}"; do
+            (eval "${cmds[$i]}") >"$logdir/${names[$i]}.log" 2>&1 &
+            pids+=("$!")
+          done
+          rc=0
+          for i in "${!names[@]}"; do
+            if ! wait "${pids[$i]}"; then
+              echo "::error::go vet failed for ${names[$i]}"
+              cat "$logdir/${names[$i]}.log"
+              rc=1
+            fi
+          done
+          exit "$rc"
       - name: Dead exported internal funcs
         run: |
           go run ./scripts/check_dead_internal.go -self-test
@@ -56,11 +80,57 @@ jobs:
               exit 1
             fi
           done
+          for f in scripts/test_mac_terminal.sh scripts/run_fast_linux_ci.sh; do
+            [ -f "$f" ] || continue
+            bash -n "$f"
+          done
       - name: Installer HTTP redirect & release matrix checks
         run: |
           go run ./scripts/check_installers.go -self-test -install-dir contrib/install -release-workflow .github/workflows/release.yml
       - name: Test release receipt verification
         run: python3 -I scripts/test_verify_release_receipts.py
+
+  build-cross-compile:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache-dependency-path: go.sum
+      - name: Cross-compile release binaries (parallel)
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p bin
+          pids=()
+          names=()
+          for os_arch in "windows/amd64" "darwin/arm64" "darwin/amd64" "linux/amd64" "linux/arm64"; do
+            goos="${os_arch%/*}"
+            goarch="${os_arch#*/}"
+            ext=""
+            if [ "$goos" = "windows" ]; then
+              ext=".exe"
+            fi
+            (CGO_ENABLED=0 GOOS="$goos" GOARCH="$goarch" go build -trimpath \
+              -o "bin/rdp-broker-${goos}-${goarch}${ext}" ./cmd/rdp-broker) &
+            pids+=("$!")
+            names+=("${goos}/${goarch}")
+          done
+          (CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -trimpath -ldflags="-H=windowsgui" \
+            -o "bin/rdp-broker-background-windows-amd64.exe" ./cmd/rdp-broker-background) &
+          pids+=("$!")
+          names+=("background-windows/amd64")
+          rc=0
+          for i in "${!pids[@]}"; do
+            if ! wait "${pids[$i]}"; then
+              echo "::error::cross-compile failed for ${names[$i]}"
+              rc=1
+            fi
+          done
+          exit "$rc"
 
   test-linux-unit:
     runs-on: ubuntu-latest
@@ -79,19 +149,79 @@ jobs:
           go test -race -cpu=1,4 -count=3 -timeout=120s \
             -run '^Test(Dashboard.*|ClientDiagnosticBundleRealSOCKS5StreamAndRecentStreams)$' \
             ./internal/tui ./internal/client
-      - name: Short wire-parser fuzz bursts
-        run: |
-          for pkg in $(grep -rl '^func Fuzz' internal/ | xargs -r -n1 dirname | sort -u); do
-            for fn in $(go test -list '^Fuzz' "./$pkg" | grep -E '^Fuzz'); do
-              echo "Fuzzing ./$pkg :: $fn"
-              go test -run '^$' "-fuzz=^${fn}$" -fuzztime=3s "./$pkg"
-            done
-          done
       - name: Recover after real TCP timeouts inside an empty network namespace
         run: |
           go test -c -o "$RUNNER_TEMP/switch.test" ./internal/e2e
           sudo unshare --net env RDP_BROKER_TEST_PARENT_NETNS="$(readlink /proc/self/ns/net)" \
             "$RUNNER_TEMP/switch.test" -test.run '^TestClientNetworkSwitch$' -test.v -test.timeout=90s
+
+  test-linux-fuzz:
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && startsWith(github.ref_name, 'codex/release-'))
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache-dependency-path: go.sum
+      - name: Short wire-parser fuzz bursts (4-way parallel)
+        shell: bash
+        run: |
+          set -euo pipefail
+          logdir="$(mktemp -d "$RUNNER_TEMP/fuzz.XXXXXX")"
+          trap 'rm -rf "$logdir"' EXIT
+          targets=()
+          fuzz_pkgs="$(grep -rl '^func Fuzz' internal/ | xargs -r -n1 dirname | sort -u)"
+          if [ -z "$fuzz_pkgs" ]; then
+            echo "::error::no fuzz packages discovered under internal/"
+            exit 1
+          fi
+          while IFS= read -r pkg; do
+            [ -n "$pkg" ] || continue
+            listed="$(go test -list '^Fuzz' "./$pkg")"
+            while IFS= read -r fn; do
+              if [[ "$fn" =~ ^Fuzz ]]; then
+                targets+=("./$pkg|$fn")
+              fi
+            done <<< "$listed"
+          done <<< "$fuzz_pkgs"
+          if [ "${#targets[@]}" -eq 0 ]; then
+            echo "::error::no Fuzz targets discovered under internal/"
+            exit 1
+          fi
+          max_jobs=4
+          pids=()
+          labels=()
+          rc=0
+          wait_one() {
+            local pid="$1" label="$2" safe="$3"
+            if ! wait "$pid"; then
+              echo "::error::fuzz failed for $label"
+              cat "$logdir/$safe.log"
+              rc=1
+            fi
+          }
+          for item in "${targets[@]}"; do
+            pkg="${item%%|*}"
+            fn="${item#*|}"
+            safe="$(printf '%s_%s' "$pkg" "$fn" | tr -c 'A-Za-z0-9._-' '_')"
+            (go test -run '^$' "-fuzz=^${fn}$" -fuzztime=3s "$pkg") >"$logdir/$safe.log" 2>&1 &
+            pids+=("$!")
+            labels+=("$pkg :: $fn")
+            if [ "${#pids[@]}" -ge "$max_jobs" ]; then
+              safe0="$(printf '%s' "${labels[0]}" | sed 's/ :: /_/' | tr -c 'A-Za-z0-9._-' '_')"
+              wait_one "${pids[0]}" "${labels[0]}" "$safe0"
+              pids=("${pids[@]:1}")
+              labels=("${labels[@]:1}")
+            fi
+          done
+          for i in "${!pids[@]}"; do
+            safe="$(printf '%s' "${labels[$i]}" | sed 's/ :: /_/' | tr -c 'A-Za-z0-9._-' '_')"
+            wait_one "${pids[$i]}" "${labels[$i]}" "$safe"
+          done
+          exit "$rc"
 
   test-linux-compat:
     runs-on: ubuntu-latest
@@ -234,6 +364,7 @@ jobs:
         run: powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/check.ps1 -Scope Static,WindowsUnit
 
   test-windows-smoke:
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && startsWith(github.ref_name, 'codex/release-'))
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -246,26 +377,11 @@ jobs:
       - name: Windows smoke and service lifecycle suite
         shell: powershell
         run: powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/check.ps1 -Scope Smoke,Service
-      - name: Cross-compile release binaries
-        run: |
-          mkdir -p bin
-          for os_arch in "windows/amd64" "darwin/arm64" "darwin/amd64" "linux/amd64" "linux/arm64"; do
-            goos="${os_arch%/*}"
-            goarch="${os_arch#*/}"
-            ext=""
-            if [ "$goos" = "windows" ]; then
-              ext=".exe"
-            fi
-            CGO_ENABLED=0 GOOS="$goos" GOARCH="$goarch" go build -trimpath \
-              -o "bin/rdp-broker-${goos}-${goarch}${ext}" ./cmd/rdp-broker
-          done
-          CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -trimpath -ldflags="-H=windowsgui" \
-            -o "bin/rdp-broker-background-windows-amd64.exe" ./cmd/rdp-broker-background
-        shell: bash
 
   test-macos:
-    runs-on: macos-15-intel
-    timeout-minutes: 40
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && startsWith(github.ref_name, 'codex/release-'))
+    runs-on: macos-15
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -274,6 +390,11 @@ jobs:
         with:
           go-version-file: go.mod
           cache-dependency-path: go.sum
+      - name: Restore verified v0.7.1 Mac archive cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/mac-archive-v0.7.1
+          key: mac-v0.7.1-c2287b60-baac5032-c2c77ac1-fd09bbd6-535c3382
       - name: Fetch and verify pinned Go dependencies
         run: sh scripts/mac-modules.sh
       - name: Run Darwin-sensitive package tests
@@ -281,4 +402,5 @@ jobs:
       - name: Test the terminal installer, login agent and upgrade without GitHub CLI
         env:
           RUNNER_ENVIRONMENT: ${{ runner.environment }}
+          RDP_BROKER_MAC_ARCHIVE_CACHE_DIR: ${{ runner.temp }}/mac-archive-v0.7.1
         run: bash scripts/test_mac_terminal.sh

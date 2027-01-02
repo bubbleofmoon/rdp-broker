@@ -126,24 +126,39 @@ jobs:
         with:
           go-version-file: go.mod
           cache-dependency-path: go.sum
-      - name: Build multi-platform binaries
+      - name: Build multi-platform binaries (parallel)
+        shell: bash
         run: |
+          set -euo pipefail
           mkdir -p desktop-stage/pkg desktop-stage/meta
           VERSION="${GITHUB_REF_NAME:-dev}"
           COMMIT="${GITHUB_SHA:0:12}"
           COMMIT="${COMMIT:-unknown}"
           BUILD_DATE="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
           LDFLAGS="-s -w -X github.com/bubbleofmoon/rdp-broker/internal/version.Version=${VERSION} -X github.com/bubbleofmoon/rdp-broker/internal/version.Commit=${COMMIT} -X github.com/bubbleofmoon/rdp-broker/internal/version.BuildDate=${BUILD_DATE}"
+          pids=()
+          targets=()
           for os_arch in "windows/amd64" "darwin/arm64" "darwin/amd64" "linux/amd64" "linux/arm64"; do
             goos="${os_arch%/*}"
             goarch="${os_arch#*/}"
+            targets+=("$os_arch")
             if [ "$goos" = "windows" ]; then
-              python3 -I scripts/build_windows_pair.py desktop-stage/pkg "$LDFLAGS"
+              (python3 -I scripts/build_windows_pair.py desktop-stage/pkg "$LDFLAGS") &
+              pids+=("$!")
               continue
             fi
-            CGO_ENABLED=0 GOOS="$goos" GOARCH="$goarch" go build -trimpath -ldflags="$LDFLAGS" \
-              -o "desktop-stage/pkg/rdp-broker-${goos}-${goarch}" ./cmd/rdp-broker
+            (CGO_ENABLED=0 GOOS="$goos" GOARCH="$goarch" go build -trimpath -ldflags="$LDFLAGS" \
+              -o "desktop-stage/pkg/rdp-broker-${goos}-${goarch}" ./cmd/rdp-broker) &
+            pids+=("$!")
           done
+          rc=0
+          for i in "${!pids[@]}"; do
+            if ! wait "${pids[$i]}"; then
+              echo "::error::desktop build failed for ${targets[$i]}"
+              rc=1
+            fi
+          done
+          if [ "$rc" -ne 0 ]; then exit "$rc"; fi
           python3 -I scripts/verify_release_receipts.py emit \
             --producer desktop \
             --target multi-platform \
@@ -272,8 +287,8 @@ jobs:
         run: powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/test_windows_service.ps1
 
   test-macos:
-    runs-on: macos-15-intel
-    timeout-minutes: 40
+    runs-on: macos-15
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -356,7 +371,7 @@ jobs:
 
   verify-mac:
     needs: [attest]
-    runs-on: macos-15-intel
+    runs-on: macos-15
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
