@@ -346,52 +346,53 @@ func newSyntheticPKI(t *testing.T) *syntheticPKI {
 }
 
 type synthSpec struct {
-	repo                    string
-	tag                     string
-	workflowPath            string
-	runnerEnv               string
-	repoID                  string
-	predicateType           string
-	subjects                []map[string]any
-	sctTime                 time.Time
-	leafNotBefore           time.Time
-	leafNotAfter            time.Time
-	useRekorV2              bool
-	rekorV2OriginOverride   string
-	includeSET              bool
-	setTime                 time.Time
-	tsaTimes                []time.Time
-	extraInvalidTSA         bool
-	badTSAEKU               bool
-	badTSAImprint           bool
-	duplicateTlog           bool
-	useCertChainV03         bool
-	dsseKeyID               string
-	useMatchingDSSEKeyID    bool
-	predicateOverride       any
-	outerLogIndexOverride   int64
-	omitEnvelopeHash        bool
-	mixProposedContent      bool
-	useIntotoV002           bool
-	intotoMissingPType      bool
-	intotoOmitPayload       bool
-	intotoMultiSig          bool
-	rekorV2BadKeyDetails    bool
-	rekorV2BadHashAlg       bool
-	rekorV2BadSigFirst      bool
-	rekorV2SmallOrderR      bool
-	useSKITSA               bool
-	badSignedAttrsTSR       bool
-	dupMsgDigestTSR         bool
-	outOfWindowSignTime     bool
-	pqcPolicyTSR            bool
-	mismatchThenMatchMDTSR  bool
-	emptyUnknownSignedAttr  bool
-	unsignedTrailingElemTSR bool
-	unsignedConstructedOct  bool
-	unsignedEmptyPresent    bool
-	unknownWrongTagAttr     bool
-	alsoValidTSATime        *time.Time
+	repo                        string
+	tag                         string
+	workflowPath                string
+	runnerEnv                   string
+	repoID                      string
+	predicateType               string
+	subjects                    []map[string]any
+	sctTime                     time.Time
+	leafNotBefore               time.Time
+	leafNotAfter                time.Time
+	useRekorV2                  bool
+	rekorV2OriginOverride       string
+	includeSET                  bool
+	setTime                     time.Time
+	tsaTimes                    []time.Time
+	extraInvalidTSA             bool
+	badTSAEKU                   bool
+	badTSAImprint               bool
+	duplicateTlog               bool
+	useCertChainV03             bool
+	dsseKeyID                   string
+	useMatchingDSSEKeyID        bool
+	predicateOverride           any
+	outerLogIndexOverride       int64
+	omitEnvelopeHash            bool
+	mixProposedContent          bool
+	useIntotoV002               bool
+	intotoMissingPType          bool
+	intotoOmitPayload           bool
+	intotoMultiSig              bool
+	rekorV2BadKeyDetails        bool
+	rekorV2BadHashAlg           bool
+	rekorV2BadSigFirst          bool
+	rekorV2SmallOrderR          bool
+	useSKITSA                   bool
+	badSignedAttrsTSR           bool
+	dupMsgDigestTSR             bool
+	outOfWindowSignTime         bool
+	pqcPolicyTSR                bool
+	mismatchThenMatchMDTSR      bool
+	emptyUnknownSignedAttr      bool
+	unsignedTrailingElemTSR     bool
+	unsignedConstructedOct      bool
+	unsignedEmptyPresent        bool
+	unknownWrongTagAttr         bool
+	tamperedUnknownWrongTagAttr bool
+	alsoValidTSATime            *time.Time
 }
 
 func (p *syntheticPKI) defaultSpec(manifest []byte) synthSpec {
@@ -582,17 +583,18 @@ func (p *syntheticPKI) buildTSR(t *testing.T, sigBytes []byte, genTime time.Time
 }
 
 type customTSROpts struct {
-	useSKI               bool
-	badSigningTime       bool
-	dupMessageDigest     bool
-	mismatchThenMatchMD  bool
-	emptyUnknownAttr     bool
-	outOfWindowSignTime  bool
-	pqcPolicy            bool
-	unsignedTrailingElem bool
-	unsignedConstructed  bool
-	unsignedEmptyPresent bool
-	unknownWrongTagAttr  bool
+	useSKI                      bool
+	badSigningTime              bool
+	dupMessageDigest            bool
+	mismatchThenMatchMD         bool
+	emptyUnknownAttr            bool
+	outOfWindowSignTime         bool
+	pqcPolicy                   bool
+	unsignedTrailingElem        bool
+	unsignedConstructed         bool
+	unsignedEmptyPresent        bool
+	unknownWrongTagAttr         bool
+	tamperedUnknownWrongTagAttr bool
 }
 
 func (p *syntheticPKI) buildCustomTSR(t *testing.T, sigBytes []byte, genTime time.Time, leafCert *x509.Certificate, leafKey *ecdsa.PrivateKey, copts customTSROpts) []byte {
@@ -746,6 +748,34 @@ func (p *syntheticPKI) buildCustomTSR(t *testing.T, sigBytes []byte, genTime tim
 	sig, err := ecdsa.SignASN1(rand.Reader, leafKey, attrDigest[:])
 	if err != nil {
 		t.Fatal(err)
+	}
+	if copts.tamperedUnknownWrongTagAttr {
+		// Tamper AFTER signing: inject a malformed unknown signed attribute (INTEGER
+		// instead of SET) into the transmitted SignedAttrs so exactSetDER fails
+		// signature verification while the reduced attrs slice without it matches sig.
+		badOID, _ := asn1.Marshal(asn1.ObjectIdentifier{1, 2, 840, 113549, 1, 9, 94})
+		badVal, _ := asn1.Marshal(7)
+		badAttrSeq, _ := asn1.Marshal(asn1.RawValue{Class: asn1.ClassUniversal, Tag: asn1.TagSequence, IsCompound: true, Bytes: append(badOID, badVal...)})
+		rawAttrs := make([]asn1.RawValue, 0, len(attrs)+1)
+		for _, a := range attrs {
+			b, _ := asn1.Marshal(a)
+			rawAttrs = append(rawAttrs, asn1.RawValue{FullBytes: b})
+		}
+		rawAttrs = append(rawAttrs, asn1.RawValue{FullBytes: badAttrSeq})
+		sortedEnc, err := asn1.Marshal(struct {
+			A []asn1.RawValue `asn1:"set"`
+		}{A: rawAttrs})
+		if err != nil {
+			t.Fatal(err)
+		}
+		var sSeq, sSet asn1.RawValue
+		if _, err := asn1.Unmarshal(sortedEnc, &sSeq); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := asn1.Unmarshal(sSeq.Bytes, &sSet); err != nil {
+			t.Fatal(err)
+		}
+		signedTag0Bytes = sSet.Bytes
 	}
 
 	var sid asn1.RawValue
@@ -1105,6 +1135,8 @@ func (p *syntheticPKI) buildBundle(t *testing.T, spec synthSpec) []byte {
 			tsr = p.buildCustomTSR(t, targetSig, tsTime, cert, key, customTSROpts{unsignedEmptyPresent: true})
 		case spec.unknownWrongTagAttr:
 			tsr = p.buildCustomTSR(t, targetSig, tsTime, cert, key, customTSROpts{unknownWrongTagAttr: true})
+		case spec.tamperedUnknownWrongTagAttr:
+			tsr = p.buildCustomTSR(t, targetSig, tsTime, cert, key, customTSROpts{tamperedUnknownWrongTagAttr: true})
 		default:
 			tsr = p.buildTSR(t, targetSig, tsTime, cert, key)
 		}
@@ -1778,6 +1810,18 @@ func TestDifferentialSyntheticAndNegativeFixtures(t *testing.T) {
 				}
 				t.Logf("TSA %s + valid SET: sigstore=%v offline=%v", tc.name, sgErr, offErr)
 			})
+		}
+	})
+
+	t.Run("positive_tampered_unknown_signed_attr_not_spuriously_fatal_with_valid_SET", func(t *testing.T) {
+		spec := pki.defaultSpec(manifest)
+		spec.includeSET = true
+		spec.tamperedUnknownWrongTagAttr = true
+		spec.tsaTimes = []time.Time{pki.baseTime.Add(2 * time.Minute)}
+		b := pki.buildBundle(t, spec)
+		sgErr, offErr := verifyBothBackends(t, pki.trustJSON, spec.repo, spec.tag, manifest, b)
+		if sgErr != nil || offErr != nil {
+			t.Fatalf("unauthenticated tampered TSA attr must not spuriously fail when valid SET is present: sigstore=%v offline=%v", sgErr, offErr)
 		}
 	})
 

@@ -517,6 +517,7 @@ func parseSignedAttrs(raw asn1.RawValue) (attrs []cmsAttribute, exactSetDER, can
 	}
 
 	seenOIDs := make(map[string]bool)
+	skippedAttr := false
 	s := cryptobyte.String(raw.Bytes)
 	var prevElem []byte
 	for !s.Empty() {
@@ -543,6 +544,7 @@ func parseSignedAttrs(raw asn1.RawValue) (attrs []cmsAttribute, exactSetDER, can
 			if strictErr == nil {
 				strictErr = errors.New("CMS signed attribute missing SET value")
 			}
+			skippedAttr = true
 			oidKey := oid.String()
 			seenOIDs[oidKey] = true
 			continue
@@ -590,7 +592,10 @@ func parseSignedAttrs(raw asn1.RawValue) (attrs []cmsAttribute, exactSetDER, can
 	// Also build sorted DER SET OF for checking whether an upstream-compatible
 	// signature exists when a strictAttrErr is recorded (so strict errors on
 	// authenticated TSA tokens propagate fatally instead of being masked).
-	if strictErr != nil {
+	// Disable this fallback whenever any attribute was skipped, since
+	// re-marshaling a reduced attrs slice could verify an unauthenticated
+	// tampered attribute against a signature over the original subset.
+	if strictErr != nil && !skippedAttr {
 		encoded, err := asn1.Marshal(struct {
 			A []cmsAttribute `asn1:"set"`
 		}{A: attrs})
