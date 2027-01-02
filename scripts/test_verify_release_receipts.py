@@ -302,19 +302,22 @@ class ReleaseReceiptTests(unittest.TestCase):
     def test_dotdot_in_output_path_rejected_before_canonicalization(self) -> None:
         meta_dir = self.root / "meta-dotdot"
         meta_dir.mkdir()
-        plain_dotdot = meta_dir / "missing" / ".." / "receipt.json"
-        with self.assertRaisesRegex(MOD.ReceiptError, r"must not contain '\.\.'"):
-            MOD.emit_receipt(
-                producer="desktop",
-                target="multi-platform",
-                payload_dir=self.desktop_dir,
-                out_path=plain_dotdot,
-                version=VALID_VERSION,
-                commit=VALID_COMMIT,
-                repo=VALID_REPO,
-                run_id=VALID_RUN_ID,
-                run_attempt=VALID_RUN_ATTEMPT,
-            )
+        for bad_out in (
+            meta_dir / "missing" / ".." / "receipt.json",
+            Path(r"C:..\receipt.json"),
+        ):
+            with self.assertRaisesRegex(MOD.ReceiptError, r"must not contain '\.\.'"):
+                MOD.emit_receipt(
+                    producer="desktop",
+                    target="multi-platform",
+                    payload_dir=self.desktop_dir,
+                    out_path=bad_out,
+                    version=VALID_VERSION,
+                    commit=VALID_COMMIT,
+                    repo=VALID_REPO,
+                    run_id=VALID_RUN_ID,
+                    run_attempt=VALID_RUN_ATTEMPT,
+                )
         self.assertFalse((meta_dir / "receipt.json").exists())
 
         if _can_create_symlink(self.root):

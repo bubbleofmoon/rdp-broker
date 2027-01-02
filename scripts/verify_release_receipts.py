@@ -132,8 +132,8 @@ def _reject_symlink_ancestors(parent: Path, label: str) -> None:
 
 
 def _validate_and_canonicalize_output_path(out_path: Path, payload_dir: Path, label: str) -> Path:
-    raw_segments = re.split(r"[/\\]", str(out_path))
-    if ".." in raw_segments:
+    raw_segments = [re.sub(r"^[A-Za-z]:", "", seg) for seg in re.split(r"[/\\]", str(out_path))]
+    if ".." in out_path.parts or ".." in raw_segments:
         raise ReceiptError(f"{label} receipt output path must not contain '..' segments: {out_path}")
 
     if os.path.lexists(out_path):
@@ -147,7 +147,7 @@ def _validate_and_canonicalize_output_path(out_path: Path, payload_dir: Path, la
     if _is_within_directory(canonical_out, payload_dir):
         raise ReceiptError(f"{label} refusing to write receipt inside payload-dir: {out_path}")
 
-    _reject_symlink_ancestors(out_path.parent, label)
+    _reject_symlink_ancestors(Path(os.path.abspath(out_path)).parent, label)
 
     if os.path.lexists(canonical_out):
         canon_st = os.lstat(canonical_out)
