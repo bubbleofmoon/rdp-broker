@@ -2,7 +2,10 @@
 
 package autostart
 
-import "context"
+import (
+	"context"
+	"os"
+)
 
 type unsupportedTaskScheduler struct{}
 
@@ -30,6 +33,9 @@ func (unsupportedTaskScheduler) Run(context.Context, string) error {
 	return errSchedulerUnavailable
 }
 
-func (unsupportedTaskScheduler) CreateXML(context.Context, string, string) error {
+func (unsupportedTaskScheduler) CreateXML(_ context.Context, _, xmlPath string) error {
+	if xmlPath != "" {
+		_ = os.Remove(xmlPath)
+	}
 	return errSchedulerUnavailable
 }

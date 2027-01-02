@@ -8,7 +8,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"os"
 	"os/user"
 	"path/filepath"
 	"regexp"
@@ -269,7 +268,6 @@ func (b *schtasksBackend) enable(ctx context.Context, cfg resolvedEnableConfig) 
 	if err != nil {
 		return Status{}, fmt.Errorf("write temporary Task Scheduler XML: %w", err)
 	}
-	defer func() { _ = os.Remove(tmpXML) }()
 
 	if err := b.scheduler.CreateXML(ctx, b.taskName(), tmpXML); err != nil {
 		return Status{}, err

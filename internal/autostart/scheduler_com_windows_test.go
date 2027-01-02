@@ -116,12 +116,23 @@ func TestCOMSchedulerWorkerCancellation(t *testing.T) {
 	preCanceled, cancelPre := context.WithCancel(context.Background())
 	cancelPre()
 	ran := false
-	rep := w.submit(preCanceled, true, func(context.Context, *atomic.Int32) comReply {
+	rep, startedPre := w.submit(preCanceled, true, func(context.Context, *atomic.Int32) comReply {
 		ran = true
 		return comReply{}
 	})
-	if !errors.Is(rep.err, context.Canceled) || ran {
-		t.Fatalf("pre-canceled submit: err=%v ran=%v", rep.err, ran)
+	if !errors.Is(rep.err, context.Canceled) || ran || startedPre {
+		t.Fatalf("pre-canceled submit: err=%v ran=%v started=%v", rep.err, ran, startedPre)
+	}
+
+	var preMarkedState atomic.Int32
+	preMarkedState.Store(reqCanceled)
+	preMarkedCallbackRan := false
+	err := beginMutation(context.Background(), &preMarkedState)
+	if err == nil {
+		preMarkedCallbackRan = true
+	}
+	if !errors.Is(err, context.Canceled) || preMarkedCallbackRan || preMarkedState.Load() != reqCanceled {
+		t.Fatalf("beginMutation(live ctx, reqCanceled): err=%v ran=%v state=%d", err, preMarkedCallbackRan, preMarkedState.Load())
 	}
 
 	enteredBeforeMut := make(chan struct{})
@@ -131,7 +142,7 @@ func TestCOMSchedulerWorkerCancellation(t *testing.T) {
 	preMutCtx, cancelPreMut := context.WithCancel(context.Background())
 	preMutDone := make(chan comReply, 1)
 	go func() {
-		preMutDone <- w.submit(preMutCtx, true, func(ctx context.Context, state *atomic.Int32) comReply {
+		r, _ := w.submit(preMutCtx, true, func(ctx context.Context, state *atomic.Int32) comReply {
 			defer close(workerDoneBeforeMut)
 			close(enteredBeforeMut)
 			<-releaseBeforeMut
@@ -141,6 +152,7 @@ func TestCOMSchedulerWorkerCancellation(t *testing.T) {
 			mutatedBeforeCancel.Store(true)
 			return comReply{}
 		})
+		preMutDone <- r
 	}()
 	<-enteredBeforeMut
 	cancelPreMut()
@@ -159,7 +171,7 @@ func TestCOMSchedulerWorkerCancellation(t *testing.T) {
 	mutCtx, cancelMut := context.WithCancel(context.Background())
 	doneCh := make(chan comReply, 1)
 	go func() {
-		doneCh <- w.submit(mutCtx, true, func(ctx context.Context, state *atomic.Int32) comReply {
+		r, _ := w.submit(mutCtx, true, func(ctx context.Context, state *atomic.Int32) comReply {
 			if err := beginMutation(ctx, state); err != nil {
 				return comReply{err: err}
 			}
@@ -167,6 +179,7 @@ func TestCOMSchedulerWorkerCancellation(t *testing.T) {
 			<-release
 			return comReply{}
 		})
+		doneCh <- r
 	}()
 	<-started
 	cancelMut()
@@ -176,11 +189,65 @@ func TestCOMSchedulerWorkerCancellation(t *testing.T) {
 	}
 	close(release)
 
-	okRep := w.submit(context.Background(), false, func(context.Context, *atomic.Int32) comReply {
+	okRep, _ := w.submit(context.Background(), false, func(context.Context, *atomic.Int32) comReply {
 		return comReply{xml: "ok", exists: true}
 	})
 	if okRep.err != nil || !okRep.exists || okRep.xml != "ok" {
 		t.Fatalf("worker unhealthy after canceled mutation: %+v", okRep)
+	}
+
+	xmlDir := t.TempDir()
+	preCancelXML := filepath.Join(xmlDir, "precancel.xml")
+	if err := os.WriteFile(preCancelXML, []byte("<Task/>"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	preCancelSched := &comTaskScheduler{runner: failOnExecRunner{t: t}, worker: w}
+	if err := preCancelSched.CreateXML(preCanceled, "unused-task", preCancelXML); !errors.Is(err, context.Canceled) {
+		t.Fatalf("CreateXML(pre-canceled) err = %v, want context.Canceled", err)
+	}
+	if _, err := os.Stat(preCancelXML); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("CreateXML(pre-canceled) leaked %s (stat err=%v)", preCancelXML, err)
+	}
+
+	inFlightXML := filepath.Join(xmlDir, "inflight.xml")
+	if err := os.WriteFile(inFlightXML, []byte("<Task/>"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	createStarted := make(chan struct{})
+	releaseCreate := make(chan struct{})
+	createDone := make(chan struct{})
+	inFlightRunner := blockingFuncRunner(func(_ context.Context, _ string, _ ...string) CommandResult {
+		defer close(createDone)
+		close(createStarted)
+		<-releaseCreate
+		if _, err := os.Stat(inFlightXML); err != nil {
+			t.Errorf("staged XML removed while CreateXML runner still held it: %v", err)
+		}
+		return CommandResult{ExitCode: 1, Err: errors.New("killed")}
+	})
+	inFlightSched := &comTaskScheduler{runner: inFlightRunner, worker: w}
+	createCtx, cancelCreate := context.WithCancel(context.Background())
+	createErrCh := make(chan error, 1)
+	go func() {
+		createErrCh <- inFlightSched.CreateXML(createCtx, "unused-task", inFlightXML)
+	}()
+	<-createStarted
+	cancelCreate()
+	if err := <-createErrCh; !errors.Is(err, context.Canceled) || !strings.Contains(err.Error(), "indeterminate") {
+		t.Fatalf("CreateXML(in-flight cancel) err = %v, want indeterminate wrapping context.Canceled", err)
+	}
+	close(releaseCreate)
+	<-createDone
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		_, err := os.Stat(inFlightXML)
+		if errors.Is(err, os.ErrNotExist) {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("CreateXML(in-flight cancel) leaked %s after runner exit (stat err=%v)", inFlightXML, err)
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
 }
 
@@ -262,6 +329,12 @@ func TestCOMSchedulerFingerprintAndMissing(t *testing.T) {
 	if _, exists, err := sched.QueryXML(ctx, taskName); err != nil || exists {
 		t.Fatalf("QueryXML(after delete) = (exists=%v, err=%v), want false/nil", exists, err)
 	}
+}
+
+type blockingFuncRunner func(ctx context.Context, name string, args ...string) CommandResult
+
+func (f blockingFuncRunner) Run(ctx context.Context, name string, args ...string) CommandResult {
+	return f(ctx, name, args...)
 }
 
 type failOnExecRunner struct {

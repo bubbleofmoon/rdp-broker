@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"os"
 	"os/exec"
 	"strings"
 	"sync"
@@ -204,6 +205,9 @@ func (s *runnerTaskScheduler) Run(ctx context.Context, name string) error {
 }
 
 func (s *runnerTaskScheduler) CreateXML(ctx context.Context, name, xmlPath string) error {
+	if xmlPath != "" {
+		defer func() { _ = os.Remove(xmlPath) }()
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	res := s.runner.Run(ctx, s.schtasksCmd, "/Create", "/TN", name, "/XML", xmlPath, "/F")

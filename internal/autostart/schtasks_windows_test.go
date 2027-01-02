@@ -5,6 +5,8 @@ package autostart
 import (
 	"context"
 	"crypto/rand"
+	"encoding/csv"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -34,15 +36,35 @@ func cleanupTestTask(tb testing.TB, schtasksExe, taskName string) {
 	tb.Cleanup(func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 		defer cancel()
-		out, err := exec.CommandContext(ctx, schtasksExe, "/Delete", "/TN", taskName, "/F").CombinedOutput()
-		if err == nil {
+		delOut, delErr := exec.CommandContext(ctx, schtasksExe, "/Delete", "/TN", taskName, "/F").CombinedOutput()
+		if delErr == nil {
 			return
 		}
-		decoded := decodeSchtasksOutput(out)
-		if isSchtasksNotFound(decoded) {
+		listOut, listErr := exec.CommandContext(ctx, schtasksExe, "/Query", "/FO", "CSV", "/NH").CombinedOutput()
+		if listErr != nil {
+			tb.Errorf("cleanup temporary task %s: delete failed (%v: %s) and task enumeration failed (%v: %s)",
+				taskName, delErr, strings.TrimSpace(decodeSchtasksOutput(delOut)), listErr, strings.TrimSpace(decodeSchtasksOutput(listOut)))
 			return
 		}
-		tb.Errorf("cleanup temporary task %s: %v (%s)", taskName, err, strings.TrimSpace(decoded))
+		wantName := `\` + taskName
+		r := csv.NewReader(strings.NewReader(decodeSchtasksOutput(listOut)))
+		r.FieldsPerRecord = -1
+		r.LazyQuotes = true
+		for {
+			rec, err := r.Read()
+			if err == io.EOF {
+				break
+			}
+			if err != nil {
+				tb.Errorf("cleanup temporary task %s: parse task enumeration CSV after delete error (%v): %v", taskName, delErr, err)
+				return
+			}
+			if len(rec) > 0 && strings.EqualFold(strings.TrimSpace(rec[0]), wantName) {
+				tb.Errorf("cleanup temporary task %s: task still registered after delete error (%v: %s)",
+					taskName, delErr, strings.TrimSpace(decodeSchtasksOutput(delOut)))
+				return
+			}
+		}
 	})
 }
 

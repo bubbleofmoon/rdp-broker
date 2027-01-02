@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
 	"runtime"
 	"sync"
@@ -559,24 +560,24 @@ func (w *comWorker) close() {
 	})
 }
 
-func (w *comWorker) submit(ctx context.Context, isMutation bool, fn func(ctx context.Context, state *atomic.Int32) comReply) comReply {
+func (w *comWorker) submit(ctx context.Context, isMutation bool, fn func(ctx context.Context, state *atomic.Int32) comReply) (comReply, bool) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	if err := ctx.Err(); err != nil {
-		return comReply{err: err}
+		return comReply{err: err}, false
 	}
 	w.ensureStarted()
 
 	select {
 	case <-w.ready:
 	case <-w.stop:
-		return comReply{err: errSchedulerUnavailable}
+		return comReply{err: errSchedulerUnavailable}, false
 	case <-ctx.Done():
-		return comReply{err: ctx.Err()}
+		return comReply{err: ctx.Err()}, false
 	}
 	if w.initErr != nil {
-		return comReply{err: w.initErr}
+		return comReply{err: w.initErr}, false
 	}
 
 	var state *atomic.Int32
@@ -593,21 +594,21 @@ func (w *comWorker) submit(ctx context.Context, isMutation bool, fn func(ctx con
 	select {
 	case w.reqs <- req:
 	case <-w.stop:
-		return comReply{err: errSchedulerUnavailable}
+		return comReply{err: errSchedulerUnavailable}, false
 	case <-ctx.Done():
-		return comReply{err: ctx.Err()}
+		return comReply{err: ctx.Err()}, false
 	}
 
 	select {
 	case res := <-req.reply:
-		return res
+		return res, state != nil && state.Load() == reqStarted
 	case <-w.done:
-		return comReply{err: errSchedulerUnavailable}
+		return comReply{err: errSchedulerUnavailable}, state != nil && state.Load() == reqStarted
 	case <-ctx.Done():
 		if state != nil && !state.CompareAndSwap(reqPending, reqCanceled) {
-			return comReply{err: fmt.Errorf("Windows Task Scheduler mutation outcome is indeterminate after context cancellation: %w", ctx.Err())}
+			return comReply{err: fmt.Errorf("Windows Task Scheduler mutation outcome is indeterminate after context cancellation: %w", ctx.Err())}, true
 		}
-		return comReply{err: ctx.Err()}
+		return comReply{err: ctx.Err()}, false
 	}
 }
 
@@ -629,7 +630,7 @@ func newCOMTaskScheduler(runner CommandRunner) *comTaskScheduler {
 }
 
 func (s *comTaskScheduler) QueryXML(ctx context.Context, name string) (string, bool, error) {
-	rep := s.worker.submit(ctx, false, func(ctx context.Context, _ *atomic.Int32) comReply {
+	rep, _ := s.worker.submit(ctx, false, func(ctx context.Context, _ *atomic.Int32) comReply {
 		if err := ctx.Err(); err != nil {
 			return comReply{err: err}
 		}
@@ -659,7 +660,7 @@ func (s *comTaskScheduler) QueryXML(ctx context.Context, name string) (string, b
 }
 
 func (s *comTaskScheduler) QueryState(ctx context.Context, name string) (taskStatus, error) {
-	rep := s.worker.submit(ctx, false, func(ctx context.Context, _ *atomic.Int32) comReply {
+	rep, _ := s.worker.submit(ctx, false, func(ctx context.Context, _ *atomic.Int32) comReply {
 		if err := ctx.Err(); err != nil {
 			return comReply{err: err}
 		}
@@ -692,7 +693,7 @@ func (s *comTaskScheduler) RunChecked(ctx context.Context, name, expectedFingerp
 	if expectedFingerprint == "" {
 		return errTaskFingerprintChanged
 	}
-	rep := s.worker.submit(ctx, true, func(ctx context.Context, state *atomic.Int32) comReply {
+	rep, _ := s.worker.submit(ctx, true, func(ctx context.Context, state *atomic.Int32) comReply {
 		if err := ctx.Err(); err != nil {
 			return comReply{err: err}
 		}
@@ -732,7 +733,7 @@ func (s *comTaskScheduler) DeleteChecked(ctx context.Context, name, expectedFing
 	if expectedFingerprint == "" {
 		return errTaskFingerprintChanged
 	}
-	rep := s.worker.submit(ctx, true, func(ctx context.Context, state *atomic.Int32) comReply {
+	rep, _ := s.worker.submit(ctx, true, func(ctx context.Context, state *atomic.Int32) comReply {
 		if err := ctx.Err(); err != nil {
 			return comReply{err: err}
 		}
@@ -768,7 +769,7 @@ func (s *comTaskScheduler) DeleteChecked(ctx context.Context, name, expectedFing
 }
 
 func (s *comTaskScheduler) Run(ctx context.Context, name string) error {
-	rep := s.worker.submit(ctx, true, func(ctx context.Context, state *atomic.Int32) comReply {
+	rep, _ := s.worker.submit(ctx, true, func(ctx context.Context, state *atomic.Int32) comReply {
 		if err := ctx.Err(); err != nil {
 			return comReply{err: err}
 		}
@@ -797,7 +798,7 @@ func (s *comTaskScheduler) Run(ctx context.Context, name string) error {
 }
 
 func (s *comTaskScheduler) CreateXML(ctx context.Context, name, xmlPath string) error {
-	rep := s.worker.submit(ctx, true, func(ctx context.Context, state *atomic.Int32) comReply {
+	rep, started := s.worker.submit(ctx, true, func(ctx context.Context, state *atomic.Int32) comReply {
 		if err := ctx.Err(); err != nil {
 			return comReply{err: err}
 		}
@@ -809,6 +810,9 @@ func (s *comTaskScheduler) CreateXML(ctx context.Context, name, xmlPath string) 
 		if err := beginMutation(ctx, state); err != nil {
 			return comReply{err: err}
 		}
+		if xmlPath != "" {
+			defer func() { _ = os.Remove(xmlPath) }()
+		}
 		res := s.runner.Run(ctx, cmd, "/Create", "/TN", name, "/XML", xmlPath, "/F")
 		if res.Err != nil || res.ExitCode != 0 {
 			if ctx.Err() != nil {
@@ -818,5 +822,8 @@ func (s *comTaskScheduler) CreateXML(ctx context.Context, name, xmlPath string) 
 		}
 		return comReply{}
 	})
+	if !started && xmlPath != "" {
+		_ = os.Remove(xmlPath)
+	}
 	return rep.err
 }
