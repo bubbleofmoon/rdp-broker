@@ -363,10 +363,15 @@ func TestR2HardeningRegressions(t *testing.T) {
 			raw  []byte
 		}{
 			{"end_of_contents", []byte{0x00, 0x00}},
+			{"reserved_tag_15", []byte{0x0f, 0x00}},
 			{"constructed_octet_string", []byte{0x24, 0x02, 0x04, 0x00}},
 			{"constructed_integer", []byte{0x22, 0x03, 0x02, 0x01, 0x01}},
+			{"constructed_time_14", []byte{0x2e, 0x00}},
+			{"primitive_external_8", []byte{0x08, 0x00}},
+			{"primitive_embedded_pdv_11", []byte{0x0b, 0x00}},
 			{"primitive_sequence", []byte{0x10, 0x00}},
 			{"primitive_set", []byte{0x11, 0x00}},
+			{"primitive_char_string_29", []byte{0x1d, 0x00}},
 			{"huge_length_overflow_guard", []byte{0x04, 0x84, 0x7f, 0xff, 0xff, 0xff, 0x00}},
 		} {
 			if err := validateStrictDER(tc.raw, 0); err == nil {

@@ -389,6 +389,8 @@ type synthSpec struct {
 	emptyUnknownSignedAttr  bool
 	unsignedTrailingElemTSR bool
 	unsignedConstructedOct  bool
+	unsignedEmptyPresent    bool
+	unknownWrongTagAttr     bool
 	alsoValidTSATime        *time.Time
 }
 
@@ -589,6 +591,8 @@ type customTSROpts struct {
 	pqcPolicy            bool
 	unsignedTrailingElem bool
 	unsignedConstructed  bool
+	unsignedEmptyPresent bool
+	unknownWrongTagAttr  bool
 }
 
 func (p *syntheticPKI) buildCustomTSR(t *testing.T, sigBytes []byte, genTime time.Time, leafCert *x509.Certificate, leafKey *ecdsa.PrivateKey, copts customTSROpts) []byte {
@@ -618,7 +622,7 @@ func (p *syntheticPKI) buildCustomTSR(t *testing.T, sigBytes []byte, genTime tim
 		SignedAttrs        asn1.RawValue `asn1:"optional,tag:0"`
 		SignatureAlgorithm pkix.AlgorithmIdentifier
 		Signature          []byte
-		UnsignedAttrs      []asn1.RawValue `asn1:"optional,tag:1"`
+		UnsignedAttrs      asn1.RawValue `asn1:"optional,tag:1"`
 	}
 	type signedData struct {
 		Version          int
@@ -708,7 +712,37 @@ func (p *syntheticPKI) buildCustomTSR(t *testing.T, sigBytes []byte, genTime tim
 	if _, err := asn1.Unmarshal(seqAttrs.Bytes, &setAttrs); err != nil {
 		t.Fatal(err)
 	}
-	attrDigest := sha256.Sum256(seqAttrs.Bytes)
+	signedSetBytes := seqAttrs.Bytes
+	signedTag0Bytes := setAttrs.Bytes
+	if copts.unknownWrongTagAttr {
+		// Insert an unknown signed attribute whose value is an INTEGER instead of a SET,
+		// sorted in canonical DER SET order so the missing-SET rule itself triggers.
+		badOID, _ := asn1.Marshal(asn1.ObjectIdentifier{1, 2, 840, 113549, 1, 9, 94})
+		badVal, _ := asn1.Marshal(7)
+		badAttrSeq, _ := asn1.Marshal(asn1.RawValue{Class: asn1.ClassUniversal, Tag: asn1.TagSequence, IsCompound: true, Bytes: append(badOID, badVal...)})
+		rawAttrs := make([]asn1.RawValue, 0, len(attrs)+1)
+		for _, a := range attrs {
+			b, _ := asn1.Marshal(a)
+			rawAttrs = append(rawAttrs, asn1.RawValue{FullBytes: b})
+		}
+		rawAttrs = append(rawAttrs, asn1.RawValue{FullBytes: badAttrSeq})
+		sortedEnc, err := asn1.Marshal(struct {
+			A []asn1.RawValue `asn1:"set"`
+		}{A: rawAttrs})
+		if err != nil {
+			t.Fatal(err)
+		}
+		var sSeq, sSet asn1.RawValue
+		if _, err := asn1.Unmarshal(sortedEnc, &sSeq); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := asn1.Unmarshal(sSeq.Bytes, &sSet); err != nil {
+			t.Fatal(err)
+		}
+		signedSetBytes = sSeq.Bytes
+		signedTag0Bytes = sSet.Bytes
+	}
+	attrDigest := sha256.Sum256(signedSetBytes)
 	sig, err := ecdsa.SignASN1(rand.Reader, leafKey, attrDigest[:])
 	if err != nil {
 		t.Fatal(err)
@@ -739,21 +773,23 @@ func (p *syntheticPKI) buildCustomTSR(t *testing.T, sigBytes []byte, genTime tim
 	if err != nil {
 		t.Fatal(err)
 	}
-	var unsignedAttrs []asn1.RawValue
-	if copts.unsignedTrailingElem {
+	var unsignedAttrs asn1.RawValue
+	switch {
+	case copts.unsignedTrailingElem:
 		uOID, _ := asn1.Marshal(asn1.ObjectIdentifier{1, 2, 840, 113549, 1, 9, 96})
 		uVal, _ := asn1.Marshal("ok")
 		uSet, _ := asn1.Marshal(asn1.RawValue{Class: asn1.ClassUniversal, Tag: asn1.TagSet, IsCompound: true, Bytes: uVal})
 		uExtra, _ := asn1.Marshal(1)
 		uSeq, _ := asn1.Marshal(asn1.RawValue{Class: asn1.ClassUniversal, Tag: asn1.TagSequence, IsCompound: true, Bytes: append(append(uOID, uSet...), uExtra...)})
-		unsignedAttrs = []asn1.RawValue{{FullBytes: uSeq}}
-	} else if copts.unsignedConstructed {
+		unsignedAttrs = asn1.RawValue{Class: asn1.ClassContextSpecific, Tag: 1, IsCompound: true, Bytes: uSeq}
+	case copts.unsignedConstructed:
 		uOID, _ := asn1.Marshal(asn1.ObjectIdentifier{1, 2, 840, 113549, 1, 9, 95})
-		// Constructed OCTET STRING (tag 0x24) wrapping a primitive OCTET STRING.
 		constructedOct := []byte{0x24, 0x03, 0x04, 0x01, 0x41}
 		uSet, _ := asn1.Marshal(asn1.RawValue{Class: asn1.ClassUniversal, Tag: asn1.TagSet, IsCompound: true, Bytes: constructedOct})
 		uSeq, _ := asn1.Marshal(asn1.RawValue{Class: asn1.ClassUniversal, Tag: asn1.TagSequence, IsCompound: true, Bytes: append(uOID, uSet...)})
-		unsignedAttrs = []asn1.RawValue{{FullBytes: uSeq}}
+		unsignedAttrs = asn1.RawValue{Class: asn1.ClassContextSpecific, Tag: 1, IsCompound: true, Bytes: uSeq}
+	case copts.unsignedEmptyPresent:
+		unsignedAttrs = asn1.RawValue{Class: asn1.ClassContextSpecific, Tag: 1, IsCompound: true, Bytes: nil}
 	}
 
 	sd := signedData{
@@ -768,7 +804,7 @@ func (p *syntheticPKI) buildCustomTSR(t *testing.T, sigBytes []byte, genTime tim
 			Version:            siVer,
 			SID:                sid,
 			DigestAlgorithm:    pkix.AlgorithmIdentifier{Algorithm: oidSHA256},
-			SignedAttrs:        asn1.RawValue{Class: asn1.ClassContextSpecific, Tag: 0, IsCompound: true, Bytes: setAttrs.Bytes},
+			SignedAttrs:        asn1.RawValue{Class: asn1.ClassContextSpecific, Tag: 0, IsCompound: true, Bytes: signedTag0Bytes},
 			SignatureAlgorithm: pkix.AlgorithmIdentifier{Algorithm: oidECDSASHA256},
 			Signature:          sig,
 			UnsignedAttrs:      unsignedAttrs,
@@ -1065,6 +1101,10 @@ func (p *syntheticPKI) buildBundle(t *testing.T, spec synthSpec) []byte {
 			tsr = p.buildCustomTSR(t, targetSig, tsTime, cert, key, customTSROpts{unsignedTrailingElem: true})
 		case spec.unsignedConstructedOct:
 			tsr = p.buildCustomTSR(t, targetSig, tsTime, cert, key, customTSROpts{unsignedConstructed: true})
+		case spec.unsignedEmptyPresent:
+			tsr = p.buildCustomTSR(t, targetSig, tsTime, cert, key, customTSROpts{unsignedEmptyPresent: true})
+		case spec.unknownWrongTagAttr:
+			tsr = p.buildCustomTSR(t, targetSig, tsTime, cert, key, customTSROpts{unknownWrongTagAttr: true})
 		default:
 			tsr = p.buildTSR(t, targetSig, tsTime, cert, key)
 		}
@@ -1693,21 +1733,32 @@ func TestDifferentialSyntheticAndNegativeFixtures(t *testing.T) {
 
 	t.Run("strict_R3_04_authenticated_tsa_strict_failures_not_masked_by_valid_SET", func(t *testing.T) {
 		for _, tc := range []struct {
-			name   string
-			mutate func(*synthSpec)
+			name       string
+			wantSubstr string
+			mutate     func(*synthSpec)
 		}{
-			{"duplicate_messageDigest", func(s *synthSpec) { s.dupMsgDigestTSR = true }},
-			{"mismatch_then_match_messageDigest", func(s *synthSpec) { s.mismatchThenMatchMDTSR = true }},
-			{"empty_unknown_signed_attr_set", func(s *synthSpec) { s.emptyUnknownSignedAttr = true }},
-			{"out_of_validity_signingTime", func(s *synthSpec) { s.outOfWindowSignTime = true }},
-			{"post_chain_pqc_policy_mismatch", func(s *synthSpec) { s.pqcPolicyTSR = true }},
-			{"unsigned_attr_trailing_sequence_elem", func(s *synthSpec) {
+			{"duplicate_messageDigest", "", func(s *synthSpec) { s.dupMsgDigestTSR = true }},
+			{"mismatch_then_match_messageDigest", "duplicate CMS signed attribute", func(s *synthSpec) { s.mismatchThenMatchMDTSR = true }},
+			{"empty_unknown_signed_attr_set", "empty SET", func(s *synthSpec) { s.emptyUnknownSignedAttr = true }},
+			{"out_of_validity_signingTime", "signingTime outside", func(s *synthSpec) { s.outOfWindowSignTime = true }},
+			{"post_chain_pqc_policy_mismatch", "PQC policy OID", func(s *synthSpec) { s.pqcPolicyTSR = true }},
+			{"unsigned_attr_trailing_sequence_elem", "trailing elements", func(s *synthSpec) {
 				s.unsignedTrailingElemTSR = true
 				ts := pki.baseTime.Add(3 * time.Minute)
 				s.alsoValidTSATime = &ts
 			}},
-			{"unsigned_attr_constructed_octet_string", func(s *synthSpec) {
+			{"unsigned_attr_constructed_octet_string", "primitive-only universal ASN.1 tag 4", func(s *synthSpec) {
 				s.unsignedConstructedOct = true
+				ts := pki.baseTime.Add(3 * time.Minute)
+				s.alsoValidTSATime = &ts
+			}},
+			{"unsigned_attr_present_empty", "present CMS unsignedAttrs must not be empty", func(s *synthSpec) {
+				s.unsignedEmptyPresent = true
+				ts := pki.baseTime.Add(3 * time.Minute)
+				s.alsoValidTSATime = &ts
+			}},
+			{"unknown_signed_attr_wrong_tag", "CMS signed attribute missing SET value", func(s *synthSpec) {
+				s.unknownWrongTagAttr = true
 				ts := pki.baseTime.Add(3 * time.Minute)
 				s.alsoValidTSATime = &ts
 			}},
@@ -1721,6 +1772,9 @@ func TestDifferentialSyntheticAndNegativeFixtures(t *testing.T) {
 				sgErr, offErr := verifyBothBackends(t, pki.trustJSON, spec.repo, spec.tag, manifest, b)
 				if offErr == nil {
 					t.Fatalf("offline must reject authenticated TSA %s fatally even alongside a valid SET", tc.name)
+				}
+				if tc.wantSubstr != "" && !strings.Contains(offErr.Error(), tc.wantSubstr) {
+					t.Fatalf("offline error for %s = %q, want substring %q", tc.name, offErr.Error(), tc.wantSubstr)
 				}
 				t.Logf("TSA %s + valid SET: sigstore=%v offline=%v", tc.name, sgErr, offErr)
 			})

@@ -179,7 +179,7 @@ type cmsSignerInfo struct {
 	SignedAttrs        asn1.RawValue `asn1:"optional,tag:0"`
 	SignatureAlgorithm pkix.AlgorithmIdentifier
 	Signature          []byte
-	UnsignedAttrs      []asn1.RawValue `asn1:"optional,tag:1"`
+	UnsignedAttrs      asn1.RawValue `asn1:"optional,tag:1"`
 }
 
 type cmsIssuerAndSerial struct {
@@ -315,7 +315,7 @@ func verifyTimestampResponse(tsrBytes, artifactBytes []byte, tsa *TimestampAutho
 		}
 	}
 
-	if len(signer.UnsignedAttrs) > 0 {
+	if len(signer.UnsignedAttrs.FullBytes) > 0 {
 		recordStrict(validateUnsignedAttrs(signer.UnsignedAttrs))
 	}
 
@@ -540,7 +540,12 @@ func parseSignedAttrs(raw asn1.RawValue) (attrs []cmsAttribute, exactSetDER, can
 		}
 		var valElem cryptobyte.String
 		if !seqBody.ReadASN1Element(&valElem, cryptobyte_asn1.SET) {
-			return nil, nil, nil, nil, errors.New("CMS signed attribute missing SET value")
+			if strictErr == nil {
+				strictErr = errors.New("CMS signed attribute missing SET value")
+			}
+			oidKey := oid.String()
+			seenOIDs[oidKey] = true
+			continue
 		}
 		if !seqBody.Empty() && strictErr == nil {
 			strictErr = errors.New("trailing elements in CMS signed attribute SEQUENCE")
@@ -602,11 +607,17 @@ func parseSignedAttrs(raw asn1.RawValue) (attrs []cmsAttribute, exactSetDER, can
 	return attrs, exactSetDER, canonicalDER, strictErr, nil
 }
 
-func validateUnsignedAttrs(raws []asn1.RawValue) error {
-	for _, rv := range raws {
-		s := cryptobyte.String(rv.FullBytes)
+func validateUnsignedAttrs(raw asn1.RawValue) error {
+	if raw.Class != asn1.ClassContextSpecific || raw.Tag != 1 || !raw.IsCompound {
+		return errors.New("invalid CMS unsignedAttrs wrapper")
+	}
+	if len(raw.Bytes) == 0 {
+		return errors.New("present CMS unsignedAttrs must not be empty")
+	}
+	s := cryptobyte.String(raw.Bytes)
+	for !s.Empty() {
 		var seqBody cryptobyte.String
-		if !s.ReadASN1(&seqBody, cryptobyte_asn1.SEQUENCE) || !s.Empty() {
+		if !s.ReadASN1(&seqBody, cryptobyte_asn1.SEQUENCE) {
 			return errors.New("CMS unsigned attribute is not SEQUENCE")
 		}
 		var oid asn1.ObjectIdentifier
@@ -674,7 +685,16 @@ const maxDERValidationDepth = 16
 
 func isUniversalPrimitiveOnlyTag(tag uint32) bool {
 	switch tag {
-	case 1, 2, 3, 4, 5, 6, 7, 9, 10, 12, 13, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 30:
+	case 1, 2, 3, 4, 5, 6, 7, 9, 10, 12, 13, 14, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 30, 31, 32, 33, 34:
+		return true
+	default:
+		return false
+	}
+}
+
+func isUniversalConstructedOnlyTag(tag uint32) bool {
+	switch tag {
+	case 8, 11, 16, 17, 29:
 		return true
 	default:
 		return false
@@ -727,13 +747,13 @@ func validateStrictDER(data []byte, depth int) error {
 		}
 
 		if tagClass == 0 {
-			if tagNum == 0 {
-				return errors.New("end-of-contents tag forbidden in DER")
+			if tagNum == 0 || tagNum == 15 {
+				return fmt.Errorf("forbidden universal ASN.1 tag %d in DER", tagNum)
 			}
 			if isUniversalPrimitiveOnlyTag(tagNum) && constructed {
 				return fmt.Errorf("primitive-only universal ASN.1 tag %d must not be constructed", tagNum)
 			}
-			if (tagNum == 16 || tagNum == 17) && !constructed {
+			if isUniversalConstructedOnlyTag(tagNum) && !constructed {
 				return fmt.Errorf("constructed-only universal ASN.1 tag %d must be constructed", tagNum)
 			}
 		}
