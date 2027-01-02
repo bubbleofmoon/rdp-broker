@@ -5,11 +5,33 @@ import (
 	"errors"
 	"io"
 	"net/netip"
+	"sync"
 )
 
 // MaxDatagram is the largest ordinary IPv4 UDP payload. A local SOCKS
 // datagram must also fit its address header within the packet limit.
 const MaxDatagram = 65507
+
+const (
+	smallDatagramPayloadMax = 2048
+	smallDatagramBufSize    = 2 + smallDatagramPayloadMax
+	largeDatagramBufSize    = 2 + MaxDatagram
+)
+
+var (
+	smallDatagramPool = sync.Pool{
+		New: func() any {
+			b := make([]byte, smallDatagramBufSize)
+			return &b
+		},
+	}
+	largeDatagramPool = sync.Pool{
+		New: func() any {
+			b := make([]byte, largeDatagramBufSize)
+			return &b
+		},
+	}
+)
 
 var ErrDatagram = errors.New("invalid or oversized datagram")
 
@@ -63,11 +85,23 @@ func WriteDatagram(w io.Writer, payload []byte) error {
 	if len(payload) > MaxDatagram {
 		return ErrDatagram
 	}
-	data := make([]byte, 2+len(payload))
-	binary.BigEndian.PutUint16(data, uint16(len(payload)))
+	pool := &largeDatagramPool
+	if len(payload) <= smallDatagramPayloadMax {
+		pool = &smallDatagramPool
+	}
+	bufPtr := pool.Get().(*[]byte)
+	total := 2 + len(payload)
+	data := (*bufPtr)[:total]
+	binary.BigEndian.PutUint16(data[:2], uint16(len(payload)))
 	copy(data[2:], payload)
 	n, err := w.Write(data)
-	if err == nil && n != len(data) {
+	if err == nil && n == total {
+		pool.Put(bufPtr)
+		return nil
+	}
+	// smux may retain the written slice after an error, timeout, or short write;
+	// discard the buffer instead of recycling it.
+	if err == nil {
 		return io.ErrShortWrite
 	}
 	return err

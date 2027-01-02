@@ -10,6 +10,7 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+	"unsafe"
 )
 
 func tcpRelayPair(t *testing.T) (net.Conn, net.Conn) {
@@ -450,5 +451,151 @@ func TestRelayHalfCloseWaitsForReverseProgress(t *testing.T) {
 				t.Fatal("stalled response did not close")
 			}
 		})
+	}
+}
+
+type faultWriteConn struct {
+	net.Conn
+	mu       sync.Mutex
+	short    bool
+	writeErr error
+	retained []byte
+	closed   atomic.Bool
+}
+
+func (c *faultWriteConn) Write(p []byte) (int, error) {
+	c.mu.Lock()
+	if c.retained == nil {
+		c.retained = p
+	}
+	short := c.short
+	werr := c.writeErr
+	c.mu.Unlock()
+	if short {
+		return len(p) / 2, nil
+	}
+	if werr != nil {
+		return 0, werr
+	}
+	return c.Conn.Write(p)
+}
+
+func (c *faultWriteConn) Close() error {
+	c.closed.Store(true)
+	return c.Conn.Close()
+}
+
+func TestRelayShortWriteClosesBothSidesAndDiscardsBuffer(t *testing.T) {
+	aPeer, a := net.Pipe()
+	bRaw, bPeer := net.Pipe()
+	defer aPeer.Close()
+	defer bPeer.Close()
+
+	b := &faultWriteConn{Conn: bRaw, short: true}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		RelayOptions{}.Relay(a, b)
+	}()
+
+	payload := bytes.Repeat([]byte{0x5A}, 1024)
+	if _, err := aPeer.Write(payload); err != nil {
+		t.Fatalf("aPeer.Write: %v", err)
+	}
+
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("Relay did not terminate after short write")
+	}
+	if !b.closed.Load() {
+		t.Fatal("short-writing dst was not closed")
+	}
+	_ = aPeer.SetReadDeadline(time.Now().Add(time.Second))
+	var one [1]byte
+	if _, err := aPeer.Read(one[:]); err == nil {
+		t.Fatal("expected read error on aPeer after short-write teardown")
+	}
+
+	b.mu.Lock()
+	retained := b.retained
+	b.mu.Unlock()
+	if len(retained) != len(payload) {
+		t.Fatalf("retained len = %d, want %d", len(retained), len(payload))
+	}
+	retainedPtr := unsafe.SliceData(retained)
+	for i := 0; i < 64; i++ {
+		ptr := relayBufPool.Get().(*[]byte)
+		if unsafe.SliceData(*ptr) == retainedPtr {
+			t.Fatal("short-write buffer was recycled into relayBufPool")
+		}
+		relayBufPool.Put(ptr)
+	}
+}
+
+func TestRelayWriteErrorDiscardsBufferFromPool(t *testing.T) {
+	aPeer, a := net.Pipe()
+	bRaw, bPeer := net.Pipe()
+	defer aPeer.Close()
+	defer bPeer.Close()
+
+	b := &faultWriteConn{Conn: bRaw, writeErr: errors.New("simulated write timeout")}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		RelayOptions{}.Relay(a, b)
+	}()
+
+	payload := bytes.Repeat([]byte{0xC3}, 512)
+	if _, err := aPeer.Write(payload); err != nil {
+		t.Fatalf("aPeer.Write: %v", err)
+	}
+
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("Relay did not terminate after write error")
+	}
+
+	b.mu.Lock()
+	retained := b.retained
+	b.mu.Unlock()
+	if len(retained) != len(payload) {
+		t.Fatalf("retained len = %d, want %d", len(retained), len(payload))
+	}
+	retainedPtr := unsafe.SliceData(retained)
+	snapshot := bytes.Clone(retained)
+
+	for i := 0; i < 64; i++ {
+		ptr := relayBufPool.Get().(*[]byte)
+		if unsafe.SliceData(*ptr) == retainedPtr {
+			t.Fatal("failed-write buffer was recycled into relayBufPool")
+		}
+		relayBufPool.Put(ptr)
+	}
+
+	c1, r1 := net.Pipe()
+	r2, c2 := net.Pipe()
+	rdone := make(chan struct{})
+	go func() {
+		defer close(rdone)
+		RelayOptions{}.Relay(r1, r2)
+	}()
+	other := bytes.Repeat([]byte{0x11}, 512)
+	errCh := make(chan error, 1)
+	go func() {
+		buf := make([]byte, len(other))
+		_, err := io.ReadFull(c2, buf)
+		_ = c2.Close()
+		errCh <- err
+	}()
+	_, _ = c1.Write(other)
+	_ = c1.Close()
+	if err := <-errCh; err != nil {
+		t.Fatalf("healthy follow-up relay failed: %v", err)
+	}
+	<-rdone
+	if !bytes.Equal(retained, snapshot) {
+		t.Fatal("retained failed-write buffer was overwritten by subsequent relay")
 	}
 }

@@ -177,10 +177,30 @@ func (t *Tunnel) reserveLocked(idx int) *poolSlot {
 	return slot
 }
 
+func (t *Tunnel) scaleUpDeadline(now time.Time, ctx context.Context, class AcquireClass, avoid *poolSlot) time.Time {
+	if t.opts.SchedulingMode == SchedulingLatencyAware && avoid == nil && (class == AcquireInteractive || class == AcquireDatagram) {
+		wait := interactiveScaleUpWait
+		if d, ok := ctx.Deadline(); ok {
+			rem := d.Sub(now)
+			if rem <= 0 {
+				wait = 0
+			} else if capWait := rem / 4; capWait < wait {
+				wait = capWait
+			}
+		}
+		return now.Add(wait)
+	}
+	until := now.Add(defaultScaleUpWait)
+	if d, ok := ctx.Deadline(); ok && d.Before(until) {
+		until = now.Add(d.Sub(now) / 2)
+	}
+	return until
+}
+
 // Share the first dial until we know the server is reachable. When a burst
 // arrives, waiters re-evaluate load after each dial, within a single short
 // scale-up budget. Slow speculative connections may finish in the background.
-func (t *Tunnel) acquireSession(ctx, caller context.Context, allowScale bool, avoid *poolSlot, kind byte) (*poolSlot, error) {
+func (t *Tunnel) acquireSession(ctx, caller context.Context, allowScale bool, avoid *poolSlot, kind byte, class AcquireClass) (*poolSlot, error) {
 	var until time.Time
 	var failed error
 	for {
@@ -226,10 +246,7 @@ func (t *Tunnel) acquireSession(ctx, caller context.Context, allowScale bool, av
 			}
 		} else {
 			if until.IsZero() {
-				until = now.Add(defaultScaleUpWait)
-				if d, ok := ctx.Deadline(); ok && d.Before(until) {
-					until = now.Add(d.Sub(now) / 2)
-				}
+				until = t.scaleUpDeadline(now, ctx, class, avoid)
 			}
 			busy := t.slots[choice.best].assigned > 0 || t.slots[choice.best] == avoid
 			canWait := allowScale && busy && now.Before(until) && !now.Before(t.scaleRetryAt)

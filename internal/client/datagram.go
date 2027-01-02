@@ -14,12 +14,13 @@ import (
 )
 
 const (
-	maxUDPAssociations = 64
-	maxUDPFlows        = 128
-	maxUDPDestinations = 32
-	udpQueueDepth      = 16
-	maxQueueBytes      = 64 << 10
-	udpWriteTimeout    = 10 * time.Second
+	maxUDPAssociations  = 64
+	maxUDPFlows         = 128
+	maxUDPDestinations  = 32
+	udpQueueDepth       = 16
+	maxQueueBytes       = 64 << 10
+	udpWriteTimeout     = 10 * time.Second
+	maxDatagramQueueAge = 2 * time.Second
 )
 
 // One local relay per control socket. Only the authenticated server can
@@ -133,8 +134,13 @@ func (a *udpAssociation) serve() {
 	}
 }
 
+type queuedDatagram struct {
+	payload    []byte
+	enqueuedAt time.Time
+}
+
 type datagramQueue struct {
-	packets chan []byte
+	packets chan queuedDatagram
 	bytes   atomic.Int64
 }
 
@@ -154,7 +160,7 @@ func (a *udpAssociation) enqueue(addr, payload []byte) {
 		default:
 			return
 		}
-		q = &datagramQueue{packets: make(chan []byte, udpQueueDepth)}
+		q = &datagramQueue{packets: make(chan queuedDatagram, udpQueueDepth)}
 		a.queues[key] = q
 		a.workers.Add(1)
 		go func() {
@@ -173,7 +179,10 @@ func (a *udpAssociation) enqueue(addr, payload []byte) {
 		return
 	}
 	q.bytes.Add(size)
-	q.packets <- append([]byte(nil), payload...)
+	q.packets <- queuedDatagram{
+		payload:    append([]byte(nil), payload...),
+		enqueuedAt: time.Now(),
+	}
 }
 
 func (a *udpAssociation) forward(raw []byte, q *datagramQueue) {
@@ -210,17 +219,20 @@ func (a *udpAssociation) forward(raw []byte, q *datagramQueue) {
 			select {
 			case <-ctx.Done():
 				return
-			case p := <-q.packets:
-				q.bytes.Add(-int64(len(p)))
+			case item := <-q.packets:
+				q.bytes.Add(-int64(len(item.payload)))
 				if ctx.Err() != nil {
 					return
 				}
+				if !item.enqueuedAt.IsZero() && time.Since(item.enqueuedAt) > maxDatagramQueueAge {
+					continue
+				}
 				_ = stream.SetWriteDeadline(time.Now().Add(udpWriteTimeout))
-				if err := proto.WriteDatagram(stream, p); err != nil {
+				if err := proto.WriteDatagram(stream, item.payload); err != nil {
 					return
 				}
-				st.bytesTX.Add(uint64(len(p)))
-				c.bytesTX.Add(uint64(len(p)))
+				st.bytesTX.Add(uint64(len(item.payload)))
+				c.bytesTX.Add(uint64(len(item.payload)))
 				_ = stream.SetReadDeadline(time.Now().Add(a.idle))
 			}
 		}

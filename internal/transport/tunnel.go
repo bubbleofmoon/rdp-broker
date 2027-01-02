@@ -16,6 +16,7 @@ import (
 const (
 	defaultControlDialTimeout = 10 * time.Second
 	defaultScaleUpWait        = 500 * time.Millisecond
+	interactiveScaleUpWait    = 20 * time.Millisecond
 
 	// DefaultPoolSize limits the number of concurrent TCP sessions per client.
 	// The pool starts with one session and expands on demand.
@@ -24,6 +25,22 @@ const (
 	MinPoolSize = 1
 	// MaxPoolSize is the maximum valid Tunnel pool size.
 	MaxPoolSize = 16
+)
+
+type AcquireClass uint8
+
+const (
+	AcquireDefault AcquireClass = iota
+	AcquireInteractive
+	AcquireBulk
+	AcquireDatagram
+)
+
+type SchedulingMode uint8
+
+const (
+	SchedulingLatencyAware SchedulingMode = iota
+	SchedulingReference
 )
 
 // ErrTunnelUnavailable wraps errors encountered while acquiring or dialing the
@@ -162,6 +179,7 @@ type TunnelOptions struct {
 	CertPins       []proto.CertPin
 	Insecure       bool
 	PoolSize       int
+	SchedulingMode SchedulingMode
 	DialTimeout    time.Duration
 	StageTimeout   time.Duration
 	Logger         *slog.Logger
@@ -292,13 +310,22 @@ func (t *Tunnel) OpenProxyStream(ctx context.Context, rawAddr []byte) (net.Conn,
 // OpenMeasuredStream keeps the establishment record even when no stream
 // is returned. Pool acquisition and every retry share a single deadline.
 func (t *Tunnel) OpenMeasuredStream(ctx context.Context, rawAddr []byte) (net.Conn, StreamSetup, error) {
-	return t.openMeasured(ctx, proto.StreamTypeProxy, rawAddr)
+	return t.OpenMeasuredStreamWithClass(ctx, AcquireDefault, rawAddr)
+}
+
+// OpenMeasuredStreamWithClass opens a stream with explicit pool scheduling class.
+func (t *Tunnel) OpenMeasuredStreamWithClass(ctx context.Context, class AcquireClass, rawAddr []byte) (net.Conn, StreamSetup, error) {
+	kind := byte(proto.StreamTypeProxy)
+	if class == AcquireDatagram {
+		kind = proto.StreamTypeDatagram
+	}
+	return t.openMeasured(ctx, kind, class, rawAddr)
 }
 
 // OpenDatagramStream creates a dedicated framed stream to one destination.
 // Never submit a datagram request on a TCP-only session, including during a rolling update.
 func (t *Tunnel) OpenDatagramStream(ctx context.Context, rawAddr []byte) (net.Conn, StreamSetup, error) {
-	return t.openMeasured(ctx, proto.StreamTypeDatagram, rawAddr)
+	return t.openMeasured(ctx, proto.StreamTypeDatagram, AcquireDatagram, rawAddr)
 }
 
 // CheckDatagrams coalesces initial dials with TCP callers and refuses old
@@ -307,7 +334,7 @@ func (t *Tunnel) CheckDatagrams(ctx context.Context) error {
 	op, cancel := context.WithTimeout(ctx, defaultProxyStreamSetupTimeout)
 	stop := context.AfterFunc(t.ctx, cancel)
 	defer func() { stop(); cancel() }()
-	slot, err := t.acquireSession(op, ctx, false, nil, proto.StreamTypeDatagram)
+	slot, err := t.acquireSession(op, ctx, false, nil, proto.StreamTypeDatagram, AcquireDatagram)
 	if err != nil {
 		return err
 	}
@@ -315,14 +342,14 @@ func (t *Tunnel) CheckDatagrams(ctx context.Context) error {
 	return nil
 }
 
-func (t *Tunnel) openMeasured(ctx context.Context, kind byte, rawAddr []byte) (net.Conn, StreamSetup, error) {
+func (t *Tunnel) openMeasured(ctx context.Context, kind byte, class AcquireClass, rawAddr []byte) (net.Conn, StreamSetup, error) {
 	var timing setupClock
-	conn, err := t.openStream(ctx, kind, rawAddr, &timing)
+	conn, err := t.openStream(ctx, kind, class, rawAddr, &timing)
 	timing.enter(timing.Stage)
 	return conn, timing.StreamSetup, err
 }
 
-func (t *Tunnel) openStream(ctx context.Context, kind byte, rawAddr []byte, timing *setupClock) (net.Conn, error) {
+func (t *Tunnel) openStream(ctx context.Context, kind byte, class AcquireClass, rawAddr []byte, timing *setupClock) (net.Conn, error) {
 	timing.enter(SetupPool)
 	if ctx == nil {
 		ctx = context.Background()
@@ -340,7 +367,7 @@ func (t *Tunnel) openStream(ctx context.Context, kind byte, rawAddr []byte, timi
 	var avoid *poolSlot
 	for attempt := 0; ; attempt++ {
 		timing.enter(SetupPool)
-		slot, err := t.acquireSession(opCtx, ctx, attempt == 0 || avoid != nil, avoid, kind)
+		slot, err := t.acquireSession(opCtx, ctx, attempt == 0 || avoid != nil, avoid, kind, class)
 		if err != nil {
 			return nil, fmt.Errorf("%w: %w", ErrTunnelUnavailable, err)
 		}
@@ -726,7 +753,7 @@ func (t *Tunnel) dialDefault(ctx context.Context, attempt *dialAttempt) (*Client
 		return nil, proto.ErrCatTransport, err
 	}
 	if res.Grant.Flags&proto.GrantClientInfo != 0 && !t.opts.Insecure && len(t.opts.CertPins) > 0 && t.opts.ClientInfo.Valid() {
-		sess.reportClient(ctx, t.opts.ClientInfo)
+		sess.reportClientAsync(t.opts.ClientInfo)
 	}
 	return sess, "", nil
 }
