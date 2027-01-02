@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"strconv"
 	"strings"
 	"unicode"
@@ -210,16 +211,46 @@ func (d *strictDecoder) readBase64() ([]byte, error) {
 	if s == "" {
 		return nil, nil
 	}
-	// protojson accepts standard base64 with or without '=' padding.
-	if b, err := base64.StdEncoding.DecodeString(s); err == nil {
-		return b, nil
+	if strings.ContainsAny(s, "\r\n") {
+		return nil, errors.New("newline in base64 value")
 	}
-	if !strings.ContainsRune(s, '=') {
-		if b, err := base64.RawStdEncoding.DecodeString(s); err == nil {
-			return b, nil
-		}
+	enc := base64.StdEncoding
+	if strings.ContainsAny(s, "-_") {
+		enc = base64.URLEncoding
 	}
-	return nil, errors.New("invalid base64 value")
+	if len(s)%4 != 0 {
+		enc = enc.WithPadding(base64.NoPadding)
+	}
+	b, err := enc.DecodeString(s)
+	if err != nil {
+		return nil, errors.New("invalid base64 value")
+	}
+	return b, nil
+}
+
+func (d *strictDecoder) readStrictPaddedBase64() ([]byte, error) {
+	s, err := d.readString()
+	if err != nil {
+		return nil, err
+	}
+	return decodeStrictPaddedBase64(s)
+}
+
+func decodeStrictPaddedBase64(s string) ([]byte, error) {
+	if s == "" {
+		return nil, nil
+	}
+	if strings.ContainsAny(s, "\r\n") {
+		return nil, errors.New("newline in base64 value")
+	}
+	if len(s)%4 != 0 {
+		return nil, errors.New("unpadded base64 value")
+	}
+	b, err := base64.StdEncoding.Strict().DecodeString(s)
+	if err != nil {
+		return nil, errors.New("invalid padded base64 value")
+	}
+	return b, nil
 }
 
 // protojson encodes int64 as a base-10 JSON string or integer.
@@ -291,6 +322,12 @@ func (d *strictDecoder) skipValue(depth int) error {
 	}
 	delim, ok := tok.(json.Delim)
 	if !ok {
+		if num, isNum := tok.(json.Number); isNum {
+			f, err := strconv.ParseFloat(num.String(), 64)
+			if err != nil || math.IsNaN(f) || math.IsInf(f, 0) {
+				return fmt.Errorf("JSON number %q out of float64 range", num.String())
+			}
+		}
 		return nil
 	}
 	switch delim {

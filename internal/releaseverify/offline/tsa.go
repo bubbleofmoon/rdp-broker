@@ -54,10 +54,18 @@ var (
 	oidMLDSA87        = asn1.ObjectIdentifier{2, 16, 840, 1, 101, 3, 4, 3, 19}
 )
 
+type fatalTSAError struct {
+	err error
+}
+
+func (e *fatalTSAError) Error() string { return e.err.Error() }
+func (e *fatalTSAError) Unwrap() error { return e.err }
+
 // verifySignedTimestamps verifies all RFC 3161 timestamps in the bundle against
 // trusted TSAs, deduplicating verified authorities by URI and tolerating
-// individual invalid entries so long as the caller's observer timestamp
-// threshold is met.
+// individual unauthenticated entries so long as the caller's observer timestamp
+// threshold is met. Strict-policy errors on authenticated TSA tokens propagate
+// fatally so they can never be masked by another timestamp.
 func verifySignedTimestamps(trust *TrustedRoot, bundle *parsedBundle) ([]observerTimestamp, error) {
 	if len(bundle.rfc3161Timestamps) > maxAllowedTimestamps {
 		return nil, fmt.Errorf("too many RFC 3161 timestamps: %d", len(bundle.rfc3161Timestamps))
@@ -69,7 +77,10 @@ func verifySignedTimestamps(trust *TrustedRoot, bundle *parsedBundle) ([]observe
 	var verified []observerTimestamp
 	seenURI := make(map[string]bool)
 	for _, rawTSR := range bundle.rfc3161Timestamps {
-		ts, ok := verifyOneTimestampAgainstTSAs(rawTSR, bundle.dsse.signature, trust.TimestampingAuthorities)
+		ts, ok, fatalErr := verifyOneTimestampAgainstTSAs(rawTSR, bundle.dsse.signature, trust.TimestampingAuthorities)
+		if fatalErr != nil {
+			return nil, fatalErr
+		}
 		if !ok {
 			continue
 		}
@@ -82,7 +93,8 @@ func verifySignedTimestamps(trust *TrustedRoot, bundle *parsedBundle) ([]observe
 	return verified, nil
 }
 
-func verifyOneTimestampAgainstTSAs(rawTSR, signatureBytes []byte, tsas []*TimestampAuthority) (observerTimestamp, bool) {
+func verifyOneTimestampAgainstTSAs(rawTSR, signatureBytes []byte, tsas []*TimestampAuthority) (observerTimestamp, bool, error) {
+	var fatalErr error
 	for _, tsa := range tsas {
 		genTime, err := verifyTimestampResponse(rawTSR, signatureBytes, tsa)
 		if err == nil {
@@ -90,10 +102,14 @@ func verifyOneTimestampAgainstTSAs(rawTSR, signatureBytes []byte, tsas []*Timest
 				source: "TimestampAuthority",
 				uri:    tsa.URI,
 				ts:     genTime,
-			}, true
+			}, true, nil
+		}
+		var fe *fatalTSAError
+		if errors.As(err, &fe) && fatalErr == nil {
+			fatalErr = fe
 		}
 	}
-	return observerTimestamp{}, false
+	return observerTimestamp{}, false, fatalErr
 }
 
 type tsrASN1 struct {
@@ -152,7 +168,7 @@ type cmsSignerInfo struct {
 	SignedAttrs        asn1.RawValue `asn1:"optional,tag:0"`
 	SignatureAlgorithm pkix.AlgorithmIdentifier
 	Signature          []byte
-	UnsignedAttrs      asn1.RawValue `asn1:"optional,tag:1"`
+	UnsignedAttrs      []cmsAttribute `asn1:"optional,omitempty,tag:1"`
 }
 
 type cmsIssuerAndSerial struct {
@@ -280,10 +296,17 @@ func verifyTimestampResponse(tsrBytes, artifactBytes []byte, tsa *TimestampAutho
 	}
 
 	signedData := tstInfoBytes
+	var exactSetDER, canonicalDER []byte
+	var strictAttrErr error
 	if len(signer.SignedAttrs.FullBytes) > 0 {
-		attrs, canonicalDER, err := parseAndCanonicalizeSignedAttrs(signer.SignedAttrs)
+		var attrs []cmsAttribute
+		var strictErr error
+		attrs, exactSetDER, canonicalDER, strictErr, err = parseSignedAttrs(signer.SignedAttrs)
 		if err != nil {
 			return time.Time{}, err
+		}
+		if strictErr != nil {
+			strictAttrErr = strictErr
 		}
 
 		msgDigestFound, msgDigestRaw, err := findSingleCMSAttr(attrs, oidAttrMessageDigest)
@@ -303,34 +326,38 @@ func verifyTimestampResponse(tsrBytes, artifactBytes []byte, tsa *TimestampAutho
 		}
 
 		ctFound, ctRaw, err := findSingleCMSAttr(attrs, oidAttrContentType)
-		if err != nil {
-			return time.Time{}, err
+		if err != nil && strictAttrErr == nil {
+			strictAttrErr = err
 		}
 		if ctFound {
 			var ct asn1.ObjectIdentifier
 			if rest, err := asn1.Unmarshal(ctRaw, &ct); err != nil || len(rest) != 0 {
-				return time.Time{}, errors.New("malformed CMS contentType attribute")
-			}
-			if !ct.Equal(oidTSTInfoContentType) {
-				return time.Time{}, errors.New("CMS signedAttrs contentType mismatch")
+				if strictAttrErr == nil {
+					strictAttrErr = errors.New("malformed CMS contentType attribute")
+				}
+			} else if !ct.Equal(oidTSTInfoContentType) {
+				if strictAttrErr == nil {
+					strictAttrErr = errors.New("CMS signedAttrs contentType mismatch")
+				}
 			}
 		}
 
 		stFound, stRaw, err := findSingleCMSAttr(attrs, oidAttrSigningTime)
-		if err != nil {
-			return time.Time{}, err
+		if err != nil && strictAttrErr == nil {
+			strictAttrErr = err
 		}
 		if stFound {
 			var signingTime time.Time
 			if rest, err := asn1.Unmarshal(stRaw, &signingTime); err != nil || len(rest) != 0 {
-				return time.Time{}, errors.New("malformed CMS signingTime attribute")
-			}
-			if signingTime.Before(signerCert.NotBefore) || signingTime.After(signerCert.NotAfter) {
+				if strictAttrErr == nil {
+					strictAttrErr = errors.New("malformed CMS signingTime attribute")
+				}
+			} else if signingTime.Before(signerCert.NotBefore) || signingTime.After(signerCert.NotAfter) {
 				return time.Time{}, errors.New("CMS signingTime outside TSA signer certificate validity")
 			}
 		}
 
-		signedData = canonicalDER
+		signedData = exactSetDER
 	}
 
 	if sigAlg == x509.PureEd25519 {
@@ -345,8 +372,13 @@ func verifyTimestampResponse(tsrBytes, artifactBytes []byte, tsa *TimestampAutho
 			return time.Time{}, err
 		}
 	}
-	if err := signerCert.CheckSignature(sigAlg, signedData, signer.Signature); err != nil {
-		return time.Time{}, fmt.Errorf("CMS signature verification failed: %w", err)
+	if err := signerCert.CheckSignature(sigAlg, exactSetDEROrData(signedData, exactSetDER), signer.Signature); err != nil {
+		if strictAttrErr == nil || len(canonicalDER) == 0 || bytes.Equal(exactSetDER, canonicalDER) {
+			return time.Time{}, fmt.Errorf("CMS signature verification failed: %w", err)
+		}
+		if cerr := signerCert.CheckSignature(sigAlg, canonicalDER, signer.Signature); cerr != nil {
+			return time.Time{}, fmt.Errorf("CMS signature verification failed: %w", err)
+		}
 	}
 
 	roots := x509.NewCertPool()
@@ -380,7 +412,20 @@ func verifyTimestampResponse(tsrBytes, artifactBytes []byte, tsa *TimestampAutho
 		return time.Time{}, err
 	}
 
+	// Propagate strict-policy failures fatally once the token has been
+	// cryptographically authenticated by a trusted TSA so they cannot be masked.
+	if strictAttrErr != nil {
+		return time.Time{}, &fatalTSAError{err: strictAttrErr}
+	}
+
 	return genTime, nil
+}
+
+func exactSetDEROrData(signedData, exactSetDER []byte) []byte {
+	if len(exactSetDER) > 0 {
+		return exactSetDER
+	}
+	return signedData
 }
 
 func extractEncapsulatedOctetString(raw []byte) ([]byte, error) {
@@ -449,47 +494,89 @@ func matchSignerCert(certs []*x509.Certificate, sid asn1.RawValue) (*x509.Certif
 	return nil, errors.New("CMS signer certificate not found by IssuerAndSerialNumber")
 }
 
-func parseAndCanonicalizeSignedAttrs(raw asn1.RawValue) ([]cmsAttribute, []byte, error) {
-	if raw.Class != asn1.ClassContextSpecific || raw.Tag != 0 || !raw.IsCompound || len(raw.Bytes) == 0 {
-		return nil, nil, errors.New("invalid CMS signedAttrs wrapper")
-	}
-	var attrs []cmsAttribute
-	rem := raw.Bytes
-	for len(rem) > 0 {
-		var elem asn1.RawValue
-		var err error
-		rem, err = asn1.Unmarshal(rem, &elem)
-		if err != nil {
-			return nil, nil, errors.New("malformed CMS signedAttrs element")
-		}
-		if elem.Class != asn1.ClassUniversal || elem.Tag != asn1.TagSequence || !elem.IsCompound {
-			return nil, nil, errors.New("CMS signedAttrs element is not SEQUENCE")
-		}
-		var attr cmsAttribute
-		rest, err := asn1.Unmarshal(elem.FullBytes, &attr)
-		if err != nil || len(rest) != 0 {
-			return nil, nil, errors.New("malformed CMS signed attribute")
-		}
-		if attr.Value.Class != asn1.ClassUniversal || attr.Value.Tag != asn1.TagSet || !attr.Value.IsCompound || len(attr.Value.Bytes) == 0 {
-			return nil, nil, errors.New("CMS signed attribute value is not non-empty SET")
-		}
-		attrs = append(attrs, attr)
-	}
-	if len(attrs) == 0 {
-		return nil, nil, errors.New("empty CMS signedAttrs")
+func parseSignedAttrs(raw asn1.RawValue) (attrs []cmsAttribute, exactSetDER, canonicalDER []byte, strictErr, parseErr error) {
+	if raw.Class != asn1.ClassContextSpecific || raw.Tag != 0 || !raw.IsCompound || len(raw.FullBytes) < 2 || raw.FullBytes[0] != 0xA0 || len(raw.Bytes) == 0 {
+		return nil, nil, nil, nil, errors.New("invalid CMS signedAttrs wrapper")
 	}
 
-	encoded, err := asn1.Marshal(struct {
-		A []cmsAttribute `asn1:"set"`
-	}{A: attrs})
-	if err != nil {
-		return nil, nil, err
+	seenOIDs := make(map[string]bool)
+	s := cryptobyte.String(raw.Bytes)
+	var prevElem []byte
+	for !s.Empty() {
+		var elem cryptobyte.String
+		if !s.ReadASN1Element(&elem, cryptobyte_asn1.SEQUENCE) {
+			return nil, nil, nil, nil, errors.New("malformed CMS signedAttrs element")
+		}
+		if prevElem != nil && bytes.Compare(prevElem, elem) >= 0 && strictErr == nil {
+			strictErr = errors.New("non-canonical CMS signedAttrs DER SET ordering")
+		}
+		prevElem = elem
+
+		seqCopy := elem
+		var seqBody cryptobyte.String
+		if !seqCopy.ReadASN1(&seqBody, cryptobyte_asn1.SEQUENCE) || !seqCopy.Empty() {
+			return nil, nil, nil, nil, errors.New("malformed CMS signed attribute SEQUENCE")
+		}
+		var oid asn1.ObjectIdentifier
+		if !seqBody.ReadASN1ObjectIdentifier(&oid) {
+			return nil, nil, nil, nil, errors.New("malformed CMS signed attribute OID")
+		}
+		var valElem cryptobyte.String
+		if !seqBody.ReadASN1Element(&valElem, cryptobyte_asn1.SET) {
+			return nil, nil, nil, nil, errors.New("CMS signed attribute missing SET value")
+		}
+		if !seqBody.Empty() && strictErr == nil {
+			strictErr = errors.New("trailing elements in CMS signed attribute SEQUENCE")
+		}
+		valCopy := valElem
+		var valBody cryptobyte.String
+		if !valCopy.ReadASN1(&valBody, cryptobyte_asn1.SET) || !valCopy.Empty() || valBody.Empty() {
+			return nil, nil, nil, nil, errors.New("CMS signed attribute value is not non-empty SET")
+		}
+		oidKey := oid.String()
+		if seenOIDs[oidKey] && strictErr == nil {
+			strictErr = fmt.Errorf("duplicate CMS signed attribute OID %s", oidKey)
+		}
+		seenOIDs[oidKey] = true
+
+		attrs = append(attrs, cmsAttribute{
+			Type: oid,
+			Value: asn1.RawValue{
+				Class:      asn1.ClassUniversal,
+				Tag:        asn1.TagSet,
+				IsCompound: true,
+				Bytes:      valBody,
+				FullBytes:  valElem,
+			},
+		})
 	}
-	var seq asn1.RawValue
-	if rest, err := asn1.Unmarshal(encoded, &seq); err != nil || len(rest) != 0 {
-		return nil, nil, errors.New("failed to canonicalize CMS signedAttrs")
+	if len(attrs) == 0 {
+		return nil, nil, nil, nil, errors.New("empty CMS signedAttrs")
 	}
-	return attrs, seq.Bytes, nil
+
+	// Verify signature against original DER bytes with ONLY outer IMPLICIT [0]
+	// tag (0xA0) rewritten to EXPLICIT SET (0x31) per RFC 5652 §5.4.
+	exactSetDER = append([]byte(nil), raw.FullBytes...)
+	exactSetDER[0] = 0x31
+
+	// Also build sorted DER SET OF for checking whether an upstream-compatible
+	// signature exists when a strictAttrErr is recorded (so strict errors on
+	// authenticated TSA tokens propagate fatally instead of being masked).
+	if strictErr != nil {
+		encoded, err := asn1.Marshal(struct {
+			A []cmsAttribute `asn1:"set"`
+		}{A: attrs})
+		if err == nil {
+			var seq asn1.RawValue
+			if rest, err := asn1.Unmarshal(encoded, &seq); err == nil && len(rest) == 0 {
+				canonicalDER = seq.Bytes
+			}
+		}
+		if len(canonicalDER) == 0 {
+			canonicalDER = exactSetDER
+		}
+	}
+	return attrs, exactSetDER, canonicalDER, strictErr, nil
 }
 
 func findSingleCMSAttr(attrs []cmsAttribute, oid asn1.ObjectIdentifier) (found bool, valueBytes []byte, err error) {

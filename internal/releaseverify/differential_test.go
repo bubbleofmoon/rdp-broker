@@ -63,6 +63,7 @@ func verifyBothBackends(t *testing.T, trustJSON []byte, repo, tag string, manife
 		SourceRepositoryURI:        policy.sourceRepositoryURI,
 		SourceRepositoryRef:        policy.sourceRepositoryRef,
 		SourceRepositoryIdentifier: policy.sourceRepositoryIdentifier,
+		ManifestSubjectName:        manifestName,
 	}, manifest, evidence); err != nil {
 		compactErr = err
 	} else {
@@ -373,6 +374,8 @@ type synthSpec struct {
 	mixProposedContent    bool
 	useIntotoV002         bool
 	intotoMissingPType    bool
+	intotoOmitPayload     bool
+	intotoMultiSig        bool
 	rekorV2BadKeyDetails  bool
 	rekorV2BadHashAlg     bool
 	rekorV2BadSigFirst    bool
@@ -765,12 +768,21 @@ func (p *syntheticPKI) buildBundle(t *testing.T, spec synthSpec) []byte {
 		entryKind, entryVersion := "dsse", "0.0.1"
 		if spec.useIntotoV002 {
 			entryKind, entryVersion = "intoto", "0.0.2"
-			envMap := map[string]any{
-				"payload": base64.StdEncoding.EncodeToString([]byte(base64.StdEncoding.EncodeToString(payloadBytes))),
-				"signatures": []map[string]any{{
+			sigs := []map[string]any{{
+				"sig":       base64.StdEncoding.EncodeToString([]byte(base64.StdEncoding.EncodeToString(dsseSig))),
+				"publicKey": base64.StdEncoding.EncodeToString(leafPEM),
+			}}
+			if spec.intotoMultiSig {
+				sigs = append(sigs, map[string]any{
 					"sig":       base64.StdEncoding.EncodeToString([]byte(base64.StdEncoding.EncodeToString(dsseSig))),
 					"publicKey": base64.StdEncoding.EncodeToString(leafPEM),
-				}},
+				})
+			}
+			envMap := map[string]any{
+				"signatures": sigs,
+			}
+			if !spec.intotoOmitPayload {
+				envMap["payload"] = base64.StdEncoding.EncodeToString([]byte(base64.StdEncoding.EncodeToString(payloadBytes)))
 			}
 			if !spec.intotoMissingPType {
 				envMap["payloadType"] = payloadType
@@ -1304,6 +1316,14 @@ func TestDifferentialSyntheticAndNegativeFixtures(t *testing.T) {
 			},
 		},
 		{
+			name: "rekor_v1_intoto_v002_omitted_payload_missing_payload_type",
+			mutate: func(s *synthSpec) {
+				s.useIntotoV002 = true
+				s.intotoOmitPayload = true
+				s.intotoMissingPType = true
+			},
+		},
+		{
 			name: "rekor_v2_hashedrekord_invalid_key_details",
 			mutate: func(s *synthSpec) {
 				s.useRekorV2 = true
@@ -1486,4 +1506,107 @@ func TestDifferentialSyntheticAndNegativeFixtures(t *testing.T) {
 		}
 		t.Logf("malformed CMS signingTime (intentional stricter rejection vs digitorus/pkcs7): sigstore=%v offline=%v", sgErr, offErr)
 	})
+
+	t.Run("strict_R2_04_malformed_cms_signing_time_not_masked_by_valid_SET", func(t *testing.T) {
+		spec := pki.defaultSpec(manifest)
+		spec.includeSET = true
+		spec.badSignedAttrsTSR = true
+		spec.tsaTimes = []time.Time{pki.baseTime.Add(2 * time.Minute)}
+		b := pki.buildBundle(t, spec)
+		sgErr, offErr := verifyBothBackends(t, pki.trustJSON, spec.repo, spec.tag, manifest, b)
+		if offErr == nil {
+			t.Fatal("offline must propagate malformed signingTime on authenticated TSA fatally even when a valid SET is present")
+		}
+		t.Logf("malformed CMS signingTime + valid SET: sigstore=%v offline=%v", sgErr, offErr)
+	})
+
+	t.Run("strict_R2_06_intoto_v002_populated_multi_sig_rejected", func(t *testing.T) {
+		spec := pki.defaultSpec(manifest)
+		spec.useIntotoV002 = true
+		spec.intotoMultiSig = true
+		b := pki.buildBundle(t, spec)
+		sgErr, offErr := verifyBothBackends(t, pki.trustJSON, spec.repo, spec.tag, manifest, b)
+		if offErr == nil {
+			t.Fatal("offline must reject populated intoto v0.0.2 envelope with multiple signatures")
+		}
+		t.Logf("multi-sig intoto v0.0.2: sigstore=%v offline=%v", sgErr, offErr)
+	})
+
+	t.Run("strict_R2_10_predicate_float_overflow_rejected", func(t *testing.T) {
+		spec := pki.defaultSpec(manifest)
+		spec.predicateOverride = map[string]any{"huge": json.Number("1e999")}
+		b := pki.buildBundle(t, spec)
+		sgErr, offErr := verifyBothBackends(t, pki.trustJSON, spec.repo, spec.tag, manifest, b)
+		if sgErr == nil || offErr == nil {
+			t.Fatalf("expected both to reject 1e999 in predicate: sigstore=%v offline=%v", sgErr, offErr)
+		}
+	})
+
+	t.Run("strict_R2_11_conflicting_sha512_on_manifest_subject_not_masked_by_other_subject", func(t *testing.T) {
+		spec := pki.defaultSpec(manifest)
+		sum512 := sha512SumHex(manifest)
+		spec.subjects = []map[string]any{
+			{
+				"name":   "other-copy.txt",
+				"digest": map[string]any{"sha256": manifestHash, "sha512": sum512},
+			},
+			{
+				"name":   "SHA256SUMS.txt",
+				"digest": map[string]any{"sha256": manifestHash, "sha512": strings.Repeat("c", 128)},
+			},
+		}
+		b := pki.buildBundle(t, spec)
+		sgErr, offErr := verifyBothBackends(t, pki.trustJSON, spec.repo, spec.tag, manifest, b)
+		if offErr == nil {
+			t.Fatal("offline must reject conflicting SHA-512 on SHA256SUMS.txt even when another subject matches")
+		}
+		t.Logf("conflicting SHA256SUMS.txt sha512 + other matching subject: sigstore=%v offline=%v", sgErr, offErr)
+	})
+
+	t.Run("strict_R2_13_set_logindex_gt_2p53_fatal_even_with_second_valid_entry", func(t *testing.T) {
+		spec1 := pki.defaultSpec(manifest)
+		spec1.outerLogIndexOverride = (int64(1) << 53) + 1
+		b1 := pki.buildBundle(t, spec1)
+
+		var m map[string]any
+		if err := json.Unmarshal(b1, &m); err != nil {
+			t.Fatal(err)
+		}
+		vm := m["verificationMaterial"].(map[string]any)
+		origEntry := vm["tlogEntries"].([]any)[0].(map[string]any)
+		// Clone entry with a valid outer index & valid SET alongside the >2^53 entry.
+		second := make(map[string]any, len(origEntry))
+		for k, v := range origEntry {
+			second[k] = v
+		}
+		second["logIndex"] = "100"
+		bodyB64 := second["canonicalizedBody"].(string)
+		itStr := second["integratedTime"].(string)
+		canonicalSET := fmt.Sprintf(`{"body":"%s","integratedTime":%s,"logID":"%s","logIndex":100}`,
+			bodyB64, itStr, hex.EncodeToString(pki.rekorV1ID[:]))
+		setDigest := sha256.Sum256([]byte(canonicalSET))
+		setSig, err := ecdsa.SignASN1(rand.Reader, pki.rekorV1Key, setDigest[:])
+		if err != nil {
+			t.Fatal(err)
+		}
+		second["inclusionPromise"] = map[string]any{
+			"signedEntryTimestamp": base64.StdEncoding.EncodeToString(setSig),
+		}
+		vm["tlogEntries"] = []any{origEntry, second}
+		combined, err := json.Marshal(m)
+		if err != nil {
+			t.Fatal(err)
+		}
+		sgErr, offErr := verifyBothBackends(t, pki.trustJSON, spec1.repo, spec1.tag, manifest, combined)
+		if offErr == nil {
+			t.Fatal("offline must reject SET logIndex > 2^53 fatally even with a second valid entry")
+		}
+		t.Logf("SET logIndex > 2^53 + second valid entry: sigstore=%v offline=%v", sgErr, offErr)
+	})
+}
+
+func sha512SumHex(b []byte) string {
+	h := crypto.SHA512.New()
+	h.Write(b)
+	return hex.EncodeToString(h.Sum(nil))
 }

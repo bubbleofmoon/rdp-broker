@@ -30,6 +30,7 @@ type Policy struct {
 	SourceRepositoryURI        string
 	SourceRepositoryRef        string
 	SourceRepositoryIdentifier string
+	ManifestSubjectName        string
 }
 
 // VerifiedSubject represents one subject entry from the verified in-toto
@@ -93,7 +94,7 @@ func Verify(trust *TrustedRoot, policy Policy, manifest, evidence []byte) (*Veri
 		return nil, err
 	}
 
-	stmt, err := parseAndVerifyStatement(bundle.dsse.payload, manifest)
+	stmt, err := parseAndVerifyStatement(bundle.dsse.payload, manifest, policy.ManifestSubjectName)
 	if err != nil {
 		return nil, err
 	}
@@ -147,7 +148,12 @@ func verifyDSSESignature(pub crypto.PublicKey, env *parsedDSSEEnvelope) error {
 		// Pure Ed25519 for DSSE envelopes (sigstore-go/pkg/verify/signature.go:179-185).
 		return verifyRawSignature(k, 0, pae, env.signature)
 	case *rsa.PublicKey:
-		return verifyRawSignature(k, crypto.SHA256, pae, env.signature)
+		switch k.Size() * 8 {
+		case 2048, 3072, 4096:
+			return verifyRawSignature(k, crypto.SHA256, pae, env.signature)
+		default:
+			return errors.New("unsupported RSA key size")
+		}
 	default:
 		return fmt.Errorf("unsupported DSSE signing key type %T", pub)
 	}
@@ -227,7 +233,7 @@ func algStringToHash(alg string) (crypto.Hash, bool) {
 	}
 }
 
-func parseAndVerifyStatement(payload, manifest []byte) (*VerifiedStatement, error) {
+func parseAndVerifyStatement(payload, manifest []byte, manifestSubjectName string) (*VerifiedStatement, error) {
 	stmt := &VerifiedStatement{}
 	var stmtType string
 	d := newStrictDecoder(payload)
@@ -328,6 +334,9 @@ func parseAndVerifyStatement(payload, manifest []byte) (*VerifiedStatement, erro
 			} else if !eq {
 				subjHasConflict = true
 			}
+		}
+		if manifestSubjectName != "" && subj.Name == manifestSubjectName && subjHasConflict {
+			return nil, errors.New("manifest subject contains conflicting or malformed digest")
 		}
 		if subjMatchedChosen && !subjHasConflict {
 			matched = true

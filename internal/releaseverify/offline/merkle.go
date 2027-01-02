@@ -1,7 +1,6 @@
 package offline
 
 import (
-	"bufio"
 	"bytes"
 	"crypto"
 	"crypto/ecdsa"
@@ -140,19 +139,22 @@ func parseSignedCheckpoint(envelope string) (*parsedCheckpoint, error) {
 	if err != nil {
 		return nil, fmt.Errorf("invalid checkpoint size: %w", err)
 	}
-	rootHash, err := base64.StdEncoding.DecodeString(string(hashBytes))
+	hashStr := string(hashBytes)
+	if strings.ContainsAny(hashStr, "\r\n") {
+		return nil, errors.New("invalid checkpoint root hash")
+	}
+	rootHash, err := base64.StdEncoding.DecodeString(hashStr)
 	if err != nil || len(rootHash) != sha256.Size {
 		return nil, errors.New("invalid checkpoint root hash")
 	}
 
 	const sigPrefix = "\u2014 "
 	var sigs []noteSignature
-	sc := bufio.NewScanner(bytes.NewReader(sigBlock))
-	for sc.Scan() {
+	for _, rawLine := range bytes.Split(sigBlock[:len(sigBlock)-1], []byte("\n")) {
 		if len(sigs) >= maxNoteSignatures {
 			return nil, errors.New("checkpoint exceeds maximum signature count")
 		}
-		line := sc.Text()
+		line := string(rawLine)
 		rest, ok := strings.CutPrefix(line, sigPrefix)
 		if !ok {
 			return nil, errors.New("checkpoint signature missing em-dash prefix")
@@ -164,6 +166,9 @@ func parseSignedCheckpoint(envelope string) (*parsedCheckpoint, error) {
 		if strings.IndexFunc(name, unicode.IsSpace) != -1 {
 			return nil, errors.New("whitespace in checkpoint signer name")
 		}
+		if strings.ContainsAny(sigB64, "\r\n") {
+			return nil, errors.New("invalid whitespace in checkpoint signature")
+		}
 		raw, err := base64.StdEncoding.DecodeString(sigB64)
 		if err != nil || len(raw) < 5 {
 			return nil, errors.New("invalid checkpoint signature encoding")
@@ -173,9 +178,6 @@ func parseSignedCheckpoint(envelope string) (*parsedCheckpoint, error) {
 			keyHash: binary.BigEndian.Uint32(raw[:4]),
 			sig:     raw[4:],
 		})
-	}
-	if err := sc.Err(); err != nil {
-		return nil, err
 	}
 	if len(sigs) == 0 {
 		return nil, errors.New("checkpoint contains no signatures")

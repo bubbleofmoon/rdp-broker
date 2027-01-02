@@ -73,6 +73,14 @@ func verifyTlogEntries(trust *TrustedRoot, bundle *parsedBundle) ([]observerTime
 			if isRekorV2 {
 				continue
 			}
+			// Enforce exact IEEE-754 integer bounds fatally before the skippable
+			// SET verification path so out-of-range entries are never silently masked.
+			if entry.integratedTime <= 0 || entry.integratedTime > maxExactJSONFloat64Int {
+				return nil, errors.New("SET integratedTime out of exact JSON integer range")
+			}
+			if entry.logIndex < 0 || entry.logIndex > maxExactJSONFloat64Int {
+				return nil, errors.New("SET logIndex out of exact JSON integer range")
+			}
 			if err := verifyRekorV1SET(entry, tlog, logIDHex); err != nil {
 				// Match sigstore-go verify/tlog.go:106-112: skip entry whose SET cannot verify.
 				continue
@@ -243,7 +251,7 @@ func parseRekorV1DSSESpec(d *strictDecoder, depth int, out *rekorV1Fields) error
 						return rerr
 					case "verifier":
 						var rerr error
-						verifierPEM, rerr = d.readBase64()
+						verifierPEM, rerr = d.readStrictPaddedBase64()
 						return rerr
 					default:
 						return fmt.Errorf("unknown dsse signature item field %q", k)
@@ -254,7 +262,7 @@ func parseRekorV1DSSESpec(d *strictDecoder, depth int, out *rekorV1Fields) error
 				if sigB64 == "" || len(verifierPEM) == 0 {
 					return errors.New("empty signature or verifier in rekor dsse v0.0.1")
 				}
-				sigBytes, err := base64.StdEncoding.DecodeString(sigB64)
+				sigBytes, err := decodeStrictPaddedBase64(sigB64)
 				if err != nil || len(sigBytes) == 0 {
 					return errors.New("invalid base64 in dsse entry signature")
 				}
@@ -356,7 +364,7 @@ func parseRekorV1IntotoSpec(d *strictDecoder, depth int, out *rekorV1Fields) err
 					switch ek {
 					case "payload":
 						var rerr error
-						envPayloadOuter, rerr = d.readBase64()
+						envPayloadOuter, rerr = d.readStrictPaddedBase64()
 						return rerr
 					case "payloadType":
 						var rerr error
@@ -372,11 +380,11 @@ func parseRekorV1IntotoSpec(d *strictDecoder, depth int, out *rekorV1Fields) err
 								switch sk {
 								case "sig":
 									var rerr error
-									sigOuter, rerr = d.readBase64()
+									sigOuter, rerr = d.readStrictPaddedBase64()
 									return rerr
 								case "publicKey":
 									var rerr error
-									pubKeyPEM, rerr = d.readBase64()
+									pubKeyPEM, rerr = d.readStrictPaddedBase64()
 									return rerr
 								case "keyid":
 									var rerr error
@@ -392,7 +400,7 @@ func parseRekorV1IntotoSpec(d *strictDecoder, depth int, out *rekorV1Fields) err
 								return errors.New("empty sig or publicKey in intoto v0.0.2")
 							}
 							// intoto v0.0.2 encodes sig as base64(base64(rawSig)) in JSON.
-							sigBytes, err := base64.StdEncoding.DecodeString(string(sigOuter))
+							sigBytes, err := decodeStrictPaddedBase64(string(sigOuter))
 							if err != nil || len(sigBytes) == 0 {
 								return errors.New("invalid inner base64 in intoto v0.0.2 signature")
 							}
@@ -421,23 +429,25 @@ func parseRekorV1IntotoSpec(d *strictDecoder, depth int, out *rekorV1Fields) err
 	if err != nil {
 		return err
 	}
-	if !hasContent || !hasEnvelope || !hasHash || sigCount == 0 {
+	if !hasContent || !hasEnvelope || !hasHash || !hasPayloadType || envPayloadType == "" || sigCount == 0 {
 		return errors.New("incomplete rekor intoto v0.0.2 spec")
 	}
 	if len(envPayloadOuter) > 0 {
-		if !hasPayloadType || envPayloadType == "" {
-			return errors.New("intoto v0.0.2 envelope with payload missing payloadType")
+		if sigCount != 1 {
+			return errors.New("populated intoto v0.0.2 envelope must have exactly one signature")
 		}
-		decodedPayload, err := base64.StdEncoding.DecodeString(string(envPayloadOuter))
+		decodedPayload, err := decodeStrictPaddedBase64(string(envPayloadOuter))
 		if err != nil {
 			return errors.New("invalid inner base64 in intoto v0.0.2 payload")
 		}
-		if err := verifyDSSESignature(firstCert.PublicKey, &parsedDSSEEnvelope{
-			payload:     decodedPayload,
-			payloadType: envPayloadType,
-			signature:   firstSig,
-			keyID:       firstKeyID,
-		}); err != nil {
+		if firstKeyID != "" {
+			wantKeyID, err := sshSHA256KeyID(firstCert.PublicKey)
+			if err != nil || firstKeyID != wantKeyID {
+				return errors.New("intoto v0.0.2 envelope keyid mismatch")
+			}
+		}
+		pae := dssePAE(envPayloadType, decodedPayload)
+		if err := verifyRawSignature(firstCert.PublicKey, crypto.SHA256, pae, firstSig); err != nil {
 			return fmt.Errorf("intoto v0.0.2 envelope signature verification failed: %w", err)
 		}
 		sum := sha256.Sum256(decodedPayload)

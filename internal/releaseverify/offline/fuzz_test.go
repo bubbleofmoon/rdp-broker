@@ -5,166 +5,49 @@ import (
 	"crypto/ed25519"
 	"crypto/elliptic"
 	"crypto/rand"
+	"crypto/rsa"
 	"crypto/sha256"
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/asn1"
+	"encoding/base64"
 	"encoding/binary"
 	"encoding/hex"
 	"math/big"
+	"strings"
 	"testing"
 	"time"
 )
 
-func buildFuzzTSAFixture(tb testing.TB) (*TimestampAuthority, []byte, []byte) {
+const (
+	// Deterministic pre-generated test-only ECDSA P-256 TSA fixture so
+	// FuzzCompactTSA coordinator and worker processes share identical roots.
+	fuzzTSARootB64 = "MIIBYTCCAQegAwIBAgIBATAKBggqhkjOPQQDAjAYMRYwFAYDVQQDEw1mdXp6LXRzYS1yb290MB4XDTI2MDczMTEyMDAwMFoXDTI3MDgwMTEyMDAwMFowGDEWMBQGA1UEAxMNZnV6ei10c2Etcm9vdDBZMBMGByqGSM49AgEGCCqGSM49AwEHA0IABLBY+xkCa3OG8Ro93+di2iT+JNUPPO0I5sfp2UV9DsAHj/aeavxCblUiPRGfYXJmcojYoS2wxtkepfgvKLyZAUWjQjBAMA4GA1UdDwEB/wQEAwIBBjAPBgNVHRMBAf8EBTADAQH/MB0GA1UdDgQWBBR3x1lcNdx2IY63ZjJkjzO0RAUYsjAKBggqhkjOPQQDAgNIADBFAiEAp5MugwpXAoVyPF29IelHQTKrSiaocsQufH1ymf4/c+MCIBITUlM4SU/tKsJgjI/SJDZF6mzK0OQ+ssDdYFKaWaLK"
+	fuzzTSALeafB64 = "MIIBajCCARCgAwIBAgIBAjAKBggqhkjOPQQDAjAYMRYwFAYDVQQDEw1mdXp6LXRzYS1yb290MB4XDTI2MDgwMTAwMDAwMFoXDTI3MDEyODEyMDAwMFowGDEWMBQGA1UEAxMNZnV6ei10c2EtbGVhZjBZMBMGByqGSM49AgEGCCqGSM49AwEHA0IABGwW5TNOUqm0LNv7Qcl9O+CIzA3Z42e20D4RfaJzWniGDK/gQqbnP7gezC2nTk2GEXgIzcbNvRwB4NAyDAVeXEqjSzBJMA4GA1UdDwEB/wQEAwIHgDAfBgNVHSMEGDAWgBR3x1lcNdx2IY63ZjJkjzO0RAUYsjAWBgNVHSUBAf8EDDAKBggrBgEFBQcDCDAKBggqhkjOPQQDAgNIADBFAiEA/k+WDwe9NkKGFyprtvBTXeQmdM9qiwJu/gaPQF0WiW4CICjRf5lx6iYQBDW1Qu5Q24YSJoFh5jF8lUm1RlkffwkR"
+	fuzzTSATSRB64  = "MIIDATADAgEAMIIC+AYJKoZIhvcNAQcCoIIC6TCCAuUCAQMxDTALBglghkgBZQMEAgEwaAYLKoZIhvcNAQkQAQSgWQRXMFUCAQEGCSsGAQQBg78wAjAxMA0GCWCGSAFlAwQCAQUABCDO6T9lsWN10zi5r6Qy+OQAe3Jfcm5C+phAIoywX3B2DQIBKhgPMjAyNjA4MDExMjAwMDBaoIIBbjCCAWowggEQoAMCAQICAQIwCgYIKoZIzj0EAwIwGDEWMBQGA1UEAxMNZnV6ei10c2Etcm9vdDAeFw0yNjA4MDEwMDAwMDBaFw0yNzAxMjgxMjAwMDBaMBgxFjAUBgNVBAMTDWZ1enotdHNhLWxlYWYwWTATBgcqhkjOPQIBBggqhkjOPQMBBwNCAARsFuUzTlKptCzb+0HJfTvgiMwN2eNnttA+EX2ic1p4hgyv4EKm5z+4Hswtp05NhhF4CM3Gzb0cAeDQMgwFXlxKo0swSTAOBgNVHQ8BAf8EBAMCB4AwHwYDVR0jBBgwFoAUd8dZXDXcdiGOt2YyZI8ztEQFGLIwFgYDVR0lAQH/BAwwCgYIKwYBBQUHAwgwCgYIKoZIzj0EAwIDSAAwRQIhAP5Plg8HvTZChhcqa7bwU13kJnTPaosCbv4Gj0BdFoluAiAo0X+ZceomEAQ1tULuUNuGEiaBYeYxfJVJtUZZH38JETGB9DCB8QIBATAdMBgxFjAUBgNVBAMTDWZ1enotdHNhLXJvb3QCAQIwCwYJYIZIAWUDBAIBoGswGgYJKoZIhvcNAQkDMQ0GCyqGSIb3DQEJEAEEMBwGCSqGSIb3DQEJBTEPFw0yNjA4MDExMjAwMDBaMC8GCSqGSIb3DQEJBDEiBCCVG+6QoRso+dptRJiJHPw/MNXNeJMJYxoJqe5LX0Y56DAKBggqhkjOPQQDAgRHMEUCIQCQwvQrtct7YfdS80Vf0pd4IkOmHorTkAwNJuqxOxjaSgIgEHPTCUq1PFfe1H6fyToPyQWBTVnsdwpfRgHldjGi1VQ="
+)
+
+var fuzzTSAArtifact = []byte("fuzz-artifact-signature")
+
+func loadDeterministicFuzzTSAFixture(tb testing.TB) (*TimestampAuthority, []byte, []byte) {
 	tb.Helper()
+	mustB64 := func(s string) []byte {
+		b, err := base64.StdEncoding.DecodeString(s)
+		if err != nil {
+			tb.Fatal(err)
+		}
+		return b
+	}
+	rootCert, err := x509.ParseCertificate(mustB64(fuzzTSARootB64))
+	if err != nil {
+		tb.Fatal(err)
+	}
+	leafCert, err := x509.ParseCertificate(mustB64(fuzzTSALeafB64))
+	if err != nil {
+		tb.Fatal(err)
+	}
+	tsrBytes := mustB64(fuzzTSATSRB64)
 	now := time.Date(2026, 8, 1, 12, 0, 0, 0, time.UTC)
-
-	rootKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
-	if err != nil {
-		tb.Fatal(err)
-	}
-	rootTmpl := &x509.Certificate{
-		SerialNumber:          big.NewInt(1),
-		Subject:               pkix.Name{CommonName: "fuzz-tsa-root"},
-		NotBefore:             now.Add(-24 * time.Hour),
-		NotAfter:              now.Add(365 * 24 * time.Hour),
-		KeyUsage:              x509.KeyUsageCertSign | x509.KeyUsageCRLSign,
-		BasicConstraintsValid: true,
-		IsCA:                  true,
-	}
-	rootDER, err := x509.CreateCertificate(rand.Reader, rootTmpl, rootTmpl, &rootKey.PublicKey, rootKey)
-	if err != nil {
-		tb.Fatal(err)
-	}
-	rootCert, err := x509.ParseCertificate(rootDER)
-	if err != nil {
-		tb.Fatal(err)
-	}
-
-	leafKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
-	if err != nil {
-		tb.Fatal(err)
-	}
-	ekuVal, err := asn1.Marshal([]asn1.ObjectIdentifier{{1, 3, 6, 1, 5, 5, 7, 3, 8}})
-	if err != nil {
-		tb.Fatal(err)
-	}
-	leafTmpl := &x509.Certificate{
-		SerialNumber: big.NewInt(2),
-		Subject:      pkix.Name{CommonName: "fuzz-tsa-leaf"},
-		NotBefore:    now.Add(-12 * time.Hour),
-		NotAfter:     now.Add(180 * 24 * time.Hour),
-		KeyUsage:     x509.KeyUsageDigitalSignature,
-		ExtraExtensions: []pkix.Extension{{
-			Id:       oidExtKeyUsage,
-			Critical: true,
-			Value:    ekuVal,
-		}},
-	}
-	leafDER, err := x509.CreateCertificate(rand.Reader, leafTmpl, rootCert, &leafKey.PublicKey, rootKey)
-	if err != nil {
-		tb.Fatal(err)
-	}
-	leafCert, err := x509.ParseCertificate(leafDER)
-	if err != nil {
-		tb.Fatal(err)
-	}
-
-	artifact := []byte("fuzz-artifact-signature")
-	artifactHash := sha256.Sum256(artifact)
-	tst := tstInfoASN1{
-		Version: 1,
-		Policy:  oidTSAPolicy,
-		MessageImprint: messageImprintASN1{
-			HashAlgorithm: pkix.AlgorithmIdentifier{Algorithm: oidDigestSHA256, Parameters: asn1.NullRawValue},
-			HashedMessage: artifactHash[:],
-		},
-		SerialNumber: big.NewInt(42),
-		GenTime:      now,
-	}
-	tstBytes, err := asn1.Marshal(tst)
-	if err != nil {
-		tb.Fatal(err)
-	}
-	tstDigest := sha256.Sum256(tstBytes)
-
-	ctVal, _ := asn1.Marshal(oidTSTInfoContentType)
-	mdVal, _ := asn1.Marshal(tstDigest[:])
-	stVal, _ := asn1.Marshal(now)
-	attrs := []cmsAttribute{
-		{Type: oidAttrContentType, Value: asn1.RawValue{Class: asn1.ClassUniversal, Tag: asn1.TagSet, IsCompound: true, Bytes: ctVal}},
-		{Type: oidAttrMessageDigest, Value: asn1.RawValue{Class: asn1.ClassUniversal, Tag: asn1.TagSet, IsCompound: true, Bytes: mdVal}},
-		{Type: oidAttrSigningTime, Value: asn1.RawValue{Class: asn1.ClassUniversal, Tag: asn1.TagSet, IsCompound: true, Bytes: stVal}},
-	}
-	encodedAttrs, err := asn1.Marshal(struct {
-		A []cmsAttribute `asn1:"set"`
-	}{A: attrs})
-	if err != nil {
-		tb.Fatal(err)
-	}
-	var seqAttrs asn1.RawValue
-	if _, err := asn1.Unmarshal(encodedAttrs, &seqAttrs); err != nil {
-		tb.Fatal(err)
-	}
-	var setAttrs asn1.RawValue
-	if _, err := asn1.Unmarshal(seqAttrs.Bytes, &setAttrs); err != nil {
-		tb.Fatal(err)
-	}
-
-	attrDigest := sha256.Sum256(seqAttrs.Bytes)
-	sig, err := ecdsa.SignASN1(rand.Reader, leafKey, attrDigest[:])
-	if err != nil {
-		tb.Fatal(err)
-	}
-
-	iasBytes, err := asn1.Marshal(cmsIssuerAndSerial{
-		Issuer:       asn1.RawValue{FullBytes: leafCert.RawIssuer},
-		SerialNumber: leafCert.SerialNumber,
-	})
-	if err != nil {
-		tb.Fatal(err)
-	}
-	encapOctet, err := asn1.Marshal(tstBytes)
-	if err != nil {
-		tb.Fatal(err)
-	}
-	sd := cmsSignedData{
-		Version:          3,
-		DigestAlgorithms: []pkix.AlgorithmIdentifier{{Algorithm: oidDigestSHA256}},
-		EncapContentInfo: cmsContentInfo{
-			ContentType: oidTSTInfoContentType,
-			Content:     asn1.RawValue{Class: asn1.ClassContextSpecific, Tag: 0, IsCompound: true, Bytes: encapOctet},
-		},
-		Certificates: asn1.RawValue{Class: asn1.ClassContextSpecific, Tag: 0, IsCompound: true, Bytes: leafCert.Raw},
-		SignerInfos: []cmsSignerInfo{{
-			Version:            1,
-			SID:                asn1.RawValue{FullBytes: iasBytes},
-			DigestAlgorithm:    pkix.AlgorithmIdentifier{Algorithm: oidDigestSHA256},
-			SignedAttrs:        asn1.RawValue{Class: asn1.ClassContextSpecific, Tag: 0, IsCompound: true, Bytes: setAttrs.Bytes},
-			SignatureAlgorithm: pkix.AlgorithmIdentifier{Algorithm: oidECDSASHA256},
-			Signature:          sig,
-		}},
-	}
-	sdBytes, err := asn1.Marshal(sd)
-	if err != nil {
-		tb.Fatal(err)
-	}
-	tokenBytes, err := asn1.Marshal(cmsContentInfo{
-		ContentType: oidSignedData,
-		Content:     asn1.RawValue{Class: asn1.ClassContextSpecific, Tag: 0, IsCompound: true, Bytes: sdBytes},
-	})
-	if err != nil {
-		tb.Fatal(err)
-	}
-	tsrBytes, err := asn1.Marshal(tsrASN1{
-		Status:         pkiStatusInfoASN1{Status: 0},
-		TimeStampToken: asn1.RawValue{FullBytes: tokenBytes},
-	})
-	if err != nil {
-		tb.Fatal(err)
-	}
-
 	tsa := &TimestampAuthority{
 		URI:        "https://fuzz-tsa.example.test",
 		Leaf:       leafCert,
@@ -172,18 +55,17 @@ func buildFuzzTSAFixture(tb testing.TB) (*TimestampAuthority, []byte, []byte) {
 		ValidStart: now.Add(-24 * time.Hour),
 		ValidEnd:   now.Add(24 * time.Hour),
 	}
-	return tsa, artifact, tsrBytes
+	return tsa, fuzzTSAArtifact, tsrBytes
 }
 
 func TestFuzzTSASeedVerifies(t *testing.T) {
-	tsa, artifact, seedTSR := buildFuzzTSAFixture(t)
+	tsa, artifact, seedTSR := loadDeterministicFuzzTSAFixture(t)
 	if _, err := verifyTimestampResponse(seedTSR, artifact, tsa); err != nil {
-		t.Fatalf("fuzz TSA seed failed verification: %v", err)
+		t.Fatalf("deterministic fuzz TSA seed failed verification: %v", err)
 	}
 }
 
 func TestEd25519CanonicalAndSmallOrderValidation(t *testing.T) {
-	// All 8 canonical RFC 8032 small-order points must be rejected.
 	smallOrderHex := []string{
 		"0100000000000000000000000000000000000000000000000000000000000000",
 		"ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
@@ -204,13 +86,11 @@ func TestEd25519CanonicalAndSmallOrderValidation(t *testing.T) {
 		}
 	}
 
-	// Non-canonical y >= p (2^255 - 19 = edff...7f) must be rejected.
 	nonCanon, _ := hex.DecodeString("edffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f")
 	if err := validateEd25519PublicKey(ed25519.PublicKey(nonCanon)); err == nil {
 		t.Fatal("accepted non-canonical Ed25519 point y == p")
 	}
 
-	// Non-canonical signature S >= L must be rejected.
 	pub, priv, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
 		t.Fatal(err)
@@ -234,6 +114,136 @@ func TestEd25519CanonicalAndSmallOrderValidation(t *testing.T) {
 	if err := validateEd25519Signature(badR); err == nil {
 		t.Fatal("accepted Ed25519 signature with non-canonical R")
 	}
+}
+
+func TestR2HardeningRegressions(t *testing.T) {
+	t.Run("R2_02_03_signed_attrs_non_canonical_trailing_and_duplicate_oid", func(t *testing.T) {
+		ctVal, _ := asn1.Marshal(oidTSTInfoContentType)
+		mdVal, _ := asn1.Marshal(make([]byte, 32))
+		unknownOID := asn1.ObjectIdentifier{1, 2, 840, 113549, 1, 9, 99}
+		uVal, _ := asn1.Marshal("x")
+
+		mkAttrDER := func(oid asn1.ObjectIdentifier, val []byte, extra []byte) []byte {
+			oidDER, _ := asn1.Marshal(oid)
+			setDER, _ := asn1.Marshal(asn1.RawValue{Class: asn1.ClassUniversal, Tag: asn1.TagSet, IsCompound: true, Bytes: val})
+			body := append(append(oidDER, setDER...), extra...)
+			seqDER, _ := asn1.Marshal(asn1.RawValue{Class: asn1.ClassUniversal, Tag: asn1.TagSequence, IsCompound: true, Bytes: body})
+			return seqDER
+		}
+		wrapIMPLICIT0 := func(elems ...[]byte) asn1.RawValue {
+			var all []byte
+			for _, e := range elems {
+				all = append(all, e...)
+			}
+			rv := asn1.RawValue{Class: asn1.ClassContextSpecific, Tag: 0, IsCompound: true, Bytes: all}
+			fb, _ := asn1.Marshal(rv)
+			rv.FullBytes = fb
+			return rv
+		}
+
+		// Reversed order (non-canonical DER SET OF).
+		a1 := mkAttrDER(oidAttrContentType, ctVal, nil)
+		a2 := mkAttrDER(oidAttrMessageDigest, mdVal, nil)
+		_, _, _, strictErr, parseErr := parseSignedAttrs(wrapIMPLICIT0(a2, a1))
+		if parseErr != nil || strictErr == nil {
+			t.Fatalf("expected strictErr for non-canonical signedAttrs order, got strictErr=%v parseErr=%v", strictErr, parseErr)
+		}
+
+		// Trailing element inside Attribute SEQUENCE.
+		extraInt, _ := asn1.Marshal(1)
+		aTrailing := mkAttrDER(oidAttrContentType, ctVal, extraInt)
+		_, _, _, strictErr, parseErr = parseSignedAttrs(wrapIMPLICIT0(aTrailing))
+		if parseErr != nil || strictErr == nil {
+			t.Fatalf("expected strictErr for trailing inner SEQUENCE element, got strictErr=%v parseErr=%v", strictErr, parseErr)
+		}
+
+		// Duplicate unknown OID.
+		u1 := mkAttrDER(unknownOID, uVal, nil)
+		u2Val, _ := asn1.Marshal("y")
+		u2 := mkAttrDER(unknownOID, u2Val, nil)
+		_, _, _, strictErr, parseErr = parseSignedAttrs(wrapIMPLICIT0(u1, u2))
+		if parseErr != nil || strictErr == nil {
+			t.Fatalf("expected strictErr for duplicate unknown OID, got strictErr=%v parseErr=%v", strictErr, parseErr)
+		}
+	})
+
+	t.Run("R2_01_malformed_unsigned_attrs_rejected", func(t *testing.T) {
+		now := time.Date(2026, 8, 1, 12, 0, 0, 0, time.UTC)
+		rootKey, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+		rootTmpl := &x509.Certificate{
+			SerialNumber: big.NewInt(1), Subject: pkix.Name{CommonName: "r"},
+			NotBefore: now.Add(-time.Hour), NotAfter: now.Add(time.Hour),
+			KeyUsage: x509.KeyUsageCertSign, BasicConstraintsValid: true, IsCA: true,
+		}
+		rootDER, _ := x509.CreateCertificate(rand.Reader, rootTmpl, rootTmpl, &rootKey.PublicKey, rootKey)
+		rootCert, _ := x509.ParseCertificate(rootDER)
+
+		// SignerInfo with malformed [1] UnsignedAttrs containing an INTEGER instead of Attribute SEQUENCE.
+		badUnsigned, _ := asn1.Marshal(42)
+		rawSI, _ := asn1.Marshal(struct {
+			Version       int
+			SID           asn1.RawValue
+			DigestAlg     pkix.AlgorithmIdentifier
+			SigAlg        pkix.AlgorithmIdentifier
+			Sig           []byte
+			UnsignedAttrs asn1.RawValue `asn1:"tag:1"`
+		}{
+			Version:       1,
+			SID:           asn1.RawValue{Class: asn1.ClassUniversal, Tag: asn1.TagSequence, IsCompound: true},
+			DigestAlg:     pkix.AlgorithmIdentifier{Algorithm: oidDigestSHA256},
+			SigAlg:        pkix.AlgorithmIdentifier{Algorithm: oidECDSASHA256},
+			Sig:           []byte{1},
+			UnsignedAttrs: asn1.RawValue{Class: asn1.ClassContextSpecific, Tag: 1, IsCompound: true, Bytes: badUnsigned},
+		})
+		var si cmsSignerInfo
+		if _, err := asn1.Unmarshal(rawSI, &si); err == nil {
+			t.Fatal("accepted malformed UnsignedAttrs inside SignerInfo")
+		}
+		_ = rootCert
+	})
+
+	t.Run("R2_07_08_09_strict_base64_and_newlines", func(t *testing.T) {
+		d := newStrictDecoder([]byte(`"QUFB\nQQ=="`))
+		if _, err := d.readBase64(); err == nil {
+			t.Fatal("readBase64 accepted embedded newline")
+		}
+		if _, err := decodeStrictPaddedBase64("QUFB"); err != nil {
+			t.Fatalf("decodeStrictPaddedBase64 rejected valid padded base64: %v", err)
+		}
+		if _, err := decodeStrictPaddedBase64("QUF"); err == nil {
+			t.Fatal("decodeStrictPaddedBase64 accepted unpadded base64")
+		}
+		if _, err := decodeStrictPaddedBase64("QUFB\r\n"); err == nil {
+			t.Fatal("decodeStrictPaddedBase64 accepted CRLF")
+		}
+		h := base64.StdEncoding.EncodeToString(make([]byte, 32))
+		cpWithCR := "rekor.example - 1\n1\n" + h + "\n\n\u2014 rekor.example QUFBQUFB\r\n"
+		if _, err := parseSignedCheckpoint(cpWithCR); err == nil {
+			t.Fatal("parseSignedCheckpoint accepted CR in signature line")
+		}
+	})
+
+	t.Run("R2_10_json_number_overflow_in_predicate", func(t *testing.T) {
+		d := newStrictDecoder([]byte(`{"x":1e999}`))
+		if err := d.skipObject(0); err == nil {
+			t.Fatal("skipObject accepted float64-overflowing JSON number 1e999")
+		}
+	})
+
+	t.Run("R2_12_rsa_2560_rejected_for_dsse", func(t *testing.T) {
+		key, err := rsa.GenerateKey(rand.Reader, 2560)
+		if err != nil {
+			t.Fatal(err)
+		}
+		env := &parsedDSSEEnvelope{
+			payload:     []byte("{}"),
+			payloadType: intotoPayloadMediaType,
+			signature:   make([]byte, 320),
+		}
+		if err := verifyDSSESignature(&key.PublicKey, env); err == nil || !strings.Contains(err.Error(), "unsupported RSA key size") {
+			t.Fatalf("expected unsupported RSA key size error for 2560-bit key, got %v", err)
+		}
+	})
 }
 
 func FuzzCompactBundleParse(f *testing.F) {
@@ -289,7 +299,7 @@ func FuzzCompactSCT(f *testing.F) {
 }
 
 func FuzzCompactTSA(f *testing.F) {
-	tsa, artifact, validSeed := buildFuzzTSAFixture(f)
+	tsa, artifact, validSeed := loadDeterministicFuzzTSAFixture(f)
 	f.Add(validSeed)
 	f.Add([]byte{0x30, 0x03, 0x02, 0x01, 0x00})
 	f.Add([]byte{0x30, 0x05, 0x30, 0x03, 0x02, 0x01, 0x00})

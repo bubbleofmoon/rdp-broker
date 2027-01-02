@@ -30,6 +30,7 @@ func verifyWithCompact(trust *offline.TrustedRoot, policy releasePolicy, manifes
 		SourceRepositoryURI:        policy.sourceRepositoryURI,
 		SourceRepositoryRef:        policy.sourceRepositoryRef,
 		SourceRepositoryIdentifier: policy.sourceRepositoryIdentifier,
+		ManifestSubjectName:        manifestName,
 	}, manifest, evidence)
 	if err != nil {
 		return nil, errors.New("release signature, publisher or tag could not be verified")
