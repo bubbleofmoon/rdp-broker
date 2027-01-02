@@ -5,7 +5,6 @@ if (-not (Test-Path -LiteralPath $checkScript)) {
     throw "missing check.ps1 at $checkScript"
 }
 
-# Independent expected check inventory (NOT derived from check.ps1).
 $expectedByScope = [ordered]@{
     Static = @(
         "static.powershell-syntax"
@@ -47,6 +46,20 @@ foreach ($scopeName in $expectedByScope.Keys) {
     $expectedAll += $expectedByScope[$scopeName]
 }
 
+function Resolve-PowerShellExe {
+    $exeName = if ($PSVersionTable.PSEdition -eq 'Core') { 'pwsh' } else { 'powershell.exe' }
+    foreach ($candidate in @((Join-Path $PSHOME $exeName), (Join-Path $PSHOME ($exeName + '.exe')))) {
+        if (Test-Path -LiteralPath $candidate) {
+            return $candidate
+        }
+    }
+    $cmd = Get-Command $exeName -ErrorAction SilentlyContinue
+    if ($cmd) {
+        return $cmd.Source
+    }
+    throw "could not resolve PowerShell executable '$exeName'"
+}
+
 function Assert-StringListEqual {
     param(
         [string]$Label,
@@ -79,17 +92,26 @@ function Invoke-CheckListInProcess {
 function Assert-CheckFailsInProcess {
     param(
         [string]$Label,
-        [scriptblock]$Invocation
+        [scriptblock]$Invocation,
+        [string]$ExpectedError
     )
+    if ([string]::IsNullOrWhiteSpace($ExpectedError)) {
+        throw "$Label test bug: ExpectedError pattern is required"
+    }
     $failed = $false
+    $message = ""
     try {
         $null = & $Invocation
     }
     catch {
         $failed = $true
+        $message = $_.Exception.Message
     }
     if (-not $failed) {
         throw "$Label unexpectedly succeeded"
+    }
+    if ($message -notmatch $ExpectedError) {
+        throw "$Label failed with unexpected error '$message' (expected pattern '$ExpectedError')"
     }
 }
 
@@ -97,9 +119,13 @@ function Assert-CheckSubprocessExit {
     param(
         [string]$Label,
         [string[]]$ScriptArgs,
-        [bool]$ExpectSuccess
+        [bool]$ExpectSuccess,
+        [string]$ExpectedError = ""
     )
-    $psExe = Join-Path $PSHOME "powershell.exe"
+    if (-not $ExpectSuccess -and [string]::IsNullOrWhiteSpace($ExpectedError)) {
+        throw "$Label test bug: ExpectedError pattern is required for failure assertions"
+    }
+    $psExe = Resolve-PowerShellExe
     $allArgs = @("-NoProfile", "-ExecutionPolicy", "Bypass", "-File", $checkScript) + $ScriptArgs
     $prevPref = $ErrorActionPreference
     $ErrorActionPreference = "Continue"
@@ -111,16 +137,22 @@ function Assert-CheckSubprocessExit {
         $global:LASTEXITCODE = 0
         $ErrorActionPreference = $prevPref
     }
+    $lines = @($output | ForEach-Object { [string]$_ })
+    $joined = $lines -join "`n"
     if ($ExpectSuccess -and $rc -ne 0) {
-        throw "$Label failed with exit ${rc}: $($output -join ' | ')"
+        throw "$Label failed with exit ${rc}: $joined"
     }
-    if (-not $ExpectSuccess -and $rc -eq 0) {
-        throw "$Label unexpectedly exited 0"
+    if (-not $ExpectSuccess) {
+        if ($rc -eq 0) {
+            throw "$Label unexpectedly exited 0"
+        }
+        if ($joined -notmatch $ExpectedError) {
+            throw "$Label exited $rc with unexpected output '$joined' (expected pattern '$ExpectedError')"
+        }
     }
-    return @($output | ForEach-Object { [string]$_ })
+    return $lines
 }
 
-# 1. Exact inventory and disjoint union check.
 $allListed = Invoke-CheckListInProcess -Scopes @("All")
 $defaultListed = Invoke-CheckListInProcess -OmitScope
 Assert-StringListEqual -Label "-ListChecks -Scope All vs independent expected inventory" -Actual $allListed -Expected $expectedAll
@@ -140,7 +172,6 @@ foreach ($scopeName in @("Static", "CrossVet", "WindowsUnit", "Smoke", "Service"
 }
 Assert-StringListEqual -Label "union of scopes vs -Scope All" -Actual $unionListed.ToArray() -Expected $allListed
 
-# 2. Comma-separated, array, reverse-order, duplicate deduplication, and case-insensitivity.
 $expectedStaticAndUnit = @($expectedByScope["Static"] + $expectedByScope["WindowsUnit"])
 Assert-StringListEqual -Label "comma-separated Static,WindowsUnit" `
     -Actual (Invoke-CheckListInProcess -Scopes @("Static,WindowsUnit")) `
@@ -164,31 +195,36 @@ Assert-StringListEqual -Label "case-insensitive ALL" `
     -Actual (Invoke-CheckListInProcess -Scopes @("ALL")) `
     -Expected $expectedAll
 
-# 3. Invalid scope and empty scope token rejections.
-Assert-CheckFailsInProcess -Label "invalid scope Bogus" -Invocation { & $checkScript -ListChecks -Scope "Bogus" }
-Assert-CheckFailsInProcess -Label "invalid scope Static,Bogus" -Invocation { & $checkScript -ListChecks -Scope "Static,Bogus" }
-Assert-CheckFailsInProcess -Label "empty scope string" -Invocation { & $checkScript -ListChecks -Scope "" }
-Assert-CheckFailsInProcess -Label "whitespace scope string" -Invocation { & $checkScript -ListChecks -Scope "   " }
-Assert-CheckFailsInProcess -Label "trailing comma scope" -Invocation { & $checkScript -ListChecks -Scope "Static," }
-Assert-CheckFailsInProcess -Label "leading comma scope" -Invocation { & $checkScript -ListChecks -Scope ",Static" }
-Assert-CheckFailsInProcess -Label "middle empty scope token" -Invocation { & $checkScript -ListChecks -Scope "Static, ,WindowsUnit" }
+Assert-CheckFailsInProcess -Label "invalid scope Bogus" -Invocation { & $checkScript -ListChecks -Scope "Bogus" } -ExpectedError "unknown -Scope 'Bogus'"
+Assert-CheckFailsInProcess -Label "invalid scope Static,Bogus" -Invocation { & $checkScript -ListChecks -Scope "Static,Bogus" } -ExpectedError "unknown -Scope 'Bogus'"
+Assert-CheckFailsInProcess -Label "empty scope array" -Invocation { & $checkScript -ListChecks -Scope @() } -ExpectedError "invalid -Scope: empty scope list"
+Assert-CheckFailsInProcess -Label "null scope" -Invocation { & $checkScript -ListChecks -Scope $null } -ExpectedError "invalid -Scope: empty scope list"
+Assert-CheckFailsInProcess -Label "empty scope string" -Invocation { & $checkScript -ListChecks -Scope "" } -ExpectedError "invalid -Scope: empty scope token"
+Assert-CheckFailsInProcess -Label "whitespace scope string" -Invocation { & $checkScript -ListChecks -Scope "   " } -ExpectedError "invalid -Scope: empty scope token"
+Assert-CheckFailsInProcess -Label "trailing comma scope" -Invocation { & $checkScript -ListChecks -Scope "Static," } -ExpectedError "invalid -Scope: empty scope token"
+Assert-CheckFailsInProcess -Label "leading comma scope" -Invocation { & $checkScript -ListChecks -Scope ",Static" } -ExpectedError "invalid -Scope: empty scope token"
+Assert-CheckFailsInProcess -Label "middle empty scope token" -Invocation { & $checkScript -ListChecks -Scope "Static, ,WindowsUnit" } -ExpectedError "invalid -Scope: empty scope token"
 
-# 4. Ambiguous -Scope/-ListChecks + legacy execution selector rejections.
-Assert-CheckFailsInProcess -Label "-Scope Static -Fast" -Invocation { & $checkScript -Scope "Static" -Fast }
-Assert-CheckFailsInProcess -Label "-Scope Smoke -LintOnly" -Invocation { & $checkScript -Scope "Smoke" -LintOnly }
-Assert-CheckFailsInProcess -Label "-Scope WindowsUnit -Pkg ./internal/obs" -Invocation { & $checkScript -Scope "WindowsUnit" -Pkg "./internal/obs" }
-Assert-CheckFailsInProcess -Label "-Scope Static -Smoke" -Invocation { & $checkScript -Scope "Static" -Smoke }
-Assert-CheckFailsInProcess -Label "-Scope Static -Fuzz" -Invocation { & $checkScript -Scope "Static" -Fuzz }
-Assert-CheckFailsInProcess -Label "-Scope Static -Race" -Invocation { & $checkScript -Scope "Static" -Race }
-Assert-CheckFailsInProcess -Label "-Scope Static -Linux" -Invocation { & $checkScript -Scope "Static" -Linux }
-Assert-CheckFailsInProcess -Label "-Scope Static -E2E Foo" -Invocation { & $checkScript -Scope "Static" -E2E "Foo" }
-Assert-CheckFailsInProcess -Label "-Scope Static -Run TestFoo" -Invocation { & $checkScript -Scope "Static" -Run "TestFoo" }
-Assert-CheckFailsInProcess -Label "-ListChecks -Fast" -Invocation { & $checkScript -ListChecks -Fast }
-Assert-CheckFailsInProcess -Label "-ListChecks -Smoke" -Invocation { & $checkScript -ListChecks -Smoke }
-Assert-CheckFailsInProcess -Label "-ListChecks -LintOnly" -Invocation { & $checkScript -ListChecks -LintOnly }
-Assert-CheckFailsInProcess -Label "-ListChecks -Fmt" -Invocation { & $checkScript -ListChecks -Fmt }
+Assert-CheckFailsInProcess -Label "-Scope Static -Fast" -Invocation { & $checkScript -Scope "Static" -Fast } -ExpectedError "cannot combine -Scope or -ListChecks.*-Fast"
+Assert-CheckFailsInProcess -Label "-Scope Smoke -LintOnly" -Invocation { & $checkScript -Scope "Smoke" -LintOnly } -ExpectedError "cannot combine -Scope or -ListChecks.*-LintOnly"
+Assert-CheckFailsInProcess -Label "-Scope WindowsUnit -Pkg ./internal/obs" -Invocation { & $checkScript -Scope "WindowsUnit" -Pkg "./internal/obs" } -ExpectedError "cannot combine -Scope or -ListChecks.*-Pkg"
+Assert-CheckFailsInProcess -Label "-Scope Static -Smoke" -Invocation { & $checkScript -Scope "Static" -Smoke } -ExpectedError "cannot combine -Scope or -ListChecks.*-Smoke"
+Assert-CheckFailsInProcess -Label "-Scope Static -Fuzz" -Invocation { & $checkScript -Scope "Static" -Fuzz } -ExpectedError "cannot combine -Scope or -ListChecks.*-Fuzz"
+Assert-CheckFailsInProcess -Label "-Scope Static -Race" -Invocation { & $checkScript -Scope "Static" -Race } -ExpectedError "cannot combine -Scope or -ListChecks.*-Race"
+Assert-CheckFailsInProcess -Label "-Scope Static -Linux" -Invocation { & $checkScript -Scope "Static" -Linux } -ExpectedError "cannot combine -Scope or -ListChecks.*-Linux"
+Assert-CheckFailsInProcess -Label "-Scope Static -E2E Foo" -Invocation { & $checkScript -Scope "Static" -E2E "Foo" } -ExpectedError "cannot combine -Scope or -ListChecks.*-E2E"
+Assert-CheckFailsInProcess -Label "-Scope Static -Run TestFoo" -Invocation { & $checkScript -Scope "Static" -Run "TestFoo" } -ExpectedError "cannot combine -Scope or -ListChecks.*-Run"
+Assert-CheckFailsInProcess -Label "-ListChecks -Fast" -Invocation { & $checkScript -ListChecks -Fast } -ExpectedError "cannot combine -Scope or -ListChecks.*-Fast"
+Assert-CheckFailsInProcess -Label "-ListChecks -Smoke" -Invocation { & $checkScript -ListChecks -Smoke } -ExpectedError "cannot combine -Scope or -ListChecks.*-Smoke"
+Assert-CheckFailsInProcess -Label "-ListChecks -LintOnly" -Invocation { & $checkScript -ListChecks -LintOnly } -ExpectedError "cannot combine -Scope or -ListChecks.*-LintOnly"
+Assert-CheckFailsInProcess -Label "-ListChecks -Fuzz" -Invocation { & $checkScript -ListChecks -Fuzz } -ExpectedError "cannot combine -Scope or -ListChecks.*-Fuzz"
+Assert-CheckFailsInProcess -Label "-ListChecks -Race" -Invocation { & $checkScript -ListChecks -Race } -ExpectedError "cannot combine -Scope or -ListChecks.*-Race"
+Assert-CheckFailsInProcess -Label "-ListChecks -Linux" -Invocation { & $checkScript -ListChecks -Linux } -ExpectedError "cannot combine -Scope or -ListChecks.*-Linux"
+Assert-CheckFailsInProcess -Label "-ListChecks -E2E Foo" -Invocation { & $checkScript -ListChecks -E2E "Foo" } -ExpectedError "cannot combine -Scope or -ListChecks.*-E2E"
+Assert-CheckFailsInProcess -Label "-ListChecks -Pkg ./internal/obs" -Invocation { & $checkScript -ListChecks -Pkg "./internal/obs" } -ExpectedError "cannot combine -Scope or -ListChecks.*-Pkg"
+Assert-CheckFailsInProcess -Label "-ListChecks -Run TestFoo" -Invocation { & $checkScript -ListChecks -Run "TestFoo" } -ExpectedError "cannot combine -Scope or -ListChecks.*-Run"
+Assert-CheckFailsInProcess -Label "-ListChecks -Fmt" -Invocation { & $checkScript -ListChecks -Fmt } -ExpectedError "cannot combine -Scope or -ListChecks.*-Fmt"
 
-# 5. Subprocess verification: real non-zero exit codes AND pure planning mode with no Go toolchain on PATH.
 $savedPath = $env:PATH
 $savedLocalAppData = $env:LOCALAPPDATA
 try {
@@ -197,8 +233,8 @@ try {
     $subOut = Assert-CheckSubprocessExit -Label "subprocess -ListChecks without Go on PATH" -ScriptArgs @("-ListChecks", "-Scope", "All") -ExpectSuccess $true
     Assert-StringListEqual -Label "subprocess -ListChecks output" -Actual $subOut -Expected $expectedAll
 
-    $null = Assert-CheckSubprocessExit -Label "subprocess invalid scope" -ScriptArgs @("-ListChecks", "-Scope", "Bogus") -ExpectSuccess $false
-    $null = Assert-CheckSubprocessExit -Label "subprocess ambiguous -Scope -Fast" -ScriptArgs @("-Scope", "Static", "-Fast") -ExpectSuccess $false
+    $null = Assert-CheckSubprocessExit -Label "subprocess invalid scope" -ScriptArgs @("-ListChecks", "-Scope", "Bogus") -ExpectSuccess $false -ExpectedError "unknown -Scope 'Bogus'"
+    $null = Assert-CheckSubprocessExit -Label "subprocess ambiguous -Scope -Fast" -ScriptArgs @("-Scope", "Static", "-Fast") -ExpectSuccess $false -ExpectedError "cannot combine -Scope or -ListChecks.*-Fast"
 }
 finally {
     $env:PATH = $savedPath

@@ -1,5 +1,3 @@
-"""Unit tests for scripts/verify_release_receipts.py."""
-
 from __future__ import annotations
 
 import importlib.util
@@ -17,6 +15,7 @@ SCRIPT_PATH = Path(__file__).resolve().parent / "verify_release_receipts.py"
 SPEC = importlib.util.spec_from_file_location("verify_release_receipts", SCRIPT_PATH)
 assert SPEC is not None and SPEC.loader is not None
 MOD = importlib.util.module_from_spec(SPEC)
+sys.modules[SPEC.name] = MOD
 SPEC.loader.exec_module(MOD)
 
 VALID_VERSION = "v1.2.3"
@@ -57,11 +56,11 @@ class ReleaseReceiptTests(unittest.TestCase):
         for d in (self.desktop_dir, self.ow24_dir, self.ow25_dir):
             d.mkdir(parents=True, exist_ok=True)
 
-        for fname in MOD.EXPECTED_PRODUCERS["desktop"]["files"]:
+        for fname in MOD.EXPECTED_PRODUCERS["desktop"].files:
             (self.desktop_dir / fname).write_bytes(f"payload:{fname}".encode("utf-8"))
-        for fname in MOD.EXPECTED_PRODUCERS["openwrt-24.10"]["files"]:
+        for fname in MOD.EXPECTED_PRODUCERS["openwrt-24.10"].files:
             (self.ow24_dir / fname).write_bytes(f"payload:{fname}".encode("utf-8"))
-        for fname in MOD.EXPECTED_PRODUCERS["openwrt-25.12"]["files"]:
+        for fname in MOD.EXPECTED_PRODUCERS["openwrt-25.12"].files:
             (self.ow25_dir / fname).write_bytes(f"payload:{fname}".encode("utf-8"))
 
         self._emit_all()
@@ -175,7 +174,6 @@ class ReleaseReceiptTests(unittest.TestCase):
 
     def test_duplicate_json_keys_rejected(self) -> None:
         raw = self.desktop_receipt.read_text(encoding="utf-8")
-        # Inject a duplicate top-level key before the closing brace.
         mutated = raw.rstrip()[:-1] + ',\n  "version": "v9.9.9"\n}\n'
         self.desktop_receipt.write_text(mutated, encoding="utf-8")
         with self.assertRaisesRegex(MOD.ReceiptError, "duplicate JSON key"):
@@ -198,7 +196,6 @@ class ReleaseReceiptTests(unittest.TestCase):
     def test_tampered_file_sha256_rejected(self) -> None:
         target = self.desktop_dir / "rdp-broker-linux-amd64"
         original = target.read_bytes()
-        # Same length, different byte -> triggers sha256 mismatch specifically.
         target.write_bytes(b"X" + original[1:])
         with self.assertRaisesRegex(MOD.ReceiptError, "sha256 mismatch"):
             self._verify()
@@ -263,7 +260,6 @@ class ReleaseReceiptTests(unittest.TestCase):
         outside = self.root / "outside.bin"
         outside.write_bytes(b"secret")
 
-        # Symlink inside payload dir fails both verify and emit.
         sym_payload = self.ow24_dir / "sneaky-link"
         os.symlink(outside, sym_payload)
         try:
@@ -274,7 +270,6 @@ class ReleaseReceiptTests(unittest.TestCase):
         finally:
             sym_payload.unlink()
 
-        # Symlink receipt path fails emit overwrite and verify.
         sym_receipt = self.root / "sym-receipt.json"
         os.symlink(self.ow24_receipt, sym_receipt)
         with self.assertRaisesRegex(MOD.ReceiptError, "symlink"):
@@ -304,6 +299,64 @@ class ReleaseReceiptTests(unittest.TestCase):
                 run_attempt=VALID_RUN_ATTEMPT,
             )
 
+    def test_symlinked_ancestor_with_dotdot_into_payload_dir_rejected(self) -> None:
+        if not _can_create_symlink(self.root):
+            self.skipTest("symlinks unavailable without privilege on this host")
+
+        decoy = self.root / "decoy"
+        decoy.mkdir()
+        link_to_payload = decoy / "hop"
+        os.symlink(self.desktop_dir, link_to_payload)
+        traversal_out = link_to_payload / ".." / "pkg" / "escaped-receipt.json"
+        with self.assertRaisesRegex(MOD.ReceiptError, "inside payload-dir"):
+            MOD.emit_receipt(
+                producer="desktop",
+                target="multi-platform",
+                payload_dir=self.desktop_dir,
+                out_path=traversal_out,
+                version=VALID_VERSION,
+                commit=VALID_COMMIT,
+                repo=VALID_REPO,
+                run_id=VALID_RUN_ID,
+                run_attempt=VALID_RUN_ATTEMPT,
+            )
+        self.assertFalse((self.desktop_dir / "escaped-receipt.json").exists())
+
+        outside_meta = self.root / "real-meta"
+        outside_meta.mkdir()
+        link_to_meta = decoy / "meta-link"
+        os.symlink(outside_meta, link_to_meta)
+        with self.assertRaisesRegex(MOD.ReceiptError, "symlink ancestor"):
+            MOD.emit_receipt(
+                producer="desktop",
+                target="multi-platform",
+                payload_dir=self.desktop_dir,
+                out_path=link_to_meta / "receipt.json",
+                version=VALID_VERSION,
+                commit=VALID_COMMIT,
+                repo=VALID_REPO,
+                run_id=VALID_RUN_ID,
+                run_attempt=VALID_RUN_ATTEMPT,
+            )
+
+        (self.desktop_dir / "escaped-receipt.json").write_text(
+            self.desktop_receipt.read_text(encoding="utf-8"), encoding="utf-8"
+        )
+        with self.assertRaisesRegex(MOD.ReceiptError, "outside payload-dir"):
+            MOD.verify_receipts(
+                desktop_dir=self.desktop_dir,
+                desktop_receipt=traversal_out,
+                openwrt_2410_dir=self.ow24_dir,
+                openwrt_2410_receipt=self.ow24_receipt,
+                openwrt_2512_dir=self.ow25_dir,
+                openwrt_2512_receipt=self.ow25_receipt,
+                version=VALID_VERSION,
+                commit=VALID_COMMIT,
+                repo=VALID_REPO,
+                run_id=VALID_RUN_ID,
+                run_attempt=VALID_RUN_ATTEMPT,
+            )
+
     def test_run_attempt_mismatch_gives_full_rerun_diagnostic(self) -> None:
         with self.assertRaisesRegex(
             MOD.ReceiptError,
@@ -322,14 +375,13 @@ class ReleaseReceiptTests(unittest.TestCase):
             self._verify(run_id="111111")
 
     def test_bool_as_int_and_float_and_nan_rejected(self) -> None:
-        # schema_version = true (bool is subclass of int in Python!)
+        # bool subclasses int in Python; type() check must reject True.
         doc = json.loads(self.desktop_receipt.read_text(encoding="utf-8"))
         doc["schema_version"] = True
         self.desktop_receipt.write_text(json.dumps(doc), encoding="utf-8")
         with self.assertRaisesRegex(MOD.ReceiptError, "schema_version"):
             self._verify()
 
-        # file size = true
         self._emit_all()
         doc = json.loads(self.desktop_receipt.read_text(encoding="utf-8"))
         doc["files"][0]["size"] = True
@@ -337,7 +389,6 @@ class ReleaseReceiptTests(unittest.TestCase):
         with self.assertRaisesRegex(MOD.ReceiptError, "non-negative integer"):
             self._verify()
 
-        # float size = 1.0
         self._emit_all()
         raw = self.ow24_receipt.read_text(encoding="utf-8")
         doc = json.loads(raw)
@@ -349,7 +400,6 @@ class ReleaseReceiptTests(unittest.TestCase):
         with self.assertRaisesRegex(MOD.ReceiptError, "floating-point"):
             self._verify()
 
-        # NaN constant
         self._emit_all()
         raw = self.ow24_receipt.read_text(encoding="utf-8")
         self.ow24_receipt.write_text(
@@ -374,7 +424,6 @@ class ReleaseReceiptTests(unittest.TestCase):
                 run_attempt=VALID_RUN_ATTEMPT,
             )
 
-        # Even if manually placed inside payload-dir, verify rejects it.
         bad_out.write_text(self.desktop_receipt.read_text(encoding="utf-8"), encoding="utf-8")
         with self.assertRaisesRegex(MOD.ReceiptError, "outside payload-dir"):
             MOD.verify_receipts(

@@ -1,8 +1,7 @@
-"""Emit and verify producer build-identity receipts for release assembly."""
-
 from __future__ import annotations
 
 import argparse
+from dataclasses import dataclass
 import hashlib
 import json
 import os
@@ -38,11 +37,17 @@ RECEIPT_TOP_KEYS = frozenset(
 )
 RECEIPT_FILE_KEYS = frozenset({"path", "size", "sha256"})
 
-# Assembly-owned allowlist of release producers, targets, and exact payload filenames.
-EXPECTED_PRODUCERS: dict[str, dict[str, object]] = {
-    "desktop": {
-        "target": "multi-platform",
-        "files": (
+
+@dataclass(frozen=True)
+class ProducerSpec:
+    target: str
+    files: tuple[str, ...]
+
+
+EXPECTED_PRODUCERS: dict[str, ProducerSpec] = {
+    "desktop": ProducerSpec(
+        target="multi-platform",
+        files=(
             "rdp-broker-background-windows-amd64.exe",
             "rdp-broker-darwin-amd64",
             "rdp-broker-darwin-arm64",
@@ -50,24 +55,20 @@ EXPECTED_PRODUCERS: dict[str, dict[str, object]] = {
             "rdp-broker-linux-arm64",
             "rdp-broker-windows-amd64.exe",
         ),
-    },
-    "openwrt-24.10": {
-        "target": "24.10",
-        "files": (
-            "rdp-broker-openwrt-24.10-x86_64-ipk.tar.gz",
-        ),
-    },
-    "openwrt-25.12": {
-        "target": "25.12",
-        "files": (
-            "rdp-broker-openwrt-25.12-x86_64-apk.tar.gz",
-        ),
-    },
+    ),
+    "openwrt-24.10": ProducerSpec(
+        target="24.10",
+        files=("rdp-broker-openwrt-24.10-x86_64-ipk.tar.gz",),
+    ),
+    "openwrt-25.12": ProducerSpec(
+        target="25.12",
+        files=("rdp-broker-openwrt-25.12-x86_64-apk.tar.gz",),
+    ),
 }
 
 
 class ReceiptError(ValueError):
-    """Raised when receipt emission or verification fails."""
+    pass
 
 
 def _validate_metadata(
@@ -110,30 +111,64 @@ def _validate_safe_filename(name: str, context: str) -> None:
         raise ReceiptError(f"{context}: control characters not allowed in filename {name!r}")
 
 
-def _resolve_without_creating(path: Path) -> Path:
-    """Resolve existing ancestors while preserving non-existent trailing parts."""
-    abs_path = Path(os.path.abspath(str(path)))
-    missing_parts: list[str] = []
-    cur = abs_path
-    while not os.path.lexists(cur):
-        parent = cur.parent
-        if parent == cur:
-            break
-        missing_parts.append(cur.name)
-        cur = parent
-    resolved = Path(os.path.realpath(cur))
-    for part in reversed(missing_parts):
-        resolved = resolved / part
-    return resolved
-
-
 def _is_within_directory(candidate: Path, directory: Path) -> bool:
-    cand_norm = os.path.normcase(str(_resolve_without_creating(candidate)))
-    dir_norm = os.path.normcase(str(Path(os.path.realpath(directory))))
+    cand_norm = os.path.normcase(os.path.realpath(candidate))
+    dir_norm = os.path.normcase(os.path.realpath(directory))
     try:
         return os.path.commonpath([dir_norm, cand_norm]) == dir_norm
     except ValueError:
         return False
+
+
+def _reject_symlink_ancestors(parent: Path, payload_dir: Path, label: str) -> None:
+    parts = parent.parts
+    if not parts:
+        return
+    common_norm: str | None = None
+    if parent.is_absolute() and payload_dir.is_absolute():
+        try:
+            common_norm = os.path.normcase(
+                os.path.commonpath([os.path.normcase(str(parent)), os.path.normcase(str(payload_dir))])
+            )
+        except ValueError:
+            common_norm = None
+
+    cur = Path(parts[0])
+    for idx, part in enumerate(parts):
+        cur = Path(part) if idx == 0 else cur / part
+        if common_norm is not None:
+            cur_norm = os.path.normcase(str(cur))
+            try:
+                if os.path.commonpath([common_norm, cur_norm]) == cur_norm and cur_norm != common_norm:
+                    continue
+            except ValueError:
+                pass
+        if os.path.lexists(cur) and os.path.islink(cur):
+            raise ReceiptError(f"{label} receipt parent path contains symlink ancestor: {cur}")
+
+
+def _validate_and_canonicalize_output_path(out_path: Path, payload_dir: Path, label: str) -> Path:
+    if os.path.lexists(out_path):
+        out_st = os.lstat(out_path)
+        if stat.S_ISLNK(out_st.st_mode):
+            raise ReceiptError(f"{label} refusing to overwrite symlink receipt path: {out_path}")
+        if stat.S_ISDIR(out_st.st_mode):
+            raise ReceiptError(f"{label} receipt output path is a directory: {out_path}")
+
+    canonical_out = Path(os.path.realpath(out_path))
+    if _is_within_directory(canonical_out, payload_dir):
+        raise ReceiptError(f"{label} refusing to write receipt inside payload-dir: {out_path}")
+
+    _reject_symlink_ancestors(out_path.parent, payload_dir, label)
+
+    if os.path.lexists(canonical_out):
+        canon_st = os.lstat(canonical_out)
+        if stat.S_ISLNK(canon_st.st_mode):
+            raise ReceiptError(f"{label} refusing to overwrite symlink receipt path: {canonical_out}")
+        if stat.S_ISDIR(canon_st.st_mode):
+            raise ReceiptError(f"{label} receipt output path is a directory: {canonical_out}")
+
+    return canonical_out
 
 
 def _ensure_regular_dir(path: Path, label: str) -> None:
@@ -291,30 +326,16 @@ def emit_receipt(
         run_attempt=run_attempt,
     )
 
-    entries = _scan_payload_dir(payload_dir, f"[{producer}] payload-dir")
+    label = f"[{producer}]"
+    entries = _scan_payload_dir(payload_dir, f"{label} payload-dir")
     if not entries:
-        raise ReceiptError(f"[{producer}] payload-dir is empty: {payload_dir}")
+        raise ReceiptError(f"{label} payload-dir is empty: {payload_dir}")
 
-    if os.path.lexists(out_path):
-        out_st = os.lstat(out_path)
-        if stat.S_ISLNK(out_st.st_mode):
-            raise ReceiptError(f"[{producer}] refusing to overwrite symlink receipt path: {out_path}")
-        if stat.S_ISDIR(out_st.st_mode):
-            raise ReceiptError(f"[{producer}] receipt output path is a directory: {out_path}")
-
-    if _is_within_directory(out_path, payload_dir):
-        raise ReceiptError(
-            f"[{producer}] refusing to write receipt inside payload-dir: {out_path}"
-        )
-
-    # Check existing parent chain does not terminate in a symlink.
-    parent_dir = out_path.parent
-    if os.path.lexists(parent_dir) and os.path.islink(parent_dir):
-        raise ReceiptError(f"[{producer}] receipt parent directory must not be a symlink: {parent_dir}")
+    canonical_out = _validate_and_canonicalize_output_path(out_path, payload_dir, label)
 
     files_meta: list[dict[str, object]] = []
     for name, file_path in entries.items():
-        size, sha256 = _hash_regular_file(file_path, f"[{producer}] payload {name!r}")
+        size, sha256 = _hash_regular_file(file_path, f"{label} payload {name!r}")
         files_meta.append({"path": name, "size": size, "sha256": sha256})
 
     receipt: dict[str, object] = {
@@ -330,18 +351,19 @@ def emit_receipt(
     }
 
     encoded = (json.dumps(receipt, indent=2, allow_nan=False) + "\n").encode("utf-8")
+    parent_dir = canonical_out.parent
     parent_dir.mkdir(parents=True, exist_ok=True)
-    if os.path.islink(parent_dir):
-        raise ReceiptError(f"[{producer}] receipt parent directory must not be a symlink: {parent_dir}")
+    if _is_within_directory(canonical_out, payload_dir):
+        raise ReceiptError(f"{label} refusing to write receipt inside payload-dir: {canonical_out}")
 
     tmp_fd, tmp_name = tempfile.mkstemp(prefix=".receipt.", suffix=".tmp", dir=str(parent_dir))
     try:
         with os.fdopen(tmp_fd, "wb") as handle:
             handle.write(encoded)
             handle.flush()
-        if os.path.lexists(out_path) and os.path.islink(out_path):
-            raise ReceiptError(f"[{producer}] refusing to overwrite symlink receipt path: {out_path}")
-        os.replace(tmp_name, out_path)
+        if os.path.lexists(canonical_out) and os.path.islink(canonical_out):
+            raise ReceiptError(f"{label} refusing to overwrite symlink receipt path: {canonical_out}")
+        os.replace(tmp_name, canonical_out)
     except BaseException:
         try:
             os.unlink(tmp_name)
@@ -364,8 +386,8 @@ def _verify_single_producer(
     run_attempt: str,
 ) -> int:
     spec = EXPECTED_PRODUCERS[expected_producer]
-    expected_target = spec["target"]
-    expected_files = tuple(spec["files"])  # type: ignore[arg-type]
+    expected_target = spec.target
+    expected_files = spec.files
     label = f"[{expected_producer}]"
 
     _ensure_regular_dir(payload_dir, f"{label} payload-dir")

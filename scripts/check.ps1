@@ -701,7 +701,6 @@ if ($scopeExplicit) {
     return
 }
 
-# Legacy flag dispatcher (unchanged when -Scope is omitted).
 if ($Pkg.Count -gt 0) {
     $Pkg = @($Pkg | ForEach-Object { $_ -split ',' } | ForEach-Object { $_.Trim() } | Where-Object { $_ -ne '' })
 }
