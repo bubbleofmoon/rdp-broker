@@ -12,23 +12,95 @@ import (
 	"io"
 	"strconv"
 	"strings"
+	"unicode"
+	"unicode/utf16"
+	"unicode/utf8"
 )
 
 const maxJSONDepth = 32
 
-// strictDecoder wraps json.Decoder to enforce zero duplicate keys, exact
-// case-sensitive key matching, bounded nesting depth, and no trailing tokens.
 type strictDecoder struct {
 	dec *json.Decoder
+	err error
 }
 
 func newStrictDecoder(data []byte) *strictDecoder {
+	if err := validateStrictJSONBytes(data); err != nil {
+		return &strictDecoder{err: err}
+	}
 	dec := json.NewDecoder(bytes.NewReader(data))
 	dec.UseNumber()
 	return &strictDecoder{dec: dec}
 }
 
+// validateStrictJSONBytes rejects raw invalid UTF-8 and unpaired UTF-16
+// surrogate escapes before encoding/json can silently substitute U+FFFD.
+func validateStrictJSONBytes(data []byte) error {
+	if !utf8.Valid(data) {
+		return errors.New("invalid UTF-8 in JSON input")
+	}
+	for i := 0; i < len(data); i++ {
+		if data[i] != '"' {
+			continue
+		}
+		i++
+		closed := false
+		for i < len(data) {
+			b := data[i]
+			if b == '"' {
+				closed = true
+				break
+			}
+			if b < 0x20 {
+				return errors.New("unescaped control character in JSON string")
+			}
+			if b == '\\' {
+				i++
+				if i >= len(data) {
+					return errors.New("unterminated escape in JSON string")
+				}
+				switch data[i] {
+				case '"', '\\', '/', 'b', 'f', 'n', 'r', 't':
+				case 'u':
+					if i+4 >= len(data) {
+						return errors.New("truncated unicode escape in JSON string")
+					}
+					v, err := strconv.ParseUint(string(data[i+1:i+5]), 16, 16)
+					if err != nil {
+						return errors.New("invalid unicode escape in JSON string")
+					}
+					i += 4
+					r := rune(v)
+					if utf16.IsSurrogate(r) {
+						if i+6 >= len(data) || data[i+1] != '\\' || data[i+2] != 'u' {
+							return errors.New("unpaired UTF-16 surrogate in JSON string")
+						}
+						v2, err := strconv.ParseUint(string(data[i+3:i+7]), 16, 16)
+						if err != nil {
+							return errors.New("invalid unicode surrogate pair in JSON string")
+						}
+						if utf16.DecodeRune(r, rune(v2)) == unicode.ReplacementChar {
+							return errors.New("invalid UTF-16 surrogate pair in JSON string")
+						}
+						i += 6
+					}
+				default:
+					return errors.New("invalid escape sequence in JSON string")
+				}
+			}
+			i++
+		}
+		if !closed {
+			return errors.New("unterminated JSON string")
+		}
+	}
+	return nil
+}
+
 func (d *strictDecoder) expectEOF() error {
+	if d.err != nil {
+		return d.err
+	}
 	tok, err := d.dec.Token()
 	if err == io.EOF {
 		return nil
@@ -40,6 +112,9 @@ func (d *strictDecoder) expectEOF() error {
 }
 
 func (d *strictDecoder) readObject(depth int, onField func(key string) error) error {
+	if d.err != nil {
+		return d.err
+	}
 	if depth > maxJSONDepth {
 		return errors.New("JSON nesting depth exceeded")
 	}
@@ -79,6 +154,9 @@ func (d *strictDecoder) readObject(depth int, onField func(key string) error) er
 }
 
 func (d *strictDecoder) readArray(depth int, maxItems int, onItem func(index int) error) error {
+	if d.err != nil {
+		return d.err
+	}
 	if depth > maxJSONDepth {
 		return errors.New("JSON nesting depth exceeded")
 	}
@@ -110,6 +188,9 @@ func (d *strictDecoder) readArray(depth int, maxItems int, onItem func(index int
 }
 
 func (d *strictDecoder) readString() (string, error) {
+	if d.err != nil {
+		return "", d.err
+	}
 	tok, err := d.dec.Token()
 	if err != nil {
 		return "", err
@@ -129,9 +210,7 @@ func (d *strictDecoder) readBase64() ([]byte, error) {
 	if s == "" {
 		return nil, nil
 	}
-	// protojson accepts standard base64 (and unpadded standard base64).
-	// Reject URL-safe or invalid padding/characters by trying standard first,
-	// falling back to RawStdEncoding only when there is no '=' padding.
+	// protojson accepts standard base64 with or without '=' padding.
 	if b, err := base64.StdEncoding.DecodeString(s); err == nil {
 		return b, nil
 	}
@@ -143,10 +222,11 @@ func (d *strictDecoder) readBase64() ([]byte, error) {
 	return nil, errors.New("invalid base64 value")
 }
 
-// readExactInt64 parses an exact base-10 int64 from either a JSON string (as
-// emitted by protojson for 64-bit integers) or a JSON integer number. Floats,
-// scientific notation, leading/trailing whitespace, and overflow are rejected.
+// protojson encodes int64 as a base-10 JSON string or integer.
 func (d *strictDecoder) readExactInt64() (int64, error) {
+	if d.err != nil {
+		return 0, d.err
+	}
 	tok, err := d.dec.Token()
 	if err != nil {
 		return 0, err
@@ -174,24 +254,34 @@ func isStrictBase10Int(s string) bool {
 	if s == "" {
 		return false
 	}
-	i := 0
-	if s[0] == '-' {
-		if len(s) == 1 {
+	digits := s
+	if digits[0] == '-' {
+		digits = digits[1:]
+		if digits == "" || digits == "0" {
 			return false
 		}
-		i = 1
 	}
-	for ; i < len(s); i++ {
-		if s[i] < '0' || s[i] > '9' {
+	if len(digits) > 1 && digits[0] == '0' {
+		return false
+	}
+	for i := 0; i < len(digits); i++ {
+		if digits[i] < '0' || digits[i] > '9' {
 			return false
 		}
 	}
 	return true
 }
 
-// skipValue consumes any valid JSON value while enforcing duplicate-key
-// rejection on nested objects and bounded depth.
+func (d *strictDecoder) skipObject(depth int) error {
+	return d.readObject(depth, func(string) error {
+		return d.skipValue(depth + 1)
+	})
+}
+
 func (d *strictDecoder) skipValue(depth int) error {
+	if d.err != nil {
+		return d.err
+	}
 	if depth > maxJSONDepth {
 		return errors.New("JSON nesting depth exceeded")
 	}

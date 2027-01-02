@@ -3,6 +3,7 @@
 package releaseverify
 
 import (
+	"bytes"
 	"crypto"
 	"crypto/ecdsa"
 	"crypto/ed25519"
@@ -26,6 +27,7 @@ import (
 	"time"
 
 	"github.com/digitorus/timestamp"
+	"github.com/secure-systems-lab/go-securesystemslib/dsse"
 	"github.com/sigstore/sigstore-go/pkg/root"
 	"golang.org/x/crypto/cryptobyte"
 
@@ -74,8 +76,6 @@ func verifyBothBackends(t *testing.T, trustJSON []byte, repo, tag string, manife
 		}, manifest)
 	}
 
-	// Fundamental differential safety invariant: compact offline verifier must
-	// NEVER accept anything that the reference sigstore-go verifier rejects.
 	if sigstoreErr != nil && compactErr == nil {
 		t.Fatalf("SAFETY VIOLATION: offline accepted bundle that sigstore-go rejected (%v)", sigstoreErr)
 	}
@@ -365,6 +365,20 @@ type synthSpec struct {
 	badTSAImprint         bool
 	duplicateTlog         bool
 	useCertChainV03       bool
+	dsseKeyID             string
+	useMatchingDSSEKeyID  bool
+	predicateOverride     any
+	outerLogIndexOverride int64
+	omitEnvelopeHash      bool
+	mixProposedContent    bool
+	useIntotoV002         bool
+	intotoMissingPType    bool
+	rekorV2BadKeyDetails  bool
+	rekorV2BadHashAlg     bool
+	rekorV2BadSigFirst    bool
+	rekorV2SmallOrderR    bool
+	useSKITSA             bool
+	badSignedAttrsTSR     bool
 }
 
 func (p *syntheticPKI) defaultSpec(manifest []byte) synthSpec {
@@ -429,7 +443,6 @@ func (p *syntheticPKI) issueLeafCertWithSCT(t *testing.T, spec synthSpec) (*ecds
 		ExtKeyUsage:     []x509.ExtKeyUsage{x509.ExtKeyUsageCodeSigning},
 		ExtraExtensions: exts,
 	}
-	// First build precertificate without SCT extension to obtain exact RawTBSCertificate.
 	preDER, err := x509.CreateCertificate(rand.Reader, preTmpl, p.fulcioIntCert, &leafKey.PublicKey, p.fulcioIntKey)
 	if err != nil {
 		t.Fatal(err)
@@ -439,7 +452,6 @@ func (p *syntheticPKI) issueLeafCertWithSCT(t *testing.T, spec synthSpec) (*ecds
 		t.Fatal(err)
 	}
 
-	// Sign RFC 6962 v1 Precertificate SCT.
 	sctTS := uint64(spec.sctTime.UnixMilli())
 	issuerHash := sha256.Sum256(p.fulcioIntCert.RawSubjectPublicKeyInfo)
 	var inputB cryptobyte.Builder
@@ -556,15 +568,181 @@ func (p *syntheticPKI) buildTSR(t *testing.T, sigBytes []byte, genTime time.Time
 	return raw
 }
 
+func (p *syntheticPKI) buildCustomTSR(t *testing.T, sigBytes []byte, genTime time.Time, leafCert *x509.Certificate, leafKey *ecdsa.PrivateKey, useSKI bool, badSigningTime bool) []byte {
+	t.Helper()
+	type tstInfo struct {
+		Version        int
+		Policy         asn1.ObjectIdentifier
+		MessageImprint struct {
+			HashAlgorithm pkix.AlgorithmIdentifier
+			HashedMessage []byte
+		}
+		SerialNumber *big.Int
+		GenTime      time.Time `asn1:"generalized"`
+	}
+	type attr struct {
+		Type  asn1.ObjectIdentifier
+		Value asn1.RawValue `asn1:"set"`
+	}
+	type contentInfo struct {
+		ContentType asn1.ObjectIdentifier
+		Content     asn1.RawValue `asn1:"explicit,optional,tag:0"`
+	}
+	type signerInfo struct {
+		Version            int
+		SID                asn1.RawValue
+		DigestAlgorithm    pkix.AlgorithmIdentifier
+		SignedAttrs        asn1.RawValue `asn1:"optional,tag:0"`
+		SignatureAlgorithm pkix.AlgorithmIdentifier
+		Signature          []byte
+	}
+	type signedData struct {
+		Version          int
+		DigestAlgorithms []pkix.AlgorithmIdentifier `asn1:"set"`
+		EncapContentInfo contentInfo
+		Certificates     asn1.RawValue `asn1:"optional,tag:0"`
+		SignerInfos      []signerInfo  `asn1:"set"`
+	}
+	type tsr struct {
+		Status struct {
+			Status int
+		}
+		Token asn1.RawValue `asn1:"optional"`
+	}
+
+	oidSHA256 := asn1.ObjectIdentifier{2, 16, 840, 1, 101, 3, 4, 2, 1}
+	oidECDSASHA256 := asn1.ObjectIdentifier{1, 2, 840, 10045, 4, 3, 2}
+	oidSignedData := asn1.ObjectIdentifier{1, 2, 840, 113549, 1, 7, 2}
+	oidTSTInfo := asn1.ObjectIdentifier{1, 2, 840, 113549, 1, 9, 16, 1, 4}
+
+	h := sha256.Sum256(sigBytes)
+	ti := tstInfo{
+		Version:      1,
+		Policy:       asn1.ObjectIdentifier{1, 3, 6, 1, 4, 1, 57264, 2},
+		SerialNumber: big.NewInt(99),
+		GenTime:      genTime.UTC(),
+	}
+	ti.MessageImprint.HashAlgorithm = pkix.AlgorithmIdentifier{Algorithm: oidSHA256, Parameters: asn1.NullRawValue}
+	ti.MessageImprint.HashedMessage = h[:]
+	tstBytes, err := asn1.Marshal(ti)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tstDigest := sha256.Sum256(tstBytes)
+
+	ctVal, _ := asn1.Marshal(oidTSTInfo)
+	mdVal, _ := asn1.Marshal(tstDigest[:])
+	var stVal []byte
+	if badSigningTime {
+		stVal, _ = asn1.Marshal("not-a-timestamp")
+	} else {
+		stVal, _ = asn1.Marshal(genTime.UTC())
+	}
+	attrs := []attr{
+		{Type: asn1.ObjectIdentifier{1, 2, 840, 113549, 1, 9, 3}, Value: asn1.RawValue{Class: asn1.ClassUniversal, Tag: asn1.TagSet, IsCompound: true, Bytes: ctVal}},
+		{Type: asn1.ObjectIdentifier{1, 2, 840, 113549, 1, 9, 4}, Value: asn1.RawValue{Class: asn1.ClassUniversal, Tag: asn1.TagSet, IsCompound: true, Bytes: mdVal}},
+		{Type: asn1.ObjectIdentifier{1, 2, 840, 113549, 1, 9, 5}, Value: asn1.RawValue{Class: asn1.ClassUniversal, Tag: asn1.TagSet, IsCompound: true, Bytes: stVal}},
+	}
+	encAttrs, err := asn1.Marshal(struct {
+		A []attr `asn1:"set"`
+	}{A: attrs})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var seqAttrs, setAttrs asn1.RawValue
+	if _, err := asn1.Unmarshal(encAttrs, &seqAttrs); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := asn1.Unmarshal(seqAttrs.Bytes, &setAttrs); err != nil {
+		t.Fatal(err)
+	}
+	attrDigest := sha256.Sum256(seqAttrs.Bytes)
+	sig, err := ecdsa.SignASN1(rand.Reader, leafKey, attrDigest[:])
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var sid asn1.RawValue
+	siVer := 1
+	if useSKI {
+		siVer = 3
+		ski := leafCert.SubjectKeyId
+		if len(ski) == 0 {
+			sum := sha256.Sum256(leafCert.RawSubjectPublicKeyInfo)
+			ski = sum[:20]
+		}
+		sid = asn1.RawValue{Class: asn1.ClassContextSpecific, Tag: 0, Bytes: ski}
+	} else {
+		ias, err := asn1.Marshal(struct {
+			Issuer asn1.RawValue
+			Serial *big.Int
+		}{Issuer: asn1.RawValue{FullBytes: leafCert.RawIssuer}, Serial: leafCert.SerialNumber})
+		if err != nil {
+			t.Fatal(err)
+		}
+		sid = asn1.RawValue{FullBytes: ias}
+	}
+
+	encapOctet, err := asn1.Marshal(tstBytes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sd := signedData{
+		Version:          3,
+		DigestAlgorithms: []pkix.AlgorithmIdentifier{{Algorithm: oidSHA256}},
+		EncapContentInfo: contentInfo{
+			ContentType: oidTSTInfo,
+			Content:     asn1.RawValue{Class: asn1.ClassContextSpecific, Tag: 0, IsCompound: true, Bytes: encapOctet},
+		},
+		Certificates: asn1.RawValue{Class: asn1.ClassContextSpecific, Tag: 0, IsCompound: true, Bytes: leafCert.Raw},
+		SignerInfos: []signerInfo{{
+			Version:            siVer,
+			SID:                sid,
+			DigestAlgorithm:    pkix.AlgorithmIdentifier{Algorithm: oidSHA256},
+			SignedAttrs:        asn1.RawValue{Class: asn1.ClassContextSpecific, Tag: 0, IsCompound: true, Bytes: setAttrs.Bytes},
+			SignatureAlgorithm: pkix.AlgorithmIdentifier{Algorithm: oidECDSASHA256},
+			Signature:          sig,
+		}},
+	}
+	sdBytes, err := asn1.Marshal(sd)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tokBytes, err := asn1.Marshal(contentInfo{
+		ContentType: oidSignedData,
+		Content:     asn1.RawValue{Class: asn1.ClassContextSpecific, Tag: 0, IsCompound: true, Bytes: sdBytes},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	out, err := asn1.Marshal(tsr{Token: asn1.RawValue{FullBytes: tokBytes}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return out
+}
+
+func (p *syntheticPKI) buildSKITSR(t *testing.T, sigBytes []byte, genTime time.Time, leafCert *x509.Certificate, leafKey *ecdsa.PrivateKey) []byte {
+	return p.buildCustomTSR(t, sigBytes, genTime, leafCert, leafKey, true, false)
+}
+
+func (p *syntheticPKI) buildMalformedSigningTimeTSR(t *testing.T, sigBytes []byte, genTime time.Time, leafCert *x509.Certificate, leafKey *ecdsa.PrivateKey) []byte {
+	return p.buildCustomTSR(t, sigBytes, genTime, leafCert, leafKey, false, true)
+}
+
 func (p *syntheticPKI) buildBundle(t *testing.T, spec synthSpec) []byte {
 	t.Helper()
 	leafKey, leafCert := p.issueLeafCertWithSCT(t, spec)
 
+	predicateVal := any(map[string]any{"buildDefinition": map[string]any{"buildType": "https://actions.github.io/buildtypes/workflow/v1"}})
+	if spec.predicateOverride != nil {
+		predicateVal = spec.predicateOverride
+	}
 	stmtObj := map[string]any{
 		"_type":         "https://in-toto.io/Statement/v1",
 		"subject":       spec.subjects,
 		"predicateType": spec.predicateType,
-		"predicate":     map[string]any{"buildDefinition": map[string]any{"buildType": "https://actions.github.io/buildtypes/workflow/v1"}},
+		"predicate":     predicateVal,
 	}
 	payloadBytes, err := json.Marshal(stmtObj)
 	if err != nil {
@@ -580,36 +758,73 @@ func (p *syntheticPKI) buildBundle(t *testing.T, spec synthSpec) []byte {
 
 	var tlogEntry map[string]any
 	if !spec.useRekorV2 {
-		// Rekor v1 dsse v0.0.1 with outer logIndex > 2^32 != proof logIndex.
 		payloadHash := sha256.Sum256(payloadBytes)
 		envHash := sha256.Sum256(append(append([]byte{}, payloadBytes...), dsseSig...))
 		leafPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: leafCert.Raw})
-		bodyObj := map[string]any{
-			"apiVersion": "0.0.1",
-			"kind":       "dsse",
-			"spec": map[string]any{
-				"envelopeHash": map[string]any{"algorithm": "sha256", "value": hex.EncodeToString(envHash[:])},
-				"payloadHash":  map[string]any{"algorithm": "sha256", "value": hex.EncodeToString(payloadHash[:])},
+		var bodyObj map[string]any
+		entryKind, entryVersion := "dsse", "0.0.1"
+		if spec.useIntotoV002 {
+			entryKind, entryVersion = "intoto", "0.0.2"
+			envMap := map[string]any{
+				"payload": base64.StdEncoding.EncodeToString([]byte(base64.StdEncoding.EncodeToString(payloadBytes))),
+				"signatures": []map[string]any{{
+					"sig":       base64.StdEncoding.EncodeToString([]byte(base64.StdEncoding.EncodeToString(dsseSig))),
+					"publicKey": base64.StdEncoding.EncodeToString(leafPEM),
+				}},
+			}
+			if !spec.intotoMissingPType {
+				envMap["payloadType"] = payloadType
+			}
+			bodyObj = map[string]any{
+				"apiVersion": "0.0.2",
+				"kind":       "intoto",
+				"spec": map[string]any{
+					"content": map[string]any{
+						"hash":        map[string]any{"algorithm": "sha256", "value": hex.EncodeToString(envHash[:])},
+						"payloadHash": map[string]any{"algorithm": "sha256", "value": hex.EncodeToString(payloadHash[:])},
+						"envelope":    envMap,
+					},
+				},
+			}
+		} else {
+			specMap := map[string]any{
+				"payloadHash": map[string]any{"algorithm": "sha256", "value": hex.EncodeToString(payloadHash[:])},
 				"signatures": []map[string]any{
 					{
 						"signature": base64.StdEncoding.EncodeToString(dsseSig),
 						"verifier":  base64.StdEncoding.EncodeToString(leafPEM),
 					},
 				},
-			},
+			}
+			if !spec.omitEnvelopeHash {
+				specMap["envelopeHash"] = map[string]any{"algorithm": "sha256", "value": hex.EncodeToString(envHash[:])}
+			}
+			if spec.mixProposedContent {
+				specMap["proposedContent"] = map[string]any{
+					"envelope":  "{}",
+					"verifiers": []string{base64.StdEncoding.EncodeToString(leafPEM)},
+				}
+			}
+			bodyObj = map[string]any{
+				"apiVersion": "0.0.1",
+				"kind":       "dsse",
+				"spec":       specMap,
+			}
 		}
 		bodyBytes, err := json.Marshal(bodyObj)
 		if err != nil {
 			t.Fatal(err)
 		}
 
-		// Merkle leaf hash = sha256(0x00 || bodyBytes).
 		lh := sha256.New()
 		lh.Write([]byte{0})
 		lh.Write(bodyBytes)
 		proofIdx := 3
 		rootHash, proofHashes := makeMerkleTree4(proofIdx, lh.Sum(nil))
-		outerLogIndex := int64(5000000123) // > 2^32 and != proofIdx!
+		outerLogIndex := int64(5000000123)
+		if spec.outerLogIndexOverride != 0 {
+			outerLogIndex = spec.outerLogIndexOverride
+		}
 
 		noteText := fmt.Sprintf("rekor-v1.example.test - 999888777\n4\n%s\n", base64.StdEncoding.EncodeToString(rootHash))
 		cpHash := sha256.Sum256([]byte(noteText))
@@ -630,7 +845,7 @@ func (p *syntheticPKI) buildBundle(t *testing.T, spec synthSpec) []byte {
 		tlogEntry = map[string]any{
 			"logIndex":    fmt.Sprintf("%d", outerLogIndex),
 			"logId":       map[string]any{"keyId": base64.StdEncoding.EncodeToString(p.rekorV1ID[:])},
-			"kindVersion": map[string]any{"kind": "dsse", "version": "0.0.1"},
+			"kindVersion": map[string]any{"kind": entryKind, "version": entryVersion},
 			"inclusionProof": map[string]any{
 				"logIndex":   fmt.Sprintf("%d", proofIdx),
 				"rootHash":   base64.StdEncoding.EncodeToString(rootHash),
@@ -655,11 +870,20 @@ func (p *syntheticPKI) buildBundle(t *testing.T, spec synthSpec) []byte {
 			}
 		}
 	} else {
-		// Rekor v2 hashedrekord v0.0.2 + Ed25519 signed C2SP checkpoint.
+		hashAlg := "SHA2_256"
+		if spec.rekorV2BadHashAlg {
+			hashAlg = "HASH_ALGORITHM_UNSPECIFIED"
+		}
+		keyDet := "PKIX_ECDSA_P256_SHA_256"
+		if spec.rekorV2BadKeyDetails {
+			keyDet = "PUBLIC_KEY_DETAILS_UNSPECIFIED"
+		}
 		canonicalEntry := fmt.Sprintf(
-			`{"apiVersion":"0.0.2","kind":"hashedrekord","spec":{"hashedRekordV002":{"data":{"algorithm":"SHA2_256","digest":"%s"},"signature":{"content":"%s","verifier":{"keyDetails":"PKIX_ECDSA_P256_SHA_256","x509Certificate":{"rawBytes":"%s"}}}}}}`,
+			`{"apiVersion":"0.0.2","kind":"hashedrekord","spec":{"hashedRekordV002":{"data":{"algorithm":"%s","digest":"%s"},"signature":{"content":"%s","verifier":{"keyDetails":"%s","x509Certificate":{"rawBytes":"%s"}}}}}}`,
+			hashAlg,
 			base64.StdEncoding.EncodeToString(paeHash[:]),
 			base64.StdEncoding.EncodeToString(dsseSig),
+			keyDet,
 			base64.StdEncoding.EncodeToString(leafCert.Raw),
 		)
 		lh := sha256.New()
@@ -674,6 +898,13 @@ func (p *syntheticPKI) buildBundle(t *testing.T, spec synthSpec) []byte {
 		}
 		noteText := fmt.Sprintf("%s\n4\n%s\n", origin, base64.StdEncoding.EncodeToString(rootHash))
 		edSig := ed25519.Sign(p.rekorV2Priv, []byte(noteText))
+		if spec.rekorV2SmallOrderR {
+			// Replace R with small-order identity point 0x01 || 0x00*31.
+			edSig[0] = 0x01
+			for i := 1; i < 32; i++ {
+				edSig[i] = 0x00
+			}
+		}
 		kh := sha256.New()
 		kh.Write([]byte(origin))
 		kh.Write([]byte("\n"))
@@ -683,7 +914,18 @@ func (p *syntheticPKI) buildBundle(t *testing.T, spec synthSpec) []byte {
 		var h4 [4]byte
 		binary.BigEndian.PutUint32(h4[:], binary.BigEndian.Uint32(khSum[:4]))
 		sigLineRaw := append(h4[:], edSig...)
-		cpEnvelope := fmt.Sprintf("%s\n\u2014 %s %s\n", noteText, origin, base64.StdEncoding.EncodeToString(sigLineRaw))
+		var cpEnvelope string
+		if spec.rekorV2BadSigFirst {
+			badSig := append([]byte(nil), edSig...)
+			badSig[0] ^= 0xff
+			badLineRaw := append(h4[:], badSig...)
+			cpEnvelope = fmt.Sprintf("%s\n\u2014 %s %s\n\u2014 %s %s\n",
+				noteText,
+				origin, base64.StdEncoding.EncodeToString(badLineRaw),
+				origin, base64.StdEncoding.EncodeToString(sigLineRaw))
+		} else {
+			cpEnvelope = fmt.Sprintf("%s\n\u2014 %s %s\n", noteText, origin, base64.StdEncoding.EncodeToString(sigLineRaw))
+		}
 
 		proofB64 := make([]string, len(proofHashes))
 		for i, h := range proofHashes {
@@ -724,7 +966,15 @@ func (p *syntheticPKI) buildBundle(t *testing.T, spec synthSpec) []byte {
 		if spec.badTSAImprint {
 			targetSig = []byte("wrong-signature-bytes")
 		}
-		tsr := p.buildTSR(t, targetSig, tsTime, cert, key)
+		var tsr []byte
+		switch {
+		case spec.useSKITSA:
+			tsr = p.buildSKITSR(t, targetSig, tsTime, cert, key)
+		case spec.badSignedAttrsTSR:
+			tsr = p.buildMalformedSigningTimeTSR(t, targetSig, tsTime, cert, key)
+		default:
+			tsr = p.buildTSR(t, targetSig, tsTime, cert, key)
+		}
 		tsaEntries = append(tsaEntries, map[string]any{
 			"signedTimestamp": base64.StdEncoding.EncodeToString(tsr),
 		})
@@ -751,15 +1001,26 @@ func (p *syntheticPKI) buildBundle(t *testing.T, spec synthSpec) []byte {
 		}
 	}
 
+	sigObj := map[string]any{
+		"sig": base64.StdEncoding.EncodeToString(dsseSig),
+	}
+	if spec.useMatchingDSSEKeyID {
+		kid, err := dsse.SHA256KeyID(leafCert.PublicKey)
+		if err != nil {
+			t.Fatal(err)
+		}
+		sigObj["keyid"] = kid
+	} else if spec.dsseKeyID != "" {
+		sigObj["keyid"] = spec.dsseKeyID
+	}
+
 	bundleObj := map[string]any{
 		"mediaType":            "application/vnd.dev.sigstore.bundle.v0.3+json",
 		"verificationMaterial": vm,
 		"dsseEnvelope": map[string]any{
 			"payload":     base64.StdEncoding.EncodeToString(payloadBytes),
 			"payloadType": payloadType,
-			"signatures": []map[string]any{
-				{"sig": base64.StdEncoding.EncodeToString(dsseSig)},
-			},
+			"signatures":  []map[string]any{sigObj},
 		},
 	}
 	raw, err := json.Marshal(bundleObj)
@@ -854,6 +1115,36 @@ func TestDifferentialSyntheticAndNegativeFixtures(t *testing.T) {
 		}
 	})
 
+	t.Run("positive_matching_dsse_keyid", func(t *testing.T) {
+		spec := pki.defaultSpec(manifest)
+		spec.useMatchingDSSEKeyID = true
+		b := pki.buildBundle(t, spec)
+		sgErr, offErr := verifyBothBackends(t, pki.trustJSON, spec.repo, spec.tag, manifest, b)
+		if sgErr != nil || offErr != nil {
+			t.Fatalf("expected both to accept matching DSSE keyid: sigstore=%v offline=%v", sgErr, offErr)
+		}
+	})
+
+	t.Run("positive_rekor_v1_intoto_v002", func(t *testing.T) {
+		spec := pki.defaultSpec(manifest)
+		spec.useIntotoV002 = true
+		b := pki.buildBundle(t, spec)
+		sgErr, offErr := verifyBothBackends(t, pki.trustJSON, spec.repo, spec.tag, manifest, b)
+		if sgErr != nil || offErr != nil {
+			t.Fatalf("expected both to accept intoto v0.0.2: sigstore=%v offline=%v", sgErr, offErr)
+		}
+	})
+
+	t.Run("positive_rekor_v1_set_logindex_at_2p53_boundary", func(t *testing.T) {
+		spec := pki.defaultSpec(manifest)
+		spec.outerLogIndexOverride = int64(1) << 53
+		b := pki.buildBundle(t, spec)
+		sgErr, offErr := verifyBothBackends(t, pki.trustJSON, spec.repo, spec.tag, manifest, b)
+		if sgErr != nil || offErr != nil {
+			t.Fatalf("expected both to accept SET logIndex == 2^53: sigstore=%v offline=%v", sgErr, offErr)
+		}
+	})
+
 	negativeCases := []struct {
 		name   string
 		mutate func(*synthSpec)
@@ -938,7 +1229,6 @@ func TestDifferentialSyntheticAndNegativeFixtures(t *testing.T) {
 		{
 			name: "rekor_v2_without_observer_timestamp",
 			mutate: func(s *synthSpec) {
-				// Inclusion proof alone NEVER authenticates integratedTime.
 				s.useRekorV2 = true
 				s.includeSET = false
 				s.tsaTimes = nil
@@ -951,6 +1241,117 @@ func TestDifferentialSyntheticAndNegativeFixtures(t *testing.T) {
 				s.includeSET = false
 				s.rekorV2OriginOverride = "evil-log.example.test"
 				s.tsaTimes = []time.Time{pki.baseTime.Add(2 * time.Minute)}
+			},
+		},
+		{
+			name: "rekor_v2_invalid_sig_before_valid_sig_from_same_signer",
+			mutate: func(s *synthSpec) {
+				s.useRekorV2 = true
+				s.includeSET = false
+				s.rekorV2BadSigFirst = true
+				s.tsaTimes = []time.Time{pki.baseTime.Add(2 * time.Minute)}
+			},
+		},
+		{
+			name: "rekor_v2_small_order_ed25519_sig_r",
+			mutate: func(s *synthSpec) {
+				s.useRekorV2 = true
+				s.includeSET = false
+				s.rekorV2SmallOrderR = true
+				s.tsaTimes = []time.Time{pki.baseTime.Add(2 * time.Minute)}
+			},
+		},
+		{
+			name:   "mismatched_dsse_keyid",
+			mutate: func(s *synthSpec) { s.dsseKeyID = "SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" },
+		},
+		{
+			name: "valid_sha256_but_invalid_sha512_on_manifest_subject",
+			mutate: func(s *synthSpec) {
+				s.subjects = []map[string]any{
+					{
+						"name": "SHA256SUMS.txt",
+						"digest": map[string]any{
+							"sha256": manifestHash,
+							"sha512": strings.Repeat("b", 128),
+						},
+					},
+				}
+			},
+		},
+		{
+			name: "cms_tsa_subject_key_identifier_rejected",
+			mutate: func(s *synthSpec) {
+				s.useRekorV2 = true
+				s.includeSET = false
+				s.useSKITSA = true
+				s.tsaTimes = []time.Time{pki.baseTime.Add(2 * time.Minute)}
+			},
+		},
+		{
+			name:   "rekor_v1_dsse_missing_envelope_hash",
+			mutate: func(s *synthSpec) { s.omitEnvelopeHash = true },
+		},
+		{
+			name:   "rekor_v1_dsse_mixed_proposed_content",
+			mutate: func(s *synthSpec) { s.mixProposedContent = true },
+		},
+		{
+			name: "rekor_v1_intoto_v002_missing_payload_type",
+			mutate: func(s *synthSpec) {
+				s.useIntotoV002 = true
+				s.intotoMissingPType = true
+			},
+		},
+		{
+			name: "rekor_v2_hashedrekord_invalid_key_details",
+			mutate: func(s *synthSpec) {
+				s.useRekorV2 = true
+				s.includeSET = false
+				s.rekorV2BadKeyDetails = true
+				s.tsaTimes = []time.Time{pki.baseTime.Add(2 * time.Minute)}
+			},
+		},
+		{
+			name: "rekor_v2_hashedrekord_invalid_hash_alg",
+			mutate: func(s *synthSpec) {
+				s.useRekorV2 = true
+				s.includeSET = false
+				s.rekorV2BadHashAlg = true
+				s.tsaTimes = []time.Time{pki.baseTime.Add(2 * time.Minute)}
+			},
+		},
+		{
+			name:   "malformed_intoto_predicate_non_object",
+			mutate: func(s *synthSpec) { s.predicateOverride = "not-a-json-object" },
+		},
+		{
+			name:   "malformed_intoto_predicate_array",
+			mutate: func(s *synthSpec) { s.predicateOverride = []any{1, 2, 3} },
+		},
+		{
+			name: "leading_zero_int64_string",
+			alter: func(b []byte) []byte {
+				return []byte(strings.Replace(string(b), `"treeSize":"4"`, `"treeSize":"04"`, 1))
+			},
+		},
+		{
+			name: "leading_zeros_log_index",
+			alter: func(b []byte) []byte {
+				return []byte(strings.Replace(string(b), `"logIndex":"3"`, `"logIndex":"0003"`, 1))
+			},
+		},
+		{
+			name: "lone_utf16_surrogate_in_json",
+			alter: func(b []byte) []byte {
+				return []byte(strings.Replace(string(b), `"mediaType":"application/vnd.dev.sigstore.bundle.v0.3+json"`,
+					`"mediaType":"application/vnd.dev.sigstore.bundle.v0.3+json\uD800"`, 1))
+			},
+		},
+		{
+			name: "raw_invalid_utf8_byte_in_json",
+			alter: func(b []byte) []byte {
+				return append(bytes.Replace(b, []byte(`"v0.3+json"`), []byte{'"', 'v', 0xff, '"'}, 1), 0xff)
 			},
 		},
 		{
@@ -1003,13 +1404,9 @@ func TestDifferentialSyntheticAndNegativeFixtures(t *testing.T) {
 		})
 	}
 
-	// Intentional stricter rejections in offline (never looser than sigstore-go):
-	// 1. Duplicate JSON object keys (protojson rejects duplicate keys in most places,
-	//    and offline rejects duplicate keys everywhere including nested statement/predicate).
 	t.Run("strict_duplicate_json_keys", func(t *testing.T) {
 		spec := pki.defaultSpec(manifest)
 		b := pki.buildBundle(t, spec)
-		// Duplicate top-level mediaType key.
 		dup := strings.Replace(string(b), `"mediaType":"application/vnd.dev.sigstore.bundle.v0.3+json",`,
 			`"mediaType":"application/vnd.dev.sigstore.bundle.v0.3+json","mediaType":"application/vnd.dev.sigstore.bundle.v0.3+json",`, 1)
 		sgErr, offErr := verifyBothBackends(t, pki.trustJSON, spec.repo, spec.tag, manifest, []byte(dup))
@@ -1019,7 +1416,6 @@ func TestDifferentialSyntheticAndNegativeFixtures(t *testing.T) {
 		t.Logf("duplicate JSON key: sigstore=%v offline=%v", sgErr, offErr)
 	})
 
-	// 2. Oversized tlogEntries (> 32) and rfc3161Timestamps (> 32).
 	t.Run("strict_oversized_tlog_and_tsa_arrays", func(t *testing.T) {
 		spec := pki.defaultSpec(manifest)
 		b := pki.buildBundle(t, spec)
@@ -1040,7 +1436,6 @@ func TestDifferentialSyntheticAndNegativeFixtures(t *testing.T) {
 			t.Fatalf("expected both to reject 33 tlogEntries: sigstore=%v offline=%v", sgErr, offErr)
 		}
 
-		// Reset tlogEntries and pack 33 timestamps.
 		vm["tlogEntries"] = []any{origEntry}
 		tsas := make([]any, 33)
 		for i := range tsas {
@@ -1054,9 +1449,6 @@ func TestDifferentialSyntheticAndNegativeFixtures(t *testing.T) {
 		}
 	})
 
-	// 3. Intentional stricter rejection: bundle v0.2 mediaType is rejected by
-	//    offline (which strictly accepts only Sigstore Bundle v0.3), while
-	//    sigstore-go also accepts v0.2 bundles with inclusionProof.
 	t.Run("strict_rejects_bundle_v02_media_type", func(t *testing.T) {
 		spec := pki.defaultSpec(manifest)
 		b := pki.buildBundle(t, spec)
@@ -1068,5 +1460,30 @@ func TestDifferentialSyntheticAndNegativeFixtures(t *testing.T) {
 			t.Fatal("offline must reject non-v0.3 bundle mediaType")
 		}
 		t.Logf("bundle v0.2 (intentional stricter rejection): sigstore=%v offline=%v", sgErr, offErr)
+	})
+
+	t.Run("strict_rejects_rekor_v1_set_logindex_gt_2p53", func(t *testing.T) {
+		spec := pki.defaultSpec(manifest)
+		spec.outerLogIndexOverride = (int64(1) << 53) + 1
+		b := pki.buildBundle(t, spec)
+		sgErr, offErr := verifyBothBackends(t, pki.trustJSON, spec.repo, spec.tag, manifest, b)
+		if offErr == nil {
+			t.Fatal("offline must reject SET logIndex > 2^53")
+		}
+		t.Logf("SET logIndex > 2^53: sigstore=%v offline=%v", sgErr, offErr)
+	})
+
+	t.Run("strict_rejects_malformed_cms_signing_time_attr", func(t *testing.T) {
+		spec := pki.defaultSpec(manifest)
+		spec.useRekorV2 = true
+		spec.includeSET = false
+		spec.badSignedAttrsTSR = true
+		spec.tsaTimes = []time.Time{pki.baseTime.Add(2 * time.Minute)}
+		b := pki.buildBundle(t, spec)
+		sgErr, offErr := verifyBothBackends(t, pki.trustJSON, spec.repo, spec.tag, manifest, b)
+		if offErr == nil {
+			t.Fatal("offline must reject malformed CMS signingTime attribute")
+		}
+		t.Logf("malformed CMS signingTime (intentional stricter rejection vs digitorus/pkcs7): sigstore=%v offline=%v", sgErr, offErr)
 	})
 }

@@ -25,6 +25,7 @@ import (
 const (
 	rfc6962LeafPrefix = 0x00
 	rfc6962NodePrefix = 0x01
+	maxNoteSignatures = 100
 )
 
 var treeIDSuffixRegex = regexp.MustCompile(`.* - [0-9]+$`)
@@ -86,6 +87,7 @@ type parsedCheckpoint struct {
 	size       uint64
 	hash       []byte
 	noteText   []byte
+	rawBytes   []byte
 	signatures []noteSignature
 }
 
@@ -101,6 +103,10 @@ func hasRekorV1STH(envelope string) bool {
 		return false
 	}
 	return treeIDSuffixRegex.MatchString(lines[0])
+}
+
+func isValidNoteName(name string) bool {
+	return name != "" && utf8.ValidString(name) && strings.IndexFunc(name, unicode.IsSpace) < 0 && !strings.Contains(name, "+")
 }
 
 func parseSignedCheckpoint(envelope string) (*parsedCheckpoint, error) {
@@ -143,6 +149,9 @@ func parseSignedCheckpoint(envelope string) (*parsedCheckpoint, error) {
 	var sigs []noteSignature
 	sc := bufio.NewScanner(bytes.NewReader(sigBlock))
 	for sc.Scan() {
+		if len(sigs) >= maxNoteSignatures {
+			return nil, errors.New("checkpoint exceeds maximum signature count")
+		}
 		line := sc.Text()
 		rest, ok := strings.CutPrefix(line, sigPrefix)
 		if !ok {
@@ -176,6 +185,7 @@ func parseSignedCheckpoint(envelope string) (*parsedCheckpoint, error) {
 		size:       size,
 		hash:       rootHash,
 		noteText:   noteText,
+		rawBytes:   data,
 		signatures: sigs,
 	}, nil
 }
@@ -201,12 +211,20 @@ func verifyRekorV1Checkpoint(cp *parsedCheckpoint, pub crypto.PublicKey, hashFun
 	return nil
 }
 
-// verifyRekorV2Checkpoint verifies a C2SP signed-note checkpoint for Rekor v2
-// (matching github.com/sigstore/rekor-tiles/v2/pkg/note/note.go and
-// github.com/transparency-dev/formats/log/checkpoint.go).
+// verifyRekorV2Checkpoint verifies a C2SP signed-note checkpoint for Rekor v2,
+// matching golang.org/x/mod/sumdb/note.Open fail-fast and character rules.
 func verifyRekorV2Checkpoint(cp *parsedCheckpoint, expectedOrigin string, pub crypto.PublicKey, hashFunc crypto.Hash) error {
-	if expectedOrigin == "" || strings.IndexFunc(expectedOrigin, unicode.IsSpace) >= 0 || strings.Contains(expectedOrigin, "+") {
+	if !isValidNoteName(expectedOrigin) {
 		return errors.New("invalid checkpoint expected origin")
+	}
+	// Reject non-newline ASCII control characters anywhere in the note,
+	// matching golang.org/x/mod/sumdb/note.Open.
+	for i := 0; i < len(cp.rawBytes); {
+		r, size := utf8.DecodeRune(cp.rawBytes[i:])
+		if (r < 0x20 && r != '\n') || (r == utf8.RuneError && size == 1) {
+			return errors.New("invalid control character in checkpoint note")
+		}
+		i += size
 	}
 	if cp.origin != expectedOrigin {
 		return fmt.Errorf("checkpoint origin %q does not match expected %q", cp.origin, expectedOrigin)
@@ -215,15 +233,29 @@ func verifyRekorV2Checkpoint(cp *parsedCheckpoint, expectedOrigin string, pub cr
 	if err != nil {
 		return err
 	}
+
+	type signerID struct {
+		name    string
+		keyHash uint32
+	}
+	seen := make(map[signerID]bool)
 	verified := false
 	for _, sig := range cp.signatures {
+		if !isValidNoteName(sig.name) {
+			return errors.New("invalid checkpoint signer name")
+		}
 		if sig.name != expectedOrigin || sig.keyHash != wantKeyHash {
 			continue
 		}
-		if err := verifyRawSignature(pub, hashFunc, cp.noteText, sig.sig); err == nil {
-			verified = true
-			break
+		id := signerID{name: sig.name, keyHash: sig.keyHash}
+		if seen[id] {
+			continue
 		}
+		seen[id] = true
+		if err := verifyRawSignature(pub, hashFunc, cp.noteText, sig.sig); err != nil {
+			return fmt.Errorf("invalid checkpoint signature from trusted log: %w", err)
+		}
+		verified = true
 	}
 	if !verified {
 		return errors.New("no valid checkpoint signature matched trusted log key")
@@ -234,10 +266,13 @@ func verifyRekorV2Checkpoint(cp *parsedCheckpoint, expectedOrigin string, pub cr
 func c2spNoteKeyHash(origin string, pub crypto.PublicKey) (uint32, error) {
 	switch k := pub.(type) {
 	case ed25519.PublicKey:
+		if err := validateEd25519PublicKey(k); err != nil {
+			return 0, err
+		}
 		h := sha256.New()
 		h.Write([]byte(origin))
 		h.Write([]byte("\n"))
-		h.Write([]byte{1}) // algEd25519
+		h.Write([]byte{1})
 		h.Write(k)
 		sum := h.Sum(nil)
 		return binary.BigEndian.Uint32(sum[:4]), nil
@@ -278,7 +313,13 @@ func verifyRawSignature(pub crypto.PublicKey, hashFunc crypto.Hash, msg, sig []b
 		}
 		return nil
 	case ed25519.PublicKey:
-		if len(sig) != ed25519.SignatureSize || !ed25519.Verify(k, msg, sig) {
+		if err := validateEd25519PublicKey(k); err != nil {
+			return err
+		}
+		if err := validateEd25519Signature(sig); err != nil {
+			return err
+		}
+		if !ed25519.Verify(k, msg, sig) {
 			return errors.New("ed25519 signature verification failed")
 		}
 		return nil

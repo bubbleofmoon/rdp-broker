@@ -165,17 +165,28 @@ def main() -> None:
             raise RuntimeError("baseline Windows build is not deterministic across repeated runs")
 
         compact_args = ["-tags=pairedlauncher,compactverify", f"-overlay={full_overlay}", f"-ldflags={LDFLAGS}"]
-        compact = measure_variant(
-            "win-compact",
-            tmp / "rdp-broker-compact.exe",
+        compact_a = measure_variant(
+            "win-compact-a",
+            tmp / "rdp-broker-compact-a.exe",
             "./cmd/rdp-broker",
             "windows",
             "amd64",
             compact_args,
             packed_launcher=packed_launcher,
         )
-        if compact["sigstore_dep_count"] != 0:
-            raise RuntimeError(f"sigstore packages remained in win-compact: {compact['sigstore_dep_count']}")
+        compact_b = measure_variant(
+            "win-compact-b",
+            tmp / "rdp-broker-compact-b.exe",
+            "./cmd/rdp-broker",
+            "windows",
+            "amd64",
+            compact_args,
+            packed_launcher=packed_launcher,
+        )
+        if compact_a["raw_sha256"] != compact_b["raw_sha256"] or compact_a["gz_sha256"] != compact_b["gz_sha256"]:
+            raise RuntimeError("compactverify Windows build is not deterministic across repeated runs")
+        if compact_a["sigstore_dep_count"] != 0:
+            raise RuntimeError(f"sigstore packages remained in win-compact-a: {compact_a['sigstore_dep_count']}")
 
         stub_verify_path = tmp / "releaseverify_stub.go"
         stub_verify_path.write_text(STUB_RELEASEVERIFY, encoding="utf-8")
@@ -215,9 +226,9 @@ def main() -> None:
 
     raw_delta = int(full_a["raw_bytes"]) - int(no_rv["raw_bytes"])
     gz_delta = int(full_a["gz_bytes"]) - int(no_rv["gz_bytes"])
-    compact_raw_savings = int(full_a["raw_bytes"]) - int(compact["raw_bytes"])
-    compact_gz_savings = int(full_a["gz_bytes"]) - int(compact["gz_bytes"])
-    compact_dep_delta = int(full_a["dep_count"]) - int(compact["dep_count"])
+    compact_raw_savings = int(full_a["raw_bytes"]) - int(compact_a["raw_bytes"])
+    compact_gz_savings = int(full_a["gz_bytes"]) - int(compact_a["gz_bytes"])
+    compact_dep_delta = int(full_a["dep_count"]) - int(compact_a["dep_count"])
     compact_gate_pass = compact_raw_savings >= PHASE5_GATE_BYTES
     report = {
         "go_version": go_version,
@@ -229,7 +240,8 @@ def main() -> None:
             "ldflags": LDFLAGS,
         },
         "reproducible_baseline": True,
-        "variants": [bg, full_a, compact, no_rv, linux_ctrl],
+        "reproducible_compact": True,
+        "variants": [bg, full_a, compact_a, no_rv, linux_ctrl],
         "releaseverify_attribution": {
             "raw_delta_bytes": raw_delta,
             "raw_delta_mib": round(raw_delta / (1024 * 1024), 3),
@@ -260,6 +272,7 @@ def main() -> None:
 
     print(f"Go toolchain: {go_version}")
     print(f"Reproducible Windows baseline: PASS ({full_a['raw_sha256']})")
+    print(f"Reproducible Windows compactverify: PASS ({compact_a['raw_sha256']})")
     print()
     print("| Variant | Raw bytes | Raw MiB | Gzip bytes | Gzip MiB | Deps | Sigstore deps |")
     print("| --- | ---: | ---: | ---: | ---: | ---: | ---: |")

@@ -10,9 +10,13 @@ import (
 	"crypto/rsa"
 	"crypto/sha256"
 	"crypto/sha512"
+	"encoding/base64"
+	"encoding/binary"
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"math/big"
+	"slices"
 	"strconv"
 )
 
@@ -60,13 +64,11 @@ func Verify(trust *TrustedRoot, policy Policy, manifest, evidence []byte) (*Veri
 		return nil, err
 	}
 
-	// 1. Transparency log verification (Rekor v1 SET/inclusion or Rekor v2 hashedrekord).
 	tlogTimestamps, err := verifyTlogEntries(trust, bundle)
 	if err != nil {
 		return nil, err
 	}
 
-	// 2. Observer timestamps: verified Rekor v1 SETs + verified RFC 3161 TSAs (>= 1 total).
 	tsaTimestamps, err := verifySignedTimestamps(trust, bundle)
 	if err != nil {
 		return nil, err
@@ -78,29 +80,24 @@ func Verify(trust *TrustedRoot, policy Policy, manifest, evidence []byte) (*Veri
 		return nil, errors.New("no verified observer timestamps")
 	}
 
-	// 3. Fulcio certificate chain verification at EVERY accepted observer timestamp.
 	chains, summary, err := verifyLeafCertificateAtTimestamps(trust, bundle.leafCert, observerTimestamps)
 	if err != nil {
 		return nil, err
 	}
 
-	// 4. Embedded precertificate SCT verification (>= 1 CT log).
 	if err := verifyCertificateSCTs(chains, 1, trust.CTLogs); err != nil {
 		return nil, err
 	}
 
-	// 5. DSSE envelope signature verification over PAE.
 	if err := verifyDSSESignature(bundle.leafCert.PublicKey, bundle.dsse); err != nil {
 		return nil, err
 	}
 
-	// 6. Strict in-toto statement parsing and artifact digest verification.
 	stmt, err := parseAndVerifyStatement(bundle.dsse.payload, manifest)
 	if err != nil {
 		return nil, err
 	}
 
-	// 7. Fulcio GitHub OIDC identity enforcement.
 	if err := verifyFulcioIdentity(policy, summary); err != nil {
 		return nil, err
 	}
@@ -119,6 +116,12 @@ func dssePAE(payloadType string, payload []byte) []byte {
 func verifyDSSESignature(pub crypto.PublicKey, env *parsedDSSEEnvelope) error {
 	if _, ok := pub.(*mldsa.PublicKey); ok {
 		return errors.New("ML-DSA keys are not supported")
+	}
+	if env.keyID != "" {
+		wantKeyID, err := sshSHA256KeyID(pub)
+		if err != nil || env.keyID != wantKeyID {
+			return errors.New("DSSE signature keyid does not match signing key")
+		}
 	}
 	pae := dssePAE(env.payloadType, env.payload)
 	switch k := pub.(type) {
@@ -150,6 +153,80 @@ func verifyDSSESignature(pub crypto.PublicKey, env *parsedDSSEEnvelope) error {
 	}
 }
 
+// sshSHA256KeyID computes the OpenSSH SHA256 fingerprint matching
+// go-securesystemslib/dsse.SHA256KeyID without importing golang.org/x/crypto/ssh.
+func sshSHA256KeyID(pub crypto.PublicKey) (string, error) {
+	var wire []byte
+	appendSSHBytes := func(b []byte) {
+		var lenBuf [4]byte
+		binary.BigEndian.PutUint32(lenBuf[:], uint32(len(b)))
+		wire = append(wire, lenBuf[:]...)
+		wire = append(wire, b...)
+	}
+	appendSSHMPInt := func(n *big.Int) {
+		if n.Sign() == 0 {
+			appendSSHBytes(nil)
+			return
+		}
+		b := n.Bytes()
+		if b[0]&0x80 != 0 {
+			b = append([]byte{0x00}, b...)
+		}
+		appendSSHBytes(b)
+	}
+
+	switch k := pub.(type) {
+	case *ecdsa.PublicKey:
+		var keyType, curveName string
+		var coordLen int
+		switch k.Curve {
+		case elliptic.P256():
+			keyType, curveName, coordLen = "ecdsa-sha2-nistp256", "nistp256", 32
+		case elliptic.P384():
+			keyType, curveName, coordLen = "ecdsa-sha2-nistp384", "nistp384", 48
+		case elliptic.P521():
+			keyType, curveName, coordLen = "ecdsa-sha2-nistp521", "nistp521", 66
+		default:
+			return "", errors.New("unsupported ECDSA curve for SSH keyid")
+		}
+		uncompressed := make([]byte, 1+2*coordLen)
+		uncompressed[0] = 0x04
+		k.X.FillBytes(uncompressed[1 : 1+coordLen])
+		k.Y.FillBytes(uncompressed[1+coordLen:])
+		appendSSHBytes([]byte(keyType))
+		appendSSHBytes([]byte(curveName))
+		appendSSHBytes(uncompressed)
+	case ed25519.PublicKey:
+		if err := validateEd25519PublicKey(k); err != nil {
+			return "", err
+		}
+		appendSSHBytes([]byte("ssh-ed25519"))
+		appendSSHBytes(k)
+	case *rsa.PublicKey:
+		appendSSHBytes([]byte("ssh-rsa"))
+		appendSSHMPInt(big.NewInt(int64(k.E)))
+		appendSSHMPInt(k.N)
+	default:
+		return "", fmt.Errorf("unsupported key type %T for SSH keyid", pub)
+	}
+
+	sum := sha256.Sum256(wire)
+	return "SHA256:" + base64.RawStdEncoding.EncodeToString(sum[:]), nil
+}
+
+func algStringToHash(alg string) (crypto.Hash, bool) {
+	switch alg {
+	case "sha256", "SHA2_256":
+		return crypto.SHA256, true
+	case "sha384", "SHA2_384":
+		return crypto.SHA384, true
+	case "sha512", "SHA2_512":
+		return crypto.SHA512, true
+	default:
+		return 0, false
+	}
+}
+
 func parseAndVerifyStatement(payload, manifest []byte) (*VerifiedStatement, error) {
 	stmt := &VerifiedStatement{}
 	var stmtType string
@@ -174,7 +251,7 @@ func parseAndVerifyStatement(payload, manifest []byte) (*VerifiedStatement, erro
 				return nil
 			})
 		case "predicate":
-			return d.skipValue(1)
+			return d.skipObject(1)
 		default:
 			return fmt.Errorf("unknown in-toto statement field %q", key)
 		}
@@ -189,32 +266,71 @@ func parseAndVerifyStatement(payload, manifest []byte) (*VerifiedStatement, erro
 		return nil, errors.New("invalid in-toto statement")
 	}
 
-	// Verify manifest digest matches at least one subject digest using a
-	// supported SHA-2 hash algorithm (matching sigstore-go WithArtifact).
+	// Match sigstore-go/pkg/verify/signature.go:524-567 hash preference
+	// (SHA-512 > SHA-384 > SHA-256) and additionally require every supported
+	// digest present on a matching subject to agree with manifest.
+	preferredOrder := []crypto.Hash{crypto.SHA512, crypto.SHA384, crypto.SHA256}
+	chosen := make([]crypto.Hash, 0, len(preferredOrder))
+	for _, subj := range stmt.Subjects {
+		var subjHashes []crypto.Hash
+		for alg := range subj.Digest {
+			if hf, ok := algStringToHash(alg); ok {
+				subjHashes = append(subjHashes, hf)
+			}
+		}
+		covered := false
+		for _, hf := range subjHashes {
+			if slices.Contains(chosen, hf) {
+				covered = true
+				break
+			}
+		}
+		if covered {
+			continue
+		}
+		for _, pref := range preferredOrder {
+			if slices.Contains(subjHashes, pref) {
+				chosen = append(chosen, pref)
+				break
+			}
+		}
+	}
+	if len(chosen) == 0 {
+		return nil, errors.New("no supported digest algorithms in statement")
+	}
+
 	sum256 := sha256.Sum256(manifest)
 	sum384 := sha512.Sum384(manifest)
 	sum512 := sha512.Sum512(manifest)
+	wantDigest := map[crypto.Hash][]byte{
+		crypto.SHA256: sum256[:],
+		crypto.SHA384: sum384[:],
+		crypto.SHA512: sum512[:],
+	}
+
 	matched := false
 	for _, subj := range stmt.Subjects {
+		subjMatchedChosen := false
+		subjHasConflict := false
 		for alg, hexDig := range subj.Digest {
-			raw, err := hex.DecodeString(hexDig)
-			if err != nil {
+			hf, ok := algStringToHash(alg)
+			if !ok {
 				continue
 			}
-			switch alg {
-			case "sha256", "SHA2_256":
-				if bytes.Equal(raw, sum256[:]) {
-					matched = true
-				}
-			case "sha384", "SHA2_384":
-				if bytes.Equal(raw, sum384[:]) {
-					matched = true
-				}
-			case "sha512", "SHA2_512":
-				if bytes.Equal(raw, sum512[:]) {
-					matched = true
-				}
+			raw, err := hex.DecodeString(hexDig)
+			if err != nil {
+				subjHasConflict = true
+				continue
 			}
+			eq := bytes.Equal(raw, wantDigest[hf])
+			if eq && slices.Contains(chosen, hf) {
+				subjMatchedChosen = true
+			} else if !eq {
+				subjHasConflict = true
+			}
+		}
+		if subjMatchedChosen && !subjHasConflict {
+			matched = true
 		}
 	}
 	if !matched {
@@ -245,8 +361,14 @@ func parseStatementSubject(d *strictDecoder, depth int) (VerifiedSubject, error)
 				subj.Digest[alg] = val
 				return nil
 			})
-		case "uri", "downloadLocation", "mediaType", "annotations", "content":
-			return d.skipValue(depth + 1)
+		case "uri", "downloadLocation", "mediaType":
+			_, rerr := d.readString()
+			return rerr
+		case "content":
+			_, rerr := d.readBase64()
+			return rerr
+		case "annotations":
+			return d.skipObject(depth + 1)
 		default:
 			return fmt.Errorf("unknown in-toto subject field %q", key)
 		}

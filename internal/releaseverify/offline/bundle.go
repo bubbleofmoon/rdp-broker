@@ -50,6 +50,7 @@ type parsedDSSEEnvelope struct {
 	payload     []byte
 	payloadType string
 	signature   []byte
+	keyID       string
 }
 
 func parseBundle(data []byte) (*parsedBundle, error) {
@@ -345,6 +346,7 @@ func parseDSSEEnvelope(d *strictDecoder, depth int) (*parsedDSSEEnvelope, error)
 			return d.readArray(depth+1, 8, func(int) error {
 				sigCount++
 				var sig []byte
+				var keyID string
 				if err := d.readObject(depth+2, func(k string) error {
 					switch k {
 					case "sig":
@@ -352,7 +354,8 @@ func parseDSSEEnvelope(d *strictDecoder, depth int) (*parsedDSSEEnvelope, error)
 						sig, rerr = d.readBase64()
 						return rerr
 					case "keyid":
-						_, rerr := d.readString()
+						var rerr error
+						keyID, rerr = d.readString()
 						return rerr
 					default:
 						return fmt.Errorf("unknown dsse signature field %q", k)
@@ -362,6 +365,7 @@ func parseDSSEEnvelope(d *strictDecoder, depth int) (*parsedDSSEEnvelope, error)
 				}
 				if sigCount == 1 {
 					env.signature = sig
+					env.keyID = keyID
 				}
 				return nil
 			})

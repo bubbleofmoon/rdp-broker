@@ -8,6 +8,7 @@ import (
 	"crypto/elliptic"
 	"crypto/rsa"
 	"crypto/sha256"
+	"crypto/sha512"
 	"crypto/x509"
 	"encoding/base64"
 	"encoding/hex"
@@ -17,6 +18,8 @@ import (
 	"net/url"
 	"time"
 )
+
+const maxExactJSONFloat64Int = int64(1) << 53
 
 type observerTimestamp struct {
 	source string
@@ -29,7 +32,6 @@ func verifyTlogEntries(trust *TrustedRoot, bundle *parsedBundle) ([]observerTime
 	if len(entries) > maxAllowedTlogEntries {
 		return nil, fmt.Errorf("too many tlog entries: %d", len(entries))
 	}
-	// Reject duplicate (logID, outer logIndex) pairs.
 	for i := range entries {
 		for j := i + 1; j < len(entries); j++ {
 			if bytes.Equal(entries[i].logID, entries[j].logID) && entries[i].logIndex == entries[j].logIndex {
@@ -55,7 +57,6 @@ func verifyTlogEntries(trust *TrustedRoot, bundle *parsedBundle) ([]observerTime
 		logIDHex := hex.EncodeToString(entry.logID)
 		tlog, ok := trust.RekorLogs[logIDHex]
 		if !ok {
-			// Skip entries from logs not present in the trusted root.
 			continue
 		}
 
@@ -68,10 +69,8 @@ func verifyTlogEntries(trust *TrustedRoot, bundle *parsedBundle) ([]observerTime
 			return nil, errors.New("rekor v2 entry missing inclusion proof")
 		}
 
-		// Verify SET (Rekor v1 inclusion promise) if present.
 		if hasSET {
 			if isRekorV2 {
-				// SET is only valid for Rekor v1 entries; skip entry if unverifiable.
 				continue
 			}
 			if err := verifyRekorV1SET(entry, tlog, logIDHex); err != nil {
@@ -80,14 +79,12 @@ func verifyTlogEntries(trust *TrustedRoot, bundle *parsedBundle) ([]observerTime
 			}
 		}
 
-		// Verify inclusion proof & signed checkpoint if present.
 		if hasProof {
 			if err := verifyTlogInclusionAndCheckpoint(entry, isRekorV2, tlog, bundle); err != nil {
 				return nil, err
 			}
 		}
 
-		// Rekor v1 field-by-field binding against bundle signature, leaf cert, and DSSE payload hash.
 		if !isRekorV2 {
 			if !bytes.Equal(v1Fields.signature, entitySig) {
 				return nil, errors.New("tlog signature does not match DSSE signature")
@@ -100,7 +97,6 @@ func verifyTlogEntries(trust *TrustedRoot, bundle *parsedBundle) ([]observerTime
 			}
 		}
 
-		// Check integratedTime against leaf certificate validity if present.
 		if entry.integratedTime > 0 {
 			it := time.Unix(entry.integratedTime, 0).UTC()
 			if it.Before(leafCert.NotBefore) || it.After(leafCert.NotAfter) {
@@ -148,6 +144,35 @@ func parseAndValidateTlogBody(entry *parsedTlogEntry) (isRekorV2 bool, fields re
 	}
 }
 
+func parseSHA256HashObj(d *strictDecoder, depth int) ([]byte, error) {
+	var alg, val string
+	err := d.readObject(depth, func(k string) error {
+		switch k {
+		case "algorithm":
+			var rerr error
+			alg, rerr = d.readString()
+			return rerr
+		case "value":
+			var rerr error
+			val, rerr = d.readString()
+			return rerr
+		default:
+			return fmt.Errorf("unknown hash object field %q", k)
+		}
+	})
+	if err != nil {
+		return nil, err
+	}
+	if alg != "sha256" || len(val) != 64 {
+		return nil, errors.New("invalid sha256 hash object")
+	}
+	digest, err := hex.DecodeString(val)
+	if err != nil || len(digest) != sha256.Size {
+		return nil, errors.New("invalid sha256 hex digest")
+	}
+	return digest, nil
+}
+
 func parseRekorV1DSSEBody(body []byte) (rekorV1Fields, error) {
 	var (
 		kind       string
@@ -187,31 +212,24 @@ func parseRekorV1DSSEBody(body []byte) (rekorV1Fields, error) {
 
 func parseRekorV1DSSESpec(d *strictDecoder, depth int, out *rekorV1Fields) error {
 	var (
-		payloadAlg string
-		payloadHex string
-		sigCount   int
+		hasEnvelopeHash bool
+		payloadDigest   []byte
+		sigCount        int
 	)
 	err := d.readObject(depth, func(key string) error {
 		switch key {
 		case "envelopeHash":
-			return d.skipValue(depth + 1)
+			if _, err := parseSHA256HashObj(d, depth+1); err != nil {
+				return fmt.Errorf("invalid envelopeHash: %w", err)
+			}
+			hasEnvelopeHash = true
+			return nil
 		case "payloadHash":
-			return d.readObject(depth+1, func(k string) error {
-				switch k {
-				case "algorithm":
-					var rerr error
-					payloadAlg, rerr = d.readString()
-					return rerr
-				case "value":
-					var rerr error
-					payloadHex, rerr = d.readString()
-					return rerr
-				default:
-					return fmt.Errorf("unknown payloadHash field %q", k)
-				}
-			})
+			var err error
+			payloadDigest, err = parseSHA256HashObj(d, depth+1)
+			return err
 		case "proposedContent":
-			return d.skipValue(depth + 1)
+			return errors.New("canonicalized rekor dsse v0.0.1 entry must not contain proposedContent")
 		case "signatures":
 			return d.readArray(depth+1, 8, func(idx int) error {
 				sigCount++
@@ -233,15 +251,18 @@ func parseRekorV1DSSESpec(d *strictDecoder, depth int, out *rekorV1Fields) error
 				}); err != nil {
 					return err
 				}
+				if sigB64 == "" || len(verifierPEM) == 0 {
+					return errors.New("empty signature or verifier in rekor dsse v0.0.1")
+				}
+				sigBytes, err := base64.StdEncoding.DecodeString(sigB64)
+				if err != nil || len(sigBytes) == 0 {
+					return errors.New("invalid base64 in dsse entry signature")
+				}
+				certDER, err := decodePEMCertificate(verifierPEM)
+				if err != nil {
+					return err
+				}
 				if idx == 0 {
-					sigBytes, err := base64.StdEncoding.DecodeString(sigB64)
-					if err != nil {
-						return errors.New("invalid base64 in dsse entry signature")
-					}
-					certDER, err := decodePEMCertificate(verifierPEM)
-					if err != nil {
-						return err
-					}
 					out.signature = sigBytes
 					out.certDER = certDER
 				}
@@ -254,14 +275,10 @@ func parseRekorV1DSSESpec(d *strictDecoder, depth int, out *rekorV1Fields) error
 	if err != nil {
 		return err
 	}
-	if sigCount == 0 || payloadAlg != "sha256" || payloadHex == "" {
+	if !hasEnvelopeHash || len(payloadDigest) != sha256.Size || sigCount == 0 {
 		return errors.New("incomplete rekor dsse v0.0.1 spec")
 	}
-	digest, err := hex.DecodeString(payloadHex)
-	if err != nil || len(digest) != sha256.Size {
-		return errors.New("invalid payloadHash in rekor dsse v0.0.1")
-	}
-	out.payloadHash = digest
+	out.payloadHash = payloadDigest
 	return nil
 }
 
@@ -304,42 +321,53 @@ func parseRekorV1IntotoBody(body []byte) (rekorV1Fields, error) {
 
 func parseRekorV1IntotoSpec(d *strictDecoder, depth int, out *rekorV1Fields) error {
 	var (
-		payloadAlg string
-		payloadHex string
-		sigCount   int
+		hasContent      bool
+		hasEnvelope     bool
+		hasHash         bool
+		payloadDigest   []byte
+		envPayloadOuter []byte
+		envPayloadType  string
+		hasPayloadType  bool
+		sigCount        int
+		firstSig        []byte
+		firstKeyID      string
+		firstCert       *x509.Certificate
 	)
 	err := d.readObject(depth, func(key string) error {
 		if key != "content" {
 			return fmt.Errorf("unknown rekor intoto spec field %q", key)
 		}
+		hasContent = true
 		return d.readObject(depth+1, func(ck string) error {
 			switch ck {
 			case "hash":
-				return d.skipValue(depth + 2)
+				if _, err := parseSHA256HashObj(d, depth+2); err != nil {
+					return fmt.Errorf("invalid intoto content.hash: %w", err)
+				}
+				hasHash = true
+				return nil
 			case "payloadHash":
-				return d.readObject(depth+2, func(pk string) error {
-					switch pk {
-					case "algorithm":
-						var rerr error
-						payloadAlg, rerr = d.readString()
-						return rerr
-					case "value":
-						var rerr error
-						payloadHex, rerr = d.readString()
-						return rerr
-					default:
-						return fmt.Errorf("unknown intoto payloadHash field %q", pk)
-					}
-				})
+				var err error
+				payloadDigest, err = parseSHA256HashObj(d, depth+2)
+				return err
 			case "envelope":
+				hasEnvelope = true
 				return d.readObject(depth+2, func(ek string) error {
 					switch ek {
-					case "payload", "payloadType":
-						return d.skipValue(depth + 3)
+					case "payload":
+						var rerr error
+						envPayloadOuter, rerr = d.readBase64()
+						return rerr
+					case "payloadType":
+						var rerr error
+						envPayloadType, rerr = d.readString()
+						hasPayloadType = true
+						return rerr
 					case "signatures":
 						return d.readArray(depth+3, 8, func(idx int) error {
 							sigCount++
 							var sigOuter, pubKeyPEM []byte
+							var keyID string
 							if err := d.readObject(depth+4, func(sk string) error {
 								switch sk {
 								case "sig":
@@ -351,7 +379,8 @@ func parseRekorV1IntotoSpec(d *strictDecoder, depth int, out *rekorV1Fields) err
 									pubKeyPEM, rerr = d.readBase64()
 									return rerr
 								case "keyid":
-									_, rerr := d.readString()
+									var rerr error
+									keyID, rerr = d.readString()
 									return rerr
 								default:
 									return fmt.Errorf("unknown intoto signature field %q", sk)
@@ -359,18 +388,24 @@ func parseRekorV1IntotoSpec(d *strictDecoder, depth int, out *rekorV1Fields) err
 							}); err != nil {
 								return err
 							}
+							if len(sigOuter) == 0 || len(pubKeyPEM) == 0 {
+								return errors.New("empty sig or publicKey in intoto v0.0.2")
+							}
+							// intoto v0.0.2 encodes sig as base64(base64(rawSig)) in JSON.
+							sigBytes, err := base64.StdEncoding.DecodeString(string(sigOuter))
+							if err != nil || len(sigBytes) == 0 {
+								return errors.New("invalid inner base64 in intoto v0.0.2 signature")
+							}
+							cert, err := decodePEMX509Certificate(pubKeyPEM)
+							if err != nil {
+								return err
+							}
 							if idx == 0 {
-								// intoto v0.0.2 encodes sig as base64(base64(rawSig)) in JSON.
-								sigBytes, err := base64.StdEncoding.DecodeString(string(sigOuter))
-								if err != nil {
-									return errors.New("invalid inner base64 in intoto v0.0.2 signature")
-								}
-								certDER, err := decodePEMCertificate(pubKeyPEM)
-								if err != nil {
-									return err
-								}
+								firstSig = sigBytes
+								firstKeyID = keyID
+								firstCert = cert
 								out.signature = sigBytes
-								out.certDER = certDER
+								out.certDER = cert.Raw
 							}
 							return nil
 						})
@@ -386,15 +421,70 @@ func parseRekorV1IntotoSpec(d *strictDecoder, depth int, out *rekorV1Fields) err
 	if err != nil {
 		return err
 	}
-	if sigCount == 0 || payloadAlg != "sha256" || payloadHex == "" {
+	if !hasContent || !hasEnvelope || !hasHash || sigCount == 0 {
 		return errors.New("incomplete rekor intoto v0.0.2 spec")
 	}
-	digest, err := hex.DecodeString(payloadHex)
-	if err != nil || len(digest) != sha256.Size {
-		return errors.New("invalid payloadHash in rekor intoto v0.0.2")
+	if len(envPayloadOuter) > 0 {
+		if !hasPayloadType || envPayloadType == "" {
+			return errors.New("intoto v0.0.2 envelope with payload missing payloadType")
+		}
+		decodedPayload, err := base64.StdEncoding.DecodeString(string(envPayloadOuter))
+		if err != nil {
+			return errors.New("invalid inner base64 in intoto v0.0.2 payload")
+		}
+		if err := verifyDSSESignature(firstCert.PublicKey, &parsedDSSEEnvelope{
+			payload:     decodedPayload,
+			payloadType: envPayloadType,
+			signature:   firstSig,
+			keyID:       firstKeyID,
+		}); err != nil {
+			return fmt.Errorf("intoto v0.0.2 envelope signature verification failed: %w", err)
+		}
+		sum := sha256.Sum256(decodedPayload)
+		if len(payloadDigest) > 0 && !bytes.Equal(payloadDigest, sum[:]) {
+			return errors.New("intoto v0.0.2 payloadHash does not match embedded envelope payload")
+		}
+		payloadDigest = sum[:]
 	}
-	out.payloadHash = digest
+	if len(payloadDigest) != sha256.Size {
+		return errors.New("missing payloadHash in rekor intoto v0.0.2")
+	}
+	out.payloadHash = payloadDigest
 	return nil
+}
+
+func validRekorV2HashSize(alg string) (int, bool) {
+	switch alg {
+	case "SHA2_256":
+		return sha256.Size, true
+	case "SHA2_384":
+		return sha512.Size384, true
+	case "SHA2_512":
+		return sha512.Size, true
+	default:
+		return 0, false
+	}
+}
+
+func validRekorV2KeyDetails(kd string) bool {
+	switch kd {
+	case "PKIX_RSA_PKCS1V15_2048_SHA256",
+		"PKIX_RSA_PKCS1V15_3072_SHA256",
+		"PKIX_RSA_PKCS1V15_4096_SHA256",
+		"PKIX_RSA_PSS_2048_SHA256",
+		"PKIX_RSA_PSS_3072_SHA256",
+		"PKIX_RSA_PSS_4096_SHA256",
+		"PKIX_ECDSA_P256_SHA_256",
+		"PKIX_ECDSA_P384_SHA_384",
+		"PKIX_ECDSA_P384_SHA_256",
+		"PKIX_ECDSA_P521_SHA_512",
+		"PKIX_ECDSA_P521_SHA_256",
+		"PKIX_ED25519",
+		"PKIX_ED25519_PH":
+		return true
+	default:
+		return false
+	}
 }
 
 func validateRekorV2HashedRekordBody(body []byte) error {
@@ -446,8 +536,9 @@ func validateRekorV2HashedRekordBody(body []byte) error {
 						}); err != nil {
 							return err
 						}
-						if alg == "" || len(dig) == 0 {
-							return errors.New("incomplete rekor v2 data")
+						wantSize, ok := validRekorV2HashSize(alg)
+						if !ok || len(dig) != wantSize {
+							return errors.New("invalid rekor v2 data algorithm or digest length")
 						}
 						return nil
 					case "signature":
@@ -464,26 +555,44 @@ func validateRekorV2HashedRekordBody(body []byte) error {
 									switch vk {
 									case "keyDetails":
 										s, rerr := d.readString()
-										hasKeyDetails = s != ""
-										return rerr
+										if rerr != nil {
+											return rerr
+										}
+										if !validRekorV2KeyDetails(s) {
+											return fmt.Errorf("unsupported rekor v2 keyDetails %q", s)
+										}
+										hasKeyDetails = true
+										return nil
 									case "x509Certificate", "publicKey":
 										if hasVerifierMaterial {
 											return errors.New("conflicting rekor v2 verifier fields")
 										}
 										hasVerifierMaterial = true
-										return d.readObject(5, func(ck string) error {
+										isCert := vk == "x509Certificate"
+										var raw []byte
+										if err := d.readObject(5, func(ck string) error {
 											if ck != "rawBytes" {
 												return fmt.Errorf("unknown rekor v2 verifier material field %q", ck)
 											}
-											raw, rerr := d.readBase64()
-											if rerr != nil {
-												return rerr
+											var rerr error
+											raw, rerr = d.readBase64()
+											return rerr
+										}); err != nil {
+											return err
+										}
+										if len(raw) == 0 {
+											return errors.New("empty rekor v2 verifier rawBytes")
+										}
+										if isCert {
+											if _, err := x509.ParseCertificate(raw); err != nil {
+												return fmt.Errorf("invalid rekor v2 certificate: %w", err)
 											}
-											if len(raw) == 0 {
-												return errors.New("empty rekor v2 verifier rawBytes")
+										} else {
+											if _, err := x509.ParsePKIXPublicKey(raw); err != nil {
+												return fmt.Errorf("invalid rekor v2 public key: %w", err)
 											}
-											return nil
-										})
+										}
+										return nil
 									default:
 										return fmt.Errorf("unknown rekor v2 verifier field %q", vk)
 									}
@@ -518,6 +627,14 @@ func validateRekorV2HashedRekordBody(body []byte) error {
 }
 
 func decodePEMCertificate(pemBytes []byte) ([]byte, error) {
+	cert, err := decodePEMX509Certificate(pemBytes)
+	if err != nil {
+		return nil, err
+	}
+	return cert.Raw, nil
+}
+
+func decodePEMX509Certificate(pemBytes []byte) (*x509.Certificate, error) {
 	block, _ := pem.Decode(pemBytes)
 	if block == nil || len(block.Bytes) == 0 {
 		return nil, errors.New("invalid PEM certificate in tlog entry")
@@ -526,12 +643,15 @@ func decodePEMCertificate(pemBytes []byte) ([]byte, error) {
 	if err != nil {
 		return nil, fmt.Errorf("parse tlog certificate: %w", err)
 	}
-	return cert.Raw, nil
+	return cert, nil
 }
 
 func verifyRekorV1SET(entry *parsedTlogEntry, tlog *TransparencyLog, logIDHex string) error {
-	if entry.integratedTime == 0 {
-		return errors.New("SET requires non-zero integratedTime")
+	if entry.integratedTime <= 0 || entry.integratedTime > maxExactJSONFloat64Int {
+		return errors.New("SET integratedTime out of exact JSON integer range")
+	}
+	if entry.logIndex < 0 || entry.logIndex > maxExactJSONFloat64Int {
+		return errors.New("SET logIndex out of exact JSON integer range")
 	}
 	it := time.Unix(entry.integratedTime, 0).UTC()
 	if tlog.ValidStart.IsZero() {
@@ -541,9 +661,9 @@ func verifyRekorV1SET(entry *parsedTlogEntry, tlog *TransparencyLog, logIDHex st
 		return errors.New("tlog key not valid at integratedTime")
 	}
 
-	// RFC 8785 canonical JSON of RekorPayload:
-	// keys sorted lexicographically: body, integratedTime, logID, logIndex.
-	// Uses OUTER entry.logIndex (64-bit) matching sigstore-go pkg/tlog/entry.go:534-538.
+	// RFC 8785 canonical JSON of RekorPayload using outer 64-bit logIndex.
+	// Bounding integers to <= 2^53 guarantees exact parity with IEEE-754
+	// binary64 serialization in jsoncanonicalizer.Transform.
 	bodyB64 := base64.StdEncoding.EncodeToString(entry.canonicalizedBody)
 	canonical := fmt.Sprintf(`{"body":"%s","integratedTime":%d,"logID":"%s","logIndex":%d}`,
 		bodyB64, entry.integratedTime, logIDHex, entry.logIndex)
@@ -577,7 +697,6 @@ func verifyTlogInclusionAndCheckpoint(entry *parsedTlogEntry, isRekorV2 bool, tl
 		return verifyInclusionProof(uint64(ip.logIndex), uint64(ip.treeSize), leafHash, ip.hashes, ip.rootHash)
 	}
 
-	// Rekor v2 (hashedrekord v0.0.2).
 	if v1STH {
 		return errors.New("rekor v2 entry cannot use Rekor v1 STH checkpoint")
 	}
@@ -624,8 +743,6 @@ func reconstructRekorV2EntryHash(bundle *parsedBundle) ([]byte, error) {
 	sigB64 := base64.StdEncoding.EncodeToString(bundle.dsse.signature)
 	certB64 := base64.StdEncoding.EncodeToString(bundle.leafCert.Raw)
 
-	// RFC 8785 canonical JSON of dev.sigstore.rekor.v2.Entry:
-	// All keys sorted lexicographically at every nesting level, all values pure ASCII.
 	canonical := fmt.Sprintf(
 		`{"apiVersion":"0.0.2","kind":"hashedrekord","spec":{"hashedRekordV002":{"data":{"algorithm":"%s","digest":"%s"},"signature":{"content":"%s","verifier":{"keyDetails":"%s","x509Certificate":{"rawBytes":"%s"}}}}}}`,
 		protoHashAlg, digestB64, sigB64, keyDetails, certB64,
@@ -648,8 +765,8 @@ func defaultRekorV2Algorithm(pub crypto.PublicKey) (keyDetails, protoHashAlg str
 		}
 	case ed25519.PublicKey:
 		// sigstore-go calls GetDefaultAlgorithmDetails(pubKey, WithED25519ph()).
-		if len(k) != ed25519.PublicKeySize {
-			return "", "", 0, errors.New("invalid Ed25519 public key")
+		if err := validateEd25519PublicKey(k); err != nil {
+			return "", "", 0, err
 		}
 		return "PKIX_ED25519_PH", "SHA2_512", crypto.SHA512, nil
 	case *rsa.PublicKey:

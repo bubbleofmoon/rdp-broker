@@ -3,6 +3,7 @@ package offline
 import (
 	"bytes"
 	"crypto"
+	"crypto/ed25519"
 	"crypto/mldsa"
 	"crypto/subtle"
 	"crypto/x509"
@@ -95,7 +96,6 @@ func verifyOneTimestampAgainstTSAs(rawTSR, signatureBytes []byte, tsas []*Timest
 	return observerTimestamp{}, false
 }
 
-// ASN.1 structures for RFC 3161 TimeStampResp & TSTInfo.
 type tsrASN1 struct {
 	Status         pkiStatusInfoASN1
 	TimeStampToken asn1.RawValue `asn1:"optional"`
@@ -131,7 +131,6 @@ type tstAccuracyASN1 struct {
 	Microseconds int64 `asn1:"optional,tag:1"`
 }
 
-// ASN.1 structures for CMS SignedData (RFC 5652).
 type cmsContentInfo struct {
 	ContentType asn1.ObjectIdentifier
 	Content     asn1.RawValue `asn1:"explicit,optional,tag:0"`
@@ -150,10 +149,10 @@ type cmsSignerInfo struct {
 	Version            int `asn1:"default:1"`
 	SID                asn1.RawValue
 	DigestAlgorithm    pkix.AlgorithmIdentifier
-	SignedAttrs        []cmsAttribute `asn1:"optional,omitempty,tag:0"`
+	SignedAttrs        asn1.RawValue `asn1:"optional,tag:0"`
 	SignatureAlgorithm pkix.AlgorithmIdentifier
 	Signature          []byte
-	UnsignedAttrs      []cmsAttribute `asn1:"optional,omitempty,tag:1"`
+	UnsignedAttrs      asn1.RawValue `asn1:"optional,tag:1"`
 }
 
 type cmsIssuerAndSerial struct {
@@ -186,7 +185,6 @@ func verifyTimestampResponse(tsrBytes, artifactBytes []byte, tsa *TimestampAutho
 		return time.Time{}, errors.New("TimeStampResp missing token")
 	}
 
-	// Parse CMS ContentInfo -> SignedData.
 	var ci cmsContentInfo
 	rest, err = asn1.Unmarshal(resp.TimeStampToken.FullBytes, &ci)
 	if err != nil || len(rest) != 0 {
@@ -208,7 +206,6 @@ func verifyTimestampResponse(tsrBytes, artifactBytes []byte, tsa *TimestampAutho
 		return time.Time{}, fmt.Errorf("CMS SignedData must have exactly 1 SignerInfo, got %d", len(sd.SignerInfos))
 	}
 
-	// Extract encapsulated TSTInfo OCTET STRING.
 	tstInfoBytes, err := extractEncapsulatedOctetString(sd.EncapContentInfo.Content.Bytes)
 	if err != nil {
 		return time.Time{}, err
@@ -226,7 +223,6 @@ func verifyTimestampResponse(tsrBytes, artifactBytes []byte, tsa *TimestampAutho
 		return time.Time{}, errors.New("TSTInfo missing genTime")
 	}
 
-	// Validate TSTInfo messageImprint hash algorithm & digest over DSSE signature bytes.
 	imprintHash, err := strongHashFromOID(tst.MessageImprint.HashAlgorithm.Algorithm)
 	if err != nil {
 		return time.Time{}, fmt.Errorf("TSTInfo imprint hash: %w", err)
@@ -239,7 +235,6 @@ func verifyTimestampResponse(tsrBytes, artifactBytes []byte, tsa *TimestampAutho
 		return time.Time{}, errors.New("TSTInfo messageImprint mismatch")
 	}
 
-	// Enforce TSA validity window in TrustedRoot against genTime (never machine clock).
 	genTime := tst.GenTime.UTC()
 	if !tsa.ValidStart.IsZero() && genTime.Before(tsa.ValidStart) {
 		return time.Time{}, errors.New("timestamp before TSA validity start")
@@ -248,7 +243,6 @@ func verifyTimestampResponse(tsrBytes, artifactBytes []byte, tsa *TimestampAutho
 		return time.Time{}, errors.New("timestamp after TSA validity end")
 	}
 
-	// Parse embedded CMS certificates.
 	embeddedCerts, err := parseCMSCertificates(sd.Certificates.Bytes)
 	if err != nil {
 		return time.Time{}, err
@@ -262,6 +256,9 @@ func verifyTimestampResponse(tsrBytes, artifactBytes []byte, tsa *TimestampAutho
 	}
 
 	signer := sd.SignerInfos[0]
+	if signer.Version != 1 {
+		return time.Time{}, fmt.Errorf("unsupported CMS SignerInfo version %d", signer.Version)
+	}
 	signerDigestHash, err := strongHashFromOID(signer.DigestAlgorithm.Algorithm)
 	if err != nil {
 		return time.Time{}, fmt.Errorf("CMS signer digest algorithm: %w", err)
@@ -282,12 +279,20 @@ func verifyTimestampResponse(tsrBytes, artifactBytes []byte, tsa *TimestampAutho
 		return time.Time{}, errors.New("TSR signer certificate does not match trusted TSA leaf certificate")
 	}
 
-	// Verify CMS signedAttrs (or direct content) and cryptographic signature.
 	signedData := tstInfoBytes
-	if len(signer.SignedAttrs) > 0 {
+	if len(signer.SignedAttrs.FullBytes) > 0 {
+		attrs, canonicalDER, err := parseAndCanonicalizeSignedAttrs(signer.SignedAttrs)
+		if err != nil {
+			return time.Time{}, err
+		}
+
+		msgDigestFound, msgDigestRaw, err := findSingleCMSAttr(attrs, oidAttrMessageDigest)
+		if err != nil || !msgDigestFound {
+			return time.Time{}, errors.New("CMS signedAttrs missing or malformed messageDigest")
+		}
 		var msgDigest []byte
-		if err := unmarshalCMSAttr(signer.SignedAttrs, oidAttrMessageDigest, &msgDigest); err != nil {
-			return time.Time{}, errors.New("CMS signedAttrs missing messageDigest")
+		if rest, err := asn1.Unmarshal(msgDigestRaw, &msgDigest); err != nil || len(rest) != 0 {
+			return time.Time{}, errors.New("malformed CMS messageDigest attribute")
 		}
 		computed, err := hashMessage(signerDigestHash, tstInfoBytes)
 		if err != nil {
@@ -296,29 +301,54 @@ func verifyTimestampResponse(tsrBytes, artifactBytes []byte, tsa *TimestampAutho
 		if subtle.ConstantTimeCompare(msgDigest, computed) != 1 {
 			return time.Time{}, errors.New("CMS messageDigest mismatch")
 		}
-		var ct asn1.ObjectIdentifier
-		if err := unmarshalCMSAttr(signer.SignedAttrs, oidAttrContentType, &ct); err == nil {
+
+		ctFound, ctRaw, err := findSingleCMSAttr(attrs, oidAttrContentType)
+		if err != nil {
+			return time.Time{}, err
+		}
+		if ctFound {
+			var ct asn1.ObjectIdentifier
+			if rest, err := asn1.Unmarshal(ctRaw, &ct); err != nil || len(rest) != 0 {
+				return time.Time{}, errors.New("malformed CMS contentType attribute")
+			}
 			if !ct.Equal(oidTSTInfoContentType) {
 				return time.Time{}, errors.New("CMS signedAttrs contentType mismatch")
 			}
 		}
-		var signingTime time.Time
-		if err := unmarshalCMSAttr(signer.SignedAttrs, oidAttrSigningTime, &signingTime); err == nil {
+
+		stFound, stRaw, err := findSingleCMSAttr(attrs, oidAttrSigningTime)
+		if err != nil {
+			return time.Time{}, err
+		}
+		if stFound {
+			var signingTime time.Time
+			if rest, err := asn1.Unmarshal(stRaw, &signingTime); err != nil || len(rest) != 0 {
+				return time.Time{}, errors.New("malformed CMS signingTime attribute")
+			}
 			if signingTime.Before(signerCert.NotBefore) || signingTime.After(signerCert.NotAfter) {
 				return time.Time{}, errors.New("CMS signingTime outside TSA signer certificate validity")
 			}
 		}
-		signedData, err = marshalCMSSignedAttrs(signer.SignedAttrs)
-		if err != nil {
+
+		signedData = canonicalDER
+	}
+
+	if sigAlg == x509.PureEd25519 {
+		edPub, ok := signerCert.PublicKey.(ed25519.PublicKey)
+		if !ok {
+			return time.Time{}, errors.New("TSA signer key is not Ed25519")
+		}
+		if err := validateEd25519PublicKey(edPub); err != nil {
+			return time.Time{}, err
+		}
+		if err := validateEd25519Signature(signer.Signature); err != nil {
 			return time.Time{}, err
 		}
 	}
-
 	if err := signerCert.CheckSignature(sigAlg, signedData, signer.Signature); err != nil {
 		return time.Time{}, fmt.Errorf("CMS signature verification failed: %w", err)
 	}
 
-	// Verify TSA certificate chain at genTime (never time.Now()).
 	roots := x509.NewCertPool()
 	roots.AddCert(tsa.Root)
 	intermediates := x509.NewCertPool()
@@ -342,12 +372,10 @@ func verifyTimestampResponse(tsrBytes, artifactBytes []byte, tsa *TimestampAutho
 		return time.Time{}, fmt.Errorf("TSA certificate chain verification failed: %w", err)
 	}
 
-	// Policy OID compatibility check (matching timestamp-authority/v2 verify.go:236-269).
 	if err := verifyTSAPolicyOID(tst.Policy, signerCert, chains); err != nil {
 		return time.Time{}, err
 	}
 
-	// RFC 3161 §2.3 leaf & intermediate constraints (matching timestamp-authority/v2 verify.go:123-234).
 	if err := verifyTSALeafAndChain(signerCert, chains); err != nil {
 		return time.Time{}, err
 	}
@@ -370,7 +398,6 @@ func extractEncapsulatedOctetString(raw []byte) ([]byte, error) {
 	if !rv.IsCompound {
 		return rv.Bytes, nil
 	}
-	// Constructed OCTET STRING: concatenate inner primitive chunks.
 	var out []byte
 	inner := rv.Bytes
 	for len(inner) > 0 {
@@ -404,65 +431,84 @@ func parseCMSCertificates(raw []byte) ([]*x509.Certificate, error) {
 	return certs, nil
 }
 
+// matchSignerCert accepts only IssuerAndSerialNumber, matching digitorus/pkcs7.
 func matchSignerCert(certs []*x509.Certificate, sid asn1.RawValue) (*x509.Certificate, error) {
-	// IssuerAndSerialNumber: UNIVERSAL SEQUENCE
-	if sid.Class == asn1.ClassUniversal && sid.Tag == asn1.TagSequence {
-		var ias cmsIssuerAndSerial
-		rest, err := asn1.Unmarshal(sid.FullBytes, &ias)
-		if err != nil || len(rest) != 0 || ias.SerialNumber == nil {
-			return nil, errors.New("invalid CMS IssuerAndSerialNumber")
-		}
-		for _, c := range certs {
-			if bytes.Equal(c.RawIssuer, ias.Issuer.FullBytes) && c.SerialNumber.Cmp(ias.SerialNumber) == 0 {
-				return c, nil
-			}
-		}
-		return nil, errors.New("CMS signer certificate not found by IssuerAndSerialNumber")
+	if sid.Class != asn1.ClassUniversal || sid.Tag != asn1.TagSequence {
+		return nil, errors.New("unsupported CMS SignerIdentifier (IssuerAndSerialNumber required)")
 	}
-	// SubjectKeyIdentifier: CONTEXT-SPECIFIC IMPLICIT [0] OCTET STRING
-	if sid.Class == asn1.ClassContextSpecific && sid.Tag == 0 && !sid.IsCompound {
-		ski := sid.Bytes
-		if len(ski) == 0 {
-			return nil, errors.New("empty CMS SubjectKeyIdentifier")
-		}
-		for _, c := range certs {
-			if bytes.Equal(c.SubjectKeyId, ski) {
-				return c, nil
-			}
-		}
-		return nil, errors.New("CMS signer certificate not found by SubjectKeyIdentifier")
+	var ias cmsIssuerAndSerial
+	rest, err := asn1.Unmarshal(sid.FullBytes, &ias)
+	if err != nil || len(rest) != 0 || ias.SerialNumber == nil {
+		return nil, errors.New("invalid CMS IssuerAndSerialNumber")
 	}
-	return nil, errors.New("unsupported CMS SignerIdentifier")
+	for _, c := range certs {
+		if bytes.Equal(c.RawIssuer, ias.Issuer.FullBytes) && c.SerialNumber.Cmp(ias.SerialNumber) == 0 {
+			return c, nil
+		}
+	}
+	return nil, errors.New("CMS signer certificate not found by IssuerAndSerialNumber")
 }
 
-func unmarshalCMSAttr(attrs []cmsAttribute, oid asn1.ObjectIdentifier, out any) error {
-	for _, attr := range attrs {
-		if attr.Type.Equal(oid) {
-			rest, err := asn1.Unmarshal(attr.Value.Bytes, out)
-			if err != nil {
-				return err
-			}
-			if len(rest) != 0 {
-				return errors.New("trailing bytes in CMS attribute value")
-			}
-			return nil
-		}
+func parseAndCanonicalizeSignedAttrs(raw asn1.RawValue) ([]cmsAttribute, []byte, error) {
+	if raw.Class != asn1.ClassContextSpecific || raw.Tag != 0 || !raw.IsCompound || len(raw.Bytes) == 0 {
+		return nil, nil, errors.New("invalid CMS signedAttrs wrapper")
 	}
-	return errors.New("CMS attribute not found")
-}
+	var attrs []cmsAttribute
+	rem := raw.Bytes
+	for len(rem) > 0 {
+		var elem asn1.RawValue
+		var err error
+		rem, err = asn1.Unmarshal(rem, &elem)
+		if err != nil {
+			return nil, nil, errors.New("malformed CMS signedAttrs element")
+		}
+		if elem.Class != asn1.ClassUniversal || elem.Tag != asn1.TagSequence || !elem.IsCompound {
+			return nil, nil, errors.New("CMS signedAttrs element is not SEQUENCE")
+		}
+		var attr cmsAttribute
+		rest, err := asn1.Unmarshal(elem.FullBytes, &attr)
+		if err != nil || len(rest) != 0 {
+			return nil, nil, errors.New("malformed CMS signed attribute")
+		}
+		if attr.Value.Class != asn1.ClassUniversal || attr.Value.Tag != asn1.TagSet || !attr.Value.IsCompound || len(attr.Value.Bytes) == 0 {
+			return nil, nil, errors.New("CMS signed attribute value is not non-empty SET")
+		}
+		attrs = append(attrs, attr)
+	}
+	if len(attrs) == 0 {
+		return nil, nil, errors.New("empty CMS signedAttrs")
+	}
 
-func marshalCMSSignedAttrs(attrs []cmsAttribute) ([]byte, error) {
 	encoded, err := asn1.Marshal(struct {
 		A []cmsAttribute `asn1:"set"`
 	}{A: attrs})
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	var raw asn1.RawValue
-	if _, err := asn1.Unmarshal(encoded, &raw); err != nil {
-		return nil, err
+	var seq asn1.RawValue
+	if rest, err := asn1.Unmarshal(encoded, &seq); err != nil || len(rest) != 0 {
+		return nil, nil, errors.New("failed to canonicalize CMS signedAttrs")
 	}
-	return raw.Bytes, nil
+	return attrs, seq.Bytes, nil
+}
+
+func findSingleCMSAttr(attrs []cmsAttribute, oid asn1.ObjectIdentifier) (found bool, valueBytes []byte, err error) {
+	for _, attr := range attrs {
+		if !attr.Type.Equal(oid) {
+			continue
+		}
+		if found {
+			return false, nil, fmt.Errorf("duplicate CMS signed attribute %s", oid)
+		}
+		var first asn1.RawValue
+		rest, err := asn1.Unmarshal(attr.Value.Bytes, &first)
+		if err != nil || len(rest) != 0 {
+			return false, nil, fmt.Errorf("CMS signed attribute %s must contain a single value", oid)
+		}
+		found = true
+		valueBytes = first.FullBytes
+	}
+	return found, valueBytes, nil
 }
 
 func strongHashFromOID(oid asn1.ObjectIdentifier) (crypto.Hash, error) {
