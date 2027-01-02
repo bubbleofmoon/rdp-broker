@@ -395,6 +395,7 @@ release_transfer() {
   (
     dl_pid="" dl_timer=""
     trap '
+      ( : > "$dl_rcfile.done" ) 2>/dev/null || :
       if [ -n "$dl_timer" ]; then
         kill "$dl_timer" 2>/dev/null || :
         wait "$dl_timer" 2>/dev/null || :
@@ -420,12 +421,14 @@ release_transfer() {
       dl_prev=0 dl_tick=0
       # Four samples per second keep a partially received response within
       # one sample of the idle deadline. Limit user feedback to once a second.
+      [ ! -f "$dl_rcfile.done" ] || exit 0
       dl_silent="$(LC_ALL=C awk -v old="$dl_elapsed" 'BEGIN {print int(old*4)}')"
-      while :; do
+      while [ ! -f "$dl_rcfile.done" ]; do
         LC_ALL=C sleep 0.25 &
         dl_sleep=$!
         wait "$dl_sleep" || exit 0
         dl_sleep=""
+        [ ! -f "$dl_rcfile.done" ] || exit 0
         dl_tick=$((dl_tick + 1))
         dl_size="$(wc -c < "$dl_dest")"
         if [ "$dl_size" -gt "$dl_prev" ]; then
@@ -440,6 +443,7 @@ release_transfer() {
           report_bytes "$dl_size" "$dl_live" "$dl_phase"
         fi
         if [ "$dl_silent" -ge $((dl_idle * 4)) ] || [ "$dl_tick" -ge $((dl_rem * 4)) ]; then
+          [ ! -f "$dl_rcfile.done" ] || exit 0
           : > "$dl_rcfile.timeout"
           kill -KILL "$dl_pid" 2>/dev/null || :
           exit 0
@@ -450,7 +454,11 @@ release_transfer() {
     dl_exit=0
     wait "$dl_pid" 2>/dev/null || dl_exit=$?
     dl_pid=""
+    case "$dl_exit" in
+      137|265) dl_exit=137 ;;
+    esac
     printf '%s\n' "$dl_exit" > "$dl_rcfile"
+    : > "$dl_rcfile.done"
   ) | if has_cmd stdbuf; then stdbuf -o0 head -c "$((dl_cap + 1))"; else head -c "$((dl_cap + 1))"; fi > "$dl_dest"
 }
 
@@ -484,16 +492,23 @@ fetch_url() {
     [ "$dl_rem" -gt 0 ] || die "download deadline exceeded for $dl_name"
     : > "$dl_hdr"
     : > "$dl_rcfile"
+    rm -f "$dl_rcfile.timeout" "$dl_rcfile.done"
     : > "$dl_dest"
     if [ "${dl_elapsed%%.*}" -ge "$dl_idle" ]; then
       dl_rc=28 dl_status=""
     else
       release_transfer || die "could not write $dl_name"
+      rm -f "$dl_rcfile.done"
       dl_rc="$(cat "$dl_rcfile")"
+      case "$dl_rc" in
+        0|[123456789]|[123456789][0123456789]|1[0123456789][0123456789]|2[01234][0123456789]|25[012345]) ;;
+        *)
+          rm -f "$dl_dest" "$dl_hdr" "$dl_rcfile" "$dl_rcfile.timeout" "$dl_rcfile.done"
+          die "$dl_route download failed for $dl_name (invalid exit status)" ;;
+      esac
       dl_status="$(extract_http_status "$dl_hdr")"
-      if [ -f "$dl_rcfile.timeout" ]; then
+      if [ -f "$dl_rcfile.timeout" ] && [ "$dl_rc" = 137 ]; then
         dl_rc=28
-        rm -f "$dl_rcfile.timeout"
       elif [ "$dl_tool" = wget ]; then
         case "$dl_rc:$dl_status" in
           4:*) dl_rc=56 ;;
@@ -501,6 +516,7 @@ fetch_url() {
           8:*) dl_rc=22 ;;
         esac
       fi
+      rm -f "$dl_rcfile.timeout"
     fi
     dl_prior=$dl_elapsed
     dl_elapsed=$(( $(date +%s) - dl_start ))
@@ -513,7 +529,7 @@ fetch_url() {
     fi
     dl_bytes="$(wc -c < "$dl_dest" | tr -d '[:space:]')"
     if [ "$dl_bytes" -gt "$dl_cap" ]; then
-      rm -f "$dl_dest" "$dl_hdr" "$dl_rcfile"
+      rm -f "$dl_dest" "$dl_hdr" "$dl_rcfile" "$dl_rcfile.done"
       die "downloaded file exceeds size limit for $dl_name"
     fi
     case "$dl_rc:$dl_status" in
@@ -521,7 +537,7 @@ fetch_url() {
         [ "$dl_bytes" -gt 0 ] || die "empty response for $dl_name"
         if [ "$dl_route" = Mirror ]; then PREFER_MIRROR=1; fi
         report_bytes "$dl_bytes" "$dl_elapsed" Done
-        rm -f "$dl_hdr" "$dl_rcfile"
+        rm -f "$dl_hdr" "$dl_rcfile" "$dl_rcfile.done"
         return 0 ;;
       0:301|0:302|0:303|0:307|0:308)
         [ "$dl_route" = GitHub ] || die "release mirror redirects are not allowed"
@@ -538,7 +554,7 @@ fetch_url() {
       release_step "GitHub interrupted. Trying gh-proxy.com for $dl_name (idle limit 12 s)"
       continue
     fi
-    rm -f "$dl_hdr" "$dl_rcfile"
+    rm -f "$dl_hdr" "$dl_rcfile" "$dl_rcfile.done"
     die "$dl_route download failed for $dl_name (HTTP ${dl_status:-none}, exit ${dl_rc:-unknown})"
   done
 }
