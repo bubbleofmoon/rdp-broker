@@ -1,11 +1,6 @@
 ﻿name: rdp-broker-ci
 
 on:
-  push:
-    branches: [main, 'codex/release-*']
-  pull_request:
-  schedule:
-    - cron: '17 3 * * *'
   workflow_dispatch:
 
 permissions:
