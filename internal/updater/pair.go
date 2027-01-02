@@ -116,7 +116,7 @@ func launcherMatches(path, digest string) (bool, error) {
 
 // Do not probe a stale launcher by executing it. On an explicit
 // same-version check authenticate the release and compare local bytes.
-func (u *Updater) checkLauncher(ctx context.Context, socks string, check *CheckResult) error {
+func (u *Updater) checkLauncher(ctx context.Context, socks string, check *checkedRelease) error {
 	if runtime.GOOS != "windows" || u.opts.Role != RoleBroker {
 		return nil
 	}
@@ -135,7 +135,7 @@ func (u *Updater) checkLauncher(ctx context.Context, socks string, check *CheckR
 	return nil
 }
 
-func (u *Updater) checkInstalledPair(ctx context.Context, socks string, check *CheckResult, target, launcher string) error {
+func (u *Updater) checkInstalledPair(ctx context.Context, socks string, check *checkedRelease, target, launcher string) error {
 	if check.verified == nil {
 		client, err := u.newHTTPClient(socks, nil)
 		if err != nil {
@@ -201,7 +201,7 @@ func (b *launcherBuffer) Write(p []byte) (int, error) {
 	return b.data.Write(p)
 }
 
-func (u *Updater) repairLauncher(ctx context.Context, socks string, check CheckResult, res UpdateResult, pair *windowsPair) (UpdateResult, error) {
+func (u *Updater) repairLauncher(ctx context.Context, socks string, check checkedRelease, res UpdateResult, pair *windowsPair) (UpdateResult, error) {
 	if err := u.checkInstalledPair(ctx, socks, &check, pair.app, pair.launcher); err != nil {
 		return res, err
 	}

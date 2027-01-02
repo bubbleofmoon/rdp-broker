@@ -18,6 +18,7 @@ import (
 
 	"github.com/bubbleofmoon/rdp-broker/internal/obs"
 	"github.com/bubbleofmoon/rdp-broker/internal/securefile"
+	"github.com/bubbleofmoon/rdp-broker/internal/updateapi"
 	"github.com/bubbleofmoon/rdp-broker/internal/version"
 )
 
@@ -36,21 +37,13 @@ const (
 )
 
 // BinaryRole identifies which executable is being checked or updated.
-type BinaryRole string
+type BinaryRole = updateapi.BinaryRole
 
 const (
-	RoleClient BinaryRole = "client"
-	RoleServer BinaryRole = "server"
-	RoleBroker BinaryRole = "broker"
+	RoleClient = updateapi.RoleClient
+	RoleServer = updateapi.RoleServer
+	RoleBroker = updateapi.RoleBroker
 )
-
-// BinaryName returns the executable name used in release assets and -version.
-func (role BinaryRole) BinaryName() string {
-	if role == RoleBroker {
-		return "rdp-broker"
-	}
-	return "rdp-broker-" + string(role)
-}
 
 var productionAllowedHosts = map[string]struct{}{
 	"api.github.com":                        {},
@@ -89,29 +82,15 @@ type Options struct {
 }
 
 // CheckResult summarizes the outcome of a release check.
-type CheckResult struct {
-	CurrentVersion  string
-	LatestVersion   string
-	ReleaseURL      string
-	UpdateAvailable bool
-	LauncherRepair  bool
-	IsDev           bool
-	FromCache       bool
-	UsedFallback    bool
-
-	assetURLs map[string]string
-	verified  *verifiedRelease
-}
+type CheckResult = updateapi.CheckResult
 
 // UpdateResult summarizes the outcome of an Update run.
-type UpdateResult struct {
-	CurrentVersion string
-	LatestVersion  string
-	Updated        bool
-	LauncherOnly   bool
-	TargetPath     string
-	BackupPath     string
-	UsedFallback   bool
+type UpdateResult = updateapi.UpdateResult
+
+type checkedRelease struct {
+	updateapi.CheckResult
+	assetURLs map[string]string
+	verified  *verifiedRelease
 }
 
 // Updater checks GitHub Releases and performs verified binary swaps.
@@ -182,6 +161,11 @@ type githubAsset struct {
 // Check queries GitHub Releases (respecting the 1-hour ETag cache unless force is true).
 // When socksAddr is non-empty, it overrides Options.SOCKSAddr for this call.
 func (u *Updater) Check(ctx context.Context, socksAddr string, force bool) (CheckResult, error) {
+	cr, err := u.checkRelease(ctx, socksAddr, force)
+	return cr.CheckResult, err
+}
+
+func (u *Updater) checkRelease(ctx context.Context, socksAddr string, force bool) (checkedRelease, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -192,15 +176,17 @@ func (u *Updater) Check(ctx context.Context, socksAddr string, force bool) (Chec
 	return res, err
 }
 
-func (u *Updater) checkLatest(ctx context.Context, socksAddr string, force bool) (CheckResult, error) {
+func (u *Updater) checkLatest(ctx context.Context, socksAddr string, force bool) (checkedRelease, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	current := strings.TrimSpace(u.opts.CurrentVersion)
 	isDev := version.IsDev(current)
-	res := CheckResult{
-		CurrentVersion: current,
-		IsDev:          isDev,
+	res := checkedRelease{
+		CheckResult: CheckResult{
+			CurrentVersion: current,
+			IsDev:          isDev,
+		},
 	}
 
 	now := u.now()
@@ -300,11 +286,13 @@ func (u *Updater) checkLatest(ctx context.Context, socksAddr string, force bool)
 	return res, nil
 }
 
-func (u *Updater) checkViaWebRedirect(ctx context.Context, socksAddr, current string, isDev bool, cachePath string, now time.Time) (CheckResult, error) {
-	res := CheckResult{
-		CurrentVersion: current,
-		IsDev:          isDev,
-		UsedFallback:   true,
+func (u *Updater) checkViaWebRedirect(ctx context.Context, socksAddr, current string, isDev bool, cachePath string, now time.Time) (checkedRelease, error) {
+	res := checkedRelease{
+		CheckResult: CheckResult{
+			CurrentVersion: current,
+			IsDev:          isDev,
+			UsedFallback:   true,
+		},
 	}
 	webURL := strings.TrimRight(u.opts.webBaseURL, "/") + fmt.Sprintf("/%s/%s/releases/latest", u.opts.RepoOwner, u.opts.RepoName)
 	if err := u.validateURLString(webURL); err != nil {
@@ -414,7 +402,7 @@ func (u *Updater) update(ctx context.Context, socksAddr, expectedVersion string,
 		}
 	}
 
-	checkRes, err := u.Check(ctx, socksAddr, true)
+	checkRes, err := u.checkRelease(ctx, socksAddr, true)
 	if err != nil {
 		return UpdateResult{}, err
 	}
@@ -458,7 +446,7 @@ func (u *Updater) update(ctx context.Context, socksAddr, expectedVersion string,
 	return res, err
 }
 
-func (u *Updater) installLocked(ctx context.Context, socksAddr string, checkRes CheckResult, res UpdateResult, launcher string) (UpdateResult, error) {
+func (u *Updater) installLocked(ctx context.Context, socksAddr string, checkRes checkedRelease, res UpdateResult, launcher string) (UpdateResult, error) {
 	targetPath := res.TargetPath
 	targetDir := filepath.Dir(targetPath)
 	if err := validateInstalledTarget(targetPath); err != nil {
@@ -661,7 +649,7 @@ func (u *Updater) assetName() (string, error) {
 	return fmt.Sprintf("%s-%s-%s%s", role.BinaryName(), goos, goarch, ext), nil
 }
 
-func (u *Updater) releaseAssetURL(release CheckResult, name string) (string, error) {
+func (u *Updater) releaseAssetURL(release checkedRelease, name string) (string, error) {
 	url := release.assetURLs[name]
 	if len(release.assetURLs) == 0 {
 		// The rate-limit redirect fallback has a tag but no asset metadata.

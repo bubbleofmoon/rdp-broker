@@ -11,7 +11,7 @@ import (
 
 	"github.com/bubbleofmoon/rdp-broker/internal/client"
 	"github.com/bubbleofmoon/rdp-broker/internal/obs"
-	"github.com/bubbleofmoon/rdp-broker/internal/updater"
+	"github.com/bubbleofmoon/rdp-broker/internal/updateapi"
 )
 
 func TestClientAndServerShellParity(t *testing.T) {
@@ -90,12 +90,12 @@ func TestClientAndServerShellParity(t *testing.T) {
 			t.Parallel()
 
 			fu := &fakeUpdateService{
-				checkRes: updater.CheckResult{
+				checkRes: updateapi.CheckResult{
 					CurrentVersion:  "v1.0.0",
 					LatestVersion:   "v2.0.0",
 					UpdateAvailable: true,
 				},
-				updateRes: updater.UpdateResult{
+				updateRes: updateapi.UpdateResult{
 					CurrentVersion: "v1.0.0",
 					LatestVersion:  "v2.0.0",
 					Updated:        true,

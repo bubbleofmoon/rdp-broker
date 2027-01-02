@@ -13,7 +13,7 @@ import (
 
 	"github.com/bubbleofmoon/rdp-broker/internal/autostart"
 	"github.com/bubbleofmoon/rdp-broker/internal/client"
-	"github.com/bubbleofmoon/rdp-broker/internal/updater"
+	"github.com/bubbleofmoon/rdp-broker/internal/updateapi"
 )
 
 func firstSpinnerIn(s string) string {
@@ -95,7 +95,7 @@ func TestAdaptiveThemeAndNOCOLOR(t *testing.T) {
 		t.Parallel()
 
 		fu := &fakeUpdateService{
-			checkRes: updater.CheckResult{
+			checkRes: updateapi.CheckResult{
 				CurrentVersion:  "v1.0.0",
 				LatestVersion:   "v1.9.0",
 				UpdateAvailable: true,
@@ -246,7 +246,7 @@ func TestToastLifecycleAutoDismissErrorPersistenceAndEsc(t *testing.T) {
 		fc := newFakeClient(client.ClientStatusSnapshot{State: client.StateConnected, SOCKSAddr: "127.0.0.1:1080"})
 		fc.reconnectErr = errors.New("dial timeout")
 		fu := &fakeUpdateService{
-			checkRes: updater.CheckResult{CurrentVersion: "v1.0.0", LatestVersion: "v1.2.0", UpdateAvailable: true},
+			checkRes: updateapi.CheckResult{CurrentVersion: "v1.0.0", LatestVersion: "v1.2.0", UpdateAvailable: true},
 		}
 		fa := &fakeAutostartManager{
 			status: autostart.Status{Supported: true, Backend: "launchd"},
@@ -288,7 +288,7 @@ func TestToastLifecycleAutoDismissErrorPersistenceAndEsc(t *testing.T) {
 
 		// Driving 'u' and 'b' commands through Model.Update/View exercises no-op re-presses while in flight and completes cleanly.
 		fu2 := &fakeUpdateService{
-			checkRes: updater.CheckResult{CurrentVersion: "v1.0.0", LatestVersion: "v1.0.0", UpdateAvailable: false},
+			checkRes: updateapi.CheckResult{CurrentVersion: "v1.0.0", LatestVersion: "v1.0.0", UpdateAvailable: false},
 		}
 		fa2 := &fakeAutostartManager{
 			status: autostart.Status{Supported: true, Backend: "launchd"},
@@ -340,7 +340,7 @@ func TestProgressToastSpinnerElapsedAndSanitization(t *testing.T) {
 
 	t0 := time.Date(2026, 12, 3, 1, 5, 0, 0, time.UTC)
 	fu := &fakeUpdateService{
-		checkRes: updater.CheckResult{CurrentVersion: "v1.0.0", LatestVersion: "v1.0.0", UpdateAvailable: false},
+		checkRes: updateapi.CheckResult{CurrentVersion: "v1.0.0", LatestVersion: "v1.0.0", UpdateAvailable: false},
 	}
 	fc := newFakeClient(client.ClientStatusSnapshot{State: client.StateConnected, SOCKSAddr: "127.0.0.1:1080"})
 	m := NewModel(fc, Options{Version: "v1.0.0", NoUpdateCheck: true, Updater: fu})
@@ -523,8 +523,8 @@ func TestNarrowWidthWrappedErrorsAndHeightSafety(t *testing.T) {
 
 	// Update complete banner wraps cleanly on narrow terminal without losing restart command.
 	fu := &fakeUpdateService{
-		checkRes:  updater.CheckResult{CurrentVersion: "v1.0.0", LatestVersion: "v2.0.0", UpdateAvailable: true},
-		updateRes: updater.UpdateResult{CurrentVersion: "v1.0.0", LatestVersion: "v2.0.0", Updated: true},
+		checkRes:  updateapi.CheckResult{CurrentVersion: "v1.0.0", LatestVersion: "v2.0.0", UpdateAvailable: true},
+		updateRes: updateapi.UpdateResult{CurrentVersion: "v1.0.0", LatestVersion: "v2.0.0", Updated: true},
 	}
 	smUpd := NewServerModel(newFakeServerBackend(testServerSnapshot(), "secret-psk"), Options{Version: "v1.0.0", Updater: fu})
 	smUpd = runInitCmd(t, smUpd, smUpd.Init()).(ServerModel)
@@ -662,10 +662,10 @@ func TestWaitUXProgressBarsSpinnersElapsedTimersAndInlineUpdateBanner(t *testing
 	t.Run("inline_updating_banner_client_and_server_transitions_and_error", func(t *testing.T) {
 		releaseCh := make(chan struct{})
 		fu := &fakeUpdateService{
-			checkRes: updater.CheckResult{CurrentVersion: "v1.0.0", LatestVersion: "v1.8.0", UpdateAvailable: true},
-			updateHook: func(call updateCall) (updater.UpdateResult, error) {
+			checkRes: updateapi.CheckResult{CurrentVersion: "v1.0.0", LatestVersion: "v1.8.0", UpdateAvailable: true},
+			updateHook: func(call updateCall) (updateapi.UpdateResult, error) {
 				<-releaseCh
-				return updater.UpdateResult{CurrentVersion: "v1.0.0", LatestVersion: "v1.8.0", Updated: true}, nil
+				return updateapi.UpdateResult{CurrentVersion: "v1.0.0", LatestVersion: "v1.8.0", Updated: true}, nil
 			},
 		}
 
@@ -703,7 +703,7 @@ func TestWaitUXProgressBarsSpinnersElapsedTimersAndInlineUpdateBanner(t *testing
 
 		// Server inline banner -> failure surfaces persistent ✖ error toast.
 		fuErr := &fakeUpdateService{
-			checkRes:  updater.CheckResult{CurrentVersion: "v1.0.0", LatestVersion: "v2.0.0", UpdateAvailable: true},
+			checkRes:  updateapi.CheckResult{CurrentVersion: "v1.0.0", LatestVersion: "v2.0.0", UpdateAvailable: true},
 			updateErr: errors.New("sha256 mismatch"),
 		}
 		fb := newFakeServerBackend(testServerSnapshot(), "secret-psk")

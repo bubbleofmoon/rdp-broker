@@ -756,8 +756,13 @@ func runClientWithDeps(args []string, stdout, stderr io.Writer, sigCh <-chan os.
 
 	exitCode := 0
 	if useTUI {
+		role := updater.RoleClient
+		if deps.unified {
+			role = updater.RoleBroker
+		}
 		ctx, cancel := cli.SignalOrDoneContext(sigCh, c.Done())
 		if err := deps.tuiRunner()(ctx, tui.NewLocalClient(c), tui.Options{
+			Updater:       updater.New(updater.Options{Role: role, CurrentVersion: version.Version}),
 			Unified:       deps.unified,
 			Settings:      deps.settings,
 			Output:        stdout,
@@ -875,9 +880,18 @@ func runAttach(opts clientCLIOptions, stdout, stderr io.Writer, sigCh <-chan os.
 			rc.LogStore().Logger("client").Warn("Cannot verify login task. Check Task Scheduler before restarting.")
 		}
 	}
+	upd := taskUpdate
+	loginTaskUpdate := taskUpdate != nil
+	if upd == nil {
+		role := updater.RoleClient
+		if deps.unified {
+			role = updater.RoleBroker
+		}
+		upd = updater.New(updater.Options{Role: role, CurrentVersion: version.Version})
+	}
 	exitCode := 0
 	if err := deps.tuiRunner()(ctx, rc, tui.Options{
-		Updater: taskUpdate, LoginTaskUpdate: taskUpdate != nil,
+		Updater: upd, LoginTaskUpdate: loginTaskUpdate,
 		Unified:       deps.unified,
 		Settings:      deps.settings,
 		Output:        stdout,

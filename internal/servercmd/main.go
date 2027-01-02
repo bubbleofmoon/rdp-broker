@@ -472,8 +472,13 @@ func runServerWithDeps(args []string, stdout, stderr io.Writer, sigCh <-chan os.
 
 	exitCode := 0
 	if useTUI {
+		role := updater.RoleServer
+		if deps.unified {
+			role = updater.RoleBroker
+		}
 		ctx, cancel := cli.SignalOrDoneContext(sigCh, srv.Done())
 		if err := deps.tuiRunner()(ctx, tui.NewLocalServerBackend(srv), tui.Options{
+			Updater:       updater.New(updater.Options{Role: role, CurrentVersion: version.Version}),
 			Unified:       deps.unified,
 			Settings:      deps.settings,
 			Output:        stdout,
@@ -524,6 +529,15 @@ func runServerAttach(opts serverCLIOptions, stdout, stderr io.Writer, sigCh <-ch
 		return 1
 	}
 
+	upd := deps.serviceUpdater
+	serviceUpdate := deps.serviceUpdater != nil
+	if upd == nil {
+		role := updater.RoleServer
+		if deps.unified {
+			role = updater.RoleBroker
+		}
+		upd = updater.New(updater.Options{Role: role, CurrentVersion: version.Version})
+	}
 	exitCode := 0
 	if err := deps.tuiRunner()(ctx, remote, tui.Options{
 		Unified:       deps.unified,
@@ -531,8 +545,8 @@ func runServerAttach(opts serverCLIOptions, stdout, stderr io.Writer, sigCh <-ch
 		Output:        stdout,
 		Version:       version.Version,
 		NoUpdateCheck: opts.NoUpdateCheck,
-		Updater:       deps.serviceUpdater,
-		ServiceUpdate: deps.serviceUpdater != nil,
+		Updater:       upd,
+		ServiceUpdate: serviceUpdate,
 	}); err != nil && ctx.Err() == nil {
 		fmt.Fprintf(stderr, "attach tui: %s\n", cli.SanitizeError(remote.LogStore(), remoteCfg.Token, err))
 		exitCode = 1
