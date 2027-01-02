@@ -165,6 +165,12 @@ func TestSyncStartedAtRestartReloadErrorFailsClosed(t *testing.T) {
 		if !c.Disconnected() {
 			t.Fatalf("attempt %d: expected Disconnected()=true when StartedAt reload fails", attempt)
 		}
+		c.mu.RLock()
+		gotStart := c.lastStartedAt
+		c.mu.RUnlock()
+		if !gotStart.Equal(t1) {
+			t.Fatalf("attempt %d: lastStartedAt=%v, want preserved %v", attempt, gotStart, t1)
+		}
 	}
 
 	failReload.Store(false)
@@ -173,5 +179,86 @@ func TestSyncStartedAtRestartReloadErrorFailsClosed(t *testing.T) {
 	}
 	if c.Disconnected() {
 		t.Fatal("expected Disconnected()=false after reload recovered")
+	}
+	c.mu.RLock()
+	gotRecoveredStart := c.lastStartedAt
+	c.mu.RUnlock()
+	if !gotRecoveredStart.Equal(t2) {
+		t.Fatalf("recovered lastStartedAt=%v, want %v", gotRecoveredStart, t2)
+	}
+}
+
+func TestSyncStartedAtRestartToleratedReloadCommitsTimestampAndPreservesCursor(t *testing.T) {
+	t.Parallel()
+
+	type statusSnap struct {
+		StartedAt time.Time `json:"started_at"`
+	}
+
+	t1 := time.Now().UTC().Add(-time.Minute).Truncate(time.Second)
+	t2 := t1.Add(30 * time.Second)
+	var currentStart atomic.Int64
+	currentStart.Store(t1.Unix())
+	var sinceZeroCalls atomic.Int32
+
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/v1/status":
+			WriteJSON(w, http.StatusOK, statusSnap{StartedAt: time.Unix(currentStart.Load(), 0).UTC()})
+		case "/api/v1/logs":
+			since := r.URL.Query().Get("since_seq")
+			if since == "0" {
+				sinceZeroCalls.Add(1)
+				WriteJSON(w, http.StatusOK, []obs.LogEntry{{Seq: 1, Message: "boot-log"}})
+				return
+			}
+			WriteJSON(w, http.StatusOK, []obs.LogEntry{})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	c, err := NewClient(ClientConfig{
+		AdminAddr:  srv.URL,
+		HTTPClient: srv.Client(),
+		LoadState: func() (RuntimeState, error) {
+			return RuntimeState{}, errors.New("tolerated reload failure")
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+
+	logs := obs.NewLogStore(obs.LogStoreOptions{})
+	opts := SyncOptions[statusSnap]{
+		LogStore:        logs,
+		FailOnReloadErr: false,
+		StartedAt:       func(s statusSnap) time.Time { return s.StartedAt },
+	}
+	if _, err := SyncStatusAndLogs[statusSnap](t.Context(), c, opts); err != nil {
+		t.Fatalf("initial SyncStatusAndLogs: %v", err)
+	}
+
+	currentStart.Store(t2.Unix())
+	if _, err := SyncStatusAndLogs[statusSnap](t.Context(), c, opts); err != nil {
+		t.Fatalf("restart SyncStatusAndLogs: %v", err)
+	}
+	c.mu.RLock()
+	gotStart := c.lastStartedAt
+	c.mu.RUnlock()
+	if !gotStart.Equal(t2) {
+		t.Fatalf("lastStartedAt=%v, want committed %v", gotStart, t2)
+	}
+	countAfterRestart := sinceZeroCalls.Load()
+	logsAfterRestart := logs.Len()
+
+	if _, err := SyncStatusAndLogs[statusSnap](t.Context(), c, opts); err != nil {
+		t.Fatalf("follow-up SyncStatusAndLogs: %v", err)
+	}
+	if sinceZeroCalls.Load() != countAfterRestart || logs.Len() != logsAfterRestart {
+		t.Fatalf("follow-up poll reset cursor: sinceZero=%d->%d logs=%d->%d",
+			countAfterRestart, sinceZeroCalls.Load(), logsAfterRestart, logs.Len())
 	}
 }

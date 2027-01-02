@@ -78,7 +78,7 @@ func (c *Client) ensureTargetLoaded() error {
 	return err
 }
 
-func (c *Client) handleObservedStartedAt(observed time.Time) error {
+func (c *Client) handleObservedStartedAt(observed time.Time, requireReload bool) error {
 	if c == nil {
 		return nil
 	}
@@ -96,7 +96,7 @@ func (c *Client) handleObservedStartedAt(observed time.Time) error {
 	}
 	c.resetLogCursor()
 	if c.loadState != nil {
-		if _, err := c.reloadState(); err != nil {
+		if _, err := c.reloadState(); err != nil && requireReload {
 			return err
 		}
 	}
@@ -181,7 +181,8 @@ func fetchStatus[T any](ctx context.Context, client *Client, opts SyncOptions[T]
 	}
 
 	if opts.StartedAt != nil {
-		if err := client.handleObservedStartedAt(opts.StartedAt(snap)); err != nil && (managed || client.hasManagedIdentity() || opts.FailOnReloadErr) {
+		requireReload := managed || client.hasManagedIdentity() || opts.FailOnReloadErr
+		if err := client.handleObservedStartedAt(opts.StartedAt(snap), requireReload); err != nil {
 			mapped := mapErr(err)
 			client.markDisconnected(mapped)
 			return zero, mapped
