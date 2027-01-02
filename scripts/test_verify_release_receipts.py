@@ -45,7 +45,7 @@ def _can_create_symlink(base: Path) -> bool:
 class ReleaseReceiptTests(unittest.TestCase):
     def setUp(self) -> None:
         self._tmp = tempfile.TemporaryDirectory()
-        self.root = Path(self._tmp.name)
+        self.root = Path(os.path.realpath(self._tmp.name))
         self.desktop_dir = self.root / "desktop" / "pkg"
         self.desktop_receipt = self.root / "desktop" / "meta" / "receipt-desktop.json"
         self.ow24_dir = self.root / "openwrt-24.10" / "pkg"
@@ -299,7 +299,45 @@ class ReleaseReceiptTests(unittest.TestCase):
                 run_attempt=VALID_RUN_ATTEMPT,
             )
 
-    def test_symlinked_ancestor_with_dotdot_into_payload_dir_rejected(self) -> None:
+    def test_dotdot_in_output_path_rejected_before_canonicalization(self) -> None:
+        meta_dir = self.root / "meta-dotdot"
+        meta_dir.mkdir()
+        plain_dotdot = meta_dir / "missing" / ".." / "receipt.json"
+        with self.assertRaisesRegex(MOD.ReceiptError, r"must not contain '\.\.'"):
+            MOD.emit_receipt(
+                producer="desktop",
+                target="multi-platform",
+                payload_dir=self.desktop_dir,
+                out_path=plain_dotdot,
+                version=VALID_VERSION,
+                commit=VALID_COMMIT,
+                repo=VALID_REPO,
+                run_id=VALID_RUN_ID,
+                run_attempt=VALID_RUN_ATTEMPT,
+            )
+        self.assertFalse((meta_dir / "receipt.json").exists())
+
+        if _can_create_symlink(self.root):
+            target_file = meta_dir / "target.json"
+            target_file.write_bytes(b"untouched")
+            sym_dest = meta_dir / "receipt.json"
+            os.symlink(target_file, sym_dest)
+            with self.assertRaisesRegex(MOD.ReceiptError, r"must not contain '\.\.'"):
+                MOD.emit_receipt(
+                    producer="desktop",
+                    target="multi-platform",
+                    payload_dir=self.desktop_dir,
+                    out_path=meta_dir / "missing" / ".." / "receipt.json",
+                    version=VALID_VERSION,
+                    commit=VALID_COMMIT,
+                    repo=VALID_REPO,
+                    run_id=VALID_RUN_ID,
+                    run_attempt=VALID_RUN_ATTEMPT,
+                )
+            self.assertTrue(os.path.islink(sym_dest))
+            self.assertEqual(target_file.read_bytes(), b"untouched")
+
+    def test_symlinked_ancestor_and_posix_dotdot_into_payload_dir_rejected(self) -> None:
         if not _can_create_symlink(self.root):
             self.skipTest("symlinks unavailable without privilege on this host")
 
@@ -307,13 +345,12 @@ class ReleaseReceiptTests(unittest.TestCase):
         decoy.mkdir()
         link_to_payload = decoy / "hop"
         os.symlink(self.desktop_dir, link_to_payload)
-        traversal_out = link_to_payload / ".." / "pkg" / "escaped-receipt.json"
         with self.assertRaisesRegex(MOD.ReceiptError, "inside payload-dir"):
             MOD.emit_receipt(
                 producer="desktop",
                 target="multi-platform",
                 payload_dir=self.desktop_dir,
-                out_path=traversal_out,
+                out_path=link_to_payload / "escaped-receipt.json",
                 version=VALID_VERSION,
                 commit=VALID_COMMIT,
                 repo=VALID_REPO,
@@ -339,23 +376,39 @@ class ReleaseReceiptTests(unittest.TestCase):
                 run_attempt=VALID_RUN_ATTEMPT,
             )
 
-        (self.desktop_dir / "escaped-receipt.json").write_text(
-            self.desktop_receipt.read_text(encoding="utf-8"), encoding="utf-8"
-        )
-        with self.assertRaisesRegex(MOD.ReceiptError, "outside payload-dir"):
-            MOD.verify_receipts(
-                desktop_dir=self.desktop_dir,
-                desktop_receipt=traversal_out,
-                openwrt_2410_dir=self.ow24_dir,
-                openwrt_2410_receipt=self.ow24_receipt,
-                openwrt_2512_dir=self.ow25_dir,
-                openwrt_2512_receipt=self.ow25_receipt,
-                version=VALID_VERSION,
-                commit=VALID_COMMIT,
-                repo=VALID_REPO,
-                run_id=VALID_RUN_ID,
-                run_attempt=VALID_RUN_ATTEMPT,
+        if os.name == "posix":
+            traversal_out = link_to_payload / ".." / "pkg" / "escaped-receipt.json"
+            with self.assertRaisesRegex(MOD.ReceiptError, r"must not contain '\.\.'"):
+                MOD.emit_receipt(
+                    producer="desktop",
+                    target="multi-platform",
+                    payload_dir=self.desktop_dir,
+                    out_path=traversal_out,
+                    version=VALID_VERSION,
+                    commit=VALID_COMMIT,
+                    repo=VALID_REPO,
+                    run_id=VALID_RUN_ID,
+                    run_attempt=VALID_RUN_ATTEMPT,
+                )
+            self.assertFalse((self.desktop_dir / "escaped-receipt.json").exists())
+
+            (self.desktop_dir / "escaped-receipt.json").write_text(
+                self.desktop_receipt.read_text(encoding="utf-8"), encoding="utf-8"
             )
+            with self.assertRaisesRegex(MOD.ReceiptError, "outside payload-dir"):
+                MOD.verify_receipts(
+                    desktop_dir=self.desktop_dir,
+                    desktop_receipt=traversal_out,
+                    openwrt_2410_dir=self.ow24_dir,
+                    openwrt_2410_receipt=self.ow24_receipt,
+                    openwrt_2512_dir=self.ow25_dir,
+                    openwrt_2512_receipt=self.ow25_receipt,
+                    version=VALID_VERSION,
+                    commit=VALID_COMMIT,
+                    repo=VALID_REPO,
+                    run_id=VALID_RUN_ID,
+                    run_attempt=VALID_RUN_ATTEMPT,
+                )
 
     def test_run_attempt_mismatch_gives_full_rerun_diagnostic(self) -> None:
         with self.assertRaisesRegex(

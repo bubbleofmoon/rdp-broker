@@ -120,34 +120,22 @@ def _is_within_directory(candidate: Path, directory: Path) -> bool:
         return False
 
 
-def _reject_symlink_ancestors(parent: Path, payload_dir: Path, label: str) -> None:
+def _reject_symlink_ancestors(parent: Path, label: str) -> None:
     parts = parent.parts
     if not parts:
         return
-    common_norm: str | None = None
-    if parent.is_absolute() and payload_dir.is_absolute():
-        try:
-            common_norm = os.path.normcase(
-                os.path.commonpath([os.path.normcase(str(parent)), os.path.normcase(str(payload_dir))])
-            )
-        except ValueError:
-            common_norm = None
-
     cur = Path(parts[0])
     for idx, part in enumerate(parts):
         cur = Path(part) if idx == 0 else cur / part
-        if common_norm is not None:
-            cur_norm = os.path.normcase(str(cur))
-            try:
-                if os.path.commonpath([common_norm, cur_norm]) == cur_norm and cur_norm != common_norm:
-                    continue
-            except ValueError:
-                pass
         if os.path.lexists(cur) and os.path.islink(cur):
             raise ReceiptError(f"{label} receipt parent path contains symlink ancestor: {cur}")
 
 
 def _validate_and_canonicalize_output_path(out_path: Path, payload_dir: Path, label: str) -> Path:
+    raw_segments = re.split(r"[/\\]", str(out_path))
+    if ".." in raw_segments:
+        raise ReceiptError(f"{label} receipt output path must not contain '..' segments: {out_path}")
+
     if os.path.lexists(out_path):
         out_st = os.lstat(out_path)
         if stat.S_ISLNK(out_st.st_mode):
@@ -159,7 +147,7 @@ def _validate_and_canonicalize_output_path(out_path: Path, payload_dir: Path, la
     if _is_within_directory(canonical_out, payload_dir):
         raise ReceiptError(f"{label} refusing to write receipt inside payload-dir: {out_path}")
 
-    _reject_symlink_ancestors(out_path.parent, payload_dir, label)
+    _reject_symlink_ancestors(out_path.parent, label)
 
     if os.path.lexists(canonical_out):
         canon_st = os.lstat(canonical_out)
