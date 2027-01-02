@@ -31,23 +31,22 @@ type scheduler struct {
 }
 
 func (s *scheduler) Run(ctx context.Context, name string, args ...string) autostart.CommandResult {
-	if strings.EqualFold(filepath.Base(name), "powershell.exe") {
-		if strings.HasSuffix(args[len(args)-1], "$task.Xml") {
-			return autostart.CommandResult{Output: s.xml}
-		}
-		state := "3"
-		if s.running.Load() {
-			state = "4"
-		}
-		return autostart.CommandResult{Output: []byte(state)}
-	}
 	if name != "schtasks.exe" || len(args) < 3 || args[2] != autostart.WindowsTaskName {
-		s.t.Fatal("unexpected OS command")
+		s.t.Fatalf("unexpected OS command: %s %v", name, args)
 	}
 	switch args[0] {
 	case "/Query":
 		if len(s.xml) == 0 {
 			return autostart.CommandResult{ExitCode: 1, Output: []byte("ERROR: The system cannot find the file specified.")}
+		}
+		for _, a := range args[3:] {
+			if a == "/FO" {
+				state := "Ready"
+				if s.running.Load() {
+					state = "Running"
+				}
+				return autostart.CommandResult{Output: []byte(`"\` + autostart.WindowsTaskName + `","N/A","` + state + `"` + "\r\n")}
+			}
 		}
 		return autostart.CommandResult{Output: s.xml}
 	case "/Create":
@@ -69,7 +68,7 @@ func (s *scheduler) Run(ctx context.Context, name string, args ...string) autost
 			s.onRun()
 		}
 	default:
-		s.t.Fatal("unexpected scheduler command")
+		s.t.Fatalf("unexpected scheduler command: %v", args)
 	}
 	return autostart.CommandResult{}
 }

@@ -46,18 +46,24 @@ func TestLoginTaskResumePreservesRegistration(t *testing.T) {
 	current := valid
 	runs := 0
 	runner := &fakeRunner{handler: func(name string, args []string) autostart.CommandResult {
-		if strings.EqualFold(filepath.Base(name), "powershell.exe") {
-			command := args[len(args)-1]
-			if !strings.Contains(command, "GetTask('"+autostart.WindowsTaskName+"')") ||
-				!strings.Contains(command, "[Text.UTF8Encoding]") || !strings.HasSuffix(command, "$task.Xml") {
-				t.Fatal("expected Unicode query for the registered task")
+		if name != "schtasks.exe" || len(args) < 3 || args[1] != "/TN" || args[2] != autostart.WindowsTaskName {
+			t.Fatalf("unexpected task command %s %v", name, args)
+		}
+		switch args[0] {
+		case "/Query":
+			if len(args) == 4 && args[3] == "/XML" {
+				return autostart.CommandResult{Output: []byte(current)}
 			}
-			return autostart.CommandResult{Output: []byte(current)}
+			t.Fatalf("unexpected /Query args: %v", args)
+		case "/Run":
+			if len(args) != 3 {
+				t.Fatalf("unexpected /Run args: %v", args)
+			}
+			runs++
+			return autostart.CommandResult{}
+		default:
+			t.Fatalf("resume must not edit or delete the registration: %v", args)
 		}
-		if name != "schtasks.exe" || len(args) != 3 || args[0] != "/Run" || args[1] != "/TN" || args[2] != autostart.WindowsTaskName {
-			t.Fatal("resume must not edit or delete the registration")
-		}
-		runs++
 		return autostart.CommandResult{}
 	}}
 	mgr := autostart.New(autostart.Options{Runner: runner, ExecPath: exe, UID: testTaskSID})
@@ -212,20 +218,58 @@ func TestLoginTaskResumePreservesRegistration(t *testing.T) {
 }
 
 func TestLoginTaskDistinguishesAbsenceFromFailedLookup(t *testing.T) {
-	for _, s := range []string{"missing", "4", "1", "access denied", "", "<incomplete"} {
-		runner := &fakeRunner{handler: func(name string, args []string) autostart.CommandResult {
-			if !strings.EqualFold(filepath.Base(name), "powershell.exe") {
-				t.Fatal("unexpected lookup command")
+	cases := []struct {
+		label      string
+		res        autostart.CommandResult
+		wantAbsent bool
+	}{
+		{
+			label:      "not_found",
+			res:        autostart.CommandResult{ExitCode: 1, Output: []byte("ERROR: The system cannot find the file specified."), Err: errors.New("exit status 1")},
+			wantAbsent: true,
+		},
+		{
+			label: "access_denied",
+			res:   autostart.CommandResult{ExitCode: 1, Output: []byte("ERROR: Access is denied."), Err: errors.New("exit status 1")},
+		},
+		{
+			label: "literal_missing_stdout",
+			res:   autostart.CommandResult{Output: []byte("missing")},
+		},
+		{
+			label: "state_running_stdout",
+			res:   autostart.CommandResult{Output: []byte("4")},
+		},
+		{
+			label: "state_disabled_stdout",
+			res:   autostart.CommandResult{Output: []byte("1")},
+		},
+		{
+			label: "empty_stdout",
+			res:   autostart.CommandResult{Output: []byte("")},
+		},
+		{
+			label: "incomplete_xml",
+			res:   autostart.CommandResult{Output: []byte("<incomplete")},
+		},
+		{
+			label: "oversized_xml",
+			res:   autostart.CommandResult{Output: []byte("<Task>" + strings.Repeat("a", 300<<10) + "</Task>")},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.label, func(t *testing.T) {
+			runner := &fakeRunner{handler: func(name string, args []string) autostart.CommandResult {
+				if name != "schtasks.exe" || len(args) != 4 || args[0] != "/Query" || args[3] != "/XML" {
+					t.Fatalf("unexpected lookup command %s %v", name, args)
+				}
+				return tc.res
+			}}
+			mgr := autostart.New(autostart.Options{Runner: runner})
+			task, err := mgr.LoginTask(t.Context())
+			if task != nil || (err == nil) != tc.wantAbsent {
+				t.Errorf("ambiguous task state %s: task=%v err=%v", tc.label, task, err)
 			}
-			if s == "access denied" {
-				return autostart.CommandResult{ExitCode: 1, Output: []byte("missing"), Err: errors.New("localized OS error")}
-			}
-			return autostart.CommandResult{Output: []byte(s)}
-		}}
-		mgr := autostart.New(autostart.Options{Runner: runner})
-		task, err := mgr.LoginTask(t.Context())
-		if task != nil || (err == nil) != (s == "missing") {
-			t.Errorf("ambiguous task state %q: %v", s, err)
-		}
+		})
 	}
 }

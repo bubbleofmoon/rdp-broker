@@ -130,6 +130,53 @@ func TestSchtasksDisableOwnershipAndDisabledOwnedTask(t *testing.T) {
 		}
 	})
 
+	t.Run("refuses_multi_action_and_non_exec_tasks", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			xml  string
+		}{
+			{
+				name: "extra_exec_action_enabled",
+				xml:  `<?xml version="1.0" encoding="UTF-16"?><Task><Settings><Enabled>true</Enabled></Settings><Actions><Exec><Command>` + ownLauncher + `</Command></Exec><Exec><Command>` + foreignExe + `</Command></Exec></Actions></Task>`,
+			},
+			{
+				name: "extra_exec_action_disabled",
+				xml:  `<?xml version="1.0" encoding="UTF-16"?><Task><Settings><Enabled>false</Enabled></Settings><Actions><Exec><Command>` + ownLauncher + `</Command></Exec><Exec><Command>` + foreignExe + `</Command></Exec></Actions></Task>`,
+			},
+			{
+				name: "com_handler_action_disabled",
+				xml:  `<?xml version="1.0" encoding="UTF-16"?><Task><Settings><Enabled>false</Enabled></Settings><Actions><ComHandler><ClassId>{00000000-0000-0000-0000-000000000000}</ClassId></ComHandler></Actions></Task>`,
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				mutated := false
+				runner := &fakeRunner{handler: func(name string, args []string) autostart.CommandResult {
+					if name == "schtasks.exe" && args[0] == "/Query" {
+						return autostart.CommandResult{Output: []byte(tc.xml)}
+					}
+					if name == "schtasks.exe" && (args[0] == "/Delete" || args[0] == "/Create") {
+						mutated = true
+					}
+					return autostart.CommandResult{}
+				}}
+				mgr := autostart.New(autostart.Options{OS: "windows", Runner: runner, ExecPath: ownExe, ConfigDir: filepath.Join(root, "multi-"+tc.name), UID: testTaskSID})
+				if _, err := mgr.Disable(context.Background()); err == nil {
+					t.Fatalf("%s: expected Disable to refuse ambiguous task", tc.name)
+				}
+				if _, err := mgr.Enable(context.Background(), autostart.Config{
+					SOCKSAddr:     autostart.DefaultSOCKSAddr,
+					CanonicalLink: testSampleLink,
+					AllowSave:     true,
+				}); err == nil {
+					t.Fatalf("%s: expected Enable to refuse ambiguous task", tc.name)
+				}
+				if mutated {
+					t.Fatalf("%s: mutated ambiguous task", tc.name)
+				}
+			})
+		}
+	})
+
 	t.Run("rejects_junction_link_file_windows", func(t *testing.T) {
 		if filepath.Separator != '\\' {
 			t.Skip("Windows-only junction test")

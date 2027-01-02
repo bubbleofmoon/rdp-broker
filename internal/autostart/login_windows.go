@@ -2,8 +2,6 @@ package autostart
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/xml"
 	"errors"
 	"flag"
@@ -83,11 +81,11 @@ func (m *Manager) LoginTask(ctx context.Context) (*LoginTask, error) {
 	if !ok {
 		return nil, ErrUnsupported
 	}
-	raw, err := b.queryTask(ctx, taskXML)
+	raw, exists, err := b.scheduler.QueryXML(ctx, b.taskName())
 	if err != nil {
 		return nil, err
 	}
-	if raw == string(taskMissing) {
+	if !exists {
 		return nil, nil
 	}
 	decoder := xml.NewDecoder(strings.NewReader(raw))
@@ -163,8 +161,7 @@ func (m *Manager) LoginTask(ctx context.Context) (*LoginTask, error) {
 	if _, _, err = m.readAndValidateLinkFile(t.LinkFile); err != nil {
 		return nil, err
 	}
-	digest := sha256.Sum256([]byte(raw))
-	t.Fingerprint = hex.EncodeToString(digest[:])
+	t.Fingerprint = taskXMLFingerprint(raw)
 	return t, nil
 }
 
@@ -176,27 +173,19 @@ func (t *LoginTask) Start(ctx context.Context) error {
 		return err
 	}
 	if current == nil || *current != *t {
-		return errors.New("login task changed, reopen the dashboard to review it")
+		return errTaskFingerprintChanged
 	}
 	if err := client.CheckLocalPort(t.Address); err != nil {
 		return err
 	}
-	return t.owner.backend.start(ctx, Status{Enabled: true})
+	return t.owner.backend.(*schtasksBackend).startChecked(ctx, t.Fingerprint)
 }
-
-type taskStatus string
-
-const (
-	taskMissing  taskStatus = "missing"
-	taskDisabled taskStatus = "1"
-	taskReady    taskStatus = "3"
-	taskRunning  taskStatus = "4"
-)
 
 // Running checks Task Scheduler's numeric state. The XML's Enabled flag
 // is not evidence that this registration currently owns a process.
 func (t *LoginTask) Running(ctx context.Context) (bool, error) {
-	state, err := t.owner.backend.(*schtasksBackend).taskState(ctx)
+	b := t.owner.backend.(*schtasksBackend)
+	state, err := b.scheduler.QueryState(ctx, b.taskName())
 	if err != nil {
 		return false, err
 	}
@@ -204,63 +193,4 @@ func (t *LoginTask) Running(ctx context.Context) (bool, error) {
 		return false, ErrTaskMismatch
 	}
 	return state == taskRunning, nil
-}
-
-type taskProperty int
-
-const (
-	taskXML taskProperty = iota
-	taskState
-)
-
-// Query the fixed task through the system scheduler. Piped schtasks XML
-// can lose characters in names and directories under a legacy code page.
-// Write the COM string as UTF-8, independent of the console encoding.
-func (b *schtasksBackend) queryTask(ctx context.Context, property taskProperty) (string, error) {
-	system, err := windows.GetSystemDirectory()
-	if err != nil {
-		return "", err
-	}
-	shell := filepath.Join(system, "WindowsPowerShell", "v1.0", "powershell.exe")
-	const query = `$ErrorActionPreference = 'Stop'
-[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
-$scheduler = New-Object -ComObject Schedule.Service
-$scheduler.Connect()
-$folder = $scheduler.GetFolder('\')
-try {
-    $task = $folder.GetTask('` + WindowsTaskName + `')
-} catch {
-    if ($_.Exception.GetBaseException().HResult -eq -2147024894) { 'missing'; exit 0 }
-    throw
-}
-`
-	command := query + "$task.Xml"
-	if property == taskState {
-		command = query + "$task.State"
-	}
-	res := b.cfg.runner.Run(ctx, shell, "-NoProfile", "-NonInteractive", "-Command", command)
-	if ctx.Err() != nil {
-		return "", ctx.Err()
-	}
-	if res.ExitCode != 0 || res.Err != nil {
-		return "", errors.New("could not read the Windows login task, check Task Scheduler")
-	}
-	if len(res.Output) > 256<<10 {
-		return "", errors.New("oversized login task")
-	}
-	return strings.TrimSpace(strings.TrimPrefix(string(res.Output), "\ufeff")), nil
-}
-
-func (b *schtasksBackend) taskState(ctx context.Context) (taskStatus, error) {
-	value, err := b.queryTask(ctx, taskState)
-	if err != nil {
-		return "", err
-	}
-	state := taskStatus(value)
-	switch state {
-	case taskMissing, taskDisabled, taskReady, taskRunning:
-		return state, nil
-	default:
-		return "", errors.New("login task state is changing, reopen the dashboard")
-	}
 }

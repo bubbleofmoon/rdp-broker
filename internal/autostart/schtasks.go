@@ -8,8 +8,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"os"
-	"os/exec"
 	"os/user"
 	"path/filepath"
 	"regexp"
@@ -19,15 +17,24 @@ import (
 	"github.com/bubbleofmoon/rdp-broker/internal/securefile"
 )
 
-const (
-	windowsBackendName = "Task Scheduler"
-	windowsTaskPath    = `\` + WindowsTaskName
-)
+const windowsBackendName = "Task Scheduler"
 
 type schtasksBackend struct {
 	cfg               adapterConfig
 	resolveExecutable func() (string, error)
-	useCOMQuery       bool
+	scheduler         taskScheduler
+	taskNameOverride  string
+}
+
+func (b *schtasksBackend) taskName() string {
+	if b.taskNameOverride != "" {
+		return b.taskNameOverride
+	}
+	return WindowsTaskName
+}
+
+func (b *schtasksBackend) taskPath() string {
+	return `\` + b.taskName()
 }
 
 func (b *schtasksBackend) execPath() (string, error) {
@@ -110,16 +117,34 @@ func isSchtasksNotFound(decoded string) bool {
 		strings.Contains(decoded, "系统找不到指定的文件")
 }
 
-func extractSchtasksCommand(xmlText string) string {
+func extractUnambiguousSchtasksCommand(xmlText string) (cmd string, hasActions bool, unambiguous bool) {
 	var parsed struct {
-		Command string `xml:"Actions>Exec>Command"`
+		XMLName xml.Name `xml:"Task"`
+		Actions struct {
+			Items []struct {
+				XMLName  xml.Name
+				Commands []string `xml:"Command"`
+			} `xml:",any"`
+		} `xml:"Actions"`
 	}
 	dec := xml.NewDecoder(strings.NewReader(xmlText))
-	dec.CharsetReader = func(_ string, input io.Reader) (io.Reader, error) { return input, nil }
-	if err := dec.Decode(&parsed); err != nil {
-		return ""
+	dec.CharsetReader = func(name string, input io.Reader) (io.Reader, error) {
+		if strings.EqualFold(name, "UTF-16") || strings.EqualFold(name, "UTF-8") {
+			return input, nil
+		}
+		return nil, errors.New("unknown task encoding")
 	}
-	return strings.Trim(strings.TrimSpace(parsed.Command), `"`)
+	if err := dec.Decode(&parsed); err != nil {
+		return "", false, false
+	}
+	if len(parsed.Actions.Items) == 0 {
+		return "", false, true
+	}
+	if len(parsed.Actions.Items) != 1 || parsed.Actions.Items[0].XMLName.Local != "Exec" || len(parsed.Actions.Items[0].Commands) != 1 {
+		return "", true, false
+	}
+	cmd = strings.Trim(strings.TrimSpace(parsed.Actions.Items[0].Commands[0]), `"`)
+	return cmd, true, cmd != ""
 }
 
 func resolveComparablePath(p string) string {
@@ -160,59 +185,37 @@ func isOwnedSchtasksCommand(cmdPath, ownExe string) bool {
 }
 
 func (b *schtasksBackend) checkOwnershipForEnable(ctx context.Context) error {
-	exists, _, xmlText, err := b.queryTaskXML(ctx)
+	xmlText, exists, err := b.scheduler.QueryXML(ctx, b.taskName())
 	if err != nil {
 		return err
 	}
 	if !exists {
 		return nil
 	}
+	cmdPath, hasActions, unambiguous := extractUnambiguousSchtasksCommand(xmlText)
+	if !hasActions || !unambiguous {
+		return fmt.Errorf("%w: the login task belongs to a different installation", ErrInvalidConfig)
+	}
 	ownExe, err := b.execPath()
 	if err != nil {
 		return err
 	}
-	cmdPath := extractSchtasksCommand(xmlText)
 	if !isOwnedSchtasksCommand(cmdPath, ownExe) {
 		return fmt.Errorf("%w: the login task belongs to a different installation", ErrInvalidConfig)
 	}
 	return nil
 }
 
-func (b *schtasksBackend) queryTaskXML(ctx context.Context) (exists bool, enabled bool, xmlText string, err error) {
-	if b.useCOMQuery {
-		return b.queryTaskXMLPlatform(ctx)
-	}
-	return b.queryTaskXMLWithCommand(ctx, "schtasks.exe")
-}
-
-func (b *schtasksBackend) queryTaskXMLWithCommand(ctx context.Context, command string) (exists bool, enabled bool, xmlText string, err error) {
-	res := b.cfg.runner.Run(ctx, command, "/Query", "/TN", WindowsTaskName, "/XML")
-	if ctx.Err() != nil {
-		return false, false, "", ctx.Err()
-	}
-	if errors.Is(res.Err, exec.ErrNotFound) {
-		return false, false, "", formatCmdErr("schtasks /Query", res)
-	}
-	decoded := decodeSchtasksOutput(res.Output)
-	if res.Err != nil || res.ExitCode != 0 {
-		if isSchtasksNotFound(decoded) {
-			return false, false, "", nil
-		}
-		return false, false, "", formatCmdErr("schtasks /Query", res)
-	}
-	return true, !isSchtasksDisabledXML(decoded), decoded, nil
-}
-
 func (b *schtasksBackend) status(ctx context.Context) (Status, error) {
-	exists, enabled, _, err := b.queryTaskXML(ctx)
+	xmlText, exists, err := b.scheduler.QueryXML(ctx, b.taskName())
 	if err != nil {
 		return Status{}, err
 	}
 	return Status{
-		Enabled:    exists && enabled,
+		Enabled:    exists && !isSchtasksDisabledXML(xmlText),
 		Supported:  true,
 		Backend:    windowsBackendName,
-		ConfigPath: windowsTaskPath,
+		ConfigPath: b.taskPath(),
 	}, nil
 }
 
@@ -265,31 +268,29 @@ func (b *schtasksBackend) enable(ctx context.Context, cfg resolvedEnableConfig) 
 	if err != nil {
 		return Status{}, fmt.Errorf("write temporary Task Scheduler XML: %w", err)
 	}
-	defer func() { _ = os.Remove(tmpXML) }()
 
-	res := b.cfg.runner.Run(ctx, "schtasks.exe", "/Create", "/TN", WindowsTaskName, "/XML", tmpXML, "/F")
-	if res.Err != nil || res.ExitCode != 0 {
-		return Status{}, formatCmdErr("schtasks /Create", res)
+	if err := b.scheduler.CreateXML(ctx, b.taskName(), tmpXML); err != nil {
+		return Status{}, err
 	}
 	return Status{
 		Enabled:    true,
 		Supported:  true,
 		Backend:    windowsBackendName,
-		ConfigPath: windowsTaskPath,
+		ConfigPath: b.taskPath(),
 		LinkFile:   cfg.linkFile,
 	}, nil
 }
 
 func (b *schtasksBackend) start(ctx context.Context, _ Status) error {
-	res := b.cfg.runner.Run(ctx, "schtasks.exe", "/Run", "/TN", WindowsTaskName)
-	if res.Err != nil || res.ExitCode != 0 {
-		return formatCmdErr("schtasks /Run", res)
-	}
-	return nil
+	return b.scheduler.Run(ctx, b.taskName())
+}
+
+func (b *schtasksBackend) startChecked(ctx context.Context, expectedFingerprint string) error {
+	return b.scheduler.RunChecked(ctx, b.taskName(), expectedFingerprint)
 }
 
 func (b *schtasksBackend) disable(ctx context.Context) (Status, error) {
-	exists, enabled, xmlText, err := b.queryTaskXML(ctx)
+	xmlText, exists, err := b.scheduler.QueryXML(ctx, b.taskName())
 	if err != nil {
 		return Status{}, err
 	}
@@ -298,17 +299,21 @@ func (b *schtasksBackend) disable(ctx context.Context) (Status, error) {
 			Enabled:    false,
 			Supported:  true,
 			Backend:    windowsBackendName,
-			ConfigPath: windowsTaskPath,
+			ConfigPath: b.taskPath(),
 		}, nil
 	}
-	cmdPath := extractSchtasksCommand(xmlText)
-	if cmdPath == "" && !enabled {
+	enabled := !isSchtasksDisabledXML(xmlText)
+	cmdPath, hasActions, unambiguous := extractUnambiguousSchtasksCommand(xmlText)
+	if !hasActions && unambiguous && !enabled {
 		return Status{
 			Enabled:    false,
 			Supported:  true,
 			Backend:    windowsBackendName,
-			ConfigPath: windowsTaskPath,
+			ConfigPath: b.taskPath(),
 		}, nil
+	}
+	if !unambiguous {
+		return Status{}, fmt.Errorf("%w: the login task belongs to a different installation", ErrInvalidConfig)
 	}
 	ownExe, err := b.execPath()
 	if err != nil {
@@ -317,15 +322,23 @@ func (b *schtasksBackend) disable(ctx context.Context) (Status, error) {
 	if !isOwnedSchtasksCommand(cmdPath, ownExe) {
 		return Status{}, fmt.Errorf("%w: the login task belongs to a different installation", ErrInvalidConfig)
 	}
-	res := b.cfg.runner.Run(ctx, "schtasks.exe", "/Delete", "/TN", WindowsTaskName, "/F")
-	if res.Err != nil || res.ExitCode != 0 {
-		return Status{}, formatCmdErr("schtasks /Delete", res)
+	fp := taskXMLFingerprint(xmlText)
+	if err := b.scheduler.DeleteChecked(ctx, b.taskName(), fp); err != nil {
+		if errors.Is(err, errTaskNotFound) {
+			return Status{
+				Enabled:    false,
+				Supported:  true,
+				Backend:    windowsBackendName,
+				ConfigPath: b.taskPath(),
+			}, nil
+		}
+		return Status{}, err
 	}
 	return Status{
 		Enabled:    false,
 		Supported:  true,
 		Backend:    windowsBackendName,
-		ConfigPath: windowsTaskPath,
+		ConfigPath: b.taskPath(),
 	}, nil
 }
 
