@@ -325,7 +325,13 @@ func New(opts Options) *Manager {
 	case "darwin":
 		m.backend = &launchdBackend{cfg: cfg, resolveExecutable: m.resolveExecPath}
 	case "windows":
-		m.backend = &schtasksBackend{cfg: cfg, resolveExecutable: m.resolveExecPath, useCOMQuery: opts.Runner == nil}
+		var sched taskScheduler
+		if opts.Runner != nil {
+			sched = newRunnerTaskScheduler(runner, "schtasks.exe")
+		} else {
+			sched = newPlatformTaskScheduler(runner)
+		}
+		m.backend = &schtasksBackend{cfg: cfg, resolveExecutable: m.resolveExecPath, scheduler: sched}
 	default:
 		m.backend = newUnsupportedBackend()
 	}

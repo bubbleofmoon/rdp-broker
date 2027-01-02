@@ -37,7 +37,7 @@ $env:RDP_BROKER_PAIR_FIXTURE = $fixture
 go test -count=1 -v -timeout=240s -run "^Test(WindowsSignedPair|StoppedImageContention)" ./internal/updater ./internal/e2e ./internal/winclient ./internal/winservice
 if ($LASTEXITCODE) { throw "Signed Windows pair or service file contention test failed" }
 $env:RDP_BROKER_TEST_SCHTASKS = "1"
-go test -count=1 -v -run "^Test(WindowsTaskRegistration|LoginTaskResumePreservesRegistration)$" ./internal/autostart
+go test -count=1 -v -run "^Test(WindowsTaskRegistration|LoginTaskResumePreservesRegistration|COMScheduler|Scheduler)" ./internal/autostart
 if ($LASTEXITCODE -ne 0) { throw "Windows task import failed" }
 & (Join-Path $PSScriptRoot "test_windows_task_repair.ps1")
 if ($LASTEXITCODE -ne 0) { throw "Windows login task repair failed" }

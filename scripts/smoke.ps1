@@ -1317,10 +1317,8 @@ func runSchtasksShim() {
 
 package autostart
 
-import "context"
-
-func (b *schtasksBackend) queryTaskXMLPlatform(ctx context.Context) (exists bool, enabled bool, xmlText string, err error) {
-	return b.queryTaskXMLWithCommand(ctx, "$shimSchtasksGo")
+func newPlatformTaskScheduler(runner CommandRunner) taskScheduler {
+	return newRunnerTaskScheduler(runner, "$shimSchtasksGo")
 }
 "@
     [IO.File]::WriteAllText($schtasksOverlay, $schtasksOverlayCode, $utf8)
