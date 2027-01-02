@@ -14,6 +14,7 @@ type DirWatcher struct {
 	mu     sync.Mutex // Protects closed/handles for AfterFunc and Close signaling; lock order: waitMu -> mu.
 	change windows.Handle
 	cancel windows.Handle
+	done   chan struct{}
 	closed bool
 }
 
@@ -24,21 +25,22 @@ func validHandle(h windows.Handle) bool {
 // NewDirWatcher opens a non-recursive directory change watcher for dir.
 // When dir does not exist or cannot be watched, Wait falls back to a timer.
 func NewDirWatcher(dir string) *DirWatcher {
+	done := make(chan struct{})
 	if dir == "" {
-		return &DirWatcher{change: windows.InvalidHandle, cancel: windows.InvalidHandle}
+		return &DirWatcher{change: windows.InvalidHandle, cancel: windows.InvalidHandle, done: done}
 	}
 	const filter = windows.FILE_NOTIFY_CHANGE_FILE_NAME | windows.FILE_NOTIFY_CHANGE_LAST_WRITE
 	change, err := windows.FindFirstChangeNotification(dir, false, filter)
 	if err != nil || !validHandle(change) {
-		return &DirWatcher{change: windows.InvalidHandle, cancel: windows.InvalidHandle}
+		return &DirWatcher{change: windows.InvalidHandle, cancel: windows.InvalidHandle, done: done}
 	}
 	// Manual-reset event (bManualReset=1), cleared via ResetEvent on each Wait entry.
 	cancel, err := windows.CreateEvent(nil, 1, 0, nil)
 	if err != nil || !validHandle(cancel) {
 		_ = windows.FindCloseChangeNotification(change)
-		return &DirWatcher{change: windows.InvalidHandle, cancel: windows.InvalidHandle}
+		return &DirWatcher{change: windows.InvalidHandle, cancel: windows.InvalidHandle, done: done}
 	}
-	return &DirWatcher{change: change, cancel: cancel}
+	return &DirWatcher{change: change, cancel: cancel, done: done}
 }
 
 // Wait blocks until the watched directory changes, fallback elapses, or ctx is done.
@@ -50,11 +52,20 @@ func (w *DirWatcher) Wait(ctx context.Context, fallback time.Duration) bool {
 	if ctx.Err() != nil {
 		return false
 	}
+	var done <-chan struct{}
+	if w != nil {
+		done = w.done
+	}
+	select {
+	case <-done:
+		return false
+	default:
+	}
 	if fallback <= 0 {
 		return true
 	}
 	if w == nil {
-		return waitTimer(ctx, fallback)
+		return waitTimer(ctx, nil, fallback)
 	}
 
 	w.waitMu.Lock()
@@ -67,7 +78,7 @@ func (w *DirWatcher) Wait(ctx context.Context, fallback time.Duration) bool {
 	if !validHandle(w.change) || !validHandle(w.cancel) {
 		w.mu.Unlock()
 		w.waitMu.Unlock()
-		return waitTimer(ctx, fallback)
+		return waitTimer(ctx, done, fallback)
 	}
 	change, cancel := w.change, w.cancel
 	_ = windows.ResetEvent(cancel)
@@ -101,7 +112,7 @@ func (w *DirWatcher) Wait(ctx context.Context, fallback time.Duration) bool {
 	if err != nil {
 		w.dropWatchLocked()
 		w.waitMu.Unlock()
-		return waitTimer(ctx, fallback)
+		return waitTimer(ctx, done, fallback)
 	}
 
 	switch ev {
@@ -129,7 +140,7 @@ func (w *DirWatcher) Wait(ctx context.Context, fallback time.Duration) bool {
 	default:
 		w.dropWatchLocked()
 		w.waitMu.Unlock()
-		return waitTimer(ctx, fallback)
+		return waitTimer(ctx, done, fallback)
 	}
 }
 
@@ -153,6 +164,9 @@ func (w *DirWatcher) Close() {
 		return
 	}
 	w.closed = true
+	if w.done != nil {
+		close(w.done)
+	}
 	if validHandle(w.cancel) {
 		_ = windows.SetEvent(w.cancel)
 	}
@@ -172,16 +186,28 @@ func (w *DirWatcher) Close() {
 	w.waitMu.Unlock()
 }
 
-func waitTimer(ctx context.Context, fallback time.Duration) bool {
+func waitTimer(ctx context.Context, done <-chan struct{}, fallback time.Duration) bool {
 	if ctx.Err() != nil {
 		return false
+	}
+	select {
+	case <-done:
+		return false
+	default:
 	}
 	t := time.NewTimer(fallback)
 	defer t.Stop()
 	select {
 	case <-ctx.Done():
 		return false
+	case <-done:
+		return false
 	case <-t.C:
-		return ctx.Err() == nil
+		select {
+		case <-done:
+			return false
+		default:
+			return ctx.Err() == nil
+		}
 	}
 }

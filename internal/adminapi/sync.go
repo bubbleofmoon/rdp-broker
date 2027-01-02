@@ -84,18 +84,26 @@ func (c *Client) handleObservedStartedAt(observed time.Time) error {
 	}
 	c.mu.Lock()
 	restarted := c.hasSyncedStatus && !observed.IsZero() && !c.lastStartedAt.IsZero() && !observed.Equal(c.lastStartedAt)
-	c.hasSyncedStatus = true
-	if !observed.IsZero() {
-		c.lastStartedAt = observed
+	if !restarted {
+		c.hasSyncedStatus = true
+		if !observed.IsZero() {
+			c.lastStartedAt = observed
+		}
 	}
 	c.mu.Unlock()
-	if restarted {
-		c.resetLogCursor()
-		if c.loadState != nil {
-			_, err := c.reloadState()
+	if !restarted {
+		return nil
+	}
+	c.resetLogCursor()
+	if c.loadState != nil {
+		if _, err := c.reloadState(); err != nil {
 			return err
 		}
 	}
+	c.mu.Lock()
+	c.hasSyncedStatus = true
+	c.lastStartedAt = observed
+	c.mu.Unlock()
 	return nil
 }
 

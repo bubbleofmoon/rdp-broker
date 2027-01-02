@@ -286,6 +286,9 @@ func (m *Model) redactor() *obs.Redactor {
 }
 
 func (m *Model) refreshAll() {
+	if m.client == nil {
+		return
+	}
 	snap := m.client.Snapshot()
 	m.snap = snap
 	m.update.observeService(snap.Version)

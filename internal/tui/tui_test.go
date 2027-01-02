@@ -1631,6 +1631,10 @@ func TestModelZeroValueInitAndCopiedSyncGuard(t *testing.T) {
 	if cmd := zero.Init(); cmd == nil {
 		t.Fatal("expected zero-value Model.Init() to return tick command without panicking")
 	}
+	nextZero, _ := zero.Update(tickMsg(time.Now()))
+	if _, ok := nextZero.(Model); !ok {
+		t.Fatalf("unexpected model type %T", nextZero)
+	}
 
 	fc := newFakeAttachClient(client.ClientStatusSnapshot{
 		State:      client.StateConnected,

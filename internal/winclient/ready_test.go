@@ -75,6 +75,26 @@ func TestDirWatcherNonexistentDirFallsBackToTimer(t *testing.T) {
 	if w.Wait(ctx, 5*time.Second) {
 		t.Fatal("Wait returned true on already-cancelled context")
 	}
+
+	wClose := winclient.NewDirWatcher(missing)
+	waitDone := make(chan bool, 1)
+	go func() {
+		waitDone <- wClose.Wait(t.Context(), 5*time.Second)
+	}()
+	time.Sleep(5 * time.Millisecond)
+	closeAt := time.Now()
+	wClose.Close()
+	select {
+	case ok := <-waitDone:
+		if ok {
+			t.Fatal("fallback Wait returned true after Close")
+		}
+		if elapsed := time.Since(closeAt); elapsed > 100*time.Millisecond {
+			t.Fatalf("fallback Wait took %v to wake on Close", elapsed)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("fallback Wait did not wake on Close")
+	}
 }
 
 func TestDirWatcherRapidCancelNoGoroutineLeak(t *testing.T) {

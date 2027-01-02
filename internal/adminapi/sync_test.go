@@ -158,10 +158,20 @@ func TestSyncStartedAtRestartReloadErrorFailsClosed(t *testing.T) {
 
 	currentStart.Store(t2.Unix())
 	failReload.Store(true)
-	if _, err := SyncStatusOnly[statusSnap](t.Context(), c, opts); !errors.Is(err, reloadErr) {
-		t.Fatalf("SyncStatusOnly after restart reload err=%v, want %v", err, reloadErr)
+	for attempt := 1; attempt <= 2; attempt++ {
+		if _, err := SyncStatusOnly[statusSnap](t.Context(), c, opts); !errors.Is(err, reloadErr) {
+			t.Fatalf("attempt %d: SyncStatusOnly after restart reload err=%v, want %v", attempt, err, reloadErr)
+		}
+		if !c.Disconnected() {
+			t.Fatalf("attempt %d: expected Disconnected()=true when StartedAt reload fails", attempt)
+		}
 	}
-	if !c.Disconnected() {
-		t.Fatal("expected Disconnected()=true when StartedAt reload fails")
+
+	failReload.Store(false)
+	if _, err := SyncStatusOnly[statusSnap](t.Context(), c, opts); err != nil {
+		t.Fatalf("SyncStatusOnly after reload recovered: %v", err)
+	}
+	if c.Disconnected() {
+		t.Fatal("expected Disconnected()=false after reload recovered")
 	}
 }
