@@ -11,15 +11,12 @@ import (
 	"github.com/charmbracelet/lipgloss"
 
 	"github.com/bubbleofmoon/rdp-broker/internal/obs"
-	"github.com/bubbleofmoon/rdp-broker/internal/updater"
+	"github.com/bubbleofmoon/rdp-broker/internal/updateapi"
 	"github.com/bubbleofmoon/rdp-broker/internal/version"
 )
 
 // UpdateService checks for GitHub Releases and performs verified self-updates.
-type UpdateService interface {
-	Check(ctx context.Context, socksAddr string, force bool) (updater.CheckResult, error)
-	Update(ctx context.Context, socksAddr, expectedVersion string) (updater.UpdateResult, error)
-}
+type UpdateService = updateapi.Service
 
 // Only the owner of an installed Windows service can apply a local
 // version change. This operation does not contact a release server.
@@ -40,17 +37,17 @@ const (
 type updateCheckResultMsg struct {
 	manual bool
 	route  string
-	res    updater.CheckResult
+	res    updateapi.CheckResult
 	err    error
 }
 
 type updateInstallResultMsg struct {
-	res updater.UpdateResult
+	res updateapi.UpdateResult
 	err error
 }
 
 type updateState struct {
-	role             updater.BinaryRole
+	role             updateapi.BinaryRole
 	currentVersion   string
 	attachMode       bool
 	canRestartFn     func() bool
@@ -71,21 +68,10 @@ type updateState struct {
 	launcherRepair bool
 }
 
-func newUpdateState(role updater.BinaryRole, attachMode bool, canRestartFn func() bool, opts Options) updateState {
+func newUpdateState(role updateapi.BinaryRole, attachMode bool, canRestartFn func() bool, opts Options) updateState {
 	curVer := strings.TrimSpace(opts.Version)
 	if curVer == "" {
 		curVer = version.Version
-	}
-	svc := opts.Updater
-	if svc == nil {
-		binary := role
-		if opts.Unified {
-			binary = updater.RoleBroker
-		}
-		svc = updater.New(updater.Options{
-			Role:           binary,
-			CurrentVersion: curVer,
-		})
 	}
 	return updateState{
 		role:             role,
@@ -96,7 +82,7 @@ func newUpdateState(role updater.BinaryRole, attachMode bool, canRestartFn func(
 		loginTaskUpdate:  opts.LoginTaskUpdate && attachMode && opts.Updater != nil,
 		serviceUpdate:    opts.ServiceUpdate && attachMode && opts.Updater != nil,
 		unified:          opts.Unified,
-		service:          svc,
+		service:          opts.Updater,
 		startupAttempted: new(atomic.Bool),
 	}
 }
@@ -106,13 +92,13 @@ func (u updateState) canRestartDaemon() bool {
 }
 
 func (u *updateState) observeService(v string) {
-	if u.serviceUpdate && u.role == updater.RoleClient {
+	if u.serviceUpdate && u.role == updateapi.RoleClient {
 		u.serviceVersion = strings.TrimSpace(v)
 	}
 }
 
 func (u updateState) needsServiceSync() bool {
-	return updater.StableUpgrade(u.serviceVersion, u.currentVersion)
+	return updateapi.StableUpgrade(u.serviceVersion, u.currentVersion)
 }
 
 func (u updateState) currentToast() toastUpdate {
@@ -179,7 +165,7 @@ func (u updateState) headerBadge() string {
 	if u.needsServiceSync() && u.phase != updateSucceeded {
 		return badgeUpdateStyle.Render("app " + u.displayVersion() + " · sync service [u]")
 	}
-	if updater.StableUpgrade(u.currentVersion, u.serviceVersion) && u.phase != updateSucceeded {
+	if updateapi.StableUpgrade(u.currentVersion, u.serviceVersion) && u.phase != updateSucceeded {
 		return badgeUpdateStyle.Render("app " + u.displayVersion() + " · check app [u]")
 	}
 	if u.retryCheck && u.phase == updateIdle {
@@ -213,7 +199,7 @@ func (u updateState) confirmPrompt() string {
 		return fmt.Sprintf("Install %s with its launcher and restart your login task? Brief reconnect. [y/N]", u.latestVersion)
 	}
 	if u.serviceUpdate {
-		if u.role == updater.RoleClient {
+		if u.role == updateapi.RoleClient {
 			return fmt.Sprintf("Update app, launcher and Windows service to %s? Brief reconnect. [y/N]", u.latestVersion)
 		}
 		return fmt.Sprintf("Hot-update the running service to %s? [y/N]", u.latestVersion)
@@ -225,7 +211,7 @@ func (u updateState) postUpdateMessage() string {
 	if u.phase != updateSucceeded || u.latestVersion == "" {
 		return ""
 	}
-	if u.role == updater.RoleServer {
+	if u.role == updateapi.RoleServer {
 		if u.serviceUpdate {
 			return fmt.Sprintf("Service running %s. Existing sessions can finish on the previous version.", u.latestVersion)
 		}
@@ -312,7 +298,7 @@ func (u *updateState) trigger(ctx context.Context, socksAddr string) (toastUpdat
 		u.phase = updateConfirming
 		return toastUpdate{action: toastClear}, nil
 	}
-	if u.role == updater.RoleClient && socksAddr == "" {
+	if u.role == updateapi.RoleClient && socksAddr == "" {
 		return unavailableUpdateRoute(), nil
 	}
 	if u.checkedRoute != "" && u.checkedRoute != socksAddr {
@@ -374,7 +360,7 @@ func (u *updateState) handleConfirmKey(msg tea.KeyMsg, ctx context.Context, sock
 				return updateInstallResultMsg{err: svc.SyncService(ctx, from, to)}
 			}
 		}
-		if u.role == updater.RoleClient && (socksAddr == "" || u.checkedRoute != "" && socksAddr != u.checkedRoute) {
+		if u.role == updateapi.RoleClient && (socksAddr == "" || u.checkedRoute != "" && socksAddr != u.checkedRoute) {
 			u.phase = updateIdle
 			u.clearOffer()
 			return true, unavailableUpdateRoute(), nil
@@ -410,7 +396,7 @@ func (u *updateState) handleMsg(msg tea.Msg) (bool, toastUpdate) {
 			}
 			u.clearOffer()
 			if m.err != nil {
-				u.retryCheck = u.role == updater.RoleClient
+				u.retryCheck = u.role == updateapi.RoleClient
 				return true, toastUpdate{action: toastSet, kind: toastError, msg: fmt.Sprintf("Update check failed: %v (u to retry)", m.err)}
 			}
 			norm := normalizeVersionTag(m.res.LatestVersion)
@@ -424,7 +410,7 @@ func (u *updateState) handleMsg(msg tea.Msg) (bool, toastUpdate) {
 			return true, toastUpdate{action: toastClear}
 		}
 		// A failed background check offers a manual retry without a modal.
-		if u.phase == updateIdle && u.latestVersion == "" && u.role == updater.RoleClient {
+		if u.phase == updateIdle && u.latestVersion == "" && u.role == updateapi.RoleClient {
 			u.retryCheck = m.err != nil
 		}
 		if m.err == nil && m.res.UpdateAvailable {

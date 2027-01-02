@@ -18,7 +18,7 @@ import (
 	"github.com/bubbleofmoon/rdp-broker/internal/obs"
 	"github.com/bubbleofmoon/rdp-broker/internal/proto"
 	"github.com/bubbleofmoon/rdp-broker/internal/server"
-	"github.com/bubbleofmoon/rdp-broker/internal/updater"
+	"github.com/bubbleofmoon/rdp-broker/internal/updateapi"
 	"github.com/bubbleofmoon/rdp-broker/internal/version"
 )
 
@@ -154,7 +154,7 @@ func NewServerModel(backend ServerBackend, opts Options) ServerModel {
 		opts.Version = version.Version
 	}
 	snap := backend.Snapshot()
-	upd := newUpdateState(updater.RoleServer, backend.AttachMode(), nil, opts)
+	upd := newUpdateState(updateapi.RoleServer, backend.AttachMode(), nil, opts)
 	shell := newDashboardShell(opts, upd)
 	shell.groupProbes = true
 	shell.refreshLogs(backend.LogStore())

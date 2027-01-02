@@ -16,7 +16,7 @@ import (
 	"github.com/bubbleofmoon/rdp-broker/internal/history"
 	"github.com/bubbleofmoon/rdp-broker/internal/obs"
 	"github.com/bubbleofmoon/rdp-broker/internal/profile"
-	"github.com/bubbleofmoon/rdp-broker/internal/updater"
+	"github.com/bubbleofmoon/rdp-broker/internal/updateapi"
 	"github.com/bubbleofmoon/rdp-broker/internal/version"
 )
 
@@ -145,7 +145,7 @@ func NewModel(c Client, opts Options) Model {
 		opts.Version = version.Version
 	}
 	snap := c.Snapshot()
-	upd := newUpdateState(updater.RoleClient, c.AttachMode(), c.CanRestartDaemon, opts)
+	upd := newUpdateState(updateapi.RoleClient, c.AttachMode(), c.CanRestartDaemon, opts)
 	upd.observeService(snap.Version)
 	shell := newDashboardShell(opts, upd)
 	shell.refreshLogs(c.LogStore())
@@ -231,7 +231,7 @@ func (m Model) updateSOCKSAddr() string {
 	if m.daemonDisconnected || m.snap.State != client.StateConnected {
 		return ""
 	}
-	addr, err := updater.LocalProxyAddr(m.snap.SOCKSAddr)
+	addr, err := updateapi.LocalProxyAddr(m.snap.SOCKSAddr)
 	if err != nil {
 		return ""
 	}

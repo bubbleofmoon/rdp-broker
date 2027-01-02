@@ -12,7 +12,7 @@ import (
 
 	"github.com/bubbleofmoon/rdp-broker/internal/client"
 	"github.com/bubbleofmoon/rdp-broker/internal/server"
-	"github.com/bubbleofmoon/rdp-broker/internal/updater"
+	"github.com/bubbleofmoon/rdp-broker/internal/updateapi"
 )
 
 type checkCall struct {
@@ -30,16 +30,16 @@ type fakeUpdateService struct {
 	checkCalls  []checkCall
 	updateCalls []updateCall
 
-	checkRes  updater.CheckResult
+	checkRes  updateapi.CheckResult
 	checkErr  error
-	updateRes updater.UpdateResult
+	updateRes updateapi.UpdateResult
 	updateErr error
 
-	checkHook  func(call checkCall) (updater.CheckResult, error)
-	updateHook func(call updateCall) (updater.UpdateResult, error)
+	checkHook  func(call checkCall) (updateapi.CheckResult, error)
+	updateHook func(call updateCall) (updateapi.UpdateResult, error)
 }
 
-func (f *fakeUpdateService) Check(ctx context.Context, socksAddr string, force bool) (updater.CheckResult, error) {
+func (f *fakeUpdateService) Check(ctx context.Context, socksAddr string, force bool) (updateapi.CheckResult, error) {
 	call := checkCall{socksAddr: socksAddr, force: force}
 	f.mu.Lock()
 	f.checkCalls = append(f.checkCalls, call)
@@ -53,7 +53,7 @@ func (f *fakeUpdateService) Check(ctx context.Context, socksAddr string, force b
 	return res, err
 }
 
-func (f *fakeUpdateService) Update(ctx context.Context, socksAddr, expectedVersion string) (updater.UpdateResult, error) {
+func (f *fakeUpdateService) Update(ctx context.Context, socksAddr, expectedVersion string) (updateapi.UpdateResult, error) {
 	call := updateCall{socksAddr: socksAddr, expectedVersion: expectedVersion}
 	f.mu.Lock()
 	f.updateCalls = append(f.updateCalls, call)
@@ -120,7 +120,7 @@ func TestStartupUpdateCheckClientAndServer(t *testing.T) {
 	}
 	t.Run("client_runs_at_most_once_routes_socks5_when_connected_and_shows_normalized_badge", func(t *testing.T) {
 		fu := &fakeUpdateService{
-			checkRes: updater.CheckResult{
+			checkRes: updateapi.CheckResult{
 				CurrentVersion:  "v1.0.0",
 				LatestVersion:   "vv1.4.2",
 				UpdateAvailable: true,
@@ -166,7 +166,7 @@ func TestStartupUpdateCheckClientAndServer(t *testing.T) {
 
 	t.Run("client_waits_for_initial_connect_then_routes_socks5", func(t *testing.T) {
 		fu := &fakeUpdateService{
-			checkRes: updater.CheckResult{
+			checkRes: updateapi.CheckResult{
 				CurrentVersion:  "v1.0.0",
 				LatestVersion:   "v1.6.0",
 				UpdateAvailable: true,
@@ -223,7 +223,7 @@ func TestStartupUpdateCheckClientAndServer(t *testing.T) {
 
 	t.Run("server_runs_direct_at_most_once_and_shows_badge", func(t *testing.T) {
 		fu := &fakeUpdateService{
-			checkRes: updater.CheckResult{
+			checkRes: updateapi.CheckResult{
 				CurrentVersion:  "v1.0.0",
 				LatestVersion:   "v2.0.1",
 				UpdateAvailable: true,
@@ -263,7 +263,7 @@ func TestStartupUpdateCheckClientAndServer(t *testing.T) {
 		for _, tc := range cases {
 			t.Run(tc.name, func(t *testing.T) {
 				fu := &fakeUpdateService{
-					checkRes: updater.CheckResult{LatestVersion: "v9.9.9", UpdateAvailable: true},
+					checkRes: updateapi.CheckResult{LatestVersion: "v9.9.9", UpdateAvailable: true},
 				}
 				opts := tc.opts
 				opts.Updater = fu
@@ -310,14 +310,14 @@ func TestUpdateHotkeyConfirmationProgressAndPostUpdateUX(t *testing.T) {
 	t.Run("client_foreground_u_cancel_then_confirm_routes_socks5_and_prompts_restart", func(t *testing.T) {
 		releaseCh := make(chan struct{})
 		fu := &fakeUpdateService{
-			checkRes: updater.CheckResult{
+			checkRes: updateapi.CheckResult{
 				CurrentVersion:  "v1.0.0",
 				LatestVersion:   "v1.3.0",
 				UpdateAvailable: true,
 			},
-			updateHook: func(call updateCall) (updater.UpdateResult, error) {
+			updateHook: func(call updateCall) (updateapi.UpdateResult, error) {
 				<-releaseCh
-				return updater.UpdateResult{
+				return updateapi.UpdateResult{
 					CurrentVersion: "v1.0.0",
 					LatestVersion:  "v1.3.0",
 					Updated:        true,
@@ -397,12 +397,12 @@ func TestUpdateHotkeyConfirmationProgressAndPostUpdateUX(t *testing.T) {
 
 	t.Run("client_attach_u_manual_check_and_R_stops_daemon", func(t *testing.T) {
 		fu := &fakeUpdateService{
-			checkRes: updater.CheckResult{
+			checkRes: updateapi.CheckResult{
 				CurrentVersion:  "v1.0.0",
 				LatestVersion:   "v1.6.0",
 				UpdateAvailable: true,
 			},
-			updateRes: updater.UpdateResult{
+			updateRes: updateapi.UpdateResult{
 				CurrentVersion: "v1.0.0",
 				LatestVersion:  "v1.6.0",
 				Updated:        true,
@@ -487,12 +487,12 @@ func TestUpdateHotkeyConfirmationProgressAndPostUpdateUX(t *testing.T) {
 		})
 		fcDiff.canRestart = &canRestart
 		fuDiff := &fakeUpdateService{
-			checkRes: updater.CheckResult{
+			checkRes: updateapi.CheckResult{
 				CurrentVersion:  "v1.5.0",
 				LatestVersion:   "v1.6.0",
 				UpdateAvailable: true,
 			},
-			updateRes: updater.UpdateResult{
+			updateRes: updateapi.UpdateResult{
 				CurrentVersion: "v1.5.0",
 				LatestVersion:  "v1.6.0",
 				Updated:        true,
@@ -526,12 +526,12 @@ func TestUpdateHotkeyConfirmationProgressAndPostUpdateUX(t *testing.T) {
 	t.Run("server_foreground_and_attach_show_systemctl_restart_guidance_and_ignore_R", func(t *testing.T) {
 		for _, attach := range []bool{false, true} {
 			fu := &fakeUpdateService{
-				checkRes: updater.CheckResult{
+				checkRes: updateapi.CheckResult{
 					CurrentVersion:  "v1.0.0",
 					LatestVersion:   "v2.1.0",
 					UpdateAvailable: true,
 				},
-				updateRes: updater.UpdateResult{
+				updateRes: updateapi.UpdateResult{
 					CurrentVersion: "v1.0.0",
 					LatestVersion:  "v2.1.0",
 					Updated:        true,
@@ -582,7 +582,7 @@ func TestUpdateHotkeyConfirmationProgressAndPostUpdateUX(t *testing.T) {
 
 	t.Run("manual_u_handles_up_to_date_and_errors_cleanly", func(t *testing.T) {
 		fu := &fakeUpdateService{
-			checkRes: updater.CheckResult{
+			checkRes: updateapi.CheckResult{
 				CurrentVersion:  "v1.0.0",
 				LatestVersion:   "v1.0.0",
 				UpdateAvailable: false,
@@ -602,7 +602,7 @@ func TestUpdateHotkeyConfirmationProgressAndPostUpdateUX(t *testing.T) {
 		}
 
 		fuErr := &fakeUpdateService{
-			checkRes:  updater.CheckResult{LatestVersion: "v2.0.0", UpdateAvailable: true},
+			checkRes:  updateapi.CheckResult{LatestVersion: "v2.0.0", UpdateAvailable: true},
 			updateErr: errors.New("checksum mismatch"),
 		}
 		cm2 := NewModel(newFakeClient(client.ClientStatusSnapshot{State: client.StateConnected, SOCKSAddr: "127.0.0.1:1080"}), Options{
@@ -626,8 +626,8 @@ func TestUpdateHotkeyConfirmationProgressAndPostUpdateUX(t *testing.T) {
 		fc := newFakeAttachClient(client.ClientStatusSnapshot{State: client.StateConnected, SOCKSAddr: "127.0.0.1:1080"})
 		fc.canRestart = &canRestart
 		fu := &fakeUpdateService{
-			checkRes:  updater.CheckResult{LatestVersion: "v2.0.0", UpdateAvailable: true},
-			updateRes: updater.UpdateResult{CurrentVersion: "v1.0.0", LatestVersion: "v2.0.0", Updated: true},
+			checkRes:  updateapi.CheckResult{LatestVersion: "v2.0.0", UpdateAvailable: true},
+			updateRes: updateapi.UpdateResult{CurrentVersion: "v1.0.0", LatestVersion: "v2.0.0", Updated: true},
 		}
 		m := NewModel(fc, Options{Version: "v1.0.0", NoUpdateCheck: true, Updater: fu})
 		next, _ := m.Update(tea.WindowSizeMsg{Width: 120, Height: 36})
@@ -636,7 +636,7 @@ func TestUpdateHotkeyConfirmationProgressAndPostUpdateUX(t *testing.T) {
 		m = next.(Model)
 		next, _ = m.Update(chkCmd())
 		m = next.(Model)
-		next, _ = m.Update(updateCheckResultMsg{manual: false, res: updater.CheckResult{LatestVersion: "v9.9.9", UpdateAvailable: true}})
+		next, _ = m.Update(updateCheckResultMsg{manual: false, res: updateapi.CheckResult{LatestVersion: "v9.9.9", UpdateAvailable: true}})
 		m = next.(Model)
 		if !strings.Contains(m.View(), "Update to v2.0.0? [y/N]") {
 			t.Fatalf("background startup check overwrote confirming version:\n%s", m.View())
@@ -683,7 +683,7 @@ func TestModelUpdateSOCKSAddrRejectsNonLoopback(t *testing.T) {
 
 func TestClientUpdateRefusesRouteLossDuringConfirmation(t *testing.T) {
 	for _, endpoint := range []string{"", "127.0.0.1:21080"} {
-		fu := &fakeUpdateService{checkRes: updater.CheckResult{LatestVersion: "v2.0.0", UpdateAvailable: true}}
+		fu := &fakeUpdateService{checkRes: updateapi.CheckResult{LatestVersion: "v2.0.0", UpdateAvailable: true}}
 		if endpoint != "" {
 			fu.checkRes.LatestVersion, fu.checkRes.LauncherRepair = "v1.0.0", true
 		}
@@ -700,7 +700,7 @@ func TestClientUpdateRefusesRouteLossDuringConfirmation(t *testing.T) {
 			t.Fatal("installed after losing the checked endpoint")
 		}
 		if endpoint != "" {
-			fu.checkRes = updater.CheckResult{LatestVersion: "v2.0.0", UpdateAvailable: true}
+			fu.checkRes = updateapi.CheckResult{LatestVersion: "v2.0.0", UpdateAvailable: true}
 			retry := applyKey(t, next.(Model), setupKey("u"))
 			if !strings.Contains(retry.View(), "Update to v2.0.0") || strings.Contains(retry.View(), "Repair Windows launcher") {
 				t.Fatal("the previous route's launcher repair leaked into a new offer")
@@ -726,7 +726,7 @@ func TestAttachedWindowsServiceVersionMismatch(t *testing.T) {
 	for _, state := range []client.ConnectionState{client.StateConnected, client.StateError} {
 		t.Run(string(state), func(t *testing.T) {
 			service := &serviceFixture{}
-			service.checkRes = updater.CheckResult{CurrentVersion: "v0.7.2", LatestVersion: "v0.7.2"}
+			service.checkRes = updateapi.CheckResult{CurrentVersion: "v0.7.2", LatestVersion: "v0.7.2"}
 			snap := client.ClientStatusSnapshot{Version: "v0.6.4", State: state, SOCKSAddr: "127.0.0.1:1080"}
 			c := newFakeAttachClient(snap)
 			m := NewModel(c, Options{Version: "v0.7.2", Unified: true, ServiceUpdate: true, Updater: service, NoUpdateCheck: true})
@@ -773,7 +773,7 @@ func TestAttachedWindowsServiceVersionMismatch(t *testing.T) {
 
 func TestWindowsSyncRefusesChangedOrNewerService(t *testing.T) {
 	f := &serviceFixture{}
-	f.checkRes = updater.CheckResult{CurrentVersion: "v0.7.2", LatestVersion: "v0.7.2"}
+	f.checkRes = updateapi.CheckResult{CurrentVersion: "v0.7.2", LatestVersion: "v0.7.2"}
 	snap := client.ClientStatusSnapshot{Version: "v0.6.4", State: client.StateConnected, SOCKSAddr: "127.0.0.1:1080"}
 	c := newFakeAttachClient(snap)
 	m := NewModel(c, Options{Version: "v0.7.2", Unified: true, ServiceUpdate: true, Updater: f, NoUpdateCheck: true})
@@ -793,8 +793,8 @@ func TestWindowsSyncRefusesChangedOrNewerService(t *testing.T) {
 
 func TestLoginTaskUpdateRequiresConsentAndAvoidsDoubleRestart(t *testing.T) {
 	service := &fakeUpdateService{
-		checkRes:  updater.CheckResult{CurrentVersion: "v0.6.3", LatestVersion: "v0.6.4", UpdateAvailable: true},
-		updateRes: updater.UpdateResult{LatestVersion: "v0.6.4", Updated: true},
+		checkRes:  updateapi.CheckResult{CurrentVersion: "v0.6.3", LatestVersion: "v0.6.4", UpdateAvailable: true},
+		updateRes: updateapi.UpdateResult{LatestVersion: "v0.6.4", Updated: true},
 	}
 	c := newFakeAttachClient(client.ClientStatusSnapshot{State: client.StateConnected, SOCKSAddr: "127.0.0.1:1080"})
 	m := NewModel(c, Options{Version: "v0.6.3", Unified: true, LoginTaskUpdate: true, Updater: service})
@@ -821,8 +821,8 @@ func TestLoginTaskUpdateRequiresConsentAndAvoidsDoubleRestart(t *testing.T) {
 func TestSameVersionLauncherRepair(t *testing.T) {
 	const v = "v0.7.5"
 	svc := &serviceFixture{}
-	svc.checkRes = updater.CheckResult{CurrentVersion: v, LatestVersion: v, LauncherRepair: true, UpdateAvailable: true}
-	svc.updateRes = updater.UpdateResult{CurrentVersion: v, LatestVersion: v, Updated: true, LauncherOnly: true}
+	svc.checkRes = updateapi.CheckResult{CurrentVersion: v, LatestVersion: v, LauncherRepair: true, UpdateAvailable: true}
+	svc.updateRes = updateapi.UpdateResult{CurrentVersion: v, LatestVersion: v, Updated: true, LauncherOnly: true}
 	c := newFakeAttachClient(client.ClientStatusSnapshot{Version: v, State: client.StateConnected, SOCKSAddr: "127.0.0.1:1080"})
 	m := NewModel(c, Options{Version: v, Unified: true, ServiceUpdate: true, Updater: svc, NoUpdateCheck: true})
 	m = applyKey(t, m, setupKey("u"))
@@ -839,7 +839,7 @@ func TestSameVersionLauncherRepair(t *testing.T) {
 	if view := m.View(); !strings.Contains(view, "Windows launcher repaired") || svc.calls != 0 || svc.updateCount() != 1 || c.shutdownCalls != 0 {
 		t.Fatalf("repair should leave the service alone: %s", footerToastLine(view))
 	}
-	svc.checkRes = updater.CheckResult{CurrentVersion: v, LatestVersion: v}
+	svc.checkRes = updateapi.CheckResult{CurrentVersion: v, LatestVersion: v}
 	m = applyKey(t, m, setupKey("u"))
 	if !strings.Contains(m.View(), "Already up to date") || svc.updateCount() != 1 {
 		t.Fatal("next manual check should see a current pair")

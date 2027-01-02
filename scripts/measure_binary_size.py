@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Measure reproducible release binary size attribution without modifying the repo.
 
-Run with: python3 -I -B scripts/measure_binary_size.py [--json]
+Run with: python3 -I -B scripts/measure_binary_size.py [--json] [--enforce-compact-gate]
 """
 
 import argparse
@@ -110,11 +110,18 @@ def measure_variant(
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--json", action="store_true", help="Print JSON output only")
+    parser.add_argument(
+        "--enforce-compact-gate",
+        action="store_true",
+        help="Exit non-zero if paired compactverify raw savings are below the 3 MiB gate",
+    )
     args = parser.parse_args()
 
     go_version = subprocess.check_output(["go", "version"], cwd=ROOT, text=True).strip()
     launcher_resource = str(ROOT / "cmd" / "rdp-broker" / "paired-launcher.gz")
     verify_source = str(ROOT / "internal" / "releaseverify" / "verify.go")
+    verify_sigstore_source = str(ROOT / "internal" / "releaseverify" / "verify_sigstore.go")
+    verify_compact_source = str(ROOT / "internal" / "releaseverify" / "verify_compact.go")
 
     with tempfile.TemporaryDirectory(prefix="rdp-broker-size-") as tmp_str:
         tmp = Path(tmp_str)
@@ -157,6 +164,30 @@ def main() -> None:
         if full_a["raw_sha256"] != full_b["raw_sha256"] or full_a["gz_sha256"] != full_b["gz_sha256"]:
             raise RuntimeError("baseline Windows build is not deterministic across repeated runs")
 
+        compact_args = ["-tags=pairedlauncher,compactverify", f"-overlay={full_overlay}", f"-ldflags={LDFLAGS}"]
+        compact_a = measure_variant(
+            "win-compact-a",
+            tmp / "rdp-broker-compact-a.exe",
+            "./cmd/rdp-broker",
+            "windows",
+            "amd64",
+            compact_args,
+            packed_launcher=packed_launcher,
+        )
+        compact_b = measure_variant(
+            "win-compact-b",
+            tmp / "rdp-broker-compact-b.exe",
+            "./cmd/rdp-broker",
+            "windows",
+            "amd64",
+            compact_args,
+            packed_launcher=packed_launcher,
+        )
+        if compact_a["raw_sha256"] != compact_b["raw_sha256"] or compact_a["gz_sha256"] != compact_b["gz_sha256"]:
+            raise RuntimeError("compactverify Windows build is not deterministic across repeated runs")
+        if compact_a["sigstore_dep_count"] != 0:
+            raise RuntimeError(f"sigstore packages remained in win-compact-a: {compact_a['sigstore_dep_count']}")
+
         stub_verify_path = tmp / "releaseverify_stub.go"
         stub_verify_path.write_text(STUB_RELEASEVERIFY, encoding="utf-8")
         no_rv_overlay = tmp / "overlay-no-releaseverify.json"
@@ -165,6 +196,8 @@ def main() -> None:
                 "Replace": {
                     launcher_resource: str((tmp / "rdp-broker-background.exe.gz").resolve()),
                     verify_source: str(stub_verify_path.resolve()),
+                    verify_sigstore_source: "",
+                    verify_compact_source: "",
                 }
             }),
             encoding="utf-8",
@@ -193,6 +226,10 @@ def main() -> None:
 
     raw_delta = int(full_a["raw_bytes"]) - int(no_rv["raw_bytes"])
     gz_delta = int(full_a["gz_bytes"]) - int(no_rv["gz_bytes"])
+    compact_raw_savings = int(full_a["raw_bytes"]) - int(compact_a["raw_bytes"])
+    compact_gz_savings = int(full_a["gz_bytes"]) - int(compact_a["gz_bytes"])
+    compact_dep_delta = int(full_a["dep_count"]) - int(compact_a["dep_count"])
+    compact_gate_pass = compact_raw_savings >= PHASE5_GATE_BYTES
     report = {
         "go_version": go_version,
         "build_inputs": {
@@ -203,7 +240,8 @@ def main() -> None:
             "ldflags": LDFLAGS,
         },
         "reproducible_baseline": True,
-        "variants": [bg, full_a, no_rv, linux_ctrl],
+        "reproducible_compact": True,
+        "variants": [bg, full_a, compact_a, no_rv, linux_ctrl],
         "releaseverify_attribution": {
             "raw_delta_bytes": raw_delta,
             "raw_delta_mib": round(raw_delta / (1024 * 1024), 3),
@@ -213,14 +251,28 @@ def main() -> None:
             "phase5_gate_bytes": PHASE5_GATE_BYTES,
             "phase5_gate_pass": raw_delta >= PHASE5_GATE_BYTES,
         },
+        "compactverify_comparison": {
+            "baseline_tags": "pairedlauncher",
+            "candidate_tags": "pairedlauncher,compactverify",
+            "raw_savings_bytes": compact_raw_savings,
+            "raw_savings_mib": round(compact_raw_savings / (1024 * 1024), 3),
+            "gz_savings_bytes": compact_gz_savings,
+            "gz_savings_mib": round(compact_gz_savings / (1024 * 1024), 3),
+            "dep_delta": compact_dep_delta,
+            "gate_bytes": PHASE5_GATE_BYTES,
+            "gate_pass": compact_gate_pass,
+        },
     }
 
     if args.json:
         print(json.dumps(report, indent=2))
+        if args.enforce_compact_gate and not compact_gate_pass:
+            sys.exit(1)
         return
 
     print(f"Go toolchain: {go_version}")
     print(f"Reproducible Windows baseline: PASS ({full_a['raw_sha256']})")
+    print(f"Reproducible Windows compactverify: PASS ({compact_a['raw_sha256']})")
     print()
     print("| Variant | Raw bytes | Raw MiB | Gzip bytes | Gzip MiB | Deps | Sigstore deps |")
     print("| --- | ---: | ---: | ---: | ---: | ---: | ---: |")
@@ -238,7 +290,18 @@ def main() -> None:
         f"{attr['gz_delta_bytes']} bytes ({attr['gz_delta_mib']:.3f} MiB) gzip, "
         f"{attr['dep_delta']} packages"
     )
-    print(f"Phase 5 saving gate (>= {PHASE5_GATE_BYTES} bytes / 3.000 MiB raw): {verdict}")
+    print(f"Phase 5 attribution ceiling (>= {PHASE5_GATE_BYTES} bytes / 3.000 MiB raw): {verdict}")
+    cmp_data = report["compactverify_comparison"]
+    cmp_verdict = "PASS" if cmp_data["gate_pass"] else "FAIL"
+    print(
+        f"compactverify savings (win-full - win-compact): "
+        f"{cmp_data['raw_savings_bytes']} bytes ({cmp_data['raw_savings_mib']:.3f} MiB) raw, "
+        f"{cmp_data['gz_savings_bytes']} bytes ({cmp_data['gz_savings_mib']:.3f} MiB) gzip, "
+        f"{cmp_data['dep_delta']} packages"
+    )
+    print(f"Phase 5 compactverify gate (>= {PHASE5_GATE_BYTES} bytes / 3.000 MiB raw): {cmp_verdict}")
+    if args.enforce_compact_gate and not compact_gate_pass:
+        sys.exit(1)
 
 
 if __name__ == "__main__":

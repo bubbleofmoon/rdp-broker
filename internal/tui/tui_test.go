@@ -16,7 +16,7 @@ import (
 	"github.com/bubbleofmoon/rdp-broker/internal/client"
 	"github.com/bubbleofmoon/rdp-broker/internal/obs"
 	"github.com/bubbleofmoon/rdp-broker/internal/transport"
-	"github.com/bubbleofmoon/rdp-broker/internal/updater"
+	"github.com/bubbleofmoon/rdp-broker/internal/updateapi"
 	"github.com/bubbleofmoon/rdp-broker/internal/version"
 )
 
@@ -1169,12 +1169,12 @@ func TestClientFilterEditingPrecedesPendingConfirmPrompts(t *testing.T) {
 
 	t.Run("update_prompt_while_filtering_proxy_then_enter_and_confirm", func(t *testing.T) {
 		fu := &fakeUpdateService{
-			checkRes: updater.CheckResult{
+			checkRes: updateapi.CheckResult{
 				CurrentVersion:  "v1.0.0",
 				LatestVersion:   "v1.6.0",
 				UpdateAvailable: true,
 			},
-			updateRes: updater.UpdateResult{
+			updateRes: updateapi.UpdateResult{
 				CurrentVersion: "v1.0.0",
 				LatestVersion:  "v1.6.0",
 				Updated:        true,

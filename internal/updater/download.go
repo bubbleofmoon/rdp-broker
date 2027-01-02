@@ -23,7 +23,7 @@ const (
 
 var errAssetTooLarge = errors.New("release asset exceeds size limit")
 
-func (u *Updater) fetchReleaseMetadata(ctx context.Context, client *http.Client, release CheckResult, name string) ([]byte, error) {
+func (u *Updater) fetchReleaseMetadata(ctx context.Context, client *http.Client, release checkedRelease, name string) ([]byte, error) {
 	url, err := u.releaseAssetURL(release, name)
 	if err != nil {
 		return nil, err
@@ -61,7 +61,7 @@ type verifiedRelease struct {
 	sums             map[string]string
 }
 
-func (u *Updater) verifyRelease(ctx context.Context, client *http.Client, release CheckResult, dir, socksAddr string) (*verifiedRelease, error) {
+func (u *Updater) verifyRelease(ctx context.Context, client *http.Client, release checkedRelease, dir, socksAddr string) (*verifiedRelease, error) {
 	raw, err := u.fetchReleaseMetadata(ctx, client, release, manifestName)
 	if err != nil {
 		return nil, err

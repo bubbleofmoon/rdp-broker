@@ -2,9 +2,9 @@ package updater
 
 import (
 	"fmt"
-	"strconv"
 	"strings"
 
+	"github.com/bubbleofmoon/rdp-broker/internal/updateapi"
 	"github.com/bubbleofmoon/rdp-broker/internal/version"
 )
 
@@ -19,32 +19,11 @@ func (s semver) canonical() string {
 }
 
 func parseStableSemver(raw string) (semver, bool) {
-	s := strings.TrimSpace(raw)
-	s = strings.TrimPrefix(s, "v")
-	if s == "" || strings.ContainsAny(s, "-+") {
+	major, minor, patch, ok := updateapi.ParseStableSemver(raw)
+	if !ok {
 		return semver{}, false
 	}
-	parts := strings.Split(s, ".")
-	if len(parts) != 3 {
-		return semver{}, false
-	}
-	var nums [3]int
-	for i, p := range parts {
-		if p == "" {
-			return semver{}, false
-		}
-		for j := 0; j < len(p); j++ {
-			if p[j] < '0' || p[j] > '9' {
-				return semver{}, false
-			}
-		}
-		n, err := strconv.Atoi(p)
-		if err != nil || n < 0 {
-			return semver{}, false
-		}
-		nums[i] = n
-	}
-	return semver{major: nums[0], minor: nums[1], patch: nums[2]}, true
+	return semver{major: major, minor: minor, patch: patch}, true
 }
 
 func compareSemver(a, b semver) int {
@@ -72,9 +51,7 @@ func compareSemver(a, b semver) int {
 // StableUpgrade requires two known release versions. Unlike an online
 // update check, a local service repair must not guess for development builds.
 func StableUpgrade(from, to string) bool {
-	current, currentOK := parseStableSemver(from)
-	target, targetOK := parseStableSemver(to)
-	return currentOK && targetOK && compareSemver(current, target) < 0
+	return updateapi.StableUpgrade(from, to)
 }
 
 func parseComparableSemver(raw string) (core semver, hasPre, ok bool) {

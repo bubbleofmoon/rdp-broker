@@ -12,7 +12,7 @@ import (
 
 	"github.com/bubbleofmoon/rdp-broker/internal/client"
 	"github.com/bubbleofmoon/rdp-broker/internal/obs"
-	"github.com/bubbleofmoon/rdp-broker/internal/updater"
+	"github.com/bubbleofmoon/rdp-broker/internal/updateapi"
 )
 
 const filterSamplePrefix = "example-"
@@ -52,8 +52,8 @@ func TestDashboardUpdateWhileViewingPanel(t *testing.T) {
 		for _, panel := range []struct{ key, title string }{{"i", "Details"}, {"?", "Keybindings"}} {
 			t.Run(role+"/"+panel.title, func(t *testing.T) {
 				svc := &fakeUpdateService{
-					checkRes:  updater.CheckResult{LatestVersion: "v1.0.1", UpdateAvailable: true},
-					updateRes: updater.UpdateResult{LatestVersion: "v1.0.1", Updated: true},
+					checkRes:  updateapi.CheckResult{LatestVersion: "v1.0.1", UpdateAvailable: true},
+					updateRes: updateapi.UpdateResult{LatestVersion: "v1.0.1", Updated: true},
 				}
 				m, check := dashboardFixture(role, svc).Update(setupKey("u"))
 				if check == nil {
