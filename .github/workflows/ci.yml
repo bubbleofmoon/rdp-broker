@@ -9,16 +9,100 @@ permissions:
   contents: read
 
 jobs:
-  test-linux:
+  lint-and-vet:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
           cache-dependency-path: go.sum
       - name: Check dependency integrity and published advisories
         run: sh scripts/check_dependencies.sh
+      - name: Check OpenWrt package scripts, LuCI and installation matrix
+        run: |
+          if [[ "$GITHUB_REF_NAME" =~ ^codex/release-([0-9]+\.[0-9]+\.[0-9]+)$ ]]; then
+            sh scripts/check_openwrt.sh "v${BASH_REMATCH[1]}"
+          else
+            sh scripts/check_openwrt.sh
+          fi
+      - name: Check formatting
+        run: |
+          unformatted=$(gofmt -l .)
+          if [ -n "$unformatted" ]; then
+            echo "Unformatted files:"
+            echo "$unformatted"
+            exit 1
+          fi
+      - name: Go vet
+        run: |
+          go vet ./...
+          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go vet ./...
+          CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go vet ./...
+          CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go vet ./...
+      - name: Dead exported internal funcs
+        run: |
+          go run ./scripts/check_dead_internal.go -self-test
+          go run ./scripts/check_dead_internal.go .
+      - name: Shell script syntax & fail-closed chmod lint
+        run: |
+          for f in contrib/install/*.sh; do
+            [ -f "$f" ] || continue
+            sh -n "$f"
+            if grep -En '\bchmod\b.*\|\|[[:space:]]*true' "$f" | grep -qvE '#[[:space:]]*check:allow-chmod-ignore'; then
+              echo "fail-open chmod (... || true) found in $f"
+              exit 1
+            fi
+          done
+      - name: Installer HTTP redirect & release matrix checks
+        run: |
+          go run ./scripts/check_installers.go -self-test -install-dir contrib/install -release-workflow .github/workflows/release.yml
+      - name: Test release receipt verification
+        run: python3 -I scripts/test_verify_release_receipts.py
+
+  test-linux-unit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache-dependency-path: go.sum
+      - name: Test with race detector
+        run: go test -race -count=1 ./...
+      - name: Repeat dashboard and stream history tests under different schedules
+        run: |
+          go test -race -cpu=1,4 -count=3 -timeout=120s \
+            -run '^Test(Dashboard.*|ClientDiagnosticBundleRealSOCKS5StreamAndRecentStreams)$' \
+            ./internal/tui ./internal/client
+      - name: Short wire-parser fuzz bursts
+        run: |
+          for pkg in $(grep -rl '^func Fuzz' internal/ | xargs -r -n1 dirname | sort -u); do
+            for fn in $(go test -list '^Fuzz' "./$pkg" | grep -E '^Fuzz'); do
+              echo "Fuzzing ./$pkg :: $fn"
+              go test -run '^$' "-fuzz=^${fn}$" -fuzztime=3s "./$pkg"
+            done
+          done
+      - name: Recover after real TCP timeouts inside an empty network namespace
+        run: |
+          go test -c -o "$RUNNER_TEMP/switch.test" ./internal/e2e
+          sudo unshare --net env RDP_BROKER_TEST_PARENT_NETNS="$(readlink /proc/self/ns/net)" \
+            "$RUNNER_TEMP/switch.test" -test.run '^TestClientNetworkSwitch$' -test.v -test.timeout=90s
+
+  test-linux-compat:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache-dependency-path: go.sum
       - name: Test Linux service credentials and capabilities
         run: sh scripts/test_server_credentials.sh contrib/install/install-server.sh
       - name: Test installer release verification
@@ -74,63 +158,6 @@ jobs:
           work="$(mktemp -d)"
           mkdir -m 0700 "$work/home" "$work/config"
           HOME="$work/home" XDG_CONFIG_HOME="$work/config" python3 -I scripts/test_dashboard.py "$RUNNER_TEMP/new-cli" "$work" "$legacy"
-      - name: Recover after real TCP timeouts inside an empty network namespace
-        run: |
-          go test -c -o "$RUNNER_TEMP/switch.test" ./internal/e2e
-          sudo unshare --net env RDP_BROKER_TEST_PARENT_NETNS="$(readlink /proc/self/ns/net)" \
-            "$RUNNER_TEMP/switch.test" -test.run '^TestClientNetworkSwitch$' -test.v -test.timeout=90s
-      - name: Check OpenWrt package scripts, LuCI and installation matrix
-        run: |
-          if [[ "$GITHUB_REF_NAME" =~ ^codex/release-([0-9]+\.[0-9]+\.[0-9]+)$ ]]; then
-            sh scripts/check_openwrt.sh "v${BASH_REMATCH[1]}"
-          else
-            sh scripts/check_openwrt.sh
-          fi
-      - name: Check formatting
-        run: |
-          unformatted=$(gofmt -l .)
-          if [ -n "$unformatted" ]; then
-            echo "Unformatted files:"
-            echo "$unformatted"
-            exit 1
-          fi
-      - name: Go vet
-        run: |
-          go vet ./...
-          GOOS=windows GOARCH=amd64 go vet ./...
-          GOOS=darwin GOARCH=arm64 go vet ./...
-      - name: Dead exported internal funcs
-        run: |
-          go run ./scripts/check_dead_internal.go -self-test
-          go run ./scripts/check_dead_internal.go .
-      - name: Shell script syntax & fail-closed chmod lint
-        run: |
-          for f in contrib/install/*.sh; do
-            [ -f "$f" ] || continue
-            sh -n "$f"
-            if grep -En '\bchmod\b.*\|\|[[:space:]]*true' "$f" | grep -qvE '#[[:space:]]*check:allow-chmod-ignore'; then
-              echo "fail-open chmod (... || true) found in $f"
-              exit 1
-            fi
-          done
-      - name: Installer HTTP redirect & release matrix checks
-        run: |
-          go run ./scripts/check_installers.go -self-test -install-dir contrib/install -release-workflow .github/workflows/release.yml
-      - name: Test with race detector
-        run: go test -race -count=1 ./...
-      - name: Repeat dashboard and stream history tests under different schedules
-        run: |
-          go test -race -cpu=1,4 -count=3 -timeout=120s \
-            -run '^Test(Dashboard.*|ClientDiagnosticBundleRealSOCKS5StreamAndRecentStreams)$' \
-            ./internal/tui ./internal/client
-      - name: Short wire-parser fuzz bursts
-        run: |
-          for pkg in $(grep -rl '^func Fuzz' internal/ | xargs -r -n1 dirname | sort -u); do
-            for fn in $(go test -list '^Fuzz' "./$pkg" | grep -E '^Fuzz'); do
-              echo "Fuzzing ./$pkg :: $fn"
-              go test -run '^$' "-fuzz=^${fn}$" -fuzztime=3s "./$pkg"
-            done
-          done
 
   build-openwrt:
     if: github.event_name == 'push' && startsWith(github.ref_name, 'codex/release-')
@@ -192,20 +219,33 @@ jobs:
           check_digest "$RUNNER_TEMP/openwrt-meta/core-25.12.sha256"
           cmp "$RUNNER_TEMP/openwrt-meta/core-24.10.sha256" "$RUNNER_TEMP/openwrt-meta/core-25.12.sha256"
 
-  test-windows:
+  test-windows-unit:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
           cache-dependency-path: go.sum
-      - name: Check & smoke suite
+      - name: Windows static checks and full unit suite
         shell: powershell
-        run: powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/check.ps1 -Smoke
-      - name: Test Windows service lifecycle
+        run: powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/check.ps1 -Scope Static,WindowsUnit
+
+  test-windows-smoke:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache-dependency-path: go.sum
+      - name: Windows smoke and service lifecycle suite
         shell: powershell
-        run: powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/test_windows_service.ps1
+        run: powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/check.ps1 -Scope Smoke,Service
       - name: Cross-compile release binaries
         run: |
           mkdir -p bin
