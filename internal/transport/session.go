@@ -397,8 +397,7 @@ func (c *ClientSession) openMuxStream(dialCtx context.Context, queueLimit time.D
 	return stream, nil
 }
 
-// The one-way report is optional. Launch asynchronously so dialDefault never
-// waits on an extra stream open, while abortWG joins it on session Close.
+// Optional one-way report; never blocks stream startup.
 func (c *ClientSession) reportClientAsync(info proto.ClientInfo) {
 	c.spawnAbort(func() {
 		base := c.ctx

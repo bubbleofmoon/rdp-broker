@@ -63,6 +63,7 @@ type simDirection struct {
 
 	rngMu       sync.Mutex
 	rngState    uint64
+	serDone     time.Time
 	lastDeliver time.Time
 
 	rxMu     sync.Mutex
@@ -98,45 +99,36 @@ func (d *simDirection) computeDeliverAt(now time.Time, n int) time.Time {
 	d.rngMu.Lock()
 	defer d.rngMu.Unlock()
 
-	delay := d.profile.rtt / 2
+	propDelay := d.profile.rtt / 2
 	if d.profile.jitter > 0 {
 		span := uint64(2*d.profile.jitter) + 1
 		off := time.Duration(d.nextRandLocked()%span) - d.profile.jitter
-		delay += off
-		if delay < 0 {
-			delay = 0
+		propDelay += off
+		if propDelay < 0 {
+			propDelay = 0
 		}
 	}
 	if d.profile.stallProb > 0 && d.profile.stallDelay > 0 {
-		// Deterministic uniform [0, 1) from top 53 bits.
 		u := float64(d.nextRandLocked()>>11) / float64(uint64(1)<<53)
 		if u < d.profile.stallProb {
-			delay += d.profile.stallDelay
+			propDelay += d.profile.stallDelay
 		}
 	}
 
-	deliverAt := now.Add(delay)
-	var serial time.Duration
+	var serTime time.Duration
 	if d.profile.bytesPerSec > 0 && n > 0 {
-		serial = time.Duration(int64(n) * int64(time.Second) / d.profile.bytesPerSec)
+		serTime = time.Duration(int64(n) * int64(time.Second) / d.profile.bytesPerSec)
 	}
-	// Preserve TCP FIFO ordering and per-connection serialization pacing.
-	base := d.lastDeliver
-	if base.After(deliverAt) {
-		deliverAt = base
+	start := now
+	if d.serDone.After(start) {
+		start = d.serDone
 	}
-	if serial > 0 {
-		if now.After(d.lastDeliver) {
-			d.lastDeliver = now.Add(serial)
-		} else {
-			d.lastDeliver = d.lastDeliver.Add(serial)
-		}
-		if d.lastDeliver.After(deliverAt) {
-			deliverAt = d.lastDeliver
-		}
-	} else {
-		d.lastDeliver = deliverAt
+	d.serDone = start.Add(serTime)
+	deliverAt := d.serDone.Add(propDelay)
+	if d.lastDeliver.After(deliverAt) {
+		deliverAt = d.lastDeliver
 	}
+	d.lastDeliver = deliverAt
 	return deliverAt
 }
 
@@ -439,7 +431,6 @@ func TestScheduleInteractiveAndDatagramLatencyUnderBulkLoad(t *testing.T) {
 							},
 						})
 
-						// Hold an active bulk stream on slot 0 so slot 0 is busy.
 						bulk, _, err := tun.OpenMeasuredStreamWithClass(context.Background(), AcquireBulk, poolTestAddr)
 						if err != nil {
 							tun.Close()
@@ -457,7 +448,6 @@ func TestScheduleInteractiveAndDatagramLatencyUnderBulkLoad(t *testing.T) {
 							}
 						}
 
-						// Open interactive/datagram stream while slot 0 is busy and scale-up dial takes 180ms.
 						probe, setup, err := tun.OpenMeasuredStreamWithClass(context.Background(), tc.class, poolTestAddr)
 						if err != nil {
 							_ = bulk.Close()
@@ -467,7 +457,6 @@ func TestScheduleInteractiveAndDatagramLatencyUnderBulkLoad(t *testing.T) {
 						poolWaits = append(poolWaits, setup.PoolWait)
 						_ = probe.Close()
 
-						// Confirm background speculative scale-up finishes and populates pool.
 						select {
 						case <-scaleDone:
 							bgCompleted++
@@ -618,7 +607,6 @@ func TestScheduleBulkConcurrencyAndThroughput(t *testing.T) {
 		})
 		defer tun.Close()
 
-		// Warm initial session so measurement isolates scale-up and transfer behavior.
 		warm, err := tun.OpenProxyStream(context.Background(), poolTestAddr)
 		if err != nil {
 			t.Fatalf("warm open: %v", err)
@@ -681,7 +669,6 @@ func TestScheduleBulkConcurrencyAndThroughput(t *testing.T) {
 	for _, profile := range profiles {
 		t.Run(profile.name, func(t *testing.T) {
 			withScheduleClock(t, func(t *testing.T) {
-				// 1. Single-stream bulk throughput: LatencyAware >= 95% of Reference.
 				lat1, _ := runTransfer(t, profile, SchedulingLatencyAware, AcquireBulk, 1)
 				ref1, _ := runTransfer(t, profile, SchedulingReference, AcquireBulk, 1)
 				ratio1 := lat1 / ref1
@@ -690,7 +677,6 @@ func TestScheduleBulkConcurrencyAndThroughput(t *testing.T) {
 					t.Fatalf("1-stream bulk ratio = %.3f, want >= 0.95", ratio1)
 				}
 
-				// 2. 4-stream concurrent AcquireBulk & AcquireDefault spread across sessions and >= 90% of Reference.
 				for _, tc := range []struct {
 					name  string
 					class AcquireClass
@@ -736,7 +722,6 @@ func TestScheduleIdleTunnelZeroExtraKeepaliveBytes(t *testing.T) {
 			t.Fatal(err)
 		}
 		_ = stream.Close()
-		// Let FIN settle before snapshotting idle byte counter.
 		time.Sleep(100 * time.Millisecond)
 		synctest.Wait()
 
@@ -748,7 +733,6 @@ func TestScheduleIdleTunnelZeroExtraKeepaliveBytes(t *testing.T) {
 			t.Fatalf("idle TCP tunnel sent %d unexpected bytes before smux KeepAliveInterval (10s)", delta)
 		}
 
-		// Cross smux's 10s KeepAliveInterval: only the standard 8-byte smux cmdNOP header should be sent.
 		time.Sleep(2 * time.Second)
 		synctest.Wait()
 		afterKeepAlive := clientLink.bytesWritten.Load()
@@ -796,7 +780,6 @@ func TestScheduleZeroGoroutineLeaksAfterBurstsAndCancel(t *testing.T) {
 				ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 				defer cancel()
 				if idx%4 == 3 {
-					// Cancel mid-flight to exercise cancellation cleanup.
 					cctx, ccancel := context.WithTimeout(ctx, 5*time.Millisecond)
 					defer ccancel()
 					conn, _, err := tun.OpenMeasuredStreamWithClass(cctx, cls, poolTestAddr)

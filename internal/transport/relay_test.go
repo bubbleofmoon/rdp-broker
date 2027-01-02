@@ -511,7 +511,6 @@ func TestRelayShortWriteClosesBothSidesAndDiscardsBuffer(t *testing.T) {
 	if !b.closed.Load() {
 		t.Fatal("short-writing dst was not closed")
 	}
-	// Verify src side was also closed so aPeer sees an error/EOF promptly.
 	_ = aPeer.SetReadDeadline(time.Now().Add(time.Second))
 	var one [1]byte
 	if _, err := aPeer.Read(one[:]); err == nil {
@@ -567,7 +566,6 @@ func TestRelayWriteErrorDiscardsBufferFromPool(t *testing.T) {
 	retainedPtr := unsafe.SliceData(retained)
 	snapshot := bytes.Clone(retained)
 
-	// Drain/probe pool and run a fresh healthy relay writing different bytes.
 	for i := 0; i < 64; i++ {
 		ptr := relayBufPool.Get().(*[]byte)
 		if unsafe.SliceData(*ptr) == retainedPtr {

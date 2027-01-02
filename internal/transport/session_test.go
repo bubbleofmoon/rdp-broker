@@ -285,13 +285,18 @@ func TestServerSessionEnforcesMaxConcurrentStreams(t *testing.T) {
 
 type stallWriteConn struct {
 	net.Conn
-	stall   atomic.Bool
-	unblock chan struct{}
-	sawFIN  atomic.Bool
+	stall     atomic.Bool
+	unblock   chan struct{}
+	entered   chan struct{}
+	enterOnce sync.Once
+	sawFIN    atomic.Bool
 }
 
 func (s *stallWriteConn) Write(p []byte) (int, error) {
 	if s.stall.Load() {
+		if s.entered != nil {
+			s.enterOnce.Do(func() { close(s.entered) })
+		}
 		<-s.unblock
 	}
 	if len(p) >= 2 && p[1] == 1 { // smux cmdFIN emitted by stream.Close()
@@ -842,7 +847,8 @@ func TestReportClientAsyncNonBlockingAndCleanClose(t *testing.T) {
 	t.Run("stalled_transport_does_not_block_caller_or_leak_on_close", func(t *testing.T) {
 		runOnce := func() {
 			cRaw, sSide := net.Pipe()
-			cSide := &stallWriteConn{Conn: cRaw, unblock: make(chan struct{})}
+			entered := make(chan struct{})
+			cSide := &stallWriteConn{Conn: cRaw, unblock: make(chan struct{}), entered: entered}
 			grant := proto.SessionGrant{Version: proto.GrantVersion, Flags: proto.GrantClientInfo, SessionID: 0x4343}
 			srvDone := make(chan struct{})
 			go func() {
@@ -871,11 +877,30 @@ func TestReportClientAsyncNonBlockingAndCleanClose(t *testing.T) {
 			if elapsed := time.Since(start); elapsed > 100*time.Millisecond {
 				t.Fatalf("reportClientAsync blocked caller for %v", elapsed)
 			}
+			select {
+			case <-entered:
+			case <-time.After(2 * time.Second):
+				close(cSide.unblock)
+				t.Fatal("reportClientAsync never entered stalled transport write")
+			}
+			closeDone := make(chan struct{})
+			go func() {
+				defer close(closeDone)
+				_ = cs.Close()
+			}()
 			close(cSide.unblock)
-			_ = cs.Close()
+			select {
+			case <-closeDone:
+			case <-time.After(2 * time.Second):
+				t.Fatal("ClientSession.Close timed out joining stalled reportClientAsync")
+			}
 			_ = cRaw.Close()
 			_ = sSide.Close()
-			<-srvDone
+			select {
+			case <-srvDone:
+			case <-time.After(2 * time.Second):
+				t.Fatal("server session did not exit after close")
+			}
 		}
 		runOnce()
 		baseline := runtime.NumGoroutine()

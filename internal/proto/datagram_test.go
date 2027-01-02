@@ -143,7 +143,6 @@ func TestWriteDatagramDoesNotRecycleBufferOnErrorOrShortWrite(t *testing.T) {
 				retainedPtr := unsafe.SliceData(fw.retained)
 				snapshot := bytes.Clone(fw.retained)
 
-				// Subsequent writes with a different fill must never reuse the discarded slice.
 				other := bytes.Repeat([]byte{0x3C}, tier.size)
 				capture := &ptrCaptureWriter{seen: make(map[*byte]struct{})}
 				for i := 0; i < 64; i++ {

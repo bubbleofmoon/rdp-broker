@@ -641,7 +641,6 @@ func TestSetupClockMonotonicAndZeroDoubleCount(t *testing.T) {
 		time.Sleep(10 * time.Millisecond)
 		clock.enter(SetupOpen)
 		time.Sleep(25 * time.Millisecond)
-		// Simulated retry back to pool -> open -> request -> status -> ready.
 		clock.enter(SetupPool)
 		time.Sleep(15 * time.Millisecond)
 		clock.enter(SetupOpen)
@@ -651,7 +650,6 @@ func TestSetupClockMonotonicAndZeroDoubleCount(t *testing.T) {
 		clock.enter(SetupStatus)
 		time.Sleep(33 * time.Millisecond)
 		clock.enter(SetupReady)
-		// Closing out SetupReady must not add extra time.
 		time.Sleep(40 * time.Millisecond)
 		clock.enter(clock.Stage)
 

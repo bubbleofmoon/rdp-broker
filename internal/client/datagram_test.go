@@ -3,7 +3,6 @@ package client
 import (
 	"bytes"
 	"context"
-	"io"
 	"log/slog"
 	"net"
 	"testing"
@@ -108,20 +107,21 @@ func TestDatagramQueueDropsStalePacketsWithoutByteDrift(t *testing.T) {
 	}
 
 	q := &datagramQueue{packets: make(chan queuedDatagram, udpQueueDepth)}
-	stale1 := bytes.Repeat([]byte("S"), 4096)
-	stale2 := bytes.Repeat([]byte("T"), 8192)
+	assoc.queues[string(rawAddr)] = q
+	stale1 := bytes.Repeat([]byte("S"), 36<<10)
+	stale2 := bytes.Repeat([]byte("T"), 24<<10)
 	fresh1 := []byte("fresh-packet-1")
 	fresh2 := []byte("fresh-packet-2")
 
 	now := time.Now()
-	enqueueItem := func(payload []byte, at time.Time) {
+	enqueueStale := func(payload []byte, at time.Time) {
 		q.bytes.Add(int64(len(payload)))
 		q.packets <- queuedDatagram{payload: payload, enqueuedAt: at}
 	}
-	enqueueItem(stale1, now.Add(-maxDatagramQueueAge-500*time.Millisecond))
-	enqueueItem(stale2, now.Add(-maxDatagramQueueAge-200*time.Millisecond))
-	enqueueItem(fresh1, now)
-	enqueueItem(fresh2, now)
+	enqueueStale(stale1, now.Add(-maxDatagramQueueAge-500*time.Millisecond))
+	enqueueStale(stale2, now.Add(-maxDatagramQueueAge-200*time.Millisecond))
+	assoc.enqueue(rawAddr, fresh1)
+	assoc.enqueue(rawAddr, fresh2)
 
 	done := make(chan struct{})
 	go func() {
@@ -138,7 +138,6 @@ func TestDatagramQueueDropsStalePacketsWithoutByteDrift(t *testing.T) {
 		case <-time.After(2 * time.Second):
 			t.Fatalf("timed out waiting for fresh packet %d", i)
 		}
-		// Verify reply arrives on peerSock as well.
 		_ = peerSock.SetReadDeadline(time.Now().Add(2 * time.Second))
 		buf := make([]byte, 2048)
 		n, _, err := peerSock.ReadFromUDPAddrPort(buf)
@@ -151,7 +150,6 @@ func TestDatagramQueueDropsStalePacketsWithoutByteDrift(t *testing.T) {
 		}
 	}
 
-	// Ensure byte accounting returned cleanly to 0 after dropping stale packets and sending fresh ones.
 	deadline := time.Now().Add(time.Second)
 	for q.bytes.Load() != 0 && time.Now().Before(deadline) {
 		time.Sleep(5 * time.Millisecond)
@@ -160,9 +158,8 @@ func TestDatagramQueueDropsStalePacketsWithoutByteDrift(t *testing.T) {
 		t.Fatalf("q.bytes = %d after draining stale + fresh packets, want 0", got)
 	}
 
-	// Verify capacity was reclaimed: enqueueing a large fresh packet up to maxQueueBytes succeeds.
 	bigFresh := bytes.Repeat([]byte("F"), 32<<10)
-	enqueueItem(bigFresh, time.Now())
+	assoc.enqueue(rawAddr, bigFresh)
 	select {
 	case got := <-received:
 		if !bytes.Equal(got, bigFresh) {
@@ -171,14 +168,14 @@ func TestDatagramQueueDropsStalePacketsWithoutByteDrift(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("timed out waiting for bigFresh after stale drop reclaimed queue budget")
 	}
-	for q.bytes.Load() != 0 && time.Now().Before(time.Now().Add(time.Second)) {
+	deadline = time.Now().Add(time.Second)
+	for q.bytes.Load() != 0 && time.Now().Before(deadline) {
 		time.Sleep(5 * time.Millisecond)
 	}
 	if got := q.bytes.Load(); got != 0 {
 		t.Fatalf("q.bytes = %d after bigFresh, want 0", got)
 	}
 
-	// Ensure no unexpected stale packets slipped through.
 	select {
 	case extra := <-received:
 		t.Fatalf("unexpected stale packet delivered: len=%d", len(extra))
@@ -191,5 +188,4 @@ func TestDatagramQueueDropsStalePacketsWithoutByteDrift(t *testing.T) {
 	_ = cConn.Close()
 	_ = sConn.Close()
 	<-srvDone
-	_ = io.EOF
 }
