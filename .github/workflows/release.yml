@@ -29,6 +29,34 @@ env:
     install-server.sh
 
 jobs:
+  release-checks:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache-dependency-path: go.sum
+      - name: Check dependency integrity and published advisories
+        run: sh scripts/check_dependencies.sh
+      - name: Test Linux service credentials and capabilities
+        run: sh scripts/test_server_credentials.sh contrib/install/install-server.sh
+      - name: Test installer release verification
+        run: sh scripts/test_release_verification.sh
+      - name: Test unified installer and command
+        run: sh scripts/test_unified.sh
+      - name: Run full test suite
+        run: go test -count=1 ./...
+      - name: Test router installer, release inventory, and receipt verifier
+        run: |
+          sh scripts/check_openwrt.sh "$GITHUB_REF_NAME"
+          go run ./scripts/check_installers.go -self-test -install-dir contrib/install -release-workflow .github/workflows/release.yml
+          python3 -I scripts/test_verify_release_receipts.py
+
   build-openwrt:
     runs-on: ubuntu-latest
     timeout-minutes: 90
@@ -67,10 +95,20 @@ jobs:
           sh scripts/release_openwrt.sh --line "${{ matrix.line }}" \
             --core-digest-out "openwrt-stage/meta/core-${{ matrix.line }}.sha256" \
             "$GITHUB_REF_NAME" openwrt-stage/pkg
+          python3 -I scripts/verify_release_receipts.py emit \
+            --producer "openwrt-${{ matrix.line }}" \
+            --target "${{ matrix.line }}" \
+            --payload-dir openwrt-stage/pkg \
+            --out "openwrt-stage/meta/receipt-openwrt-${{ matrix.line }}.json" \
+            --version "$GITHUB_REF_NAME" \
+            --commit "$GITHUB_SHA" \
+            --repo "$GITHUB_REPOSITORY" \
+            --run-id "$GITHUB_RUN_ID" \
+            --run-attempt "$GITHUB_RUN_ATTEMPT"
       - name: Upload OpenWrt ${{ matrix.line }} artifact
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: openwrt-package-${{ matrix.line }}
+          name: openwrt-package-${{ matrix.line }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: openwrt-stage/
           if-no-files-found: error
 
@@ -78,6 +116,8 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: read
+    outputs:
+      artifact-id: ${{ steps.upload.outputs.artifact-id }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -86,23 +126,9 @@ jobs:
         with:
           go-version-file: go.mod
           cache-dependency-path: go.sum
-      - name: Check dependency integrity and published advisories
-        run: sh scripts/check_dependencies.sh
-      - name: Test Linux service credentials and capabilities
-        run: sh scripts/test_server_credentials.sh contrib/install/install-server.sh
-      - name: Test installer release verification
-        run: sh scripts/test_release_verification.sh
-      - name: Test unified installer and command
-        run: sh scripts/test_unified.sh
-      - name: Run full test suite
-        run: go test -count=1 ./...
-      - name: Test router installer and release inventory
-        run: |
-          sh scripts/check_openwrt.sh "$GITHUB_REF_NAME"
-          go run ./scripts/check_installers.go -self-test -install-dir contrib/install -release-workflow .github/workflows/release.yml
       - name: Build multi-platform binaries
         run: |
-          mkdir -p desktop-dist
+          mkdir -p desktop-stage/pkg desktop-stage/meta
           VERSION="${GITHUB_REF_NAME:-dev}"
           COMMIT="${GITHUB_SHA:0:12}"
           COMMIT="${COMMIT:-unknown}"
@@ -112,44 +138,70 @@ jobs:
             goos="${os_arch%/*}"
             goarch="${os_arch#*/}"
             if [ "$goos" = "windows" ]; then
-              python3 scripts/build_windows_pair.py desktop-dist "$LDFLAGS"
+              python3 -I scripts/build_windows_pair.py desktop-stage/pkg "$LDFLAGS"
               continue
             fi
             CGO_ENABLED=0 GOOS="$goos" GOARCH="$goarch" go build -trimpath -ldflags="$LDFLAGS" \
-              -o "desktop-dist/rdp-broker-${goos}-${goarch}" ./cmd/rdp-broker
+              -o "desktop-stage/pkg/rdp-broker-${goos}-${goarch}" ./cmd/rdp-broker
           done
+          python3 -I scripts/verify_release_receipts.py emit \
+            --producer desktop \
+            --target multi-platform \
+            --payload-dir desktop-stage/pkg \
+            --out desktop-stage/meta/receipt-desktop.json \
+            --version "$GITHUB_REF_NAME" \
+            --commit "$GITHUB_SHA" \
+            --repo "$GITHUB_REPOSITORY" \
+            --run-id "$GITHUB_RUN_ID" \
+            --run-attempt "$GITHUB_RUN_ATTEMPT"
       - name: Upload desktop binaries
+        id: upload
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: desktop-binaries
-          path: desktop-dist/
+          name: desktop-binaries-${{ github.run_id }}-${{ github.run_attempt }}
+          path: desktop-stage/
           if-no-files-found: error
 
   assemble:
-    needs: [build-desktop, build-openwrt]
+    needs: [release-checks, build-desktop, build-openwrt]
     runs-on: ubuntu-latest
     permissions:
       contents: read
+    outputs:
+      dist-artifact-id: ${{ steps.upload.outputs.artifact-id }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: desktop-binaries
+          artifact-ids: ${{ needs.build-desktop.outputs.artifact-id }}
           path: stage/desktop
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: openwrt-package-24.10
+          name: openwrt-package-24.10-${{ github.run_id }}-${{ github.run_attempt }}
           path: stage/openwrt-24.10
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: openwrt-package-25.12
+          name: openwrt-package-25.12-${{ github.run_id }}-${{ github.run_attempt }}
           path: stage/openwrt-25.12
-      - name: Verify staged artifacts, core parity, and package release manifest
+      - name: Verify producer receipts, core parity, and package release manifest
         shell: bash
         run: |
           set -euo pipefail
+          python3 -I scripts/verify_release_receipts.py verify \
+            --desktop-dir stage/desktop/pkg \
+            --desktop-receipt stage/desktop/meta/receipt-desktop.json \
+            --openwrt-2410-dir stage/openwrt-24.10/pkg \
+            --openwrt-2410-receipt stage/openwrt-24.10/meta/receipt-openwrt-24.10.json \
+            --openwrt-2512-dir stage/openwrt-25.12/pkg \
+            --openwrt-2512-receipt stage/openwrt-25.12/meta/receipt-openwrt-25.12.json \
+            --version "$GITHUB_REF_NAME" \
+            --commit "$GITHUB_SHA" \
+            --repo "$GITHUB_REPOSITORY" \
+            --run-id "$GITHUB_RUN_ID" \
+            --run-attempt "$GITHUB_RUN_ATTEMPT"
+
           check_digest() {
             [ -f "$1" ] && [ ! -L "$1" ] || return 1
             [ "$(wc -c < "$1" | tr -d '[:space:]')" -eq 65 ] || return 1
@@ -170,7 +222,7 @@ jobs:
             rdp-broker-windows-amd64.exe
           )
           cmp <(printf '%s\n' "${expected_desktop[@]}" | sort) \
-            <(find stage/desktop -mindepth 1 -maxdepth 1 -printf '%f\n' | sort)
+            <(find stage/desktop/pkg -mindepth 1 -maxdepth 1 -printf '%f\n' | sort)
           cmp <(printf '%s\n' rdp-broker-openwrt-24.10-x86_64-ipk.tar.gz | sort) \
             <(find stage/openwrt-24.10/pkg -mindepth 1 -maxdepth 1 -printf '%f\n' | sort)
           cmp <(printf '%s\n' rdp-broker-openwrt-25.12-x86_64-apk.tar.gz | sort) \
@@ -178,24 +230,25 @@ jobs:
 
           mkdir -p dist
           for f in "${expected_desktop[@]}"; do
-            cp -- "stage/desktop/$f" "dist/$f"
+            cp -- "stage/desktop/pkg/$f" "dist/$f"
           done
           cp -- stage/openwrt-24.10/pkg/rdp-broker-openwrt-24.10-x86_64-ipk.tar.gz dist/
           cp -- stage/openwrt-25.12/pkg/rdp-broker-openwrt-25.12-x86_64-apk.tar.gz dist/
 
           VERSION="${GITHUB_REF_NAME:-dev}"
-          python3 scripts/pack_release.py dist "$VERSION"
-          python3 scripts/stamp_mac_installer.py dist "$GITHUB_REPOSITORY" "$VERSION"
-          python3 scripts/stamp_windows_installer.py dist "$GITHUB_REPOSITORY" "$VERSION"
+          python3 -I scripts/pack_release.py dist "$VERSION"
+          python3 -I scripts/stamp_mac_installer.py dist "$GITHUB_REPOSITORY" "$VERSION"
+          python3 -I scripts/stamp_windows_installer.py dist "$GITHUB_REPOSITORY" "$VERSION"
           mapfile -t release_assets <<< "$RELEASE_ASSETS"
           (cd dist && sha256sum "${release_assets[@]}" > SHA256SUMS.txt)
           cmp <(printf '%s\n' "${release_assets[@]}" SHA256SUMS.txt | sort) \
             <(find dist -mindepth 1 -maxdepth 1 -printf '%f\n' | sort)
           ls -la dist
       - name: Upload release artifacts
+        id: upload
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: release-dist
+          name: release-dist-${{ github.run_id }}-${{ github.run_attempt }}
           path: dist/
           if-no-files-found: error
 
@@ -205,6 +258,8 @@ jobs:
       contents: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
@@ -241,10 +296,13 @@ jobs:
       contents: read
       id-token: write
       attestations: write
+    outputs:
+      dist-artifact-id: ${{ needs.assemble.outputs.dist-artifact-id }}
+      attestation-artifact-id: ${{ steps.upload.outputs.artifact-id }}
     steps:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: release-dist
+          artifact-ids: ${{ needs.assemble.outputs.dist-artifact-id }}
           path: dist
       - name: Require the exact release manifest
         working-directory: dist
@@ -267,9 +325,11 @@ jobs:
           test -s "$BUNDLE"
           test "$(stat -c %s "$BUNDLE")" -le 1048576
           cp "$BUNDLE" SHA256SUMS.txt.sigstore.json
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      - name: Upload release attestation
+        id: upload
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: release-attestation
+          name: release-attestation-${{ github.run_id }}-${{ github.run_attempt }}
           path: SHA256SUMS.txt.sigstore.json
           if-no-files-found: error
 
@@ -284,11 +344,11 @@ jobs:
           persist-credentials: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: release-dist
+          artifact-ids: ${{ needs.attest.outputs.dist-artifact-id }}
           path: dist
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: release-attestation
+          artifact-ids: ${{ needs.attest.outputs.attestation-artifact-id }}
           path: dist
       - name: Install this signed release without GitHub CLI
         shell: powershell
@@ -304,17 +364,17 @@ jobs:
           persist-credentials: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: release-dist
+          artifact-ids: ${{ needs.attest.outputs.dist-artifact-id }}
           path: dist
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: release-attestation
+          artifact-ids: ${{ needs.attest.outputs.attestation-artifact-id }}
           path: dist
       - name: Install this signed release without GitHub CLI
         run: python3 -I scripts/test_mac_install.py --release-dir dist --repo "$GITHUB_REPOSITORY" --tag "$GITHUB_REF_NAME"
 
   publish:
-    needs: [verify-windows, verify-mac]
+    needs: [attest, verify-windows, verify-mac]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -322,12 +382,12 @@ jobs:
       - name: Download release artifacts
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: release-dist
+          artifact-ids: ${{ needs.attest.outputs.dist-artifact-id }}
           path: dist
       - name: Download release attestation
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: release-attestation
+          artifact-ids: ${{ needs.attest.outputs.attestation-artifact-id }}
           path: dist
       - name: Verify provenance and reject a changed manifest or wrong workflow
         working-directory: dist
