@@ -1553,3 +1553,76 @@ func TestDashboardShowsCurrentApplicationProtocols(t *testing.T) {
 		}
 	}
 }
+
+func TestModelInitAttachModeHydratesLogsWithoutOverlappingTick(t *testing.T) {
+	t.Parallel()
+
+	fc := newFakeAttachClient(client.ClientStatusSnapshot{
+		State:      client.StateConnected,
+		ServerAddr: "198.51.100.10:3389",
+		SOCKSAddr:  "127.0.0.1:1080",
+	})
+	m := NewModel(fc, Options{NoUpdateCheck: true})
+
+	initCmd := m.Init()
+	if initCmd == nil {
+		t.Fatal("expected Init() command in attach mode")
+	}
+
+	// While the Init()-scheduled sync is still in flight, a tick must not start an overlapping sync.
+	next, tickCmd := m.Update(tickMsg(time.Now()))
+	m = next.(Model)
+	if tickCmd != nil {
+		msg := tickCmd()
+		if batch, ok := msg.(tea.BatchMsg); ok {
+			for _, sub := range batch {
+				if sub == nil {
+					continue
+				}
+				if _, isSync := sub().(remoteSyncMsg); isSync {
+					t.Fatal("tick started an overlapping remoteSyncMsg while Init() sync was in flight")
+				}
+			}
+		} else if _, isSync := msg.(remoteSyncMsg); isSync {
+			t.Fatal("tick started an overlapping remoteSyncMsg while Init() sync was in flight")
+		}
+	}
+
+	// Complete the Init() sync command and verify logs hydrate immediately.
+	fc.LogStore().Logger("client").Info("hydrated-from-init-sync")
+	var gotSyncMsg *remoteSyncMsg
+	var collect func(tea.Cmd)
+	collect = func(c tea.Cmd) {
+		if c == nil {
+			return
+		}
+		switch msg := c().(type) {
+		case tea.BatchMsg:
+			for _, sub := range msg {
+				collect(sub)
+			}
+		case remoteSyncMsg:
+			cp := msg
+			gotSyncMsg = &cp
+		}
+	}
+	collect(initCmd)
+	if gotSyncMsg == nil {
+		t.Fatal("Init() in attach mode did not schedule remoteSyncMsg")
+	}
+	if fc.syncCalls != 1 {
+		t.Fatalf("syncCalls = %d, want 1", fc.syncCalls)
+	}
+
+	next, _ = m.Update(*gotSyncMsg)
+	m = next.(Model)
+	if len(m.logs) == 0 || !strings.Contains(m.logs[len(m.logs)-1].Message, "hydrated-from-init-sync") {
+		t.Fatalf("logs did not hydrate after Init() remoteSyncMsg: %+v", m.logs)
+	}
+
+	// Once remoteSyncMsg clears syncInFlight, the next tick triggers a fresh sync.
+	m = applyAttachTick(t, m)
+	if fc.syncCalls != 2 {
+		t.Fatalf("syncCalls after follow-up tick = %d, want 2", fc.syncCalls)
+	}
+}

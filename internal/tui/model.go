@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	tea "github.com/charmbracelet/bubbletea"
@@ -133,7 +134,7 @@ type Model struct {
 	confirmStopDaemon  bool
 	daemonDisconnected bool
 	daemonSyncErr      string
-	syncInFlight       bool
+	syncInFlight       *atomic.Bool
 
 	autostart autostartState
 	history   historyPanel
@@ -157,6 +158,7 @@ func NewModel(c Client, opts Options) Model {
 		snap:               snap,
 		tputHist:           newSparkHistory(32),
 		daemonDisconnected: c.Disconnected(),
+		syncInFlight:       new(atomic.Bool),
 		autostart:          newAutostartState(opts.Autostart, c.AttachMode(), snap),
 	}
 	m.recordSample(snap)
@@ -249,8 +251,21 @@ func (m Model) maybeStartupUpdateCmd() tea.Cmd {
 	return m.update.startupCheckCmd(m.ctx, addr)
 }
 
+func (m Model) startRemoteSyncCmd() tea.Cmd {
+	if !m.client.AttachMode() {
+		return nil
+	}
+	if m.syncInFlight != nil && !m.syncInFlight.CompareAndSwap(false, true) {
+		return nil
+	}
+	return syncRemoteCmd(m.ctx, m.client)
+}
+
 func (m Model) Init() tea.Cmd {
 	cmds := []tea.Cmd{m.tickCmd()}
+	if syncCmd := m.startRemoteSyncCmd(); syncCmd != nil {
+		cmds = append(cmds, syncCmd)
+	}
 	if startup := m.maybeStartupUpdateCmd(); startup != nil {
 		cmds = append(cmds, startup)
 	}
@@ -332,18 +347,16 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case tickMsg:
 		return m, m.handleTick(msg, func(time.Time) tea.Cmd {
 			if m.client.AttachMode() {
-				if m.syncInFlight {
-					return nil
-				}
-				m.syncInFlight = true
-				return syncRemoteCmd(m.ctx, m.client)
+				return m.startRemoteSyncCmd()
 			}
 			m.refreshAll()
 			return m.maybeStartupUpdateCmd()
 		})
 
 	case remoteSyncMsg:
-		m.syncInFlight = false
+		if m.syncInFlight != nil {
+			m.syncInFlight.Store(false)
+		}
 		m.daemonDisconnected = msg.disconnected
 		if msg.err != nil {
 			m.daemonSyncErr = msg.err.Error()
@@ -365,9 +378,8 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.setToast(msg.kind, msg.toast)
 		if msg.refresh {
 			if m.client.AttachMode() {
-				if !m.syncInFlight {
-					m.syncInFlight = true
-					return m, syncRemoteCmd(m.ctx, m.client)
+				if syncCmd := m.startRemoteSyncCmd(); syncCmd != nil {
+					return m, syncCmd
 				}
 			} else {
 				m.refreshAll()

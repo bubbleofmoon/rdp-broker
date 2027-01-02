@@ -713,3 +713,63 @@ func TestRemoteComparisonRejectsOldDaemonAndMissingReport(t *testing.T) {
 		t.Fatalf("ordinary test incompatible with legacy report: %s", rep.Format())
 	}
 }
+
+func TestRemoteClientSyncStatusOnlySkipsLogs(t *testing.T) {
+	t.Parallel()
+
+	const tok = "status-only-token"
+	var statusCalls, logCalls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer "+tok {
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		switch r.URL.Path {
+		case "/api/v1/status":
+			statusCalls.Add(1)
+			adminapi.WriteJSON(w, http.StatusOK, client.ClientStatusSnapshot{
+				State:      client.StateConnected,
+				ServerAddr: "198.51.100.10:3389",
+				SOCKSAddr:  "127.0.0.1:1080",
+				LogLevel:   "debug",
+			})
+		case "/api/v1/logs":
+			logCalls.Add(1)
+			adminapi.WriteJSON(w, http.StatusOK, []obs.LogEntry{
+				{Seq: 1, Time: time.Now().UTC(), Level: "INFO", Component: "client", Message: "hydrated-later"},
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	rc, err := NewRemoteClient(adminapi.ClientConfig{
+		AdminAddr: strings.TrimPrefix(srv.URL, "http://"),
+		Token:     tok,
+	})
+	if err != nil {
+		t.Fatalf("NewRemoteClient: %v", err)
+	}
+	defer rc.Close()
+
+	if err := rc.SyncStatus(t.Context()); err != nil {
+		t.Fatalf("SyncStatus: %v", err)
+	}
+	if statusCalls.Load() != 1 || logCalls.Load() != 0 {
+		t.Fatalf("statusCalls=%d logCalls=%d, want 1 and 0", statusCalls.Load(), logCalls.Load())
+	}
+	if rc.Snapshot().SOCKSAddr != "127.0.0.1:1080" || strings.ToLower(rc.LogStore().Level().String()) != "debug" {
+		t.Fatalf("unexpected snapshot=%+v level=%s", rc.Snapshot(), rc.LogStore().Level())
+	}
+	if rc.LogStore().Len() != 0 {
+		t.Fatalf("expected 0 logs after SyncStatus, got %d", rc.LogStore().Len())
+	}
+
+	if err := rc.Sync(t.Context()); err != nil {
+		t.Fatalf("Sync after SyncStatus: %v", err)
+	}
+	if logCalls.Load() != 1 || rc.LogStore().Len() != 1 {
+		t.Fatalf("expected logs hydrated on Sync: logCalls=%d len=%d", logCalls.Load(), rc.LogStore().Len())
+	}
+}

@@ -114,6 +114,31 @@ func (r *RemoteClient) Disconnected() bool {
 	return r.api.Disconnected()
 }
 
+func (r *RemoteClient) applySnapshot(snap client.ClientStatusSnapshot) {
+	if snap.LogLevel != "" {
+		_ = r.logStore.SetLevelString(snap.LogLevel)
+	}
+	r.mu.Lock()
+	r.snap = snap
+	r.mu.Unlock()
+}
+
+// SyncStatus polls GET /api/v1/status without fetching incremental logs.
+func (r *RemoteClient) SyncStatus(ctx context.Context) error {
+	r.syncMu.Lock()
+	defer r.syncMu.Unlock()
+
+	snap, err := adminapi.SyncStatusOnly[client.ClientStatusSnapshot](ctx, r.api, adminapi.SyncOptions[client.ClientStatusSnapshot]{
+		FailOnReloadErr: true,
+		StartedAt:       func(s client.ClientStatusSnapshot) time.Time { return s.StartedAt },
+	})
+	if err != nil {
+		return err
+	}
+	r.applySnapshot(snap)
+	return nil
+}
+
 // Sync polls GET /api/v1/status and cursor-based GET /api/v1/logs, reloading
 // the runtime state file when disconnected so restarted daemons reattach
 // automatically.
@@ -129,14 +154,7 @@ func (r *RemoteClient) Sync(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-
-	if snap.LogLevel != "" {
-		_ = r.logStore.SetLevelString(snap.LogLevel)
-	}
-
-	r.mu.Lock()
-	r.snap = snap
-	r.mu.Unlock()
+	r.applySnapshot(snap)
 	return nil
 }
 

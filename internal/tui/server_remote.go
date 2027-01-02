@@ -170,6 +170,38 @@ func (b *RemoteServerBackend) BuildConnectionLink(hostOverride string) (string, 
 	return canonical, nil
 }
 
+func (b *RemoteServerBackend) applySnapshot(snap server.ServerStatusSnapshot) {
+	b.mu.Lock()
+	b.snap = snap
+	b.mu.Unlock()
+
+	if strings.TrimSpace(snap.LogLevel) != "" {
+		_ = b.logStore.SetLevelString(snap.LogLevel)
+	}
+}
+
+// SyncStatus refreshes server status over the Admin API without fetching logs.
+func (b *RemoteServerBackend) SyncStatus(ctx context.Context) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	b.syncMu.Lock()
+	defer b.syncMu.Unlock()
+
+	reqCtx, cancel := context.WithTimeout(ctx, b.timeout)
+	defer cancel()
+
+	snap, err := adminapi.SyncStatusOnly[server.ServerStatusSnapshot](reqCtx, b.api, adminapi.SyncOptions[server.ServerStatusSnapshot]{
+		MapErr:    mapRemoteServerError,
+		StartedAt: func(s server.ServerStatusSnapshot) time.Time { return s.StartedAt },
+	})
+	if err != nil {
+		return err
+	}
+	b.applySnapshot(snap)
+	return nil
+}
+
 // Sync refreshes server status and incremental logs over the Admin API.
 func (b *RemoteServerBackend) Sync(ctx context.Context) error {
 	if ctx == nil {
@@ -182,22 +214,14 @@ func (b *RemoteServerBackend) Sync(ctx context.Context) error {
 	defer cancel()
 
 	snap, err := adminapi.SyncStatusAndLogs[server.ServerStatusSnapshot](reqCtx, b.api, adminapi.SyncOptions[server.ServerStatusSnapshot]{
-		LogStore: b.logStore,
-
+		LogStore:  b.logStore,
 		MapErr:    mapRemoteServerError,
 		StartedAt: func(s server.ServerStatusSnapshot) time.Time { return s.StartedAt },
 	})
 	if err != nil {
 		return err
 	}
-
-	b.mu.Lock()
-	b.snap = snap
-	b.mu.Unlock()
-
-	if strings.TrimSpace(snap.LogLevel) != "" {
-		_ = b.logStore.SetLevelString(snap.LogLevel)
-	}
+	b.applySnapshot(snap)
 	return nil
 }
 

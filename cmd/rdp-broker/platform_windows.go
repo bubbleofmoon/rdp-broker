@@ -280,7 +280,7 @@ func (d *desktop) openWindowsClient(session *tui.SetupSession) (int, error) {
 	defer remote.Close()
 	ctx, cancel := cli.SignalContext(d.signals)
 	defer cancel()
-	if err := remote.Sync(ctx); err != nil {
+	if err := remote.SyncStatus(ctx); err != nil {
 		return 1, errors.New(remote.LogStore().Redactor().SanitizeError(err))
 	}
 	d.current.AdoptClientAddress(remote.Snapshot().SOCKSAddr)

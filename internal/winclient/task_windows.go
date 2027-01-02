@@ -26,6 +26,14 @@ type RunningTask struct {
 	state   adminapi.RuntimeState
 }
 
+func stateDir() string {
+	path, err := adminapi.DefaultStatePath(adminapi.ClientStateFile)
+	if err != nil {
+		return ""
+	}
+	return filepath.Dir(path)
+}
+
 func live() (adminapi.RuntimeState, error) {
 	path, err := adminapi.DefaultStatePath(adminapi.ClientStateFile)
 	if err != nil {
@@ -153,29 +161,29 @@ func Start(ctx context.Context, task *autostart.LoginTask) error {
 		}
 		return ready(ctx, st)
 	}
+	watcher := NewDirWatcher(stateDir())
+	defer watcher.Close()
 	if err := task.Start(ctx); err != nil {
 		return err
 	}
-	ticker := time.NewTicker(150 * time.Millisecond)
-	defer ticker.Stop()
 	for {
-		select {
-		case <-ctx.Done():
+		if ctx.Err() != nil {
 			return errors.New("login task did not become ready. Check Task Scheduler and the local port, then reopen rdp-broker")
-		case <-ticker.C:
-			st, err := live()
-			if err != nil {
-				return err
-			}
-			if st.PID == 0 {
-				continue
-			}
+		}
+		st, err := live()
+		if err != nil {
+			return err
+		}
+		if st.PID != 0 {
 			if !matches(task, st) {
 				return errors.New("a different background client started")
 			}
 			if err := ready(ctx, st); err == nil {
 				return nil
 			}
+		}
+		if !watcher.Wait(ctx, 150*time.Millisecond) {
+			return errors.New("login task did not become ready. Check Task Scheduler and the local port, then reopen rdp-broker")
 		}
 	}
 }
@@ -193,33 +201,32 @@ func (r *RunningTask) pause(ctx context.Context) error {
 		return err
 	}
 	defer api.Close()
+	watcher := NewDirWatcher(stateDir())
+	defer watcher.Close()
 	if err := api.DoJSON(ctx, http.MethodPost, "/api/v1/shutdown", struct{}{}, nil); err != nil {
 		return errors.New("could not stop the previous client, check its dashboard")
 	}
-	tick := time.NewTicker(100 * time.Millisecond)
-	defer tick.Stop()
 	for {
-		select {
-		case <-ctx.Done():
+		if ctx.Err() != nil {
 			return errors.New("timed out waiting for the previous client to exit")
-		case <-tick.C:
-			state, err := live()
+		}
+		state, err := live()
+		if err != nil {
+			return err
+		}
+		if state.PID == 0 {
+			running, err := r.task.Running(ctx)
 			if err != nil {
 				return err
 			}
-			if state.PID == 0 {
-				running, err := r.task.Running(ctx)
-				if err != nil {
-					return err
-				}
-				if !running {
-					return nil
-				}
-				continue
+			if !running {
+				return nil
 			}
-			if state.PID != st.PID {
-				return errors.New("a different background client started")
-			}
+		} else if state.PID != st.PID {
+			return errors.New("a different background client started")
+		}
+		if !watcher.Wait(ctx, 100*time.Millisecond) {
+			return errors.New("timed out waiting for the previous client to exit")
 		}
 	}
 }
