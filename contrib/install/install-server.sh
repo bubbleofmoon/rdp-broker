@@ -450,7 +450,7 @@ release_transfer() {
     wait "$dl_pid" 2>/dev/null || dl_exit=$?
     dl_pid=""
     printf '%s\n' "$dl_exit" > "$dl_rcfile"
-  ) | head -c "$((dl_cap + 1))" > "$dl_dest"
+  ) | if has_cmd stdbuf; then stdbuf -o0 head -c "$((dl_cap + 1))"; else head -c "$((dl_cap + 1))"; fi > "$dl_dest"
 }
 
 # Restart from the original public URL after a retryable transport error.

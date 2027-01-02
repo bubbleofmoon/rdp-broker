@@ -127,11 +127,6 @@ pids=(); labels=(); logs=()
 run_bg "compat-server-creds" sh scripts/test_server_credentials.sh contrib/install/install-server.sh
 run_bg "compat-release-verify" sh scripts/test_release_verification.sh
 run_bg "compat-unified" sh scripts/test_unified.sh
-if [ "$skip_race" -eq 1 ]; then
-    run_bg "unit-linux" go test -count=1 ./...
-else
-    run_bg "unit-linux-race" go test -race -count=1 ./...
-fi
 for i in "${!pids[@]}"; do
     if ! wait "${pids[$i]}"; then
         echo "FAIL [${labels[$i]}]" >&2
@@ -140,7 +135,16 @@ for i in "${!pids[@]}"; do
     fi
 done
 if [ "$rc" -ne 0 ]; then exit "$rc"; fi
-echo "PASS tests-and-compat ($(( $(now_ms) - stage_start )) ms)"
+echo "PASS compat ($(( $(now_ms) - stage_start )) ms)"
+
+stage_start="$(now_ms)"
+if [ "$skip_race" -eq 1 ]; then
+    go test -count=1 ./... >"$tmp_root/unit-linux.log" 2>&1 || { cat "$tmp_root/unit-linux.log" >&2; exit 1; }
+    echo "PASS unit-linux ($(( $(now_ms) - stage_start )) ms)"
+else
+    go test -race -count=1 ./... >"$tmp_root/unit-linux-race.log" 2>&1 || { cat "$tmp_root/unit-linux-race.log" >&2; exit 1; }
+    echo "PASS unit-linux-race ($(( $(now_ms) - stage_start )) ms)"
+fi
 
 if [ "$with_fuzz" -eq 1 ]; then
     stage_start="$(now_ms)"
